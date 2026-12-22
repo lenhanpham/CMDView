@@ -5,10 +5,12 @@ mod elements;
 mod export;
 mod formats;
 mod trajectory;
+mod vibrations;
 use bonds::{Bond, Method};
 use font8x8::UnicodeFonts;
 use std::{num::NonZeroU32, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
 use trajectory::{CalcKind, EnergyUnit, Program, Trajectory};
+use vibrations::Vibrations;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -375,6 +377,19 @@ fn shade(c: u32, f: f32) -> u32 {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Style { BallAndStick, Sphere, Stick }
 
+struct VibLayout {
+    play_r: (i32, i32, i32, i32),
+    minus_r: (i32, i32, i32, i32),
+    plus_r: (i32, i32, i32, i32),
+    vec_r: (i32, i32, i32, i32),
+    ir_r: (i32, i32, i32, i32),
+    csv_r: (i32, i32, i32, i32),
+    scale_lbl_x: i32,
+    scale_r: (i32, i32, i32, i32),
+    table_top: i32,
+    row_h: i32,
+}
+
 struct App {
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -389,6 +404,29 @@ struct App {
     energy_unit: EnergyUnit,
     playing: bool,
     next_frame: Option<Instant>,
+    vib_window: Option<Rc<Window>>,
+    vib_surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    vib_mouse: (f32, f32),
+    vib_size: (i32, i32),
+    vib_hover: Option<usize>,
+    vib_scroll: usize,
+    want_vib_window: bool,
+    vibrations: Option<Vibrations>,
+    vib_mode: Option<usize>,
+    vib_playing: bool,
+    vib_amp: f32,
+    vib_phase: f32,
+    vib_last_tick: Option<Instant>,
+    vib_vectors: bool,
+    vib_scale_factor: f32,
+    vib_scale_input: Option<String>,
+    vib_scale_fresh: bool,
+    ir_window: Option<Rc<Window>>,
+    ir_surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    ir_mouse: (f32, f32),
+    ir_size: (i32, i32),
+    ir_transmittance: bool,
+    want_ir_window: bool,
     atoms: Vec<Atom>,
     bonds: Vec<Bond>,
     pairs: Vec<(usize, usize)>,
@@ -431,6 +469,12 @@ impl App {
             plot_window: None, plot_surface: None, plot_mouse: (0.0, 0.0), plot_size: (680, 420), plot_hover: None,
             want_plot_window: false, trajectory: None, current_step: 0, energy_unit: EnergyUnit::KcalMol,
             playing: false, next_frame: None,
+            vib_window: None, vib_surface: None, vib_mouse: (0.0, 0.0), vib_size: (480, 520), vib_hover: None,
+            vib_scroll: 0, want_vib_window: false, vibrations: None, vib_mode: None, vib_playing: false,
+            vib_amp: 0.45, vib_phase: 0.0, vib_last_tick: None, vib_vectors: false,
+            vib_scale_factor: 1.0, vib_scale_input: None, vib_scale_fresh: false,
+            ir_window: None, ir_surface: None, ir_mouse: (0.0, 0.0), ir_size: (680, 400),
+            ir_transmittance: false, want_ir_window: false,
             atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
             rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_menu: true, show_info: false, mouse: (0.0, 0.0), drag: None,
@@ -465,6 +509,16 @@ impl App {
         self.playing = false;
         self.want_plot_window = false;
         self.plot_hover = None;
+        self.vibrations = None;
+        self.vib_mode = None;
+        self.vib_playing = false;
+        self.vib_scroll = 0;
+        self.vib_hover = None;
+        self.vib_scale_factor = 1.0;
+        self.vib_scale_input = None;
+        self.vib_scale_fresh = false;
+        self.want_vib_window = false;
+        self.want_ir_window = false;
         self.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         self.message = format!("{}: {} atoms", path.display(), atoms.len());
         self.atoms = atoms;
@@ -556,7 +610,7 @@ impl App {
         self.window.as_ref().map_or(1.0, |x| x.scale_factor()).round().max(1.0) as i32
     }
 
-    fn menu_items(&self) -> [(String, Option<bool>); 12] {
+    fn menu_items(&self) -> [(String, Option<bool>); 13] {
         let method = match self.method {
             Method::Valence => "Valence",
             Method::Length => "Length",
@@ -578,6 +632,7 @@ impl App {
             (format!("B: {method}"), None),
             ("K: Kekule".to_string(), Some(self.kekule)),
             ("T: Trajectory".to_string(), Some(self.want_plot_window)),
+            ("V: Vibrations".to_string(), Some(self.want_vib_window)),
             ("P: Export PNG".to_string(), None),
             ("E: Save Coords".to_string(), None),
             ("I: Info".to_string(), Some(self.show_info)),
@@ -624,9 +679,10 @@ impl App {
             6 => self.cycle_method(),
             7 => self.kekule = !self.kekule,
             8 => self.toggle_energy_plot(),
-            9 => self.open_export_prompt(),
-            10 => self.save_coordinates(),
-            11 => self.show_info = !self.show_info,
+            9 => self.toggle_vibrations(),
+            10 => self.open_export_prompt(),
+            11 => self.save_coordinates(),
+            12 => self.show_info = !self.show_info,
             _ => {}
         }
     }
@@ -654,6 +710,8 @@ impl App {
     fn select_step(&mut self, idx: usize) {
         let Some(traj) = &self.trajectory else { return };
         if idx >= traj.points.len() { return; }
+        self.vib_playing = false;
+        self.vib_mode = None;
         self.current_step = idx;
         let pt = &traj.points[idx];
         let tag = pt.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
@@ -1006,7 +1064,7 @@ impl App {
         self.plot_surface = Some(surface);
     }
 
-    fn sync_plot_window(&mut self, el: &ActiveEventLoop) {
+    fn sync_subwindows(&mut self, el: &ActiveEventLoop) {
         if self.want_plot_window && self.trajectory.is_some() {
             if self.plot_window.is_none() {
                 let attrs = Window::default_attributes()
@@ -1029,11 +1087,712 @@ impl App {
             self.plot_window = None;
             self.playing = false;
         }
+
+        if self.want_vib_window && self.vibrations.is_some() {
+            if self.vib_window.is_none() {
+                let attrs = Window::default_attributes()
+                    .with_title("CMDView — Vibrational Frequencies")
+                    .with_inner_size(LogicalSize::new(480, 520))
+                    .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).ok());
+                if let Ok(win) = el.create_window(attrs) {
+                    let win = Rc::new(win);
+                    if let Ok(ctx) = softbuffer::Context::new(win.clone()) {
+                        if let Ok(surf) = softbuffer::Surface::new(&ctx, win.clone()) {
+                            self.vib_surface = Some(surf);
+                            win.request_redraw();
+                            self.vib_window = Some(win);
+                        }
+                    }
+                }
+            }
+        } else if self.vib_window.is_some() {
+            self.vib_surface = None;
+            self.vib_window = None;
+            self.stop_vibration_and_restore();
+            self.want_ir_window = false;
+        }
+
+        if self.want_ir_window && self.vibrations.is_some() {
+            if self.ir_window.is_none() {
+                let attrs = Window::default_attributes()
+                    .with_title("CMDView — IR Spectrum")
+                    .with_inner_size(LogicalSize::new(680, 400))
+                    .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).ok());
+                if let Ok(win) = el.create_window(attrs) {
+                    let win = Rc::new(win);
+                    if let Ok(ctx) = softbuffer::Context::new(win.clone()) {
+                        if let Ok(surf) = softbuffer::Surface::new(&ctx, win.clone()) {
+                            self.ir_surface = Some(surf);
+                            win.request_redraw();
+                            self.ir_window = Some(win);
+                        }
+                    }
+                }
+            }
+        } else if self.ir_window.is_some() {
+            self.ir_surface = None;
+            self.ir_window = None;
+        }
     }
 
     fn request_redraw_all(&self) {
         if let Some(w) = &self.window { w.request_redraw(); }
         if let Some(w) = &self.plot_window { w.request_redraw(); }
+        if let Some(w) = &self.vib_window { w.request_redraw(); }
+        if let Some(w) = &self.ir_window { w.request_redraw(); }
+    }
+
+    // ========================================================================
+    // Tần số dao động (Chemcraft-style) và cửa sổ phổ IR
+    // ========================================================================
+
+    fn toggle_vibrations(&mut self) {
+        if self.vibrations.is_none() {
+            let loaded = self.source_path.as_deref().and_then(Vibrations::from_file);
+            let Some(vib) = loaded else {
+                self.message = "No vibrational frequency data found in this file".into();
+                return;
+            };
+            self.vibrations = Some(vib);
+            self.vib_scroll = 0;
+            self.want_vib_window = true;
+            return;
+        }
+        self.want_vib_window = !self.want_vib_window;
+        if !self.want_vib_window {
+            self.stop_vibration_and_restore();
+            self.want_ir_window = false;
+        }
+    }
+
+    fn restore_vib_equilibrium(&mut self) {
+        if let Some(vib) = &self.vibrations {
+            self.atoms = vib.base_atoms.iter().map(|a| Atom { s: a.s.clone(), p: sub(a.p, self.origin) }).collect();
+            self.pick.retain(|&i| i < self.atoms.len());
+            self.rebuild_pairs();
+            self.perceive();
+        }
+    }
+
+    fn stop_vibration_and_restore(&mut self) {
+        let was_active = self.vib_mode.is_some() || self.vib_playing;
+        self.vib_playing = false;
+        self.vib_mode = None;
+        self.vib_phase = 0.0;
+        self.vib_last_tick = None;
+        self.vib_scale_input = None;
+        self.vib_scale_fresh = false;
+        if was_active {
+            self.restore_vib_equilibrium();
+        }
+    }
+
+    fn update_vib_message(&mut self) {
+        let (Some(vib), Some(idx)) = (&self.vibrations, self.vib_mode) else { return };
+        let Some(m) = vib.modes.get(idx) else { return };
+        let scaled = m.freq_cm1 * self.vib_scale_factor;
+        let ir = m.ir_intensity.map(|v| format!(" | IR: {v:.1} km/mol")).unwrap_or_default();
+        let imag = if scaled < 0.0 { " [imag]" } else { "" };
+        let sf = if (self.vib_scale_factor - 1.0).abs() > 1e-4 {
+            format!(" [x{:.4}]", self.vib_scale_factor)
+        } else {
+            String::new()
+        };
+        self.message = format!("Mode #{}: {:.2} cm-1 ({}){}{}{}", m.index, scaled, m.symmetry, imag, sf, ir);
+    }
+
+    fn commit_vib_scale(&mut self) {
+        if let Some(raw) = self.vib_scale_input.take() {
+            if let Ok(val) = raw.trim().parse::<f32>() {
+                if val.is_finite() && val > 0.0 {
+                    self.vib_scale_factor = val.clamp(0.10, 5.00);
+                }
+            }
+        }
+        self.vib_scale_fresh = false;
+        self.update_vib_message();
+    }
+
+    fn handle_vib_scale_key(&mut self, key: &Key) -> bool {
+        let Some(input) = self.vib_scale_input.as_mut() else { return false };
+        match key.as_ref() {
+            Key::Named(NamedKey::Enter) => self.commit_vib_scale(),
+            Key::Named(NamedKey::Escape) => {
+                self.vib_scale_input = None;
+                self.vib_scale_fresh = false;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.vib_scale_fresh = false;
+                input.pop();
+            }
+            Key::Character(s) if s.len() == 1 => {
+                let ch = s.as_bytes()[0];
+                if ch.is_ascii_digit() || ch == b'.' {
+                    if self.vib_scale_fresh {
+                        input.clear();
+                        self.vib_scale_fresh = false;
+                    }
+                    if (ch != b'.' || !input.contains('.')) && input.len() < 7 {
+                        input.push(ch as char);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn select_vib_mode(&mut self, idx: usize) {
+        let Some(vib) = &self.vibrations else { return };
+        if idx >= vib.modes.len() { return; }
+        let mode_changed = self.vib_mode != Some(idx);
+        self.playing = false;
+        self.vib_mode = Some(idx);
+        self.vib_playing = true;
+        self.vib_phase = 0.0;
+        self.vib_last_tick = Some(Instant::now());
+
+        self.update_vib_message();
+
+        // Cuộn bảng để dòng đang chọn luôn nằm trong vùng nhìn thấy
+        let visible = self.vib_visible_rows();
+        if visible > 0 {
+            if idx < self.vib_scroll {
+                self.vib_scroll = idx;
+            } else if idx >= self.vib_scroll + visible {
+                self.vib_scroll = idx + 1 - visible;
+            }
+        }
+        let need_restore = mode_changed || self.atoms.len() != self.vibrations.as_ref().map_or(0, |v| v.base_atoms.len());
+        if need_restore {
+            self.restore_vib_equilibrium();
+        }
+        self.apply_vib_frame();
+    }
+
+    fn apply_vib_frame(&mut self) {
+        let (Some(vib), Some(idx)) = (&self.vibrations, self.vib_mode) else { return };
+        let Some(mode) = vib.modes.get(idx) else { return };
+        if self.atoms.len() != vib.base_atoms.len() || mode.disp.len() != vib.base_atoms.len() {
+            return;
+        }
+        let s = self.vib_phase.sin() * self.vib_amp;
+        for i in 0..vib.base_atoms.len() {
+            let b = sub(vib.base_atoms[i].p, self.origin);
+            let d = mode.disp[i];
+            self.atoms[i].p = [b[0] + s * d[0], b[1] + s * d[1], b[2] + s * d[2]];
+        }
+    }
+
+    fn vib_scale(&self) -> i32 {
+        self.vib_window.as_ref().map_or(1.0, |w| w.scale_factor()).round().max(1.0) as i32
+    }
+
+    fn vib_visible_rows(&self) -> usize {
+        let scale = self.vib_scale();
+        let table_top = 74 * scale;
+        let row_h = 20 * scale;
+        ((self.vib_size.1 - table_top).max(0) / row_h) as usize
+    }
+
+    fn vib_layout(&self, _w: i32, _h: i32, scale: i32) -> VibLayout {
+        let by = 26 * scale;
+        let bh = 22 * scale;
+        let gap = 6 * scale;
+        let play_r = (10 * scale, by, 54 * scale, bh);
+        let minus_r = (play_r.0 + play_r.2 + gap, by, 22 * scale, bh);
+        let amp_lbl_w = 52 * scale;
+        let plus_r = (minus_r.0 + minus_r.2 + amp_lbl_w, by, 22 * scale, bh);
+        let vec_r = (plus_r.0 + plus_r.2 + gap * 2, by, 44 * scale, bh);
+        let ir_r = (vec_r.0 + vec_r.2 + gap, by, 38 * scale, bh);
+        let csv_r = (ir_r.0 + ir_r.2 + gap, by, 42 * scale, bh);
+        let scale_lbl_x = csv_r.0 + csv_r.2 + 12 * scale;
+        let scale_r = (scale_lbl_x + 50 * scale, by, 76 * scale, bh);
+        VibLayout {
+            play_r,
+            minus_r,
+            plus_r,
+            vec_r,
+            ir_r,
+            csv_r,
+            scale_lbl_x,
+            scale_r,
+            table_top: 74 * scale,
+            row_h: 20 * scale,
+        }
+    }
+
+    fn export_vibrations_csv(&mut self) {
+        let Some(vib) = &self.vibrations else { return };
+        let Some(path) = export::pick_save_path(export::SaveDialog::VibCsv, self.source_path.as_deref()) else {
+            return;
+        };
+        let msg = match export::save_vibrations_csv(&path, vib, self.vib_scale_factor) {
+            Ok(()) => format!("Exported CSV: {}", path.display()),
+            Err(e) => e,
+        };
+        if let Some(w) = &self.vib_window {
+            w.set_title(&format!("CMDView — Vibrational Frequencies | {msg}"));
+        }
+        self.message = msg;
+    }
+
+    fn paint_vib(&self, canvas: &mut Canvas, scale: i32) {
+        let (w, h) = (canvas.w, canvas.h);
+        let lay = self.vib_layout(w, h, scale);
+        canvas.rect(0, 0, w, 54 * scale, 0xf8fafc, 0xcbd5e1, 1.0);
+
+        let Some(vib) = &self.vibrations else {
+            canvas.text(12 * scale, 16 * scale, "No vibrational data", 0x475569, scale);
+            return;
+        };
+        let prog = match vib.program { Program::Gaussian => "Gaussian", Program::Orca => "ORCA", _ => "" };
+        let imag = vib.imaginary_count();
+        let header = if imag > 0 {
+            format!("{prog} Vibrations ({} modes, {imag} imag)", vib.modes.len())
+        } else {
+            format!("{prog} Vibrations ({} modes)", vib.modes.len())
+        };
+        canvas.text(10 * scale, 8 * scale, &header, 0x0f172a, scale);
+
+        let draw_btn = |canvas: &mut Canvas, r: (i32, i32, i32, i32), label: &str, active: bool| {
+            let (bg, border, fg) = if active {
+                (0x2563eb, 0x1d4ed8, 0xffffff)
+            } else {
+                (0xe2e8f0, 0x94a3b8, 0x1e293b)
+            };
+            canvas.rect(r.0, r.1, r.2, r.3, bg, border, 1.0);
+            let tw = label.chars().count() as i32 * 8 * scale;
+            canvas.text(r.0 + (r.2 - tw) / 2, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
+        };
+        draw_btn(canvas, lay.play_r, if self.vib_playing { "Pause" } else { "Play" }, self.vib_playing);
+        draw_btn(canvas, lay.minus_r, "-", false);
+        let amp_txt = format!("{:.2}A", self.vib_amp);
+        let amp_x = lay.minus_r.0 + lay.minus_r.2 + (52 * scale - amp_txt.len() as i32 * 8 * scale) / 2;
+        canvas.text(amp_x, lay.minus_r.1 + (lay.minus_r.3 - 8 * scale) / 2, &amp_txt, 0x334155, scale);
+        draw_btn(canvas, lay.plus_r, "+", false);
+        draw_btn(canvas, lay.vec_r, "Vec", self.vib_vectors);
+        draw_btn(canvas, lay.ir_r, "IR", self.want_ir_window);
+        draw_btn(canvas, lay.csv_r, "CSV", false);
+
+        // Ô nhập hệ số hiệu chỉnh tần số (Scale factor, mặc định 1.0000)
+        canvas.text(lay.scale_lbl_x, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, "Scale:", 0x334155, scale);
+        let (scale_txt, scale_border) = if let Some(inp) = &self.vib_scale_input {
+            (format!("{inp}_"), 0x2563eb)
+        } else {
+            (format!("{:.4}", self.vib_scale_factor), 0x94a3b8)
+        };
+        canvas.rect(lay.scale_r.0, lay.scale_r.1, lay.scale_r.2, lay.scale_r.3, 0xffffff, scale_border, 1.0);
+        canvas.text(lay.scale_r.0 + 6 * scale, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, &scale_txt, 0x0f172a, scale);
+
+        // Thanh tiêu đề cột bảng tần số
+        canvas.rect(0, 54 * scale, w, 20 * scale, 0xe2e8f0, 0xcbd5e1, 1.0);
+        let (c_idx, c_freq, c_sym, c_ir) = (12 * scale, 64 * scale, 210 * scale, 300 * scale);
+        let hdr_y = 60 * scale;
+        canvas.text(c_idx, hdr_y, "#", 0x1e293b, scale);
+        canvas.text(c_freq, hdr_y, "Freq (cm-1)", 0x1e293b, scale);
+        canvas.text(c_sym, hdr_y, "Sym", 0x1e293b, scale);
+        canvas.text(c_ir, hdr_y, "IR (km/mol)", 0x1e293b, scale);
+
+        let visible = ((h - lay.table_top).max(0) / lay.row_h) as usize;
+        let max_scroll = vib.modes.len().saturating_sub(visible);
+        let scroll = self.vib_scroll.min(max_scroll);
+
+        for slot in 0..visible {
+            let idx = scroll + slot;
+            if idx >= vib.modes.len() { break; }
+            let m = &vib.modes[idx];
+            let ry = lay.table_top + slot as i32 * lay.row_h;
+            let selected = self.vib_mode == Some(idx);
+            let hovered = self.vib_hover == Some(idx);
+            let bg = if selected {
+                0xdbeafe
+            } else if hovered {
+                0xe0f2fe
+            } else if idx % 2 == 0 {
+                0xffffff
+            } else {
+                0xf8fafc
+            };
+            canvas.rect(0, ry, w, lay.row_h, bg, 0xe2e8f0, 1.0);
+            if selected {
+                canvas.rect(0, ry, 4 * scale, lay.row_h, 0x2563eb, 0x2563eb, 1.0);
+            }
+            let ty = ry + (lay.row_h - 8 * scale) / 2;
+            let scaled_f = m.freq_cm1 * self.vib_scale_factor;
+            let fg = if scaled_f < 0.0 { 0xdc2626 } else { 0x0f172a };
+            canvas.text(c_idx, ty, &format!("{}", m.index), 0x475569, scale);
+            let freq_s = if scaled_f < 0.0 {
+                format!("{:8.2} i", scaled_f)
+            } else {
+                format!("{:8.2}", scaled_f)
+            };
+            canvas.text(c_freq, ty, &freq_s, fg, scale);
+            canvas.text(c_sym, ty, &m.symmetry, 0x334155, scale);
+            let ir_s = m.ir_intensity.map(|v| format!("{v:8.2}")).unwrap_or_else(|| "     -".into());
+            canvas.text(c_ir, ty, &ir_s, 0x475569, scale);
+        }
+
+        // Thanh cuộn dọc mảnh bên phải nếu danh sách dài hơn khung hiển thị
+        if vib.modes.len() > visible && visible > 0 {
+            let track_h = (h - lay.table_top).max(1);
+            let thumb_h = ((visible as f32 / vib.modes.len() as f32) * track_h as f32).max(20.0 * scale as f32) as i32;
+            let thumb_y = lay.table_top + ((scroll as f32 / max_scroll.max(1) as f32) * (track_h - thumb_h) as f32) as i32;
+            canvas.rect(w - 8 * scale, lay.table_top, 8 * scale, track_h, 0xf1f5f9, 0xe2e8f0, 1.0);
+            canvas.rect(w - 7 * scale, thumb_y, 6 * scale, thumb_h, 0x94a3b8, 0x64748b, 1.0);
+        }
+    }
+
+    fn click_vib(&mut self) -> bool {
+        let scale = self.vib_scale();
+        let lay = self.vib_layout(self.vib_size.0, self.vib_size.1, scale);
+        let (mx, my) = self.vib_mouse;
+        let in_rect = |r: (i32, i32, i32, i32)| {
+            mx >= r.0 as f32 && mx < (r.0 + r.2) as f32 && my >= r.1 as f32 && my < (r.1 + r.3) as f32
+        };
+        if in_rect(lay.scale_r) {
+            if self.vib_scale_input.is_none() {
+                self.vib_scale_input = Some(format!("{:.4}", self.vib_scale_factor));
+                self.vib_scale_fresh = true;
+            }
+            return true;
+        }
+        let mut changed = false;
+        if self.vib_scale_input.is_some() {
+            self.commit_vib_scale();
+            changed = true;
+        }
+        if in_rect(lay.play_r) {
+            if self.vib_mode.is_none() {
+                self.select_vib_mode(0);
+            } else {
+                self.vib_playing = !self.vib_playing;
+                self.vib_last_tick = self.vib_playing.then(Instant::now);
+                if !self.vib_playing {
+                    self.vib_phase = 0.0;
+                    self.apply_vib_frame();
+                }
+            }
+            return true;
+        }
+        if in_rect(lay.minus_r) {
+            self.vib_amp = (self.vib_amp - 0.10).clamp(0.10, 1.20);
+            self.apply_vib_frame();
+            return true;
+        }
+        if in_rect(lay.plus_r) {
+            self.vib_amp = (self.vib_amp + 0.10).clamp(0.10, 1.20);
+            self.apply_vib_frame();
+            return true;
+        }
+        if in_rect(lay.vec_r) {
+            self.vib_vectors = !self.vib_vectors;
+            if self.vib_vectors && self.vib_mode.is_none() {
+                self.select_vib_mode(0);
+            }
+            return true;
+        }
+        if in_rect(lay.ir_r) {
+            self.want_ir_window = !self.want_ir_window;
+            return true;
+        }
+        if in_rect(lay.csv_r) {
+            self.export_vibrations_csv();
+            return true;
+        }
+        if my >= lay.table_top as f32 {
+            let slot = ((my as i32 - lay.table_top) / lay.row_h) as usize;
+            let idx = self.vib_scroll + slot;
+            if self.vibrations.as_ref().is_some_and(|v| idx < v.modes.len()) {
+                self.select_vib_mode(idx);
+                return true;
+            }
+        }
+        changed
+    }
+
+    fn draw_vib(&mut self) {
+        let (Some(window), Some(mut surface)) = (self.vib_window.clone(), self.vib_surface.take()) else { return };
+        let size = window.inner_size();
+        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+            self.vib_size = (w.get() as i32, h.get() as i32);
+            surface.resize(w, h).expect("failed to resize vibrations surface");
+            let mut buffer = surface.buffer_mut().expect("failed to acquire vibrations buffer");
+            buffer.fill(0xffffff);
+            let mut buf = Buffers::default();
+            let scale = self.vib_scale();
+            let mut canvas = Canvas { px: &mut buffer, buf: &mut buf, w: w.get() as i32, h: h.get() as i32 };
+            self.paint_vib(&mut canvas, scale);
+            buffer.present().expect("failed to present vibrations buffer");
+        }
+        self.vib_surface = Some(surface);
+    }
+
+    // ========================================================================
+    // Cửa sổ Phổ IR (Lorentzian + vạch phổ, trục số sóng đảo ngược 4000 -> 0 cm⁻¹)
+    // ========================================================================
+
+    fn ir_scale(&self) -> i32 {
+        self.ir_window.as_ref().map_or(1.0, |w| w.scale_factor()).round().max(1.0) as i32
+    }
+
+    /// (plot_rect, mode_btn, png_btn, csv_btn)
+    fn ir_layout(&self, w: i32, h: i32, scale: i32) -> (
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+    ) {
+        let header_h = 46 * scale;
+        let btn_h = 22 * scale;
+        let btn_y = 12 * scale;
+        let gap = 6 * scale;
+        let csv_w = 42 * scale;
+        let png_w = 42 * scale;
+        let mode_w = 72 * scale;
+        let csv_r = (w - 12 * scale - csv_w, btn_y, csv_w, btn_h);
+        let png_r = (csv_r.0 - gap - png_w, btn_y, png_w, btn_h);
+        let mode_r = (png_r.0 - gap - mode_w, btn_y, mode_w, btn_h);
+        let left = 72 * scale;
+        let right = 24 * scale;
+        let top = header_h + 24 * scale;
+        let bottom = 42 * scale;
+        let plot_r = (left, top, (w - left - right).max(80 * scale), (h - top - bottom).max(80 * scale));
+        (plot_r, mode_r, png_r, csv_r)
+    }
+
+    fn ir_wavenumber_range(&self) -> (f32, f32) {
+        let sf = self.vib_scale_factor;
+        let max_f = self.vibrations.as_ref()
+            .map(|v| v.modes.iter().map(|m| m.freq_cm1 * sf).fold(0.0f32, f32::max))
+            .unwrap_or(4000.0);
+        let hi = (((max_f + 200.0) / 500.0).ceil() * 500.0).max(4000.0);
+        (0.0, hi)
+    }
+
+    fn paint_ir(&self, canvas: &mut Canvas, scale: i32) {
+        let (w, h) = (canvas.w, canvas.h);
+        let (plot_r, mode_r, png_r, csv_r) = self.ir_layout(w, h, scale);
+        canvas.rect(0, 0, w, 46 * scale, 0xf8fafc, 0xcbd5e1, 1.0);
+
+        let Some(vib) = &self.vibrations else {
+            canvas.text(12 * scale, 16 * scale, "No IR spectrum data", 0x475569, scale);
+            return;
+        };
+        let sf = self.vib_scale_factor;
+        let prog = match vib.program { Program::Gaussian => "Gaussian", Program::Orca => "ORCA", _ => "" };
+        let title = if (sf - 1.0).abs() > 1e-4 {
+            format!("{prog} IR Spectrum (x{sf:.4}, FWHM 24 cm-1)")
+        } else {
+            format!("{prog} IR Spectrum (FWHM 24 cm-1)")
+        };
+        canvas.text(12 * scale, 8 * scale, &title, 0x0f172a, scale);
+        let subtitle = if let Some(idx) = self.vib_mode {
+            let m = &vib.modes[idx];
+            let ir_s = m.ir_intensity.map(|v| format!(" | IR={v:.1} km/mol")).unwrap_or_default();
+            format!("Mode #{}: {:.1} cm-1 ({}){}", m.index, m.freq_cm1 * sf, m.symmetry, ir_s)
+        } else {
+            "Click any peak to animate mode".to_string()
+        };
+        canvas.text(12 * scale, 26 * scale, &subtitle, 0x334155, scale);
+
+        let draw_btn = |canvas: &mut Canvas, r: (i32, i32, i32, i32), label: &str| {
+            canvas.rect(r.0, r.1, r.2, r.3, 0xe2e8f0, 0x94a3b8, 1.0);
+            let tw = label.chars().count() as i32 * 8 * scale;
+            canvas.text(r.0 + (r.2 - tw) / 2, r.1 + (r.3 - 8 * scale) / 2, label, 0x1e293b, scale);
+        };
+        draw_btn(canvas, mode_r, if self.ir_transmittance { "Trans %" } else { "Absorb" });
+        draw_btn(canvas, png_r, "PNG");
+        draw_btn(canvas, csv_r, "CSV");
+
+        canvas.rect(plot_r.0, plot_r.1, plot_r.2, plot_r.3, 0xffffff, 0x94a3b8, 1.0);
+
+        let (nu_min, nu_max) = self.ir_wavenumber_range();
+        let fwhm = 24.0f32;
+        let samples = plot_r.2.max(200) as usize;
+        let mut curve: Vec<(f32, f32)> = Vec::with_capacity(samples + 1);
+        let mut y_max = vib.modes.iter()
+            .filter(|m| m.freq_cm1 * sf > 0.0)
+            .map(|m| vib.ir_intensity_at(m.freq_cm1 * sf, fwhm, sf))
+            .fold(0.0f32, f32::max);
+        for s in 0..=samples {
+            let frac = s as f32 / samples as f32;
+            // Trục số sóng chuẩn hóa học: cao bên trái (4000) -> thấp bên phải (0)
+            let nu = nu_max - frac * (nu_max - nu_min);
+            let inten = vib.ir_intensity_at(nu, fwhm, sf);
+            y_max = y_max.max(inten);
+            curve.push((nu, inten));
+        }
+        let y_scale_max = (y_max * 1.12).max(1.0);
+
+        let nu_to_x = |nu: f32| -> f32 {
+            let frac = ((nu_max - nu) / (nu_max - nu_min)).clamp(0.0, 1.0);
+            plot_r.0 as f32 + frac * plot_r.2 as f32
+        };
+        let val_to_y = |inten: f32| -> f32 {
+            let frac = (inten / y_scale_max).clamp(0.0, 1.0);
+            if self.ir_transmittance {
+                // Transmittance: nền 100% ở trên, đỉnh chỉa xuống dưới (tối đa 88% hấp thụ)
+                plot_r.1 as f32 + (0.06 + frac * 0.88) * plot_r.3 as f32
+            } else {
+                // Absorption: nền 0 ở dưới, đỉnh chỉa lên trên
+                plot_r.1 as f32 + plot_r.3 as f32 - frac * plot_r.3 as f32
+            }
+        };
+
+        // Lưới ngang + nhãn trục Y
+        for k in 0..=4 {
+            let frac = k as f32 / 4.0;
+            let py = plot_r.1 + plot_r.3 - (frac * plot_r.3 as f32).round() as i32;
+            if k > 0 && k < 4 {
+                canvas.line_2d(
+                    ((plot_r.0 + 1) as f32, py as f32),
+                    ((plot_r.0 + plot_r.2 - 1) as f32, py as f32),
+                    scale as f32,
+                    0xe2e8f0,
+                );
+            }
+            let lbl = if self.ir_transmittance {
+                format!("{:.0}%", frac * 100.0)
+            } else {
+                format!("{:.0}", frac * y_scale_max)
+            };
+            let tw = lbl.chars().count() as i32 * 8 * scale;
+            canvas.text((plot_r.0 - 6 * scale - tw).max(4), py - 4 * scale, &lbl, 0x475569, scale);
+        }
+
+        // Nhãn trục X (bội của 500 cm⁻¹)
+        let mut nu = nu_min;
+        while nu <= nu_max + 1.0 {
+            let px = nu_to_x(nu) as i32;
+            if nu > nu_min && nu < nu_max {
+                canvas.line_2d(
+                    (px as f32, (plot_r.1 + 1) as f32),
+                    (px as f32, (plot_r.1 + plot_r.3 - 1) as f32),
+                    scale as f32,
+                    0xf1f5f9,
+                );
+            }
+            let lbl = format!("{:.0}", nu);
+            let tw = lbl.chars().count() as i32 * 8 * scale;
+            canvas.text(px - tw / 2, plot_r.1 + plot_r.3 + 6 * scale, &lbl, 0x475569, scale);
+            nu += 500.0;
+        }
+        let x_title = "Wavenumber (cm-1)";
+        let x_tw = x_title.len() as i32 * 8 * scale;
+        canvas.text(plot_r.0 + (plot_r.2 - x_tw) / 2, h - 14 * scale, x_title, 0x334155, scale);
+        let y_title = if self.ir_transmittance {
+            "Transmittance (%)"
+        } else if vib.has_ir_intensities() {
+            "IR Inten (km/mol)"
+        } else {
+            "Rel. Intensity"
+        };
+        canvas.text(8 * scale, plot_r.1 - 18 * scale, y_title, 0x334155, scale);
+
+        // Vạch phổ (stick spectrum) cho từng mode dương
+        let base_y = val_to_y(0.0);
+        for (i, m) in vib.modes.iter().enumerate() {
+            let f = m.freq_cm1 * sf;
+            if f <= 0.0 { continue; }
+            let inten = m.ir_intensity.unwrap_or(1.0).max(0.0);
+            let x = nu_to_x(f);
+            let y = val_to_y(inten);
+            let selected = self.vib_mode == Some(i);
+            let (col, lw) = if selected { (0xf59e0b, 2.5 * scale as f32) } else { (0x94a3b8, scale as f32) };
+            canvas.line_2d((x, base_y), (x, y), lw, col);
+        }
+
+        // Đường phổ Lorentzian liên tục
+        let pts: Vec<(f32, f32)> = curve.iter().map(|&(nu, inten)| (nu_to_x(nu), val_to_y(inten))).collect();
+        for seg in pts.windows(2) {
+            canvas.line_2d(seg[0], seg[1], 1.8 * scale as f32, 0x2563eb);
+        }
+
+        // Chấm cam nổi bật tại mode đang chọn
+        if let Some(idx) = self.vib_mode {
+            let f = vib.modes[idx].freq_cm1 * sf;
+            if f > 0.0 {
+                let x = nu_to_x(f);
+                let y = val_to_y(vib.ir_intensity_at(f, fwhm, sf));
+                canvas.circle_2d(x, y, 5.0 * scale as f32, 0xf59e0b, 0x92400e);
+            }
+        }
+    }
+
+    fn export_ir_png(&mut self) {
+        if self.vibrations.is_none() { return; }
+        let Some(path) = export::pick_save_path(export::SaveDialog::IrPng, self.source_path.as_deref()) else {
+            return;
+        };
+        let (w, h) = (1600i32, 960i32);
+        let mut px = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+        self.paint_ir(&mut canvas, 2);
+        let msg = match export::save_png(&path, w as u32, h as u32, &px, 300) {
+            Ok(()) => format!("Exported IR PNG: {}", path.display()),
+            Err(e) => e,
+        };
+        if let Some(win) = &self.ir_window {
+            win.set_title(&format!("CMDView — IR Spectrum | {msg}"));
+        }
+        self.message = msg;
+    }
+
+    fn click_ir(&mut self) -> bool {
+        let scale = self.ir_scale();
+        let (plot_r, mode_r, png_r, csv_r) = self.ir_layout(self.ir_size.0, self.ir_size.1, scale);
+        let (mx, my) = self.ir_mouse;
+        let in_rect = |r: (i32, i32, i32, i32)| {
+            mx >= r.0 as f32 && mx < (r.0 + r.2) as f32 && my >= r.1 as f32 && my < (r.1 + r.3) as f32
+        };
+        if in_rect(mode_r) {
+            self.ir_transmittance = !self.ir_transmittance;
+            return true;
+        }
+        if in_rect(png_r) {
+            self.export_ir_png();
+            return true;
+        }
+        if in_rect(csv_r) {
+            self.export_vibrations_csv();
+            return true;
+        }
+        if in_rect(plot_r) {
+            let (nu_min, nu_max) = self.ir_wavenumber_range();
+            let frac = ((mx - plot_r.0 as f32) / plot_r.2.max(1) as f32).clamp(0.0, 1.0);
+            let clicked_nu = nu_max - frac * (nu_max - nu_min);
+            let sf = self.vib_scale_factor;
+            let best = self.vibrations.as_ref().and_then(|v| {
+                v.modes.iter().enumerate()
+                    .filter(|(_, m)| m.freq_cm1 * sf > 0.0)
+                    .min_by(|(_, a), (_, b)| (a.freq_cm1 * sf - clicked_nu).abs().total_cmp(&(b.freq_cm1 * sf - clicked_nu).abs()))
+                    .map(|(i, _)| i)
+            });
+            if let Some(idx) = best {
+                self.select_vib_mode(idx);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn draw_ir(&mut self) {
+        let (Some(window), Some(mut surface)) = (self.ir_window.clone(), self.ir_surface.take()) else { return };
+        let size = window.inner_size();
+        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+            self.ir_size = (w.get() as i32, h.get() as i32);
+            surface.resize(w, h).expect("failed to resize IR surface");
+            let mut buffer = surface.buffer_mut().expect("failed to acquire IR buffer");
+            buffer.fill(0xffffff);
+            let mut buf = Buffers::default();
+            let scale = self.ir_scale();
+            let mut canvas = Canvas { px: &mut buffer, buf: &mut buf, w: w.get() as i32, h: h.get() as i32 };
+            self.paint_ir(&mut canvas, scale);
+            buffer.present().expect("failed to present IR buffer");
+        }
+        self.ir_surface = Some(surface);
     }
 
     fn menu_toggle_rect(&self) -> (i32, i32, i32, i32) {
@@ -1282,6 +2041,46 @@ impl App {
                         2 => { for off in [-0.1, 0.1] { stroke(off, 0.085, 0.0, 1.0, ca, cb); } }
                         3 => { for off in [-0.15, 0.0, 0.15] { stroke(off, 0.075, 0.0, 1.0, ca, cb); } }
                         _ => stroke(0.0, 0.16, 0.0, 1.0, ca, cb),
+                    }
+                }
+            }
+        }
+        // Mũi tên 3D biểu diễn vector dịch chuyển của mode dao động (tùy chọn [Vec], hỗ trợ xuất PNG)
+        if self.vib_vectors {
+            if let (Some(vib), Some(idx)) = (&self.vibrations, self.vib_mode) {
+                if let Some(mode) = vib.modes.get(idx) {
+                    let arrow_color = if mode.freq_cm1 < 0.0 { 0xdc2626 } else { 0x2563eb };
+                    let arrow_scale = 0.55 + self.vib_amp * 1.4;
+                    let shaft_w = (k * 0.075).max(1.8 * ratio);
+                    let head_w = (k * 0.065).max(1.5 * ratio);
+                    for (i, d) in mode.disp.iter().enumerate() {
+                        if i >= self.view.len() || !self.visible(i) { continue; }
+                        let mag = len(*d);
+                        if mag < 0.08 { continue; }
+                        let va = self.view[i];
+                        let rv = self.rot.map(|row| dot(row, *d));
+                        let len_px = arrow_scale * k;
+                        let (vx, vy, vz) = (rv[0] * len_px, -rv[1] * len_px, rv[2] * len_px);
+                        let start = [va.0, va.1, va.2];
+                        let tip = [va.0 + vx, va.1 + vy, va.2 + vz];
+                        canvas.cylinder(start, tip, shaft_w, arrow_color, arrow_color);
+                        // Đầu mũi tên 3D hai cánh vuông góc trục chiếu
+                        let l2 = vx.hypot(vy);
+                        if l2 > 1e-2 {
+                            let (ux, uy) = (vx / l2, vy / l2);
+                            let (px, py) = (-uy, ux);
+                            let back_len = (0.22 * k).min(l2 * 0.45);
+                            let side_len = back_len * 0.48;
+                            let back_z = vz * (back_len / l2.max(1e-3)).min(0.45);
+                            for sgn in [-1.0f32, 1.0] {
+                                let barb = [
+                                    tip[0] - ux * back_len + px * side_len * sgn,
+                                    tip[1] - uy * back_len + py * side_len * sgn,
+                                    tip[2] - back_z,
+                                ];
+                                canvas.cylinder(tip, barb, head_w, arrow_color, arrow_color);
+                            }
+                        }
                     }
                 }
             }
@@ -1595,6 +2394,10 @@ impl ApplicationHandler for App {
                     if !self.click_plot() { return; }
                 }
                 WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                    if self.handle_vib_scale_key(&event.logical_key) {
+                        self.request_redraw_all();
+                        return;
+                    }
                     match event.logical_key.as_ref() {
                         Key::Named(NamedKey::ArrowLeft) => { self.playing = false; self.step_by(-1); }
                         Key::Named(NamedKey::ArrowRight) => { self.playing = false; self.step_by(1); }
@@ -1625,7 +2428,132 @@ impl ApplicationHandler for App {
                 }
                 _ => return,
             }
-            self.sync_plot_window(el);
+            self.sync_subwindows(el);
+            self.request_redraw_all();
+            return;
+        }
+
+        if self.vib_window.as_ref().is_some_and(|w| w.id() == wid) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.want_vib_window = false;
+                    self.want_ir_window = false;
+                    self.stop_vibration_and_restore();
+                }
+                WindowEvent::RedrawRequested => return self.draw_vib(),
+                WindowEvent::Resized(_) => {
+                    if let Some(w) = &self.vib_window { w.request_redraw(); }
+                    return;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.vib_mouse = (position.x as f32, position.y as f32);
+                    let scale = self.vib_scale();
+                    let lay = self.vib_layout(self.vib_size.0, self.vib_size.1, scale);
+                    let hover = if self.vib_mouse.1 >= lay.table_top as f32 {
+                        let idx = self.vib_scroll + ((self.vib_mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
+                        self.vibrations.as_ref().filter(|v| idx < v.modes.len()).map(|_| idx)
+                    } else {
+                        None
+                    };
+                    if hover != self.vib_hover {
+                        self.vib_hover = hover;
+                        if let Some(w) = &self.vib_window { w.request_redraw(); }
+                    }
+                    return;
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let steps = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => -y.round() as isize,
+                        MouseScrollDelta::PixelDelta(p) => -(p.y / 24.0).round() as isize,
+                    };
+                    if let Some(vib) = &self.vibrations {
+                        let visible = self.vib_visible_rows();
+                        let max_scroll = vib.modes.len().saturating_sub(visible);
+                        self.vib_scroll = (self.vib_scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
+                        if let Some(w) = &self.vib_window { w.request_redraw(); }
+                    }
+                    return;
+                }
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                    if !self.click_vib() { return; }
+                }
+                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                    if self.handle_vib_scale_key(&event.logical_key) {
+                        self.request_redraw_all();
+                        return;
+                    }
+                    match event.logical_key.as_ref() {
+                        Key::Named(NamedKey::ArrowUp) => {
+                            let next = self.vib_mode.map_or(0, |i| i.saturating_sub(1));
+                            self.select_vib_mode(next);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if let Some(vib) = &self.vibrations {
+                                let last = vib.modes.len().saturating_sub(1);
+                                let next = self.vib_mode.map_or(0, |i| (i + 1).min(last));
+                                self.select_vib_mode(next);
+                            }
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            if self.vib_mode.is_none() {
+                                self.select_vib_mode(0);
+                            } else {
+                                self.vib_playing = !self.vib_playing;
+                                self.vib_last_tick = self.vib_playing.then(Instant::now);
+                                if !self.vib_playing {
+                                    self.vib_phase = 0.0;
+                                    self.apply_vib_frame();
+                                }
+                            }
+                        }
+                        Key::Character("c" | "C") => self.export_vibrations_csv(),
+                        Key::Character("v" | "V") | Key::Named(NamedKey::Escape) => {
+                            self.want_vib_window = false;
+                            self.want_ir_window = false;
+                            self.stop_vibration_and_restore();
+                        }
+                        _ => return,
+                    }
+                }
+                _ => return,
+            }
+            self.sync_subwindows(el);
+            self.request_redraw_all();
+            return;
+        }
+
+        if self.ir_window.as_ref().is_some_and(|w| w.id() == wid) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.want_ir_window = false;
+                }
+                WindowEvent::RedrawRequested => return self.draw_ir(),
+                WindowEvent::Resized(_) => {
+                    if let Some(w) = &self.ir_window { w.request_redraw(); }
+                    return;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.ir_mouse = (position.x as f32, position.y as f32);
+                    return;
+                }
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                    if !self.click_ir() { return; }
+                }
+                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                    if self.handle_vib_scale_key(&event.logical_key) {
+                        self.request_redraw_all();
+                        return;
+                    }
+                    match event.logical_key.as_ref() {
+                        Key::Character("c" | "C") => self.export_vibrations_csv(),
+                        Key::Character("p" | "P") => self.export_ir_png(),
+                        Key::Named(NamedKey::Escape) => self.want_ir_window = false,
+                        _ => return,
+                    }
+                }
+                _ => return,
+            }
+            self.sync_subwindows(el);
             self.request_redraw_all();
             return;
         }
@@ -1634,6 +2562,10 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 self.plot_surface = None;
                 self.plot_window = None;
+                self.vib_surface = None;
+                self.vib_window = None;
+                self.ir_surface = None;
+                self.ir_window = None;
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),
@@ -1711,6 +2643,7 @@ impl ApplicationHandler for App {
                     Key::Character("\u{0010}") => self.open_export_prompt(),
                     Key::Character("p" | "P") => self.open_export_prompt(),
                     Key::Character("t" | "T") => self.toggle_energy_plot(),
+                    Key::Character("v" | "V") => self.toggle_vibrations(),
                     Key::Character("r" | "R") => self.reset(),
                     Key::Character("a" | "A") => self.axes = !self.axes,
                     Key::Character("k" | "K") => self.kekule = !self.kekule,
@@ -1728,6 +2661,14 @@ impl ApplicationHandler for App {
                             self.select_step(last);
                         }
                     }
+                    Key::Named(NamedKey::Space) if self.vib_mode.is_some() => {
+                        self.vib_playing = !self.vib_playing;
+                        self.vib_last_tick = self.vib_playing.then(Instant::now);
+                        if !self.vib_playing {
+                            self.vib_phase = 0.0;
+                            self.apply_vib_frame();
+                        }
+                    }
                     Key::Named(NamedKey::Space) if self.trajectory.is_some() => {
                         self.playing = !self.playing;
                         self.next_frame = self.playing.then(|| Instant::now() + Duration::from_millis(140));
@@ -1738,11 +2679,23 @@ impl ApplicationHandler for App {
             }
             _ => return,
         }
-        self.sync_plot_window(el);
+        self.sync_subwindows(el);
         self.request_redraw_all();
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.vib_playing && self.vib_mode.is_some() && self.vibrations.is_some() {
+            let now = Instant::now();
+            let dt = self.vib_last_tick.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.1);
+            if dt >= 0.030 || self.vib_last_tick.is_none() {
+                self.vib_last_tick = Some(now);
+                self.vib_phase = (self.vib_phase + dt * std::f32::consts::TAU) % std::f32::consts::TAU;
+                self.apply_vib_frame();
+                if let Some(w) = &self.window { w.request_redraw(); }
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(33)));
+            return;
+        }
         if self.playing {
             if let Some(traj) = &self.trajectory {
                 let n = traj.points.len();
@@ -2073,7 +3026,7 @@ mod tests {
         assert!(app.kekule);
 
         assert!(!app.show_info);
-        click_row(&mut app, 11); // I: Info
+        click_row(&mut app, 12); // I: Info
         assert!(app.show_info);
         let px = render(&mut app, 500, 300);
         assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
@@ -2713,5 +3666,202 @@ FINAL SINGLE POINT ENERGY       -39.95000000
         assert!(app.click_plot());
         assert_eq!(app.current_step, 23);
         assert!(app.message.contains("24/24"));
+    }
+
+    #[test]
+    fn vibrations_gaussian_and_orca_parse_animate_vectors_ir_and_csv() {
+        // 1. Gaussian Freq (có 1 tần số ảo -350.25 và 2 tần số thực kèm đối xứng & cường độ IR)
+        let g_freq = "\
+ Entering Gaussian System
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          8           0        0.000000    0.000000    0.117000
+      2          1           0        0.000000    0.757000   -0.468000
+      3          1           0        0.000000   -0.757000   -0.468000
+ ---------------------------------------------------------------------
+ Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering
+                      1                      2                      3
+                     B2                     A1                     A1
+ Frequencies --  -350.2500              1638.4500              3802.1200
+ Red. masses --     1.0800                 1.0823                 1.0452
+ Frc consts  --     0.0800                 1.7114                 8.9023
+ IR Inten    --    45.1000                72.3400                12.5600
+  Atom  AN      X      Y      Z        X      Y      Z        X      Y      Z
+     1   8     0.00   0.00   0.07     0.00   0.00   0.07     0.00   0.00   0.05
+     2   1     0.00   0.43  -0.56     0.00   0.43  -0.56     0.00   0.58  -0.40
+     3   1     0.00  -0.43  -0.56     0.00  -0.43  -0.56     0.00  -0.58  -0.40
+ - Thermochemistry -
+";
+        let g_vib = Vibrations::from_bytes(g_freq.as_bytes()).unwrap();
+        assert_eq!(g_vib.program, Program::Gaussian);
+        assert_eq!(g_vib.base_atoms.len(), 3);
+        assert_eq!(g_vib.modes.len(), 3);
+        assert_eq!(g_vib.imaginary_count(), 1);
+        assert_eq!(g_vib.modes[0].symmetry, "B2");
+        assert!((g_vib.modes[0].freq_cm1 - (-350.25)).abs() < 1e-2);
+        assert!((g_vib.modes[1].ir_intensity.unwrap() - 72.34).abs() < 1e-2);
+
+        // 2. ORCA Freq (6 mode tịnh tiến/quay = 0 bị lọc bỏ, giữ 3 mode thật + IR SPECTRUM)
+        let o_freq = "\
+ * O   R   C   A *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  O     0.000000    0.000000    0.117000
+  H     0.000000    0.757000   -0.468000
+  H     0.000000   -0.757000   -0.468000
+
+-----------------------
+VIBRATIONAL FREQUENCIES
+-----------------------
+   0:       0.00 cm**-1
+   1:       0.00 cm**-1
+   2:       0.00 cm**-1
+   3:       0.00 cm**-1
+   4:       0.00 cm**-1
+   5:       0.00 cm**-1
+   6:    -410.50 cm**-1 ***imaginary mode***
+   7:    1620.00 cm**-1
+   8:    3780.00 cm**-1
+
+------------
+NORMAL MODES
+------------
+                  6          7          8
+      0       0.000000   0.000000   0.000000
+      1       0.000000   0.000000   0.000000
+      2       0.070000   0.070000   0.050000
+      3       0.000000   0.000000   0.000000
+      4       0.430000   0.430000   0.580000
+      5      -0.560000  -0.560000  -0.400000
+      6       0.000000   0.000000   0.000000
+      7      -0.430000  -0.430000  -0.580000
+      8      -0.560000  -0.560000  -0.400000
+
+-----------
+IR SPECTRUM
+-----------
+ Mode   freq       eps      Int      T**2         TX        TY        TZ
+       cm**-1   L/(mol*cm) km/mol    a.u.
+----------------------------------------------------------------------------
+  6:   -410.50   0.010000   30.00  0.001000  ( 0.000000  0.000000  0.030000)
+  7:   1620.00   0.020000   85.50  0.003000  ( 0.000000  0.000000  0.050000)
+  8:   3780.00   0.005000   18.25  0.000500  ( 0.000000  0.010000  0.000000)
+";
+        let o_vib = Vibrations::from_bytes(o_freq.as_bytes()).unwrap();
+        assert_eq!(o_vib.program, Program::Orca);
+        assert_eq!(o_vib.modes.len(), 3);
+        assert_eq!(o_vib.imaginary_count(), 1);
+        assert!((o_vib.modes[1].freq_cm1 - 1620.0).abs() < 1e-2);
+        assert!((o_vib.modes[1].ir_intensity.unwrap() - 85.50).abs() < 1e-2);
+
+        // 3. Kiểm tra animation, khôi phục cân bằng, vector 3D, bảng Vibrations, phổ IR và CSV
+        let mut app = App::new();
+        app.vibrations = Some(g_vib);
+        app.vib_size = (480, 520);
+        app.ir_size = (680, 400);
+        app.size = 2.0;
+
+        // Nhấp vào dòng thứ 2 (mode #2: 1638.45 cm-1) trong bảng tần số
+        let lay = app.vib_layout(480, 520, 1);
+        app.vib_mouse = (120.0, (lay.table_top + lay.row_h + lay.row_h / 2) as f32);
+        assert!(app.click_vib());
+        assert_eq!(app.vib_mode, Some(1));
+        assert!(app.vib_playing);
+
+        // Tại pha pi/2, nguyên tử H phải dịch chuyển đúng biên độ `vib_amp`
+        let eq_h = app.atoms[1].p;
+        app.vib_phase = std::f32::consts::FRAC_PI_2;
+        app.apply_vib_frame();
+        assert!(len(sub(app.atoms[1].p, eq_h)) > 0.35);
+
+        // Bật mũi tên vector 3D và kiểm tra dựng ảnh không lỗi
+        app.vib_mouse = ((lay.vec_r.0 + lay.vec_r.2 / 2) as f32, (lay.vec_r.1 + lay.vec_r.3 / 2) as f32);
+        assert!(app.click_vib());
+        assert!(app.vib_vectors);
+        let main_px = render(&mut app, 400, 400);
+        assert!(main_px.iter().any(|&c| c != 0xffffff));
+
+        // Nhấp ô Scale và nhập hệ số 0.9614 (như GaussView/Chemcraft)
+        app.vib_mouse = ((lay.scale_r.0 + lay.scale_r.2 / 2) as f32, (lay.scale_r.1 + lay.scale_r.3 / 2) as f32);
+        assert!(app.click_vib());
+        assert_eq!(app.vib_scale_input.as_deref(), Some("1.0000"));
+        for ch in ["0", ".", "9", "6", "1", "4"] {
+            assert!(app.handle_vib_scale_key(&Key::Character(ch.into())));
+        }
+        assert!(app.handle_vib_scale_key(&Key::Named(NamedKey::Enter)));
+        assert!(app.vib_scale_input.is_none());
+        assert!((app.vib_scale_factor - 0.9614).abs() < 1e-4);
+        assert!(app.message.contains("1575.21") && app.message.contains("x0.9614"));
+
+        // Kiểm tra đường phổ IR dịch chuyển đúng về đỉnh đã hiệu chỉnh (1638.45 * 0.9614 = 1575.21 cm-1)
+        let vib_ref = app.vibrations.as_ref().unwrap();
+        assert!(vib_ref.ir_intensity_at(1638.45 * 0.9614, 24.0, 0.9614) > 70.0);
+        assert!(vib_ref.ir_intensity_at(1638.45, 24.0, 0.9614) < 5.0);
+
+        // Bật cửa sổ phổ IR bằng nút [IR], nhấp gần đỉnh 3802.12 * 0.9614 = 3655.36 cm-1 để nhảy sang mode #3
+        app.vib_mouse = ((lay.ir_r.0 + lay.ir_r.2 / 2) as f32, (lay.ir_r.1 + lay.ir_r.3 / 2) as f32);
+        assert!(app.click_vib());
+        assert!(app.want_ir_window);
+
+        let (ir_plot_r, mode_r, _, _) = app.ir_layout(680, 400, 1);
+        let (nu_min, nu_max) = app.ir_wavenumber_range();
+        let x_3802_scaled = ir_plot_r.0 as f32 + ((nu_max - 3802.12 * 0.9614) / (nu_max - nu_min)) * ir_plot_r.2 as f32;
+        app.ir_mouse = (x_3802_scaled, (ir_plot_r.1 + ir_plot_r.3 / 2) as f32);
+        assert!(app.click_ir());
+        assert_eq!(app.vib_mode, Some(2));
+
+        // Chuyển đổi Absorb <-> Trans %
+        assert!(!app.ir_transmittance);
+        app.ir_mouse = ((mode_r.0 + mode_r.2 / 2) as f32, (mode_r.1 + mode_r.3 / 2) as f32);
+        assert!(app.click_ir());
+        assert!(app.ir_transmittance);
+
+        // Kiểm tra xuất CSV tần số (cả gốc và đã scale) & IR
+        let csv = export::format_vibrations_csv(app.vibrations.as_ref().unwrap(), app.vib_scale_factor);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "Mode,Frequency_cm-1,Scaled_Freq_cm-1,Symmetry,IR_Intensity_km_mol");
+        let cols: Vec<&str> = lines[2].split(',').collect();
+        assert_eq!(cols[1], "1638.4500");
+        assert!((cols[2].parse::<f32>().unwrap() - 1638.45 * 0.9614).abs() < 1e-3, "got: {}", lines[2]);
+        assert_eq!(cols[3], "A1");
+        assert_eq!(cols[4], "72.3400");
+
+        // Kiểm tra bấm Esc hủy chỉnh sửa Scale không đóng cửa sổ và giữ nguyên giá trị cũ
+        app.vib_mouse = ((lay.scale_r.0 + lay.scale_r.2 / 2) as f32, (lay.scale_r.1 + lay.scale_r.3 / 2) as f32);
+        assert!(app.click_vib());
+        assert!(app.handle_vib_scale_key(&Key::Character("0".into())));
+        assert!(app.handle_vib_scale_key(&Key::Named(NamedKey::Escape)));
+        assert!(app.vib_scale_input.is_none());
+        assert!((app.vib_scale_factor - 0.9614).abs() < 1e-4);
+
+        // Kiểm tra dừng dao động khôi phục đúng vị trí cân bằng
+        app.stop_vibration_and_restore();
+        assert!(len(sub(app.atoms[1].p, eq_h)) < 1e-4);
+
+        // Vẽ thử cửa sổ Vibrations và cửa sổ IR Spectrum nếu có yêu cầu kiểm tra trực quan
+        if let Ok(dir) = std::env::var("CMDVIEW_TEST_VIB_DIR") {
+            app.select_vib_mode(1);
+            app.vib_vectors = true;
+            let mut vpx = vec![0xffffffu32; 480 * 520];
+            let mut vbuf = Buffers::default();
+            let mut vcan = Canvas { px: &mut vpx, buf: &mut vbuf, w: 480, h: 520 };
+            app.paint_vib(&mut vcan, 1);
+            export::save_png(Path::new(&format!("{dir}/vib_table.png")), 480, 520, &vpx, 96).unwrap();
+
+            app.ir_transmittance = false;
+            let mut ipx = vec![0xffffffu32; 680 * 400];
+            let mut ibuf = Buffers::default();
+            let mut ican = Canvas { px: &mut ipx, buf: &mut ibuf, w: 680, h: 400 };
+            app.paint_ir(&mut ican, 1);
+            export::save_png(Path::new(&format!("{dir}/ir_spectrum.png")), 680, 400, &ipx, 96).unwrap();
+
+            let mpx = render(&mut app, 600, 480);
+            export::save_png(Path::new(&format!("{dir}/vib_3d_vectors.png")), 600, 480, &mpx, 96).unwrap();
+        }
     }
 }

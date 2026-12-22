@@ -1,6 +1,7 @@
 //! Xuất ảnh PNG độ phân giải cao (300 DPI), dữ liệu CSV và lưu tọa độ ra định dạng XYZ, MOL, MOL2, CIF, PDB
 use crate::bonds::Bond;
 use crate::trajectory::{EnergyUnit, Trajectory};
+use crate::vibrations::Vibrations;
 use crate::Atom;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -417,6 +418,22 @@ pub fn save_trajectory_csv(path: &Path, traj: &Trajectory) -> Result<(), String>
     std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
 }
 
+/// Xuất bảng tần số dao động (gốc & đã nhân hệ số scale) và cường độ IR ra file CSV
+pub fn format_vibrations_csv(vib: &Vibrations, scale_factor: f32) -> String {
+    let mut s = String::from("Mode,Frequency_cm-1,Scaled_Freq_cm-1,Symmetry,IR_Intensity_km_mol\n");
+    for m in &vib.modes {
+        let ir = m.ir_intensity.map(|v| format!("{v:.4}")).unwrap_or_default();
+        let scaled = m.freq_cm1 * scale_factor;
+        let _ = writeln!(s, "{},{:.4},{:.4},{},{}", m.index, m.freq_cm1, scaled, csv_escape(&m.symmetry), ir);
+    }
+    s
+}
+
+pub fn save_vibrations_csv(path: &Path, vib: &Vibrations, scale_factor: f32) -> Result<(), String> {
+    let content = format_vibrations_csv(vib, scale_factor);
+    std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
+}
+
 // ============================================================================
 // Hộp thoại lưu file gốc theo từng hệ điều hành (không cần thư viện ngoài)
 // ============================================================================
@@ -425,6 +442,8 @@ pub enum SaveDialog {
     Png,
     Structure,
     Csv,
+    VibCsv,
+    IrPng,
 }
 
 pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
@@ -442,6 +461,8 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
         SaveDialog::Png => format!("{stem}.png"),
         SaveDialog::Structure => format!("{stem}_export.xyz"),
         SaveDialog::Csv => format!("{stem}_energy.csv"),
+        SaveDialog::VibCsv => format!("{stem}_vibrations.csv"),
+        SaveDialog::IrPng => format!("{stem}_ir.png"),
     };
     pick_save_path_platform(kind, &dir, &default_name)
 }
@@ -505,6 +526,16 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
             "Export Energy CSV",
             "csv",
         ),
+        SaveDialog::VibCsv => (
+            &[("CSV Data (*.csv)", "*.csv")],
+            "Export Vibrations CSV",
+            "csv",
+        ),
+        SaveDialog::IrPng => (
+            &[("PNG Image (*.png)", "*.png")],
+            "Export IR Spectrum PNG",
+            "png",
+        ),
     };
     let mut filter = Vec::<u16>::new();
     for &(desc, pat) in filter_pairs {
@@ -558,8 +589,8 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let mut path = PathBuf::from(String::from_utf16_lossy(&file_buf[..end]));
     if path.extension().is_none() {
         let ext = match kind {
-            SaveDialog::Png => "png",
-            SaveDialog::Csv => "csv",
+            SaveDialog::Png | SaveDialog::IrPng => "png",
+            SaveDialog::Csv | SaveDialog::VibCsv => "csv",
             SaveDialog::Structure => match ofn.n_filter_index {
                 2 => "mol",
                 3 => "mol2",
@@ -579,6 +610,8 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::Png => "Export Publication PNG",
         SaveDialog::Structure => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb)",
         SaveDialog::Csv => "Export Energy CSV (.csv)",
+        SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
+        SaveDialog::IrPng => "Export IR Spectrum PNG (.png)",
     };
     let script = format!(
         "POSIX path of (choose file name with prompt \"{prompt}\" default name \"{default_name}\" default location POSIX file \"{}\")",
@@ -602,6 +635,8 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::Png => ("Export Publication PNG", "PNG Image | *.png"),
         SaveDialog::Structure => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb"),
         SaveDialog::Csv => ("Export Energy CSV", "CSV Data | *.csv"),
+        SaveDialog::VibCsv => ("Export Vibrations CSV", "CSV Data | *.csv"),
+        SaveDialog::IrPng => ("Export IR Spectrum PNG", "PNG Image | *.png"),
     };
     if let Ok(out) = std::process::Command::new("zenity")
         .args([
