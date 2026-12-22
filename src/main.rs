@@ -4,16 +4,19 @@ mod bonds;
 mod elements;
 mod export;
 mod formats;
+mod trajectory;
 use bonds::{Bond, Method};
 use font8x8::UnicodeFonts;
 use std::{num::NonZeroU32, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
+use trajectory::{CalcKind, EnergyUnit, Program, Trajectory};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Icon, Window, WindowId};
 
+#[derive(Clone)]
 struct Atom { s: String, p: [f32; 3] }
 
 /// (màu, bán kính cộng hóa trị, bán kính van der Waals)
@@ -304,6 +307,23 @@ impl Canvas<'_> {
             }
         }
     }
+    /// Vẽ hình tròn 2D khử răng cưa có viền (dùng cho các điểm dữ liệu trên biểu đồ)
+    fn circle_2d(&mut self, cx: f32, cy: f32, r: f32, fill: u32, border: u32) {
+        let reach = r + 1.5;
+        for py in ((cy - reach) as i32).max(0)..((cy + reach + 1.0) as i32).min(self.h) {
+            let dy = py as f32 + 0.5 - cy;
+            for px in ((cx - reach) as i32).max(0)..((cx + reach + 1.0) as i32).min(self.w) {
+                let dx = px as f32 + 0.5 - cx;
+                let d = dx.hypot(dy);
+                let cover = (r + 0.5 - d).clamp(0.0, 1.0);
+                if cover <= 0.0 { continue; }
+                let edge = (d - (r - 1.2) + 0.5).clamp(0.0, 1.0);
+                let c = if edge > 0.0 { lerp(fill, border, edge) } else { fill };
+                let i = (py * self.w + px) as usize;
+                self.px[i] = lerp(self.px[i], c, cover);
+            }
+        }
+    }
     /// Vẽ hộp chữ nhật bán trong suốt có viền mảnh (dùng cho bảng thông tin)
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, fill: u32, border: u32, alpha: f32) {
         let (x0, y0) = (x.max(0), y.max(0));
@@ -358,6 +378,17 @@ enum Style { BallAndStick, Sphere, Stick }
 struct App {
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    plot_window: Option<Rc<Window>>,
+    plot_surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    plot_mouse: (f32, f32),
+    plot_size: (i32, i32),
+    plot_hover: Option<usize>,
+    want_plot_window: bool,
+    trajectory: Option<Trajectory>,
+    current_step: usize,
+    energy_unit: EnergyUnit,
+    playing: bool,
+    next_frame: Option<Instant>,
     atoms: Vec<Atom>,
     bonds: Vec<Bond>,
     pairs: Vec<(usize, usize)>,
@@ -396,7 +427,11 @@ struct App {
 impl App {
     fn new() -> Self {
         let mut a = App {
-            window: None, surface: None, atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
+            window: None, surface: None,
+            plot_window: None, plot_surface: None, plot_mouse: (0.0, 0.0), plot_size: (680, 420), plot_hover: None,
+            want_plot_window: false, trajectory: None, current_step: 0, energy_unit: EnergyUnit::KcalMol,
+            playing: false, next_frame: None,
+            atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
             rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_menu: true, show_info: false, mouse: (0.0, 0.0), drag: None,
             moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, cif, log, or out file into the window".into(),
@@ -425,11 +460,28 @@ impl App {
         for a in &mut atoms { a.p = sub(a.p, center); }
         self.origin = center;
         self.source_path = Some(path.to_path_buf());
+        self.trajectory = None;
+        self.current_step = 0;
+        self.playing = false;
+        self.want_plot_window = false;
+        self.plot_hover = None;
         self.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
+        self.message = format!("{}: {} atoms", path.display(), atoms.len());
+        self.atoms = atoms;
+        self.rebuild_pairs();
+        // Ưu tiên bậc liên kết có sẵn trong file; thiếu H thì dùng độ dài
+        self.method = if !file_bonds.is_empty() { Method::File }
+            else if self.atoms.iter().any(|a| a.s == "H") { Method::Valence }
+            else { Method::Length };
+        self.file_bonds = file_bonds;
+        self.perceive();
+        self.reset();
+    }
+    fn rebuild_pairs(&mut self) {
         self.pairs.clear();
-        for i in 0..atoms.len() {
-            for j in i + 1..atoms.len() {
-                let (a, b) = (&atoms[i], &atoms[j]);
+        for i in 0..self.atoms.len() {
+            for j in i + 1..self.atoms.len() {
+                let (a, b) = (&self.atoms[i], &self.atoms[j]);
                 let h = a.s == "H" || b.s == "H";
                 if a.s == "H" && b.s == "H" { continue; }
                 let metal = is_metal(&a.s) || is_metal(&b.s);
@@ -440,15 +492,6 @@ impl App {
                 if d > 0.4 && d < max { self.pairs.push((i, j)); }
             }
         }
-        self.message = format!("{}: {} atoms", path.display(), atoms.len());
-        self.atoms = atoms;
-        // Ưu tiên bậc liên kết có sẵn trong file; thiếu H thì dùng độ dài
-        self.method = if !file_bonds.is_empty() { Method::File }
-            else if self.atoms.iter().any(|a| a.s == "H") { Method::Valence }
-            else { Method::Length };
-        self.file_bonds = file_bonds;
-        self.perceive();
-        self.reset();
     }
     fn perceive(&mut self) {
         self.bonds = bonds::perceive(&self.atoms, &self.pairs, &self.file_bonds, self.method);
@@ -513,7 +556,7 @@ impl App {
         self.window.as_ref().map_or(1.0, |x| x.scale_factor()).round().max(1.0) as i32
     }
 
-    fn menu_items(&self) -> [(String, Option<bool>); 11] {
+    fn menu_items(&self) -> [(String, Option<bool>); 12] {
         let method = match self.method {
             Method::Valence => "Valence",
             Method::Length => "Length",
@@ -534,6 +577,7 @@ impl App {
             ("R: Reset".to_string(), None),
             (format!("B: {method}"), None),
             ("K: Kekule".to_string(), Some(self.kekule)),
+            ("T: Trajectory".to_string(), Some(self.want_plot_window)),
             ("P: Export PNG".to_string(), None),
             ("E: Save Coords".to_string(), None),
             ("I: Info".to_string(), Some(self.show_info)),
@@ -579,11 +623,417 @@ impl App {
             5 => self.reset(),
             6 => self.cycle_method(),
             7 => self.kekule = !self.kekule,
-            8 => self.open_export_prompt(),
-            9 => self.save_coordinates(),
-            10 => self.show_info = !self.show_info,
+            8 => self.toggle_energy_plot(),
+            9 => self.open_export_prompt(),
+            10 => self.save_coordinates(),
+            11 => self.show_info = !self.show_info,
             _ => {}
         }
+    }
+
+    fn toggle_energy_plot(&mut self) {
+        if self.trajectory.is_none() {
+            let loaded = self.source_path.as_deref().and_then(Trajectory::from_file);
+            let Some(traj) = loaded else {
+                self.message = "No multi-step trajectory found in this file".into();
+                return;
+            };
+            // Gaussian/ORCA mở sẵn bước cuối; XYZ/PDB quỹ đạo mở sẵn khung hình đầu tiên
+            let start_idx = if traj.has_energy { traj.points.len() - 1 } else { 0 };
+            self.trajectory = Some(traj);
+            self.select_step(start_idx);
+            self.want_plot_window = true;
+            return;
+        }
+        self.want_plot_window = !self.want_plot_window;
+        if !self.want_plot_window {
+            self.playing = false;
+        }
+    }
+
+    fn select_step(&mut self, idx: usize) {
+        let Some(traj) = &self.trajectory else { return };
+        if idx >= traj.points.len() { return; }
+        self.current_step = idx;
+        let pt = &traj.points[idx];
+        let tag = pt.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
+        self.message = if !traj.has_energy {
+            format!("{} {}/{}{}", traj.kind.title(), idx + 1, traj.points.len(), tag)
+        } else {
+            let ref_e = traj.min_energy_eh();
+            let rel = self.energy_unit.convert(pt.energy_eh, ref_e);
+            match self.energy_unit {
+                EnergyUnit::Hartree => format!(
+                    "{} {}/{}{} | E = {:.6} Eh",
+                    traj.kind.title(), idx + 1, traj.points.len(), tag, pt.energy_eh
+                ),
+                _ => format!(
+                    "{} {}/{}{} | E = {:.6} Eh | dE = {:+.2} {}",
+                    traj.kind.title(), idx + 1, traj.points.len(), tag, pt.energy_eh, rel, self.energy_unit.label()
+                ),
+            }
+        };
+        self.atoms = pt.atoms.iter().map(|a| Atom { s: a.s.clone(), p: sub(a.p, self.origin) }).collect();
+        self.pick.retain(|&i| i < self.atoms.len());
+        self.rebuild_pairs();
+        self.perceive();
+    }
+
+    fn step_by(&mut self, delta: isize) {
+        let Some(traj) = &self.trajectory else { return };
+        let n = traj.points.len() as isize;
+        if n == 0 { return; }
+        let next = (self.current_step as isize + delta).clamp(0, n - 1) as usize;
+        self.select_step(next);
+    }
+
+    fn plot_scale(&self) -> i32 {
+        self.plot_window.as_ref().map_or(1.0, |w| w.scale_factor()).round().max(1.0) as i32
+    }
+
+    /// Trả về (plot_rect, prev_btn, play_btn, next_btn, unit_btn, csv_btn) trong cửa sổ biểu đồ năng lượng
+    fn plot_layout(&self, w: i32, h: i32, scale: i32) -> (
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+        (i32, i32, i32, i32),
+    ) {
+        let header_h = 46 * scale;
+        let btn_h = 22 * scale;
+        let btn_y = 12 * scale;
+        let csv_w = 44 * scale;
+        let unit_w = 78 * scale;
+        let play_w = 54 * scale;
+        let step_w = 24 * scale;
+        let gap = 5 * scale;
+        let csv_r = (w - 12 * scale - csv_w, btn_y, csv_w, btn_h);
+        let unit_r = (csv_r.0 - gap - unit_w, btn_y, unit_w, btn_h);
+        let next_r = (unit_r.0 - gap - step_w, btn_y, step_w, btn_h);
+        let play_r = (next_r.0 - gap - play_w, btn_y, play_w, btn_h);
+        let prev_r = (play_r.0 - gap - step_w, btn_y, step_w, btn_h);
+
+        let left = 92 * scale;
+        let right = 24 * scale;
+        let top = header_h + 24 * scale;
+        let bottom = 42 * scale;
+        let plot_r = (left, top, (w - left - right).max(60 * scale), (h - top - bottom).max(60 * scale));
+        (plot_r, prev_r, play_r, next_r, unit_r, csv_r)
+    }
+
+    fn export_trajectory_csv(&mut self) {
+        let Some(traj) = &self.trajectory else { return };
+        let Some(path) = export::pick_save_path(export::SaveDialog::Csv, self.source_path.as_deref()) else {
+            return;
+        };
+        let msg = match export::save_trajectory_csv(&path, traj) {
+            Ok(()) => format!("Exported CSV: {}", path.display()),
+            Err(e) => e,
+        };
+        if let Some(w) = &self.plot_window {
+            w.set_title(&format!("CMDView — Energy Evolution | {msg}"));
+        }
+        self.message = msg;
+    }
+
+    /// Tọa độ màn hình (px, py) của từng điểm dữ liệu trong cửa sổ biểu đồ
+    fn plot_point_coords(&self, plot_r: (i32, i32, i32, i32)) -> Vec<(f32, f32)> {
+        let Some(traj) = &self.trajectory else { return vec![] };
+        if traj.points.is_empty() { return vec![]; }
+        let ref_e = traj.min_energy_eh();
+        let xs: Vec<f64> = traj.points.iter().map(|p| p.x_val).collect();
+        let ys: Vec<f64> = traj.points.iter().map(|p| self.energy_unit.convert(p.energy_eh, ref_e)).collect();
+        let x_min = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let x_max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let y_min = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        let y_max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let x_span = (x_max - x_min).max(1e-9);
+        let y_span = (y_max - y_min).max(1e-9);
+        let y_pad = y_span * 0.08;
+        let (y0, y1) = (y_min - y_pad, y_max + y_pad);
+
+        let (px0, py0, pw, ph) = (plot_r.0 as f64, plot_r.1 as f64, plot_r.2 as f64, plot_r.3 as f64);
+        let margin_x = pw * 0.04;
+        let inner_w = (pw - 2.0 * margin_x).max(1.0);
+        xs.iter().zip(&ys).map(|(&x, &y)| {
+            let fx = if traj.points.len() == 1 { 0.5 } else { (x - x_min) / x_span };
+            let fy = (y - y0) / (y1 - y0);
+            ((px0 + margin_x + fx * inner_w) as f32, (py0 + ph - fy * ph) as f32)
+        }).collect()
+    }
+
+    fn paint_plot(&self, canvas: &mut Canvas, scale: i32) {
+        let (w, h) = (canvas.w, canvas.h);
+        let (plot_r, prev_r, play_r, next_r, unit_r, csv_r) = self.plot_layout(w, h, scale);
+        let header_h = 46 * scale;
+        canvas.rect(0, 0, w, header_h, 0xf8fafc, 0xcbd5e1, 1.0);
+
+        let Some(traj) = &self.trajectory else {
+            canvas.text(16 * scale, 18 * scale, "No trajectory loaded", 0x475569, scale);
+            return;
+        };
+        let prog = match traj.program {
+            Program::Gaussian => "Gaussian",
+            Program::Orca => "ORCA",
+            Program::Xyz => "XYZ",
+            Program::Pdb => "PDB",
+        };
+        let title = format!("{} {} ({} pts)", prog, traj.kind.title(), traj.points.len());
+        canvas.text(12 * scale, 8 * scale, &title, 0x0f172a, scale);
+
+        let idx = self.current_step.min(traj.points.len() - 1);
+        let pt = &traj.points[idx];
+        let ref_e = traj.min_energy_eh();
+        let rel = self.energy_unit.convert(pt.energy_eh, ref_e);
+        let tag = pt.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
+        let status = if !traj.has_energy {
+            format!("Frame {}/{}{}", idx + 1, traj.points.len(), tag)
+        } else {
+            match self.energy_unit {
+                EnergyUnit::Hartree => format!("Pt {}/{}{} | E={:.6} Eh", idx + 1, traj.points.len(), tag, pt.energy_eh),
+                _ => format!("Pt {}/{}{} | dE={:+.2} {}", idx + 1, traj.points.len(), tag, rel, self.energy_unit.label()),
+            }
+        };
+        canvas.text(12 * scale, 26 * scale, &status, 0x334155, scale);
+
+        // Các nút điều khiển trên thanh tiêu đề
+        let draw_btn = |canvas: &mut Canvas, r: (i32, i32, i32, i32), label: &str, active: bool| {
+            let (bg, border, fg) = if active {
+                (0x2563eb, 0x1d4ed8, 0xffffff)
+            } else {
+                (0xe2e8f0, 0x94a3b8, 0x1e293b)
+            };
+            canvas.rect(r.0, r.1, r.2, r.3, bg, border, 1.0);
+            let tw = label.chars().count() as i32 * 8 * scale;
+            canvas.text(r.0 + (r.2 - tw) / 2, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
+        };
+        draw_btn(canvas, prev_r, "<", false);
+        draw_btn(canvas, play_r, if self.playing { "Pause" } else { "Play" }, self.playing);
+        draw_btn(canvas, next_r, ">", false);
+        draw_btn(canvas, unit_r, self.energy_unit.label(), false);
+        draw_btn(canvas, csv_r, "CSV", false);
+
+        // Khung vùng vẽ biểu đồ
+        canvas.rect(plot_r.0, plot_r.1, plot_r.2, plot_r.3, 0xffffff, 0x94a3b8, 1.0);
+
+        let ys: Vec<f64> = traj.points.iter().map(|p| self.energy_unit.convert(p.energy_eh, ref_e)).collect();
+        let y_min = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        let y_max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let y_span = (y_max - y_min).max(1e-9);
+        let y_pad = y_span * 0.08;
+        let (y0, y1) = (y_min - y_pad, y_max + y_pad);
+
+        // Đường lưới ngang + nhãn trục Y (5 mức; với quỹ đạo không có năng lượng chỉ hiện đường thẳng ngang)
+        for k in 0..=4 {
+            let frac = k as f64 / 4.0;
+            let py = plot_r.1 + plot_r.3 - (frac * plot_r.3 as f64).round() as i32;
+            if k > 0 && k < 4 {
+                canvas.line_2d(
+                    ((plot_r.0 + 1) as f32, py as f32),
+                    ((plot_r.0 + plot_r.2 - 1) as f32, py as f32),
+                    scale as f32,
+                    0xe2e8f0,
+                );
+            }
+            if traj.has_energy {
+                let val = y0 + frac * (y1 - y0);
+                let lbl = match self.energy_unit {
+                    EnergyUnit::Hartree => format!("{val:.4}"),
+                    _ => format!("{val:.2}"),
+                };
+                let tw = lbl.chars().count() as i32 * 8 * scale;
+                canvas.text((plot_r.0 - 6 * scale - tw).max(4), py - 4 * scale, &lbl, 0x475569, scale);
+            } else if k == 2 {
+                let lbl = "N/A";
+                let tw = lbl.chars().count() as i32 * 8 * scale;
+                canvas.text((plot_r.0 - 6 * scale - tw).max(4), py - 4 * scale, lbl, 0x94a3b8, scale);
+            }
+        }
+
+        // Nhãn trục X (tối đa 6 mốc)
+        let coords = self.plot_point_coords(plot_r);
+        let n = traj.points.len();
+        let ticks = n.min(6);
+        for t in 0..ticks {
+            let i = if ticks <= 1 { 0 } else { t * (n - 1) / (ticks - 1) };
+            let px = coords[i].0 as i32;
+            if t > 0 && t + 1 < ticks {
+                canvas.line_2d(
+                    (px as f32, (plot_r.1 + 1) as f32),
+                    (px as f32, (plot_r.1 + plot_r.3 - 1) as f32),
+                    scale as f32,
+                    0xf1f5f9,
+                );
+            }
+            let xv = traj.points[i].x_val;
+            let lbl = if traj.kind == CalcKind::Irc && xv.fract().abs() > 1e-4 {
+                format!("{xv:.2}")
+            } else {
+                format!("{}", traj.points[i].step)
+            };
+            let tw = lbl.chars().count() as i32 * 8 * scale;
+            canvas.text(px - tw / 2, plot_r.1 + plot_r.3 + 6 * scale, &lbl, 0x475569, scale);
+        }
+
+        // Tiêu đề trục X và đơn vị trục Y
+        let x_title_w = traj.x_label.chars().count() as i32 * 8 * scale;
+        canvas.text(
+            plot_r.0 + (plot_r.2 - x_title_w) / 2,
+            h - 14 * scale,
+            &traj.x_label,
+            0x334155,
+            scale,
+        );
+        let y_title = if !traj.has_energy {
+            "Energy (omitted)"
+        } else {
+            match self.energy_unit {
+                EnergyUnit::Hartree => "E (Eh)",
+                EnergyUnit::KcalMol => "dE (kcal/mol)",
+                EnergyUnit::KjMol => "dE (kJ/mol)",
+            }
+        };
+        canvas.text(8 * scale, plot_r.1 - 18 * scale, y_title, 0x334155, scale);
+
+        // Đường gióng dọc tại điểm đang chọn
+        let active_p = coords[idx];
+        canvas.line_2d(
+            (active_p.0, (plot_r.1 + 1) as f32),
+            (active_p.0, (plot_r.1 + plot_r.3 - 1) as f32),
+            scale as f32,
+            0xfde68a,
+        );
+
+        // Đường nối giữa các điểm năng lượng
+        for seg in coords.windows(2) {
+            canvas.line_2d(seg[0], seg[1], 2.0 * scale as f32, 0x2563eb);
+        }
+
+        // Các chấm dữ liệu (điểm thường, điểm đang rê chuột, điểm đang chọn)
+        for (i, &(cx, cy)) in coords.iter().enumerate() {
+            if i == idx { continue; }
+            let hovered = self.plot_hover == Some(i);
+            let (r, fill, border) = if hovered {
+                (5.2 * scale as f32, 0x0ea5e9, 0x0369a1)
+            } else {
+                (3.8 * scale as f32, 0x2563eb, 0xffffff)
+            };
+            canvas.circle_2d(cx, cy, r, fill, border);
+        }
+        canvas.circle_2d(active_p.0, active_p.1, 6.0 * scale as f32, 0xf59e0b, 0x92400e);
+    }
+
+    fn nearest_plot_point(&self, max_dist: f32) -> Option<usize> {
+        let scale = self.plot_scale();
+        let (plot_r, _, _, _, _, _) = self.plot_layout(self.plot_size.0, self.plot_size.1, scale);
+        let (mx, my) = self.plot_mouse;
+        if mx < plot_r.0 as f32 || mx > (plot_r.0 + plot_r.2) as f32
+            || my < plot_r.1 as f32 || my > (plot_r.1 + plot_r.3) as f32
+        {
+            return None;
+        }
+        let coords = self.plot_point_coords(plot_r);
+        let (best_i, best_d) = coords.iter().enumerate()
+            .map(|(i, &(cx, cy))| (i, (cx - mx).hypot(cy - my)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if best_d <= max_dist {
+            Some(best_i)
+        } else {
+            // Nếu nhấp trong vùng biểu đồ nhưng hơi lệch theo chiều dọc, bắt theo điểm gần nhất theo trục X
+            coords.iter().enumerate()
+                .min_by(|(_, a), (_, b)| (a.0 - mx).abs().total_cmp(&(b.0 - mx).abs()))
+                .map(|(i, _)| i)
+        }
+    }
+
+    fn click_plot(&mut self) -> bool {
+        let scale = self.plot_scale();
+        let (plot_r, prev_r, play_r, next_r, unit_r, csv_r) = self.plot_layout(self.plot_size.0, self.plot_size.1, scale);
+        let (mx, my) = self.plot_mouse;
+        let in_rect = |r: (i32, i32, i32, i32)| {
+            mx >= r.0 as f32 && mx < (r.0 + r.2) as f32 && my >= r.1 as f32 && my < (r.1 + r.3) as f32
+        };
+        if in_rect(prev_r) {
+            self.playing = false;
+            self.step_by(-1);
+            return true;
+        }
+        if in_rect(next_r) {
+            self.playing = false;
+            self.step_by(1);
+            return true;
+        }
+        if in_rect(play_r) {
+            self.playing = !self.playing;
+            self.next_frame = self.playing.then(|| Instant::now() + Duration::from_millis(140));
+            return true;
+        }
+        if in_rect(unit_r) {
+            self.energy_unit = self.energy_unit.next();
+            let idx = self.current_step;
+            self.select_step(idx);
+            return true;
+        }
+        if in_rect(csv_r) {
+            self.export_trajectory_csv();
+            return true;
+        }
+        if in_rect(plot_r) {
+            if let Some(i) = self.nearest_plot_point(18.0 * scale as f32) {
+                self.playing = false;
+                self.select_step(i);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn draw_plot(&mut self) {
+        let (Some(window), Some(mut surface)) = (self.plot_window.clone(), self.plot_surface.take()) else { return };
+        let size = window.inner_size();
+        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+            self.plot_size = (w.get() as i32, h.get() as i32);
+            surface.resize(w, h).expect("failed to resize plot surface");
+            let mut buffer = surface.buffer_mut().expect("failed to acquire plot buffer");
+            buffer.fill(0xffffff);
+            let mut buf = Buffers::default();
+            let scale = self.plot_scale();
+            let mut canvas = Canvas { px: &mut buffer, buf: &mut buf, w: w.get() as i32, h: h.get() as i32 };
+            self.paint_plot(&mut canvas, scale);
+            buffer.present().expect("failed to present plot buffer");
+        }
+        self.plot_surface = Some(surface);
+    }
+
+    fn sync_plot_window(&mut self, el: &ActiveEventLoop) {
+        if self.want_plot_window && self.trajectory.is_some() {
+            if self.plot_window.is_none() {
+                let attrs = Window::default_attributes()
+                    .with_title("CMDView — Energy Evolution")
+                    .with_inner_size(LogicalSize::new(680, 420))
+                    .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).ok());
+                if let Ok(win) = el.create_window(attrs) {
+                    let win = Rc::new(win);
+                    if let Ok(ctx) = softbuffer::Context::new(win.clone()) {
+                        if let Ok(surf) = softbuffer::Surface::new(&ctx, win.clone()) {
+                            self.plot_surface = Some(surf);
+                            win.request_redraw();
+                            self.plot_window = Some(win);
+                        }
+                    }
+                }
+            }
+        } else if self.plot_window.is_some() {
+            self.plot_surface = None;
+            self.plot_window = None;
+            self.playing = false;
+        }
+    }
+
+    fn request_redraw_all(&self) {
+        if let Some(w) = &self.window { w.request_redraw(); }
+        if let Some(w) = &self.plot_window { w.request_redraw(); }
     }
 
     fn menu_toggle_rect(&self) -> (i32, i32, i32, i32) {
@@ -1104,9 +1554,88 @@ impl ApplicationHandler for App {
         self.window = Some(window);
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
+        if self.plot_window.as_ref().is_some_and(|w| w.id() == wid) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.want_plot_window = false;
+                    self.playing = false;
+                }
+                WindowEvent::RedrawRequested => return self.draw_plot(),
+                WindowEvent::Resized(_) => {
+                    if let Some(w) = &self.plot_window { w.request_redraw(); }
+                    return;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.plot_mouse = (position.x as f32, position.y as f32);
+                    let scale = self.plot_scale();
+                    let (plot_r, _, _, _, _, _) = self.plot_layout(self.plot_size.0, self.plot_size.1, scale);
+                    let hover = if self.plot_mouse.0 >= plot_r.0 as f32
+                        && self.plot_mouse.0 <= (plot_r.0 + plot_r.2) as f32
+                        && self.plot_mouse.1 >= plot_r.1 as f32
+                        && self.plot_mouse.1 <= (plot_r.1 + plot_r.3) as f32
+                    {
+                        self.plot_point_coords(plot_r)
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(cx, cy))| (i, (cx - self.plot_mouse.0).hypot(cy - self.plot_mouse.1)))
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            .filter(|&(_, d)| d <= 16.0 * scale as f32)
+                            .map(|(i, _)| i)
+                    } else {
+                        None
+                    };
+                    if hover != self.plot_hover {
+                        self.plot_hover = hover;
+                        if let Some(w) = &self.plot_window { w.request_redraw(); }
+                    }
+                    return;
+                }
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                    if !self.click_plot() { return; }
+                }
+                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                    match event.logical_key.as_ref() {
+                        Key::Named(NamedKey::ArrowLeft) => { self.playing = false; self.step_by(-1); }
+                        Key::Named(NamedKey::ArrowRight) => { self.playing = false; self.step_by(1); }
+                        Key::Named(NamedKey::Home) => { self.playing = false; self.select_step(0); }
+                        Key::Named(NamedKey::End) => {
+                            if let Some(t) = &self.trajectory {
+                                let last = t.points.len().saturating_sub(1);
+                                self.playing = false;
+                                self.select_step(last);
+                            }
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            self.playing = !self.playing;
+                            self.next_frame = self.playing.then(|| Instant::now() + Duration::from_millis(140));
+                        }
+                        Key::Character("u" | "U") => {
+                            self.energy_unit = self.energy_unit.next();
+                            let idx = self.current_step;
+                            self.select_step(idx);
+                        }
+                        Key::Character("c" | "C") => self.export_trajectory_csv(),
+                        Key::Character("t" | "T") | Key::Named(NamedKey::Escape) => {
+                            self.want_plot_window = false;
+                            self.playing = false;
+                        }
+                        _ => return,
+                    }
+                }
+                _ => return,
+            }
+            self.sync_plot_window(el);
+            self.request_redraw_all();
+            return;
+        }
+
         match event {
-            WindowEvent::CloseRequested => return el.exit(),
+            WindowEvent::CloseRequested => {
+                self.plot_surface = None;
+                self.plot_window = None;
+                return el.exit();
+            }
             WindowEvent::RedrawRequested => return self.draw(),
             WindowEvent::Resized(_) => {}
             WindowEvent::DroppedFile(path) => self.open(&path),
@@ -1181,6 +1710,7 @@ impl ApplicationHandler for App {
                     Key::Character("e" | "E") => self.save_coordinates(),
                     Key::Character("\u{0010}") => self.open_export_prompt(),
                     Key::Character("p" | "P") => self.open_export_prompt(),
+                    Key::Character("t" | "T") => self.toggle_energy_plot(),
                     Key::Character("r" | "R") => self.reset(),
                     Key::Character("a" | "A") => self.axes = !self.axes,
                     Key::Character("k" | "K") => self.kekule = !self.kekule,
@@ -1188,13 +1718,53 @@ impl ApplicationHandler for App {
                     Key::Character("b" | "B") if self.mods.control_key() => self.add_bond(),
                     Key::Character("b" | "B") => self.cycle_method(),
                     Key::Character("i" | "I") => self.show_info = !self.show_info,
+                    Key::Named(NamedKey::ArrowLeft) if self.trajectory.is_some() => { self.playing = false; self.step_by(-1); }
+                    Key::Named(NamedKey::ArrowRight) if self.trajectory.is_some() => { self.playing = false; self.step_by(1); }
+                    Key::Named(NamedKey::Home) if self.trajectory.is_some() => { self.playing = false; self.select_step(0); }
+                    Key::Named(NamedKey::End) if self.trajectory.is_some() => {
+                        if let Some(t) = &self.trajectory {
+                            let last = t.points.len().saturating_sub(1);
+                            self.playing = false;
+                            self.select_step(last);
+                        }
+                    }
+                    Key::Named(NamedKey::Space) if self.trajectory.is_some() => {
+                        self.playing = !self.playing;
+                        self.next_frame = self.playing.then(|| Instant::now() + Duration::from_millis(140));
+                    }
                     Key::Named(NamedKey::Escape) => { self.show_info = false; self.pick.clear(); }
                     _ => return,
                 }
             }
             _ => return,
         }
-        if let Some(w) = &self.window { w.request_redraw(); }
+        self.sync_plot_window(el);
+        self.request_redraw_all();
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.playing {
+            if let Some(traj) = &self.trajectory {
+                let n = traj.points.len();
+                if n >= 2 {
+                    let now = Instant::now();
+                    let due = self.next_frame.unwrap_or(now);
+                    if now >= due {
+                        let next = (self.current_step + 1) % n;
+                        self.select_step(next);
+                        let target = now + Duration::from_millis(140);
+                        self.next_frame = Some(target);
+                        self.request_redraw_all();
+                        el.set_control_flow(ControlFlow::WaitUntil(target));
+                    } else {
+                        el.set_control_flow(ControlFlow::WaitUntil(due));
+                    }
+                    return;
+                }
+            }
+            self.playing = false;
+        }
+        el.set_control_flow(ControlFlow::Wait);
     }
 }
 
@@ -1503,7 +2073,7 @@ mod tests {
         assert!(app.kekule);
 
         assert!(!app.show_info);
-        click_row(&mut app, 10); // I: Info
+        click_row(&mut app, 11); // I: Info
         assert!(app.show_info);
         let px = render(&mut app, 500, 300);
         assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
@@ -1787,5 +2357,361 @@ CARTESIAN COORDINATES (A.U.)\n\
                 assert!(bonds.iter().any(|b| b.2 == 2), "{ext}: C=C double bond should be preserved");
             }
         }
+    }
+
+    #[test]
+    fn trajectory_parsers_cover_gaussian_and_orca_opt_irc_scan() {
+        // 1. Gaussian Optimization (kèm EUMP2 dạng lũy thừa Fortran D)
+        let g_opt = "\
+ Entering Gaussian System
+ # B3LYP/6-31G(d) Opt
+ ---------------------------------------------------------------------
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          8           0        1.400000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -113.200000     A.U. after 8 cycles
+ E2 = -0.100000D+00 EUMP2 = -0.113500000D+03
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          8           0        1.200000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -113.250000     A.U. after 6 cycles
+ E2 = -0.110000D+00 EUMP2 = -0.113560000D+03
+    -- Stationary point found.
+";
+        let traj = Trajectory::from_bytes(g_opt.as_bytes()).unwrap();
+        assert_eq!(traj.program, Program::Gaussian);
+        assert_eq!(traj.kind, CalcKind::Optimization);
+        assert_eq!(traj.points.len(), 2);
+        assert!((traj.points[0].energy_eh - (-113.50)).abs() < 1e-6);
+        assert!((traj.points[1].energy_eh - (-113.56)).abs() < 1e-6);
+
+        // 2. Gaussian IRC (Path 1 thuận + TS + Path 2 ngược -> sắp xếp ngược -> TS -> thuận)
+        let g_irc = "\
+ Entering Gaussian System
+ # B3LYP/6-31G(d) IRC=(CalcFC)
+ ---------------------------------------------------------------------
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          1           0        1.300000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -40.000000     A.U.
+ Point Number:   0          Path Number:   1
+ Point Number:   1          Path Number:   1
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          1           0        1.600000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -40.020000     A.U.
+ NET REACTION COORDINATE UP TO THIS POINT =    0.15000
+ Point Number:   2          Path Number:   1
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          1           0        2.200000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -40.050000     A.U.
+ NET REACTION COORDINATE UP TO THIS POINT =    0.30000
+ Point Number:   1          Path Number:   2
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          1           0        1.090000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -40.030000     A.U.
+ NET REACTION COORDINATE UP TO THIS POINT =    0.14000
+";
+        let traj = Trajectory::from_bytes(g_irc.as_bytes()).unwrap();
+        assert_eq!(traj.program, Program::Gaussian);
+        assert_eq!(traj.kind, CalcKind::Irc);
+        assert_eq!(traj.points.len(), 4);
+        assert_eq!(traj.points[0].step, -1);
+        assert!((traj.points[0].x_val - (-0.14)).abs() < 1e-5);
+        assert_eq!(traj.points[1].step, 0);
+        assert_eq!(traj.points[1].label.as_deref(), Some("TS"));
+        assert_eq!(traj.points[2].step, 1);
+        assert_eq!(traj.points[3].step, 2);
+
+        // 3. Gaussian Relaxed Scan (lọc bỏ bước tối ưu trung gian, chỉ giữ điểm Stationary point)
+        let g_scan = "\
+ Entering Gaussian System
+ # B3LYP/6-31G(d) Opt=ModRedundant
+ ---------------------------------------------------------------------
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          1           0        1.100000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -40.010000     A.U.
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          1           0        1.150000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -40.030000     A.U.
+    -- Stationary point found.
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          6           0        0.000000    0.000000    0.000000
+      2          1           0        1.800000    0.000000    0.000000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -39.980000     A.U.
+    -- Stationary point found.
+";
+        let traj = Trajectory::from_bytes(g_scan.as_bytes()).unwrap();
+        assert_eq!(traj.program, Program::Gaussian);
+        assert_eq!(traj.kind, CalcKind::Scan);
+        assert_eq!(traj.points.len(), 2);
+        assert!((traj.points[0].energy_eh - (-40.03)).abs() < 1e-6);
+        assert!((traj.points[1].energy_eh - (-39.98)).abs() < 1e-6);
+
+        // 4. ORCA Optimization
+        let o_opt = "\
+ * O   R   C   A *
+         *                GEOMETRY OPTIMIZATION CYCLE   1                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  O     1.400000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY      -113.10000000
+         *                GEOMETRY OPTIMIZATION CYCLE   2                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  O     1.200000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY      -113.15000000
+";
+        let traj = Trajectory::from_bytes(o_opt.as_bytes()).unwrap();
+        assert_eq!(traj.program, Program::Orca);
+        assert_eq!(traj.kind, CalcKind::Optimization);
+        assert_eq!(traj.points.len(), 2);
+
+        // 5. ORCA Relaxed Surface Scan
+        let o_scan = "\
+ * O   R   C   A *
+         *                RELAXED SURFACE SCAN STEP   1                *
+Bond (0, 1): 1.10000000
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.100000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.05000000
+                    *** THE OPTIMIZATION HAS CONVERGED ***
+         *                RELAXED SURFACE SCAN STEP   2                *
+Bond (0, 1): 2.50000000
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     2.500000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -39.95000000
+                    *** THE OPTIMIZATION HAS CONVERGED ***
+";
+        let traj = Trajectory::from_bytes(o_scan.as_bytes()).unwrap();
+        assert_eq!(traj.program, Program::Orca);
+        assert_eq!(traj.kind, CalcKind::Scan);
+        assert_eq!(traj.points.len(), 2);
+        assert_eq!(traj.points[0].label.as_deref(), Some("Bond (0, 1): 1.10000000"));
+
+        // 6. ORCA IRC
+        let o_irc = "\
+ * O   R   C   A *
+ ORCA IRC CALCULATION
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.300000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.00000000
+Starting FORWARD IRC
+IRC STEP 1
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.800000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.04000000
+Starting BACKWARD IRC
+IRC STEP 1
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.090000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.06000000
+";
+        let traj = Trajectory::from_bytes(o_irc.as_bytes()).unwrap();
+        assert_eq!(traj.program, Program::Orca);
+        assert_eq!(traj.kind, CalcKind::Irc);
+        assert_eq!(traj.points.len(), 3);
+        assert_eq!(traj.points[0].step, -1);
+        assert_eq!(traj.points[1].step, 0);
+        assert_eq!(traj.points[1].label.as_deref(), Some("TS"));
+        assert_eq!(traj.points[2].step, 1);
+    }
+
+    #[test]
+    fn clicking_plot_point_updates_3d_geometry_bonds_and_live_measurement() {
+        // Quét kéo giãn liên kết C-H từ 1.10 Å (có liên kết) tới 2.50 Å (đứt liên kết)
+        let o_scan = "\
+ * O   R   C   A *
+         *                RELAXED SURFACE SCAN STEP   1                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.100000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.05000000
+                    *** THE OPTIMIZATION HAS CONVERGED ***
+         *                RELAXED SURFACE SCAN STEP   2                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.600000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.00000000
+                    *** THE OPTIMIZATION HAS CONVERGED ***
+         *                RELAXED SURFACE SCAN STEP   3                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     2.500000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -39.95000000
+                    *** THE OPTIMIZATION HAS CONVERGED ***
+";
+        let traj = Trajectory::from_bytes(o_scan.as_bytes()).unwrap();
+        let mut app = App::new();
+        app.trajectory = Some(traj);
+        app.plot_size = (680, 420);
+        app.select_step(2);
+        // Ở bước 3 (2.50 Å): liên kết C-H đã đứt
+        assert_eq!(app.bonds.len(), 0);
+        app.pick = vec![0, 1];
+        assert!(app.measure().contains("2.500"));
+
+        // Nhấp vào điểm đầu tiên (bước 1: 1.10 Å) trên biểu đồ năng lượng
+        let (plot_r, _, _, _, unit_r, csv_r) = app.plot_layout(680, 420, 1);
+        assert!(csv_r.0 > unit_r.0 && csv_r.2 > 0);
+        let coords = app.plot_point_coords(plot_r);
+        app.plot_mouse = coords[0];
+        assert!(app.click_plot());
+        assert_eq!(app.current_step, 0);
+        // Ở bước 1 (1.10 Å): liên kết C-H hình thành lại và phép đo cập nhật trực tiếp
+        assert_eq!(app.bonds.len(), 1);
+        assert!(app.measure().contains("1.100"));
+
+        // Đổi đơn vị năng lượng qua nút trên thanh công cụ biểu đồ
+        assert_eq!(app.energy_unit, EnergyUnit::KcalMol);
+        app.plot_mouse = ((unit_r.0 + unit_r.2 / 2) as f32, (unit_r.1 + unit_r.3 / 2) as f32);
+        assert!(app.click_plot());
+        assert_eq!(app.energy_unit, EnergyUnit::KjMol);
+
+        // Kiểm tra xuất CSV dữ liệu năng lượng
+        let csv = export::format_trajectory_csv(app.trajectory.as_ref().unwrap());
+        let csv_lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(csv_lines.len(), 4); // 1 dòng tiêu đề + 3 điểm
+        assert_eq!(csv_lines[0], "Point,Step,X_Value,Energy_Hartree,Rel_Energy_kcal_mol,Rel_Energy_kJ_mol,Label");
+        assert!(csv_lines[1].contains("-40.05000000,0.000000,0.000000"));
+        assert!(csv_lines[3].contains("-39.95000000,62.750947,262.549964"));
+
+        // Vẽ thử cửa sổ biểu đồ năng lượng và kiểm tra có đủ nét vẽ + chấm cam đang chọn
+        let mut px = vec![0xffffffu32; 680 * 420];
+        let mut buf = Buffers::default();
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 680, h: 420 };
+        app.paint_plot(&mut canvas, 1);
+        assert!(px.iter().any(|&c| c == 0x2563eb));
+        assert!(px.iter().any(|&c| c == 0xf59e0b));
+
+        if let Ok(path) = std::env::var("CMDVIEW_TEST_PLOT_PNG") {
+            export::save_png(Path::new(&path), 680, 420, &px, 96).unwrap();
+        }
+    }
+
+    #[test]
+    fn xyz_and_pdb_trajectory_files_load_all_frames_with_straight_line() {
+        // 1. File quỹ đạo XYZ thực tế (tests/traj.xyz: 24 khung hình, 10 nguyên tử mỗi khung)
+        let xyz_traj = Trajectory::from_file(Path::new("tests/traj.xyz")).unwrap();
+        assert_eq!(xyz_traj.program, Program::Xyz);
+        assert_eq!(xyz_traj.kind, CalcKind::Trajectory);
+        assert!(!xyz_traj.has_energy);
+        assert_eq!(xyz_traj.points.len(), 24);
+        assert_eq!(xyz_traj.points[0].atoms.len(), 10);
+        assert_eq!(xyz_traj.points[0].label.as_deref(), Some("Step 0"));
+        assert_eq!(xyz_traj.points[23].label.as_deref(), Some("Step 23"));
+        // Mọi điểm có năng lượng 0.0 -> đường thẳng ngang trong biểu đồ
+        assert!(xyz_traj.points.iter().all(|p| p.energy_eh == 0.0));
+
+        // 2. File quỹ đạo PDB thực tế (tests/ComSO2Cl-StyreneCF3-pos-1.pdb: CP2K PDB tách khung bằng END)
+        let (first_atoms, _) = formats::open(Path::new("tests/ComSO2Cl-StyreneCF3-pos-1.pdb")).unwrap();
+        assert_eq!(first_atoms.len(), 83, "formats::open should load only the first PDB frame (83 atoms)");
+
+        let pdb_traj = Trajectory::from_file(Path::new("tests/ComSO2Cl-StyreneCF3-pos-1.pdb")).unwrap();
+        assert_eq!(pdb_traj.program, Program::Pdb);
+        assert_eq!(pdb_traj.kind, CalcKind::Trajectory);
+        assert!(!pdb_traj.has_energy);
+        assert!(pdb_traj.points.len() > 50, "expected multi-frame PDB trajectory, got {}", pdb_traj.points.len());
+        assert!(pdb_traj.points.iter().all(|p| p.atoms.len() == 83 && p.energy_eh == 0.0));
+
+        // Kiểm tra tọa độ Y trên biểu đồ tạo thành một đường thẳng ngang chính xác
+        let mut app = App::new();
+        app.trajectory = Some(xyz_traj);
+        app.plot_size = (680, 420);
+        app.select_step(0);
+        let (plot_r, _, _, _, _, _) = app.plot_layout(680, 420, 1);
+        let coords = app.plot_point_coords(plot_r);
+        let y0 = coords[0].1;
+        assert!(coords.iter().all(|&(_, y)| (y - y0).abs() < 1e-3), "trajectory plot line should be flat");
+
+        // Kiểm tra nhấp vào điểm cuối chuyển sang khung hình 24 (Step 23)
+        app.plot_mouse = coords[23];
+        assert!(app.click_plot());
+        assert_eq!(app.current_step, 23);
+        assert!(app.message.contains("24/24"));
     }
 }

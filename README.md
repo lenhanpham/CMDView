@@ -21,6 +21,7 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 - **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), and **Gaussian** / **ORCA** output files (`.log`, `.out`).
 - **Pure-CPU 3D Rendering**: Per-pixel depth-buffered spheres and 3D bond cylinders with anti-aliasing, CPK coloring, and both ball-and-stick and space-fill (van der Waals) modes.
 - **Bond Perception**: Single, double, triple, aromatic (dashed or Kekulé), and dative/transition-state (dashed) bonds via valence, bond-length, single-only, or file-defined algorithms.
+- **Energy Evolution & Trajectory Plot**: Extract all steps and energies from **Gaussian** and **ORCA** **Geometry Optimization**, **IRC**, and **PES Scan** outputs—as well as multi-frame **XYZ** and **PDB** trajectories (`T`)—displayed in a separate interactive window where clicking any point jumps to its 3D geometry with live bond updates and measurements.
 - **Publication Export & Save**: Export high-resolution PNG images at custom DPI (default `300` DPI, `P` / `Ctrl+P`) and save coordinates to `XYZ`, `MOL`, `MOL2`, `CIF`, or `PDB` (`E` / `Ctrl+S`).
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
 
@@ -64,6 +65,8 @@ Windows users can download the binary file and run it directly on your windows
 | **`B`** | Cycle bond-order method (`valence`, `length`, `single`, `from file`) |
 | **`Ctrl + B`** | Form a single bond between two selected atoms |
 | **`K`** | Toggle Kekulé / aromatic ring display |
+| **`T`** | Open / close separate **Energy Evolution / Trajectory** window (Gaussian/ORCA Opt, IRC, Scan, and multi-frame XYZ/PDB; click **`CSV`** or press **`C`** to export CSV) |
+| **`←`** / **`→`** / **`Home`** / **`End`** / **`Space`** | Step backward / forward / first / last / play-pause trajectory (in either window) |
 | **`P`** / **`Ctrl + P`** | Export publication PNG image (custom DPI prompt, default `300`) |
 | **`E`** / **`Ctrl + S`** | Save coordinates (`XYZ`, `MOL`, `MOL2`, `CIF`, `PDB`) |
 | **`I`** | Show / hide developer and version info |

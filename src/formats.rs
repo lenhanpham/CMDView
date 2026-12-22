@@ -57,11 +57,11 @@ fn xyz(text: &str) -> Option<Structure> {
     (atoms.len() == n).then_some((atoms, vec![]))
 }
 
-/// Chỉ đọc model đầu tiên; liên kết được suy ra từ khoảng cách
+/// Chỉ đọc model/frame đầu tiên; liên kết được suy ra từ khoảng cách
 fn pdb(text: &str) -> Option<Structure> {
     let mut atoms = vec![];
     for l in text.lines() {
-        if l.starts_with("ENDMDL") { break; }
+        if l.starts_with("ENDMDL") || (l.trim() == "END" && !atoms.is_empty()) { break; }
         if !(l.starts_with("ATOM") || l.starts_with("HETATM")) { continue; }
         // Vị trí thay thế: chỉ giữ A hoặc 1
         if !matches!(l.get(16..17), Some(" " | "A" | "1") | None) { continue; }

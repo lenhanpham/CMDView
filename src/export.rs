@@ -1,5 +1,6 @@
-//! Xuất ảnh PNG độ phân giải cao (300 DPI) và lưu tọa độ ra định dạng XYZ, MOL, MOL2, CIF, PDB
+//! Xuất ảnh PNG độ phân giải cao (300 DPI), dữ liệu CSV và lưu tọa độ ra định dạng XYZ, MOL, MOL2, CIF, PDB
 use crate::bonds::Bond;
+use crate::trajectory::{EnergyUnit, Trajectory};
 use crate::Atom;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -382,6 +383,40 @@ pub fn save_structure(path: &Path, atoms: &[Atom], bonds: &[Bond], origin: [f32;
     std::fs::write(path, content).map_err(|e| format!("Failed to write file: {e}"))
 }
 
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Xuất chuỗi điểm năng lượng (Optimization / IRC / Scan / Trajectory) thành bảng CSV
+pub fn format_trajectory_csv(traj: &Trajectory) -> String {
+    let ref_e = traj.min_energy_eh();
+    let mut s = String::from("Point,Step,X_Value,Energy_Hartree,Rel_Energy_kcal_mol,Rel_Energy_kJ_mol,Label\n");
+    for (i, pt) in traj.points.iter().enumerate() {
+        let label = pt.label.as_deref().map(csv_escape).unwrap_or_default();
+        if traj.has_energy {
+            let kcal = EnergyUnit::KcalMol.convert(pt.energy_eh, ref_e);
+            let kj = EnergyUnit::KjMol.convert(pt.energy_eh, ref_e);
+            let _ = writeln!(
+                s,
+                "{},{},{:.6},{:.8},{:.6},{:.6},{}",
+                i + 1, pt.step, pt.x_val, pt.energy_eh, kcal, kj, label
+            );
+        } else {
+            let _ = writeln!(s, "{},{},{:.6},,,,{}", i + 1, pt.step, pt.x_val, label);
+        }
+    }
+    s
+}
+
+pub fn save_trajectory_csv(path: &Path, traj: &Trajectory) -> Result<(), String> {
+    let content = format_trajectory_csv(traj);
+    std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
+}
+
 // ============================================================================
 // Hộp thoại lưu file gốc theo từng hệ điều hành (không cần thư viện ngoài)
 // ============================================================================
@@ -389,6 +424,7 @@ pub fn save_structure(path: &Path, atoms: &[Atom], bonds: &[Bond], origin: [f32;
 pub enum SaveDialog {
     Png,
     Structure,
+    Csv,
 }
 
 pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
@@ -405,6 +441,7 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
     let default_name = match kind {
         SaveDialog::Png => format!("{stem}.png"),
         SaveDialog::Structure => format!("{stem}_export.xyz"),
+        SaveDialog::Csv => format!("{stem}_energy.csv"),
     };
     pick_save_path_platform(kind, &dir, &default_name)
 }
@@ -463,6 +500,11 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
             "Save Coordinates",
             "xyz",
         ),
+        SaveDialog::Csv => (
+            &[("CSV Data (*.csv)", "*.csv")],
+            "Export Energy CSV",
+            "csv",
+        ),
     };
     let mut filter = Vec::<u16>::new();
     for &(desc, pat) in filter_pairs {
@@ -517,6 +559,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     if path.extension().is_none() {
         let ext = match kind {
             SaveDialog::Png => "png",
+            SaveDialog::Csv => "csv",
             SaveDialog::Structure => match ofn.n_filter_index {
                 2 => "mol",
                 3 => "mol2",
@@ -535,6 +578,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let prompt = match kind {
         SaveDialog::Png => "Export Publication PNG",
         SaveDialog::Structure => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb)",
+        SaveDialog::Csv => "Export Energy CSV (.csv)",
     };
     let script = format!(
         "POSIX path of (choose file name with prompt \"{prompt}\" default name \"{default_name}\" default location POSIX file \"{}\")",
@@ -557,6 +601,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let (title, filter) = match kind {
         SaveDialog::Png => ("Export Publication PNG", "PNG Image | *.png"),
         SaveDialog::Structure => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb"),
+        SaveDialog::Csv => ("Export Energy CSV", "CSV Data | *.csv"),
     };
     if let Ok(out) = std::process::Command::new("zenity")
         .args([
