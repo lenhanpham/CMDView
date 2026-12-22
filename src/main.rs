@@ -497,7 +497,7 @@ impl App {
         }
         self.surface = Some(surface);
         let info = if self.pick.is_empty() { self.message.clone() } else { self.measure() };
-        window.set_title(&format!("XYZ Viewer | {info}"));
+        window.set_title(&format!("CMDView | {info}"));
     }
 
     fn scale(&self) -> i32 {
@@ -854,7 +854,7 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() { return; }
-        let attrs = Window::default_attributes().with_title("XYZ Viewer").with_inner_size(LogicalSize::new(900, 700))
+        let attrs = Window::default_attributes().with_title("CMD Viewer").with_inner_size(LogicalSize::new(900, 700))
             // Icon trên thanh tiêu đề và thanh tác vụ (ảnh RGBA 64×64)
             .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).ok());
         let window = Rc::new(el.create_window(attrs).expect("failed to create window"));
@@ -929,7 +929,7 @@ impl ApplicationHandler for App {
 
 /// Ghi lỗi ra file log; trên Windows còn hiện hộp thoại vì không có cửa sổ dòng lệnh
 fn report(error: &str) {
-    let log = std::env::temp_dir().join("xyzview-error.log");
+    let log = std::env::temp_dir().join("vmdview-error.log");
     let _ = std::fs::write(&log, error);
     eprintln!("{error}");
     #[cfg(windows)]
@@ -940,7 +940,7 @@ fn report(error: &str) {
         }
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let text = wide(&format!("{error}\n\nSaved to: {}", log.display()));
-        let title = wide("XYZ Viewer Error");
+        let title = wide("CMDView Error");
         // 0x10: biểu tượng lỗi
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x10) };
     }
