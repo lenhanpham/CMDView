@@ -382,6 +382,7 @@ struct App {
     message: String,
     buf: Buffers,
     last_k: f32,
+    last_size: (i32, i32),
     last_bond_click: Option<(usize, Instant)>,
 }
 
@@ -392,7 +393,7 @@ impl App {
             rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_info: false, mouse: (0.0, 0.0), drag: None,
             moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, cif, log, or out file into the window".into(),
-            buf: Buffers::default(), last_k: 1.0, last_bond_click: None,
+            buf: Buffers::default(), last_k: 1.0, last_size: (900, 700), last_bond_click: None,
         };
         a.reset();
         a
@@ -588,11 +589,38 @@ impl App {
         false
     }
 
+    fn info_box(&self) -> (i32, i32, i32, i32, [String; 5]) {
+        let scale = self.scale();
+        let lines = [
+            format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+            "Chemistry, Materials & Drug Discovery View".to_string(),
+            "Developer: Le Nhan Pham".to_string(),
+            "GitHub: github.com/lenhanpham/CMDView".to_string(),
+            "(Click outside or press I / Esc to close)".to_string(),
+        ];
+        let max_chars = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as i32;
+        let pad_x = 14 * scale;
+        let pad_y = 12 * scale;
+        let line_h = 14 * scale;
+        let box_w = max_chars * 8 * scale + pad_x * 2;
+        let box_h = lines.len() as i32 * line_h + pad_y * 2 - 4 * scale;
+        let bx = (self.last_size.0 - box_w) / 2;
+        let by = (self.last_size.1 - box_h) / 2;
+        (bx, by, box_w, box_h, lines)
+    }
+
+    fn in_info_box(&self) -> bool {
+        let (bx, by, box_w, box_h, _) = self.info_box();
+        let (mx, my) = self.mouse;
+        mx >= bx as f32 && mx < (bx + box_w) as f32 && my >= by as f32 && my < (by + box_h) as f32
+    }
+
     fn paint(&mut self, canvas: &mut Canvas) {
         let (w, h) = (canvas.w as f32, canvas.h as f32);
         let scale = self.scale();
         let k = w.min(h) / 2.0 / self.size * self.zoom;
         self.last_k = k;
+        self.last_size = (canvas.w, canvas.h);
         self.view = self.atoms.iter().map(|a| {
             let v = self.rot.map(|row| dot(row, a.p));
             let (_, cov, vdw) = element(&a.s);
@@ -717,21 +745,10 @@ impl App {
             }
         }
         if self.show_info {
-            let lines = [
-                format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
-                "Chemistry, Materials & Drug Discovery View".to_string(),
-                "Developer: Le Nhan Pham".to_string(),
-                "GitHub: github.com/lenhanpham/CMDView".to_string(),
-                "(Click I: Info or press I / Esc to close)".to_string(),
-            ];
-            let max_chars = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as i32;
+            let (bx, by, box_w, box_h, lines) = self.info_box();
             let pad_x = 14 * scale;
             let pad_y = 12 * scale;
             let line_h = 14 * scale;
-            let box_w = max_chars * 8 * scale + pad_x * 2;
-            let box_h = lines.len() as i32 * line_h + pad_y * 2 - 4 * scale;
-            let bx = (canvas.w - box_w) / 2;
-            let by = (canvas.h - box_h) / 2;
             canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.94);
             for (idx, line) in lines.iter().enumerate() {
                 let color = if idx == 0 { 0x0f172a } else if idx == lines.len() - 1 { 0x64748b } else { 0x334155 };
@@ -791,6 +808,13 @@ impl App {
     }
 
     fn click(&mut self) {
+        if self.show_info {
+            self.last_bond_click = None;
+            if !self.in_info_box() {
+                self.show_info = false;
+            }
+            return;
+        }
         if self.click_menu() {
             self.last_bond_click = None;
             return;
@@ -839,6 +863,12 @@ impl App {
     }
 
     fn right_click(&mut self) {
+        if self.show_info {
+            if !self.in_info_box() {
+                self.show_info = false;
+            }
+            return;
+        }
         let Some((n, zb)) = self.hit_bond() else { return };
         if let Some((_, za)) = self.hit_atom() {
             if za >= zb { return; }
@@ -1219,7 +1249,13 @@ mod tests {
         assert!(app.show_info);
         let px = render(&mut app, 500, 300);
         assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
-        click_row(&mut app, 8); // Toggle off
+        // Nhấp bên trong hộp thông tin: giữ nguyên hộp mở
+        app.mouse = (250.0, 150.0);
+        app.click();
+        assert!(app.show_info);
+        // Nhấp bên ngoài hộp thông tin: tự động đóng hộp
+        app.mouse = (10.0, 290.0);
+        app.click();
         assert!(!app.show_info);
     }
 

@@ -18,7 +18,7 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 
 ## Features
 
-- **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), and **Gaussian** / **ORCA** output files (`.log`, `.out` — read backward from EOF in chunks to extract only the final geometry).
+- **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), and **Gaussian** / **ORCA** output files (`.log`, `.out`).
 - **Pure-CPU 3D Rendering**: Per-pixel depth-buffered spheres and 3D bond cylinders with anti-aliasing, CPK coloring, and both ball-and-stick and space-fill (van der Waals) modes.
 - **Bond Perception**: Single, double, triple, and aromatic (dashed or Kekulé) bonds via valence, bond-length, single-only, or file-defined algorithms.
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.

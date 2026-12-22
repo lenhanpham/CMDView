@@ -5,10 +5,22 @@ on:
     branches:
       - main
       - dev
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.txt'
+      - 'LICENSE*'
+      - 'docs/**'
+      - '.gitignore'
   pull_request:
     branches:
       - main
       - dev
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.txt'
+      - 'LICENSE*'
+      - 'docs/**'
+      - '.gitignore'
   workflow_dispatch:
     inputs:
       os:
