@@ -3056,7 +3056,7 @@ fn report(error: &str) {
     #[cfg(windows)]
     {
         #[link(name = "user32")]
-        extern "system" {
+        unsafe extern "system" {
             fn MessageBoxW(window: *mut core::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
         }
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();

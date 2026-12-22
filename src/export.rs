@@ -499,7 +499,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     }
 
     #[link(name = "comdlg32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
     }
 
