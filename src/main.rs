@@ -390,6 +390,15 @@ struct VibLayout {
     row_h: i32,
 }
 
+struct IrLayout {
+    plot_r: (i32, i32, i32, i32),
+    grid_r: (i32, i32, i32, i32),
+    sticks_r: (i32, i32, i32, i32),
+    mode_r: (i32, i32, i32, i32),
+    png_r: (i32, i32, i32, i32),
+    csv_r: (i32, i32, i32, i32),
+}
+
 struct App {
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -426,6 +435,8 @@ struct App {
     ir_mouse: (f32, f32),
     ir_size: (i32, i32),
     ir_transmittance: bool,
+    ir_show_sticks: bool,
+    ir_show_grid: bool,
     want_ir_window: bool,
     atoms: Vec<Atom>,
     bonds: Vec<Bond>,
@@ -474,7 +485,7 @@ impl App {
             vib_amp: 0.45, vib_phase: 0.0, vib_last_tick: None, vib_vectors: false,
             vib_scale_factor: 1.0, vib_scale_input: None, vib_scale_fresh: false,
             ir_window: None, ir_surface: None, ir_mouse: (0.0, 0.0), ir_size: (680, 400),
-            ir_transmittance: false, want_ir_window: false,
+            ir_transmittance: false, ir_show_sticks: true, ir_show_grid: true, want_ir_window: false,
             atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
             rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_menu: true, show_info: false, mouse: (0.0, 0.0), drag: None,
@@ -1536,29 +1547,27 @@ impl App {
         self.ir_window.as_ref().map_or(1.0, |w| w.scale_factor()).round().max(1.0) as i32
     }
 
-    /// (plot_rect, mode_btn, png_btn, csv_btn)
-    fn ir_layout(&self, w: i32, h: i32, scale: i32) -> (
-        (i32, i32, i32, i32),
-        (i32, i32, i32, i32),
-        (i32, i32, i32, i32),
-        (i32, i32, i32, i32),
-    ) {
+    fn ir_layout(&self, w: i32, h: i32, scale: i32) -> IrLayout {
         let header_h = 46 * scale;
         let btn_h = 22 * scale;
         let btn_y = 12 * scale;
         let gap = 6 * scale;
-        let csv_w = 42 * scale;
-        let png_w = 42 * scale;
-        let mode_w = 72 * scale;
+        let csv_w = 38 * scale;
+        let png_w = 38 * scale;
+        let mode_w = 68 * scale;
+        let sticks_w = 56 * scale;
+        let grid_w = 42 * scale;
         let csv_r = (w - 12 * scale - csv_w, btn_y, csv_w, btn_h);
         let png_r = (csv_r.0 - gap - png_w, btn_y, png_w, btn_h);
         let mode_r = (png_r.0 - gap - mode_w, btn_y, mode_w, btn_h);
+        let sticks_r = (mode_r.0 - gap - sticks_w, btn_y, sticks_w, btn_h);
+        let grid_r = (sticks_r.0 - gap - grid_w, btn_y, grid_w, btn_h);
         let left = 72 * scale;
         let right = 24 * scale;
         let top = header_h + 24 * scale;
         let bottom = 42 * scale;
         let plot_r = (left, top, (w - left - right).max(80 * scale), (h - top - bottom).max(80 * scale));
-        (plot_r, mode_r, png_r, csv_r)
+        IrLayout { plot_r, grid_r, sticks_r, mode_r, png_r, csv_r }
     }
 
     fn ir_wavenumber_range(&self) -> (f32, f32) {
@@ -1572,7 +1581,8 @@ impl App {
 
     fn paint_ir(&self, canvas: &mut Canvas, scale: i32) {
         let (w, h) = (canvas.w, canvas.h);
-        let (plot_r, mode_r, png_r, csv_r) = self.ir_layout(w, h, scale);
+        let lay = self.ir_layout(w, h, scale);
+        let plot_r = lay.plot_r;
         canvas.rect(0, 0, w, 46 * scale, 0xf8fafc, 0xcbd5e1, 1.0);
 
         let Some(vib) = &self.vibrations else {
@@ -1596,14 +1606,21 @@ impl App {
         };
         canvas.text(12 * scale, 26 * scale, &subtitle, 0x334155, scale);
 
-        let draw_btn = |canvas: &mut Canvas, r: (i32, i32, i32, i32), label: &str| {
-            canvas.rect(r.0, r.1, r.2, r.3, 0xe2e8f0, 0x94a3b8, 1.0);
+        let draw_btn = |canvas: &mut Canvas, r: (i32, i32, i32, i32), label: &str, active: bool| {
+            let (bg, border, fg) = if active {
+                (0x2563eb, 0x1d4ed8, 0xffffff)
+            } else {
+                (0xe2e8f0, 0x94a3b8, 0x1e293b)
+            };
+            canvas.rect(r.0, r.1, r.2, r.3, bg, border, 1.0);
             let tw = label.chars().count() as i32 * 8 * scale;
-            canvas.text(r.0 + (r.2 - tw) / 2, r.1 + (r.3 - 8 * scale) / 2, label, 0x1e293b, scale);
+            canvas.text(r.0 + (r.2 - tw) / 2, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
         };
-        draw_btn(canvas, mode_r, if self.ir_transmittance { "Trans %" } else { "Absorb" });
-        draw_btn(canvas, png_r, "PNG");
-        draw_btn(canvas, csv_r, "CSV");
+        draw_btn(canvas, lay.grid_r, "Grid", self.ir_show_grid);
+        draw_btn(canvas, lay.sticks_r, "Sticks", self.ir_show_sticks);
+        draw_btn(canvas, lay.mode_r, if self.ir_transmittance { "Trans %" } else { "Absorb" }, false);
+        draw_btn(canvas, lay.png_r, "PNG", false);
+        draw_btn(canvas, lay.csv_r, "CSV", false);
 
         canvas.rect(plot_r.0, plot_r.1, plot_r.2, plot_r.3, 0xffffff, 0x94a3b8, 1.0);
 
@@ -1640,17 +1657,26 @@ impl App {
             }
         };
 
-        // Lưới ngang + nhãn trục Y
+        // Lưới ngang (hoặc vạch chia ngắn khi ẩn lưới) + nhãn trục Y
         for k in 0..=4 {
             let frac = k as f32 / 4.0;
             let py = plot_r.1 + plot_r.3 - (frac * plot_r.3 as f32).round() as i32;
             if k > 0 && k < 4 {
-                canvas.line_2d(
-                    ((plot_r.0 + 1) as f32, py as f32),
-                    ((plot_r.0 + plot_r.2 - 1) as f32, py as f32),
-                    scale as f32,
-                    0xe2e8f0,
-                );
+                if self.ir_show_grid {
+                    canvas.line_2d(
+                        ((plot_r.0 + 1) as f32, py as f32),
+                        ((plot_r.0 + plot_r.2 - 1) as f32, py as f32),
+                        scale as f32,
+                        0xe2e8f0,
+                    );
+                } else {
+                    canvas.line_2d(
+                        ((plot_r.0 - 4 * scale) as f32, py as f32),
+                        (plot_r.0 as f32, py as f32),
+                        scale as f32,
+                        0x64748b,
+                    );
+                }
             }
             let lbl = if self.ir_transmittance {
                 format!("{:.0}%", frac * 100.0)
@@ -1661,17 +1687,26 @@ impl App {
             canvas.text((plot_r.0 - 6 * scale - tw).max(4), py - 4 * scale, &lbl, 0x475569, scale);
         }
 
-        // Nhãn trục X (bội của 500 cm⁻¹)
+        // Nhãn trục X (bội của 500 cm⁻¹) + lưới dọc hoặc vạch chia ngắn
         let mut nu = nu_min;
         while nu <= nu_max + 1.0 {
             let px = nu_to_x(nu) as i32;
             if nu > nu_min && nu < nu_max {
-                canvas.line_2d(
-                    (px as f32, (plot_r.1 + 1) as f32),
-                    (px as f32, (plot_r.1 + plot_r.3 - 1) as f32),
-                    scale as f32,
-                    0xf1f5f9,
-                );
+                if self.ir_show_grid {
+                    canvas.line_2d(
+                        (px as f32, (plot_r.1 + 1) as f32),
+                        (px as f32, (plot_r.1 + plot_r.3 - 1) as f32),
+                        scale as f32,
+                        0xf1f5f9,
+                    );
+                } else {
+                    canvas.line_2d(
+                        (px as f32, (plot_r.1 + plot_r.3) as f32),
+                        (px as f32, (plot_r.1 + plot_r.3 + 4 * scale) as f32),
+                        scale as f32,
+                        0x64748b,
+                    );
+                }
             }
             let lbl = format!("{:.0}", nu);
             let tw = lbl.chars().count() as i32 * 8 * scale;
@@ -1690,17 +1725,19 @@ impl App {
         };
         canvas.text(8 * scale, plot_r.1 - 18 * scale, y_title, 0x334155, scale);
 
-        // Vạch phổ (stick spectrum) cho từng mode dương
-        let base_y = val_to_y(0.0);
-        for (i, m) in vib.modes.iter().enumerate() {
-            let f = m.freq_cm1 * sf;
-            if f <= 0.0 { continue; }
-            let inten = m.ir_intensity.unwrap_or(1.0).max(0.0);
-            let x = nu_to_x(f);
-            let y = val_to_y(inten);
-            let selected = self.vib_mode == Some(i);
-            let (col, lw) = if selected { (0xf59e0b, 2.5 * scale as f32) } else { (0x94a3b8, scale as f32) };
-            canvas.line_2d((x, base_y), (x, y), lw, col);
+        // Vạch phổ dọc (stick spectrum) cho từng mode dương (có thể ẩn qua nút Sticks)
+        if self.ir_show_sticks {
+            let base_y = val_to_y(0.0);
+            for (i, m) in vib.modes.iter().enumerate() {
+                let f = m.freq_cm1 * sf;
+                if f <= 0.0 { continue; }
+                let inten = m.ir_intensity.unwrap_or(1.0).max(0.0);
+                let x = nu_to_x(f);
+                let y = val_to_y(inten);
+                let selected = self.vib_mode == Some(i);
+                let (col, lw) = if selected { (0xf59e0b, 2.5 * scale as f32) } else { (0x94a3b8, scale as f32) };
+                canvas.line_2d((x, base_y), (x, y), lw, col);
+            }
         }
 
         // Đường phổ Lorentzian liên tục
@@ -1742,26 +1779,34 @@ impl App {
 
     fn click_ir(&mut self) -> bool {
         let scale = self.ir_scale();
-        let (plot_r, mode_r, png_r, csv_r) = self.ir_layout(self.ir_size.0, self.ir_size.1, scale);
+        let lay = self.ir_layout(self.ir_size.0, self.ir_size.1, scale);
         let (mx, my) = self.ir_mouse;
         let in_rect = |r: (i32, i32, i32, i32)| {
             mx >= r.0 as f32 && mx < (r.0 + r.2) as f32 && my >= r.1 as f32 && my < (r.1 + r.3) as f32
         };
-        if in_rect(mode_r) {
+        if in_rect(lay.grid_r) {
+            self.ir_show_grid = !self.ir_show_grid;
+            return true;
+        }
+        if in_rect(lay.sticks_r) {
+            self.ir_show_sticks = !self.ir_show_sticks;
+            return true;
+        }
+        if in_rect(lay.mode_r) {
             self.ir_transmittance = !self.ir_transmittance;
             return true;
         }
-        if in_rect(png_r) {
+        if in_rect(lay.png_r) {
             self.export_ir_png();
             return true;
         }
-        if in_rect(csv_r) {
+        if in_rect(lay.csv_r) {
             self.export_vibrations_csv();
             return true;
         }
-        if in_rect(plot_r) {
+        if in_rect(lay.plot_r) {
             let (nu_min, nu_max) = self.ir_wavenumber_range();
-            let frac = ((mx - plot_r.0 as f32) / plot_r.2.max(1) as f32).clamp(0.0, 1.0);
+            let frac = ((mx - lay.plot_r.0 as f32) / lay.plot_r.2.max(1) as f32).clamp(0.0, 1.0);
             let clicked_nu = nu_max - frac * (nu_max - nu_min);
             let sf = self.vib_scale_factor;
             let best = self.vibrations.as_ref().and_then(|v| {
@@ -2540,11 +2585,9 @@ impl ApplicationHandler for App {
                     if !self.click_ir() { return; }
                 }
                 WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                    if self.handle_vib_scale_key(&event.logical_key) {
-                        self.request_redraw_all();
-                        return;
-                    }
                     match event.logical_key.as_ref() {
+                        Key::Character("g" | "G") => self.ir_show_grid = !self.ir_show_grid,
+                        Key::Character("s" | "S") => self.ir_show_sticks = !self.ir_show_sticks,
                         Key::Character("c" | "C") => self.export_vibrations_csv(),
                         Key::Character("p" | "P") => self.export_ir_png(),
                         Key::Named(NamedKey::Escape) => self.want_ir_window = false,
@@ -3807,18 +3850,36 @@ IR SPECTRUM
         assert!(app.click_vib());
         assert!(app.want_ir_window);
 
-        let (ir_plot_r, mode_r, _, _) = app.ir_layout(680, 400, 1);
+        let ir_lay = app.ir_layout(680, 400, 1);
         let (nu_min, nu_max) = app.ir_wavenumber_range();
-        let x_3802_scaled = ir_plot_r.0 as f32 + ((nu_max - 3802.12 * 0.9614) / (nu_max - nu_min)) * ir_plot_r.2 as f32;
-        app.ir_mouse = (x_3802_scaled, (ir_plot_r.1 + ir_plot_r.3 / 2) as f32);
+        let x_3802_scaled = ir_lay.plot_r.0 as f32 + ((nu_max - 3802.12 * 0.9614) / (nu_max - nu_min)) * ir_lay.plot_r.2 as f32;
+        app.ir_mouse = (x_3802_scaled, (ir_lay.plot_r.1 + ir_lay.plot_r.3 / 2) as f32);
         assert!(app.click_ir());
         assert_eq!(app.vib_mode, Some(2));
 
-        // Chuyển đổi Absorb <-> Trans %
+        // Chuyển đổi Absorb <-> Trans %, bật/tắt vạch phổ dọc (Sticks) và lưới nền (Grid)
         assert!(!app.ir_transmittance);
-        app.ir_mouse = ((mode_r.0 + mode_r.2 / 2) as f32, (mode_r.1 + mode_r.3 / 2) as f32);
+        app.ir_mouse = ((ir_lay.mode_r.0 + ir_lay.mode_r.2 / 2) as f32, (ir_lay.mode_r.1 + ir_lay.mode_r.3 / 2) as f32);
         assert!(app.click_ir());
         assert!(app.ir_transmittance);
+
+        assert!(app.ir_show_sticks && app.ir_show_grid);
+        app.ir_mouse = ((ir_lay.sticks_r.0 + ir_lay.sticks_r.2 / 2) as f32, (ir_lay.sticks_r.1 + ir_lay.sticks_r.3 / 2) as f32);
+        assert!(app.click_ir());
+        assert!(!app.ir_show_sticks);
+        app.ir_mouse = ((ir_lay.grid_r.0 + ir_lay.grid_r.2 / 2) as f32, (ir_lay.grid_r.1 + ir_lay.grid_r.3 / 2) as f32);
+        assert!(app.click_ir());
+        assert!(!app.ir_show_grid);
+
+        // Khi tắt Sticks & Grid, giữa đỉnh chọn không còn đường thẳng đứng màu cam kéo xuống đáy
+        app.ir_transmittance = false;
+        let mut clean_px = vec![0xffffffu32; 680 * 400];
+        let mut clean_buf = Buffers::default();
+        let mut clean_can = Canvas { px: &mut clean_px, buf: &mut clean_buf, w: 680, h: 400 };
+        app.paint_ir(&mut clean_can, 1);
+        let mid_y = (ir_lay.plot_r.1 + ir_lay.plot_r.3 * 3 / 4) as usize;
+        let peak_x = x_3802_scaled.round() as usize;
+        assert_eq!(clean_px[mid_y * 680 + peak_x], 0xffffff, "vertical stick line should be hidden");
 
         // Kiểm tra xuất CSV tần số (cả gốc và đã scale) & IR
         let csv = export::format_vibrations_csv(app.vibrations.as_ref().unwrap(), app.vib_scale_factor);
@@ -3854,10 +3915,19 @@ IR SPECTRUM
             export::save_png(Path::new(&format!("{dir}/vib_table.png")), 480, 520, &vpx, 96).unwrap();
 
             app.ir_transmittance = false;
+            app.ir_show_sticks = false;
+            app.ir_show_grid = false;
             let mut ipx = vec![0xffffffu32; 680 * 400];
             let mut ibuf = Buffers::default();
             let mut ican = Canvas { px: &mut ipx, buf: &mut ibuf, w: 680, h: 400 };
             app.paint_ir(&mut ican, 1);
+            export::save_png(Path::new(&format!("{dir}/ir_spectrum_clean.png")), 680, 400, &ipx, 96).unwrap();
+
+            app.ir_show_sticks = true;
+            app.ir_show_grid = true;
+            ipx.fill(0xffffff);
+            let mut ican2 = Canvas { px: &mut ipx, buf: &mut ibuf, w: 680, h: 400 };
+            app.paint_ir(&mut ican2, 1);
             export::save_png(Path::new(&format!("{dir}/ir_spectrum.png")), 680, 400, &ipx, 96).unwrap();
 
             let mpx = render(&mut app, 600, 480);
