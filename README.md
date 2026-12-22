@@ -56,6 +56,7 @@ Windows users can download the binary file and run it directly on your windows
 | **Double left-click (bond)** | Convert bond to a dative / transition-state (dashed) bond |
 | **Right click (bond)** | Delete the bond |
 | **Drag & drop** | Open a structure file |
+| **`M`** / **`☰` icon** | Show / hide the left-side options menu |
 | **`H`** | Show / hide hydrogens |
 | **`L`** / **`N`** | Toggle centered element labels / atom numbers |
 | **`S`** | Cycle display style (`Ball & Stick` → `Sphere` → `Stick`) |

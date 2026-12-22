@@ -375,6 +375,7 @@ struct App {
     numbers: bool,
     axes: bool,   // trục tọa độ (phím A) // số thứ tự (phím N)
     style: Style,
+    show_menu: bool,
     show_info: bool,
     mouse: (f32, f32),
     drag: Option<MouseButton>,
@@ -397,7 +398,7 @@ impl App {
         let mut a = App {
             window: None, surface: None, atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
             rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
-            show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_info: false, mouse: (0.0, 0.0), drag: None,
+            show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_menu: true, show_info: false, mouse: (0.0, 0.0), drag: None,
             moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, cif, log, or out file into the window".into(),
             buf: Buffers::default(), last_k: 1.0, last_size: (900, 700), last_bond_click: None,
             source_path: None, origin: [0.0; 3], export_dpi: 300, export_prompt: None, dpi_fresh: false,
@@ -585,12 +586,32 @@ impl App {
         }
     }
 
+    fn menu_toggle_rect(&self) -> (i32, i32, i32, i32) {
+        let scale = self.scale();
+        (8, 6 * scale, 20 * scale, 16 * scale)
+    }
+
+    fn menu_top(&self) -> i32 {
+        26 * self.scale()
+    }
+
     fn click_menu(&mut self) -> bool {
         let scale = self.scale();
         let (mx, my) = self.mouse;
+        let (tx, ty, tw, th) = self.menu_toggle_rect();
+        if mx >= (tx - 2 * scale) as f32
+            && mx <= (tx + tw + 2 * scale) as f32
+            && my >= (ty - 2 * scale) as f32
+            && my <= (ty + th + 2 * scale) as f32
+        {
+            self.show_menu = !self.show_menu;
+            return true;
+        }
+        if !self.show_menu { return false; }
+        let top = self.menu_top();
         let items = self.menu_items();
         for (row, (label, _)) in items.iter().enumerate() {
-            let y0 = (8 + row as i32 * 12 * scale - 2 * scale) as f32;
+            let y0 = (top + row as i32 * 12 * scale - 2 * scale) as f32;
             let y1 = y0 + (12 * scale) as f32;
             let x0 = 4.0;
             let x1 = (12 + label.chars().count() as i32 * 8 * scale) as f32;
@@ -853,13 +874,28 @@ impl App {
             }
         }
         if !for_export {
-            for (row, (help, active)) in self.menu_items().iter().enumerate() {
-                let color = match active {
-                    Some(true) => 0x1e293b,
-                    Some(false) => 0x86909c,
-                    None => 0x475569,
-                };
-                canvas.text(8, 8 + row as i32 * 12 * scale, help, color, scale);
+            // Biểu tượng 3 gạch ngang ở góc trên trái để ẩn/hiện toàn bộ tùy chọn (phím M)
+            let (tx, ty, tw, th) = self.menu_toggle_rect();
+            canvas.rect(tx, ty, tw, th, 0xf1f5f9, 0xcbd5e1, 0.88);
+            let bar_color = if self.show_menu { 0x1e293b } else { 0x475569 };
+            for k in 0..3 {
+                let by = ty + (3 + k * 4) * scale;
+                for dy in 0..(2 * scale) {
+                    for dx in (4 * scale)..(tw - 4 * scale) {
+                        canvas.set(tx + dx, by + dy, bar_color);
+                    }
+                }
+            }
+            if self.show_menu {
+                let top = self.menu_top();
+                for (row, (help, active)) in self.menu_items().iter().enumerate() {
+                    let color = match active {
+                        Some(true) => 0x1e293b,
+                        Some(false) => 0x86909c,
+                        None => 0x475569,
+                    };
+                    canvas.text(8, top + row as i32 * 12 * scale, help, color, scale);
+                }
             }
         }
         if self.axes {
@@ -907,6 +943,7 @@ impl App {
     }
 
     fn hit_atom(&self) -> Option<(usize, f32)> {
+        if self.view.len() != self.atoms.len() { return None; }
         (0..self.view.len())
             .filter_map(|i| {
                 let v = self.view[i];
@@ -923,7 +960,7 @@ impl App {
     }
 
     fn hit_bond(&self) -> Option<(usize, f32)> {
-        if self.style == Style::Sphere { return None; }
+        if self.style == Style::Sphere || self.view.len() != self.atoms.len() { return None; }
         let (mx, my) = self.mouse;
         let k = self.last_k;
         self.bonds.iter().enumerate()
@@ -1135,6 +1172,7 @@ impl ApplicationHandler for App {
                 }
                 match event.logical_key.as_ref() {
                     Key::Character("h" | "H") => self.show_h = !self.show_h,
+                    Key::Character("m" | "M") => self.show_menu = !self.show_menu,
                     Key::Character("l" | "L") => self.symbols = !self.symbols,
                     Key::Character("n" | "N") => self.numbers = !self.numbers,
                     Key::Character("\u{0013}") => self.save_coordinates(),
@@ -1409,9 +1447,24 @@ mod tests {
         app.zoom = 2.0;
 
         let click_row = |app: &mut App, row: i32| {
-            app.mouse = (20.0, (8 + row * 12 + 4) as f32);
+            let top = app.menu_top();
+            app.mouse = (20.0, (top + row * 12 + 4) as f32);
             app.click();
         };
+
+        // Nhấp biểu tượng 3 gạch ở góc trên trái để ẩn/hiện toàn bộ menu
+        assert!(app.show_menu);
+        app.mouse = (14.0, 12.0);
+        app.click();
+        assert!(!app.show_menu);
+        // Khi menu đang ẩn, nhấp vào vị trí dòng cũ không kích hoạt tùy chọn
+        let prev_h = app.show_h;
+        click_row(&mut app, 0);
+        assert_eq!(app.show_h, prev_h);
+        // Nhấp lại biểu tượng 3 gạch để hiện menu
+        app.mouse = (14.0, 12.0);
+        app.click();
+        assert!(app.show_menu);
 
         assert!(app.show_h);
         click_row(&mut app, 0);
