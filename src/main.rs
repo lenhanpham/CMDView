@@ -399,6 +399,226 @@ struct IrLayout {
     csv_r: (i32, i32, i32, i32),
 }
 
+struct ExportBoxLayout {
+    box_r: (i32, i32, i32, i32),
+    field_r: (i32, i32, i32, i32),
+    ok_r: (i32, i32, i32, i32),
+    cancel_r: (i32, i32, i32, i32),
+}
+
+/// Ô nhập số hỗ trợ con trỏ trái/phải, bôi đen bằng chuột hoặc Shift+phím mũi tên, Ctrl+A, Backspace, Delete
+struct TextInput {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+    dragging: bool,
+    select_all_on_up: bool,
+    last_click: Option<(Instant, f32)>,
+    allow_dot: bool,
+    max_len: usize,
+}
+
+impl TextInput {
+    fn new_selected(text: String, allow_dot: bool, max_len: usize) -> Self {
+        let len = text.len();
+        Self {
+            text,
+            cursor: len,
+            anchor: 0,
+            dragging: false,
+            select_all_on_up: false,
+            last_click: None,
+            allow_dot,
+            max_len,
+        }
+    }
+
+    fn sel_range(&self) -> (usize, usize) {
+        (self.anchor.min(self.cursor), self.anchor.max(self.cursor))
+    }
+
+    fn has_selection(&self) -> bool {
+        self.anchor != self.cursor
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let (s0, s1) = self.sel_range();
+        if s0 < s1 {
+            self.text.drain(s0..s1);
+            self.cursor = s0;
+            self.anchor = s0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn char_index_at(&self, mouse_x: f32, field_x: i32, scale: i32) -> usize {
+        let tx = (field_x + 6 * scale) as f32;
+        let cw = (8 * scale) as f32;
+        ((mouse_x - tx) / cw).round().clamp(0.0, self.text.len() as f32) as usize
+    }
+
+    fn mouse_down(&mut self, mouse_x: f32, field_x: i32, scale: i32, just_opened: bool) {
+        let now = Instant::now();
+        let is_double = !just_opened
+            && self.last_click.is_some_and(|(t, px)| {
+                now.duration_since(t) <= Duration::from_millis(400) && (mouse_x - px).abs() <= 6.0 * scale as f32
+            });
+        if is_double {
+            self.select_all();
+            self.dragging = false;
+            self.select_all_on_up = false;
+            self.last_click = None;
+            return;
+        }
+        let idx = self.char_index_at(mouse_x, field_x, scale);
+        self.anchor = idx;
+        self.cursor = idx;
+        self.dragging = true;
+        self.select_all_on_up = just_opened;
+        self.last_click = Some((now, mouse_x));
+    }
+
+    fn mouse_move(&mut self, mouse_x: f32, field_x: i32, scale: i32) -> bool {
+        if !self.dragging { return false; }
+        let idx = self.char_index_at(mouse_x, field_x, scale);
+        if idx != self.cursor {
+            self.cursor = idx;
+            if idx != self.anchor {
+                self.select_all_on_up = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mouse_up(&mut self) {
+        if self.dragging {
+            self.dragging = false;
+            if self.select_all_on_up && self.cursor == self.anchor {
+                self.select_all();
+            }
+            self.select_all_on_up = false;
+        }
+    }
+
+    fn handle_key(&mut self, key: &Key, mods: ModifiersState) -> bool {
+        self.last_click = None;
+        let shift = mods.shift_key();
+        match key.as_ref() {
+            Key::Named(NamedKey::ArrowLeft) => {
+                if shift {
+                    self.cursor = self.cursor.saturating_sub(1);
+                } else if self.has_selection() {
+                    let s = self.sel_range().0;
+                    self.cursor = s;
+                    self.anchor = s;
+                } else {
+                    self.cursor = self.cursor.saturating_sub(1);
+                    self.anchor = self.cursor;
+                }
+                true
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if shift {
+                    self.cursor = (self.cursor + 1).min(self.text.len());
+                } else if self.has_selection() {
+                    let e = self.sel_range().1;
+                    self.cursor = e;
+                    self.anchor = e;
+                } else {
+                    self.cursor = (self.cursor + 1).min(self.text.len());
+                    self.anchor = self.cursor;
+                }
+                true
+            }
+            Key::Named(NamedKey::Home) => {
+                self.cursor = 0;
+                if !shift { self.anchor = 0; }
+                true
+            }
+            Key::Named(NamedKey::End) => {
+                self.cursor = self.text.len();
+                if !shift { self.anchor = self.cursor; }
+                true
+            }
+            Key::Character("\u{0001}") => {
+                self.select_all();
+                true
+            }
+            Key::Character("a" | "A") if mods.control_key() => {
+                self.select_all();
+                true
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if !self.delete_selection() && self.cursor > 0 {
+                    self.text.remove(self.cursor - 1);
+                    self.cursor -= 1;
+                    self.anchor = self.cursor;
+                }
+                true
+            }
+            Key::Named(NamedKey::Delete) => {
+                if !self.delete_selection() && self.cursor < self.text.len() {
+                    self.text.remove(self.cursor);
+                    self.anchor = self.cursor;
+                }
+                true
+            }
+            Key::Character(s) if s.len() == 1 => {
+                let ch = s.as_bytes()[0];
+                if ch.is_ascii_digit() || (self.allow_dot && ch == b'.') {
+                    let (s0, s1) = self.sel_range();
+                    if ch == b'.' && (self.text[..s0].contains('.') || self.text[s1..].contains('.')) {
+                        return true;
+                    }
+                    let new_len = self.text.len() - (s1 - s0) + 1;
+                    if new_len <= self.max_len {
+                        self.delete_selection();
+                        self.text.insert(self.cursor, ch as char);
+                        self.cursor += 1;
+                        self.anchor = self.cursor;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn paint(&self, canvas: &mut Canvas, r: (i32, i32, i32, i32), scale: i32) {
+        canvas.rect(r.0, r.1, r.2, r.3, 0xffffff, 0x2563eb, 1.0);
+        let tx = r.0 + 6 * scale;
+        let ty = r.1 + (r.3 - 8 * scale) / 2;
+        let (s0, s1) = self.sel_range();
+        if s0 < s1 {
+            let sx = tx + s0 as i32 * 8 * scale;
+            let sw = (s1 - s0) as i32 * 8 * scale;
+            let sy = (ty - 2 * scale).max(r.1 + 1);
+            let sh = (12 * scale).min(r.3 - 2);
+            canvas.rect(sx, sy, sw, sh, 0x2563eb, 0x2563eb, 1.0);
+            canvas.text(tx, ty, &self.text[..s0], 0x0f172a, scale);
+            canvas.text(sx, ty, &self.text[s0..s1], 0xffffff, scale);
+            canvas.text(sx + sw, ty, &self.text[s1..], 0x0f172a, scale);
+        } else {
+            canvas.text(tx, ty, &self.text, 0x0f172a, scale);
+            let cx = (tx + self.cursor as i32 * 8 * scale - scale).clamp(r.0 + 2, r.0 + r.2 - 3);
+            let cy = (ty - 2 * scale).max(r.1 + 1);
+            let ch = (12 * scale).min(r.3 - 2);
+            canvas.rect(cx, cy, (2 * scale).max(1), ch, 0x0f172a, 0x0f172a, 1.0);
+        }
+    }
+}
+
 struct App {
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -428,8 +648,7 @@ struct App {
     vib_last_tick: Option<Instant>,
     vib_vectors: bool,
     vib_scale_factor: f32,
-    vib_scale_input: Option<String>,
-    vib_scale_fresh: bool,
+    vib_scale_input: Option<TextInput>,
     ir_window: Option<Rc<Window>>,
     ir_surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     ir_mouse: (f32, f32),
@@ -469,8 +688,7 @@ struct App {
     source_path: Option<PathBuf>,
     origin: [f32; 3],
     export_dpi: u32,
-    export_prompt: Option<String>,
-    dpi_fresh: bool,
+    export_prompt: Option<TextInput>,
 }
 
 impl App {
@@ -483,7 +701,7 @@ impl App {
             vib_window: None, vib_surface: None, vib_mouse: (0.0, 0.0), vib_size: (480, 520), vib_hover: None,
             vib_scroll: 0, want_vib_window: false, vibrations: None, vib_mode: None, vib_playing: false,
             vib_amp: 0.45, vib_phase: 0.0, vib_last_tick: None, vib_vectors: false,
-            vib_scale_factor: 1.0, vib_scale_input: None, vib_scale_fresh: false,
+            vib_scale_factor: 1.0, vib_scale_input: None,
             ir_window: None, ir_surface: None, ir_mouse: (0.0, 0.0), ir_size: (680, 400),
             ir_transmittance: false, ir_show_sticks: true, ir_show_grid: true, want_ir_window: false,
             atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
@@ -491,7 +709,7 @@ impl App {
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_menu: true, show_info: false, mouse: (0.0, 0.0), drag: None,
             moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, cif, log, or out file into the window".into(),
             buf: Buffers::default(), last_k: 1.0, last_size: (900, 700), last_bond_click: None,
-            source_path: None, origin: [0.0; 3], export_dpi: 300, export_prompt: None, dpi_fresh: false,
+            source_path: None, origin: [0.0; 3], export_dpi: 300, export_prompt: None,
         };
         a.reset();
         a
@@ -527,7 +745,6 @@ impl App {
         self.vib_hover = None;
         self.vib_scale_factor = 1.0;
         self.vib_scale_input = None;
-        self.vib_scale_fresh = false;
         self.want_vib_window = false;
         self.want_ir_window = false;
         self.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
@@ -1192,7 +1409,6 @@ impl App {
         self.vib_phase = 0.0;
         self.vib_last_tick = None;
         self.vib_scale_input = None;
-        self.vib_scale_fresh = false;
         if was_active {
             self.restore_vib_equilibrium();
         }
@@ -1213,14 +1429,13 @@ impl App {
     }
 
     fn commit_vib_scale(&mut self) {
-        if let Some(raw) = self.vib_scale_input.take() {
-            if let Ok(val) = raw.trim().parse::<f32>() {
+        if let Some(inp) = self.vib_scale_input.take() {
+            if let Ok(val) = inp.text.trim().parse::<f32>() {
                 if val.is_finite() && val > 0.0 {
                     self.vib_scale_factor = val.clamp(0.10, 5.00);
                 }
             }
         }
-        self.vib_scale_fresh = false;
         self.update_vib_message();
     }
 
@@ -1230,25 +1445,10 @@ impl App {
             Key::Named(NamedKey::Enter) => self.commit_vib_scale(),
             Key::Named(NamedKey::Escape) => {
                 self.vib_scale_input = None;
-                self.vib_scale_fresh = false;
             }
-            Key::Named(NamedKey::Backspace) => {
-                self.vib_scale_fresh = false;
-                input.pop();
+            _ => {
+                input.handle_key(key, self.mods);
             }
-            Key::Character(s) if s.len() == 1 => {
-                let ch = s.as_bytes()[0];
-                if ch.is_ascii_digit() || ch == b'.' {
-                    if self.vib_scale_fresh {
-                        input.clear();
-                        self.vib_scale_fresh = false;
-                    }
-                    if (ch != b'.' || !input.contains('.')) && input.len() < 7 {
-                        input.push(ch as char);
-                    }
-                }
-            }
-            _ => {}
         }
         true
     }
@@ -1388,13 +1588,13 @@ impl App {
 
         // Ô nhập hệ số hiệu chỉnh tần số (Scale factor, mặc định 1.0000)
         canvas.text(lay.scale_lbl_x, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, "Scale:", 0x334155, scale);
-        let (scale_txt, scale_border) = if let Some(inp) = &self.vib_scale_input {
-            (format!("{inp}_"), 0x2563eb)
+        if let Some(inp) = &self.vib_scale_input {
+            inp.paint(canvas, lay.scale_r, scale);
         } else {
-            (format!("{:.4}", self.vib_scale_factor), 0x94a3b8)
-        };
-        canvas.rect(lay.scale_r.0, lay.scale_r.1, lay.scale_r.2, lay.scale_r.3, 0xffffff, scale_border, 1.0);
-        canvas.text(lay.scale_r.0 + 6 * scale, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, &scale_txt, 0x0f172a, scale);
+            canvas.rect(lay.scale_r.0, lay.scale_r.1, lay.scale_r.2, lay.scale_r.3, 0xffffff, 0x94a3b8, 1.0);
+            let scale_txt = format!("{:.4}", self.vib_scale_factor);
+            canvas.text(lay.scale_r.0 + 6 * scale, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, &scale_txt, 0x0f172a, scale);
+        }
 
         // Thanh tiêu đề cột bảng tần số
         canvas.rect(0, 54 * scale, w, 20 * scale, 0xe2e8f0, 0xcbd5e1, 1.0);
@@ -1454,6 +1654,56 @@ impl App {
         }
     }
 
+    fn vib_mouse_down(&mut self) -> bool {
+        let scale = self.vib_scale();
+        let lay = self.vib_layout(self.vib_size.0, self.vib_size.1, scale);
+        let (mx, my) = self.vib_mouse;
+        let in_scale = mx >= lay.scale_r.0 as f32
+            && mx < (lay.scale_r.0 + lay.scale_r.2) as f32
+            && my >= lay.scale_r.1 as f32
+            && my < (lay.scale_r.1 + lay.scale_r.3) as f32;
+        if in_scale {
+            let just_opened = self.vib_scale_input.is_none();
+            let inp = self.vib_scale_input.get_or_insert_with(|| {
+                TextInput::new_selected(format!("{:.4}", self.vib_scale_factor), true, 7)
+            });
+            inp.mouse_down(mx, lay.scale_r.0, scale, just_opened);
+            return true;
+        }
+        false
+    }
+
+    fn vib_mouse_move(&mut self) -> bool {
+        let scale = self.vib_scale();
+        let lay = self.vib_layout(self.vib_size.0, self.vib_size.1, scale);
+        if let Some(inp) = self.vib_scale_input.as_mut() {
+            if inp.dragging {
+                return inp.mouse_move(self.vib_mouse.0, lay.scale_r.0, scale);
+            }
+        }
+        let hover = if self.vib_mouse.1 >= lay.table_top as f32 {
+            let idx = self.vib_scroll + ((self.vib_mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
+            self.vibrations.as_ref().filter(|v| idx < v.modes.len()).map(|_| idx)
+        } else {
+            None
+        };
+        if hover != self.vib_hover {
+            self.vib_hover = hover;
+            return true;
+        }
+        false
+    }
+
+    fn vib_mouse_up(&mut self) -> bool {
+        if let Some(inp) = self.vib_scale_input.as_mut() {
+            if inp.dragging {
+                inp.mouse_up();
+                return true;
+            }
+        }
+        self.click_vib()
+    }
+
     fn click_vib(&mut self) -> bool {
         let scale = self.vib_scale();
         let lay = self.vib_layout(self.vib_size.0, self.vib_size.1, scale);
@@ -1463,8 +1713,7 @@ impl App {
         };
         if in_rect(lay.scale_r) {
             if self.vib_scale_input.is_none() {
-                self.vib_scale_input = Some(format!("{:.4}", self.vib_scale_factor));
-                self.vib_scale_fresh = true;
+                self.vib_scale_input = Some(TextInput::new_selected(format!("{:.4}", self.vib_scale_factor), true, 7));
             }
             return true;
         }
@@ -1918,14 +2167,14 @@ impl App {
 
     fn parsed_prompt_dpi(&self) -> u32 {
         self.export_prompt
-            .as_deref()
-            .and_then(|s| s.parse::<u32>().ok())
+            .as_ref()
+            .and_then(|inp| inp.text.trim().parse::<u32>().ok())
             .filter(|&d| d > 0)
             .unwrap_or(300)
             .clamp(36, 2400)
     }
 
-    fn export_box(&self) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    fn export_box(&self) -> ExportBoxLayout {
         let scale = self.scale();
         let box_w = 340 * scale;
         let box_h = 114 * scale;
@@ -1934,9 +2183,10 @@ impl App {
         let btn_w = 88 * scale;
         let btn_h = 24 * scale;
         let btn_y = by + box_h - btn_h - 12 * scale;
-        let ok_rect = (bx + box_w - btn_w * 2 - 22 * scale, btn_y, btn_w, btn_h);
-        let cancel_rect = (bx + box_w - btn_w - 12 * scale, btn_y, btn_w, btn_h);
-        ((bx, by, box_w, box_h), ok_rect, cancel_rect)
+        let field_r = (bx + 158 * scale, by + 29 * scale, 96 * scale, 18 * scale);
+        let ok_r = (bx + box_w - btn_w * 2 - 22 * scale, btn_y, btn_w, btn_h);
+        let cancel_r = (bx + box_w - btn_w - 12 * scale, btn_y, btn_w, btn_h);
+        ExportBoxLayout { box_r: (bx, by, box_w, box_h), field_r, ok_r, cancel_r }
     }
 
     fn open_export_prompt(&mut self) {
@@ -1945,16 +2195,67 @@ impl App {
             return;
         }
         self.show_info = false;
-        self.export_prompt = Some(self.export_dpi.to_string());
-        self.dpi_fresh = true;
+        self.export_prompt = Some(TextInput::new_selected(self.export_dpi.to_string(), false, 4));
     }
 
     fn confirm_export_prompt(&mut self) {
         let dpi = self.parsed_prompt_dpi();
         self.export_dpi = dpi;
         self.export_prompt = None;
-        self.dpi_fresh = false;
         self.export_image(dpi);
+    }
+
+    fn handle_export_prompt_key(&mut self, key: &Key) -> bool {
+        let Some(input) = self.export_prompt.as_mut() else { return false };
+        match key.as_ref() {
+            Key::Named(NamedKey::Enter) => self.confirm_export_prompt(),
+            Key::Named(NamedKey::Escape) => {
+                self.export_prompt = None;
+            }
+            _ => {
+                input.handle_key(key, self.mods);
+            }
+        }
+        true
+    }
+
+    fn export_mouse_down(&mut self) -> bool {
+        if self.export_prompt.is_none() { return false; }
+        let scale = self.scale();
+        let lay = self.export_box();
+        let (mx, my) = self.mouse;
+        let in_field = mx >= lay.field_r.0 as f32
+            && mx < (lay.field_r.0 + lay.field_r.2) as f32
+            && my >= lay.field_r.1 as f32
+            && my < (lay.field_r.1 + lay.field_r.3) as f32;
+        if in_field {
+            if let Some(inp) = self.export_prompt.as_mut() {
+                inp.mouse_down(mx, lay.field_r.0, scale, false);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn export_mouse_move(&mut self) -> bool {
+        let scale = self.scale();
+        let lay = self.export_box();
+        if let Some(inp) = self.export_prompt.as_mut() {
+            if inp.dragging {
+                return inp.mouse_move(self.mouse.0, lay.field_r.0, scale);
+            }
+        }
+        false
+    }
+
+    fn export_mouse_up(&mut self) -> bool {
+        if let Some(inp) = self.export_prompt.as_mut() {
+            if inp.dragging {
+                inp.mouse_up();
+                return true;
+            }
+        }
+        false
     }
 
     /// Kết xuất ảnh độ phân giải cao theo mật độ `dpi` (mặc định 300 DPI), không kèm thanh menu hay khung chọn
@@ -2211,27 +2512,22 @@ impl App {
         }
         if !for_export {
             if let Some(input) = &self.export_prompt {
-                let ((bx, by, box_w, box_h), ok_r, cancel_r) = self.export_box();
+                let lay = self.export_box();
+                let (bx, by, box_w, box_h) = lay.box_r;
                 let dpi = self.parsed_prompt_dpi();
                 let (pw, ph, _) = self.export_dims(dpi);
                 canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.96);
                 canvas.text(bx + 14 * scale, by + 12 * scale, "Export Publication PNG", 0x0f172a, scale);
                 canvas.text(bx + 14 * scale, by + 34 * scale, "Resolution (DPI):", 0x334155, scale);
-                // Ô nhập giá trị DPI
-                let fx = bx + 158 * scale;
-                let fy = by + 29 * scale;
-                let fw = 96 * scale;
-                let fh = 18 * scale;
-                canvas.rect(fx, fy, fw, fh, 0xffffff, 0x3b82f6, 1.0);
-                let shown = if input.is_empty() { "_".to_string() } else { format!("{input}_") };
-                canvas.text(fx + 6 * scale, fy + 5 * scale, &shown, 0x0f172a, scale);
+                // Ô nhập giá trị DPI (hỗ trợ bôi đen, mũi tên trái/phải, Delete)
+                input.paint(canvas, lay.field_r, scale);
                 let size_text = format!("Output: {pw} x {ph} px ({dpi} DPI)");
                 canvas.text(bx + 14 * scale, by + 56 * scale, &size_text, 0x64748b, scale);
                 // Nút Export và Cancel
-                canvas.rect(ok_r.0, ok_r.1, ok_r.2, ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
-                canvas.text(ok_r.0 + 20 * scale, ok_r.1 + 8 * scale, "Export", 0xffffff, scale);
-                canvas.rect(cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, 0xe2e8f0, 0x94a3b8, 1.0);
-                canvas.text(cancel_r.0 + 20 * scale, cancel_r.1 + 8 * scale, "Cancel", 0x334155, scale);
+                canvas.rect(lay.ok_r.0, lay.ok_r.1, lay.ok_r.2, lay.ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
+                canvas.text(lay.ok_r.0 + 20 * scale, lay.ok_r.1 + 8 * scale, "Export", 0xffffff, scale);
+                canvas.rect(lay.cancel_r.0, lay.cancel_r.1, lay.cancel_r.2, lay.cancel_r.3, 0xe2e8f0, 0x94a3b8, 1.0);
+                canvas.text(lay.cancel_r.0 + 20 * scale, lay.cancel_r.1 + 8 * scale, "Cancel", 0x334155, scale);
             }
         }
     }
@@ -2290,16 +2586,15 @@ impl App {
     fn click(&mut self) {
         if self.export_prompt.is_some() {
             self.last_bond_click = None;
-            let (box_r, ok_r, cancel_r) = self.export_box();
+            let lay = self.export_box();
             let in_rect = |r: (i32, i32, i32, i32)| {
                 let (mx, my) = self.mouse;
                 mx >= r.0 as f32 && mx < (r.0 + r.2) as f32 && my >= r.1 as f32 && my < (r.1 + r.3) as f32
             };
-            if in_rect(ok_r) {
+            if in_rect(lay.ok_r) {
                 self.confirm_export_prompt();
-            } else if in_rect(cancel_r) || !in_rect(box_r) {
+            } else if in_rect(lay.cancel_r) || !in_rect(lay.box_r) {
                 self.export_prompt = None;
-                self.dpi_fresh = false;
             }
             return;
         }
@@ -2359,13 +2654,12 @@ impl App {
 
     fn right_click(&mut self) {
         if self.export_prompt.is_some() {
-            let (box_r, _, _) = self.export_box();
+            let box_r = self.export_box().box_r;
             let (mx, my) = self.mouse;
             let inside = mx >= box_r.0 as f32 && mx < (box_r.0 + box_r.2) as f32
                 && my >= box_r.1 as f32 && my < (box_r.1 + box_r.3) as f32;
             if !inside {
                 self.export_prompt = None;
-                self.dpi_fresh = false;
             }
             return;
         }
@@ -2439,10 +2733,6 @@ impl ApplicationHandler for App {
                     if !self.click_plot() { return; }
                 }
                 WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                    if self.handle_vib_scale_key(&event.logical_key) {
-                        self.request_redraw_all();
-                        return;
-                    }
                     match event.logical_key.as_ref() {
                         Key::Named(NamedKey::ArrowLeft) => { self.playing = false; self.step_by(-1); }
                         Key::Named(NamedKey::ArrowRight) => { self.playing = false; self.step_by(1); }
@@ -2490,18 +2780,13 @@ impl ApplicationHandler for App {
                     if let Some(w) = &self.vib_window { w.request_redraw(); }
                     return;
                 }
+                WindowEvent::ModifiersChanged(m) => {
+                    self.mods = m.state();
+                    return;
+                }
                 WindowEvent::CursorMoved { position, .. } => {
                     self.vib_mouse = (position.x as f32, position.y as f32);
-                    let scale = self.vib_scale();
-                    let lay = self.vib_layout(self.vib_size.0, self.vib_size.1, scale);
-                    let hover = if self.vib_mouse.1 >= lay.table_top as f32 {
-                        let idx = self.vib_scroll + ((self.vib_mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
-                        self.vibrations.as_ref().filter(|v| idx < v.modes.len()).map(|_| idx)
-                    } else {
-                        None
-                    };
-                    if hover != self.vib_hover {
-                        self.vib_hover = hover;
+                    if self.vib_mouse_move() {
                         if let Some(w) = &self.vib_window { w.request_redraw(); }
                     }
                     return;
@@ -2519,8 +2804,14 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                    if self.vib_mouse_down() {
+                        if let Some(w) = &self.vib_window { w.request_redraw(); }
+                    }
+                    return;
+                }
                 WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
-                    if !self.click_vib() { return; }
+                    if !self.vib_mouse_up() { return; }
                 }
                 WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                     if self.handle_vib_scale_key(&event.logical_key) {
@@ -2619,6 +2910,10 @@ impl ApplicationHandler for App {
                 let (x, y) = (position.x as f32, position.y as f32);
                 let (dx, dy) = (x - self.mouse.0, y - self.mouse.1);
                 self.mouse = (x, y);
+                if self.export_mouse_move() {
+                    if let Some(w) = &self.window { w.request_redraw(); }
+                    return;
+                }
                 let Some(button) = self.drag else { return };
                 self.moved += dx.abs() + dy.abs();
                 if button == MouseButton::Right || self.mods.shift_key() {
@@ -2630,9 +2925,19 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
-                    self.drag = Some(button);
+                    if button == MouseButton::Left && self.export_mouse_down() {
+                        if let Some(w) = &self.window { w.request_redraw(); }
+                        return;
+                    }
+                    if self.export_prompt.is_none() {
+                        self.drag = Some(button);
+                    }
                     self.moved = 0.0;
                 } else {
+                    if button == MouseButton::Left && self.export_mouse_up() {
+                        if let Some(w) = &self.window { w.request_redraw(); }
+                        return;
+                    }
                     self.drag = None;
                     if self.moved < 5.0 {
                         if button == MouseButton::Left { self.click(); }
@@ -2649,28 +2954,7 @@ impl ApplicationHandler for App {
                 self.zoom = (self.zoom * (steps * 0.1).exp()).clamp(0.2, MAX_ZOOM);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let Some(input) = self.export_prompt.as_mut() {
-                    match event.logical_key.as_ref() {
-                        Key::Named(NamedKey::Enter) => self.confirm_export_prompt(),
-                        Key::Named(NamedKey::Escape) => {
-                            self.export_prompt = None;
-                            self.dpi_fresh = false;
-                        }
-                        Key::Named(NamedKey::Backspace) => {
-                            self.dpi_fresh = false;
-                            input.pop();
-                        }
-                        Key::Character(s) if s.len() == 1 && s.bytes().all(|b| b.is_ascii_digit()) => {
-                            if self.dpi_fresh {
-                                input.clear();
-                                self.dpi_fresh = false;
-                            }
-                            if input.len() < 4 {
-                                input.push_str(s);
-                            }
-                        }
-                        _ => return,
-                    }
+                if self.handle_export_prompt_key(&event.logical_key) {
                     if let Some(w) = &self.window { w.request_redraw(); }
                     return;
                 }
@@ -3310,10 +3594,37 @@ CARTESIAN COORDINATES (A.U.)\n\
         assert!(w150 < w as i32 && w600 > w as i32 && h150 < h as i32 && h600 > h as i32);
 
         app.open_export_prompt();
-        assert_eq!(app.export_prompt.as_deref(), Some("300"));
+        assert_eq!(app.export_prompt.as_ref().map(|i| i.text.as_str()), Some("300"));
+        assert_eq!(app.export_prompt.as_ref().map(|i| i.sel_range()), Some((0, 3)));
         assert_eq!(app.parsed_prompt_dpi(), 300);
         let modal_px = render(&mut app, 900, 700);
         assert!(modal_px.iter().any(|&c| c == 0x2563eb), "Export button should be rendered");
+
+        // Bấm Delete xóa toàn bộ giá trị đang bôi đen, nhập 600, rồi dùng phím mũi tên sửa chữ số ở giữa -> 650
+        assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::Delete)));
+        assert_eq!(app.export_prompt.as_ref().map(|i| i.text.as_str()), Some(""));
+        for ch in ["6", "0", "0"] {
+            assert!(app.handle_export_prompt_key(&Key::Character(ch.into())));
+        }
+        assert_eq!(app.parsed_prompt_dpi(), 600);
+        // Di chuyển con trỏ sang trái 2 ký tự (giữa '6' và '0'), bấm Delete rồi gõ '5' -> "650"
+        assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::ArrowLeft)));
+        assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::ArrowLeft)));
+        assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::Delete)));
+        assert!(app.handle_export_prompt_key(&Key::Character("5".into())));
+        assert_eq!(app.export_prompt.as_ref().map(|i| i.text.as_str()), Some("650"));
+
+        // Kéo chuột chọn toàn bộ văn bản trong ô DPI rồi bấm Delete -> trống
+        let ex_lay = app.export_box();
+        app.mouse = ((ex_lay.field_r.0 + 4) as f32, (ex_lay.field_r.1 + 8) as f32);
+        assert!(app.export_mouse_down());
+        app.mouse = ((ex_lay.field_r.0 + 60) as f32, (ex_lay.field_r.1 + 8) as f32);
+        assert!(app.export_mouse_move());
+        assert!(app.export_mouse_up());
+        assert_eq!(app.export_prompt.as_ref().map(|i| i.sel_range()), Some((0, 3)));
+        assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::Delete)));
+        assert_eq!(app.export_prompt.as_ref().map(|i| i.text.as_str()), Some(""));
+
         // Nhấp ngoài hộp thoại sẽ đóng hộp thoại
         app.mouse = (10.0, 690.0);
         app.click();
@@ -3828,13 +4139,31 @@ IR SPECTRUM
         let main_px = render(&mut app, 400, 400);
         assert!(main_px.iter().any(|&c| c != 0xffffff));
 
-        // Nhấp ô Scale và nhập hệ số 0.9614 (như GaussView/Chemcraft)
+        // Nhấp ô Scale -> tự chọn toàn bộ "1.0000", bấm Delete rồi nhập 0.9614
         app.vib_mouse = ((lay.scale_r.0 + lay.scale_r.2 / 2) as f32, (lay.scale_r.1 + lay.scale_r.3 / 2) as f32);
-        assert!(app.click_vib());
-        assert_eq!(app.vib_scale_input.as_deref(), Some("1.0000"));
-        for ch in ["0", ".", "9", "6", "1", "4"] {
+        assert!(app.vib_mouse_down());
+        assert!(app.vib_mouse_up());
+        assert_eq!(app.vib_scale_input.as_ref().map(|i| i.text.as_str()), Some("1.0000"));
+        assert_eq!(app.vib_scale_input.as_ref().map(|i| i.sel_range()), Some((0, 6)));
+        assert!(app.handle_vib_scale_key(&Key::Named(NamedKey::Delete)));
+        assert_eq!(app.vib_scale_input.as_ref().map(|i| i.text.as_str()), Some(""));
+        for ch in ["0", ".", "9", "6", "1", "9"] {
             assert!(app.handle_vib_scale_key(&Key::Character(ch.into())));
         }
+        // Dùng phím mũi tên trái + Delete để sửa chữ số cuối '9' thành '4' -> "0.9614"
+        assert!(app.handle_vib_scale_key(&Key::Named(NamedKey::ArrowLeft)));
+        assert!(app.handle_vib_scale_key(&Key::Named(NamedKey::Delete)));
+        assert!(app.handle_vib_scale_key(&Key::Character("4".into())));
+        assert_eq!(app.vib_scale_input.as_ref().map(|i| i.text.as_str()), Some("0.9614"));
+
+        // Kiểm tra kéo chuột bôi đen toàn bộ văn bản trong ô Scale (từ phải sang trái)
+        app.vib_mouse = ((lay.scale_r.0 + 70) as f32, (lay.scale_r.1 + 10) as f32);
+        assert!(app.vib_mouse_down());
+        app.vib_mouse = ((lay.scale_r.0 + 4) as f32, (lay.scale_r.1 + 10) as f32);
+        assert!(app.vib_mouse_move());
+        assert!(app.vib_mouse_up());
+        assert_eq!(app.vib_scale_input.as_ref().map(|i| i.sel_range()), Some((0, 6)));
+
         assert!(app.handle_vib_scale_key(&Key::Named(NamedKey::Enter)));
         assert!(app.vib_scale_input.is_none());
         assert!((app.vib_scale_factor - 0.9614).abs() < 1e-4);
