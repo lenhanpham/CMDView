@@ -2,10 +2,11 @@
 // Vẽ hoàn toàn bằng CPU (softbuffer): không cần OpenGL, DirectX hay driver GPU
 mod bonds;
 mod elements;
+mod export;
 mod formats;
 use bonds::{Bond, Method};
 use font8x8::UnicodeFonts;
-use std::{num::NonZeroU32, path::Path, rc::Rc, time::{Duration, Instant}};
+use std::{num::NonZeroU32, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -135,9 +136,9 @@ impl Canvas<'_> {
         }
     }
     /// Hình cầu 3D: tính độ sâu mặt trước z = cz + sqrt(r² - d²) tại từng điểm ảnh
-    fn ball(&mut self, x: f32, y: f32, z: f32, r: f32, color: u32, picked: bool, outlined: bool) {
+    fn ball(&mut self, x: f32, y: f32, z: f32, r: f32, color: u32, picked: bool, outlined: bool, rim_scale: f32) {
         if r < 1e-3 { return; }
-        let rim = if picked { 3.0 } else if outlined { 1.2 } else { 0.0 };
+        let rim = if picked { 3.0 * rim_scale } else if outlined { 1.2 * rim_scale } else { 0.0 };
         let r2 = r * r;
         let soft_z = (r * 0.25).min(0.5);
         for py in ((y - r - 1.0) as i32).max(0)..((y + r + 2.0) as i32).min(self.h) {
@@ -384,6 +385,8 @@ struct App {
     last_k: f32,
     last_size: (i32, i32),
     last_bond_click: Option<(usize, Instant)>,
+    source_path: Option<PathBuf>,
+    origin: [f32; 3],
 }
 
 impl App {
@@ -394,6 +397,7 @@ impl App {
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_info: false, mouse: (0.0, 0.0), drag: None,
             moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, cif, log, or out file into the window".into(),
             buf: Buffers::default(), last_k: 1.0, last_size: (900, 700), last_bond_click: None,
+            source_path: None, origin: [0.0; 3],
         };
         a.reset();
         a
@@ -415,6 +419,8 @@ impl App {
             atoms.iter().fold([0.0; 3], |c, a| [c[0] + a.p[0] / n, c[1] + a.p[1] / n, c[2] + a.p[2] / n])
         });
         for a in &mut atoms { a.p = sub(a.p, center); }
+        self.origin = center;
+        self.source_path = Some(path.to_path_buf());
         self.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         self.pairs.clear();
         for i in 0..atoms.len() {
@@ -503,7 +509,7 @@ impl App {
         self.window.as_ref().map_or(1.0, |x| x.scale_factor()).round().max(1.0) as i32
     }
 
-    fn menu_items(&self) -> [(String, Option<bool>); 9] {
+    fn menu_items(&self) -> [(String, Option<bool>); 11] {
         let method = match self.method {
             Method::Valence => "Valence",
             Method::Length => "Length",
@@ -524,6 +530,8 @@ impl App {
             ("R: Reset".to_string(), None),
             (format!("B: {method}"), None),
             ("K: Kekule".to_string(), Some(self.kekule)),
+            ("P: Export PNG".to_string(), None),
+            ("E: Save Coords".to_string(), None),
             ("I: Info".to_string(), Some(self.show_info)),
         ]
     }
@@ -567,7 +575,9 @@ impl App {
             5 => self.reset(),
             6 => self.cycle_method(),
             7 => self.kekule = !self.kekule,
-            8 => self.show_info = !self.show_info,
+            8 => self.export_image(),
+            9 => self.save_coordinates(),
+            10 => self.show_info = !self.show_info,
             _ => {}
         }
     }
@@ -615,21 +625,77 @@ impl App {
         mx >= bx as f32 && mx < (bx + box_w) as f32 && my >= by as f32 && my < (by + box_h) as f32
     }
 
+    /// Kết xuất ảnh độ phân giải cao (~2800 px cạnh dài, 300 DPI) không kèm thanh menu hay khung chọn
+    fn render_publication(&mut self) -> (u32, u32, Vec<u32>) {
+        let (base_w, base_h) = (self.last_size.0.max(300), self.last_size.1.max(200));
+        let ratio = (2800.0 / base_w.max(base_h) as f32).clamp(2.0, 4.0);
+        let out_w = (base_w as f32 * ratio).round() as i32;
+        let out_h = (base_h as f32 * ratio).round() as i32;
+        let pub_scale = (self.scale() as f32 * ratio).round().max(1.0) as i32;
+
+        let mut px = vec![0xffffffu32; (out_w * out_h) as usize];
+        let mut buf = Buffers::default();
+        buf.reset(px.len());
+        let saved_view = std::mem::take(&mut self.view);
+        {
+            let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: out_w, h: out_h };
+            self.paint_scene(&mut canvas, pub_scale, ratio, true);
+        }
+        self.view = saved_view;
+        (out_w as u32, out_h as u32, px)
+    }
+
+    fn export_image(&mut self) {
+        if self.atoms.is_empty() {
+            self.message = "No structure loaded to export".into();
+            return;
+        }
+        let Some(path) = export::pick_save_path(export::SaveDialog::Png, self.source_path.as_deref()) else {
+            return;
+        };
+        let (w, h, px) = self.render_publication();
+        self.message = match export::save_png(&path, w, h, &px) {
+            Ok(()) => format!("Exported PNG ({w}x{h}, 300 DPI): {}", path.display()),
+            Err(e) => e,
+        };
+    }
+
+    fn save_coordinates(&mut self) {
+        if self.atoms.is_empty() {
+            self.message = "No structure loaded to save".into();
+            return;
+        }
+        let Some(path) = export::pick_save_path(export::SaveDialog::Structure, self.source_path.as_deref()) else {
+            return;
+        };
+        self.message = match export::save_structure(&path, &self.atoms, &self.bonds, self.origin) {
+            Ok(()) => format!("Saved coordinates: {}", path.display()),
+            Err(e) => e,
+        };
+    }
+
     fn paint(&mut self, canvas: &mut Canvas) {
-        let (w, h) = (canvas.w as f32, canvas.h as f32);
         let scale = self.scale();
+        self.paint_scene(canvas, scale, 1.0, false);
+    }
+
+    fn paint_scene(&mut self, canvas: &mut Canvas, scale: i32, ratio: f32, for_export: bool) {
+        let (w, h) = (canvas.w as f32, canvas.h as f32);
         let k = w.min(h) / 2.0 / self.size * self.zoom;
-        self.last_k = k;
-        self.last_size = (canvas.w, canvas.h);
+        if !for_export {
+            self.last_k = k;
+            self.last_size = (canvas.w, canvas.h);
+        }
+        let (pan_x, pan_y) = (self.pan.0 * ratio, self.pan.1 * ratio);
         self.view = self.atoms.iter().map(|a| {
             let v = self.rot.map(|row| dot(row, a.p));
             let (_, cov, vdw) = element(&a.s);
             let r = match self.style {
                 Style::BallAndStick => k * cov * 0.4,
                 Style::Sphere => k * vdw,
-                Style::Stick => (k * 0.08).max(0.5),
+                Style::Stick => (k * 0.08).max(0.5 * ratio),
             };
-            (w / 2.0 + self.pan.0 + v[0] * k, h / 2.0 + self.pan.1 - v[1] * k, v[2] * k, r)
+            (w / 2.0 + pan_x + v[0] * k, h / 2.0 + pan_y - v[1] * k, v[2] * k, r)
         }).collect();
         // Vẽ tất cả nguyên tử trước (từ xa tới gần), sau đó vẽ các liên kết trụ 3D theo bộ đệm độ sâu
         let mut atoms: Vec<usize> = (0..self.view.len()).filter(|&i| self.visible(i)).collect();
@@ -638,7 +704,8 @@ impl App {
         for &i in &atoms {
             let (x, y, z, r) = self.view[i];
             let color = element(&self.atoms[i].s).0;
-            canvas.ball(x, y, z, r, color, self.pick.contains(&i), outlined);
+            let picked = !for_export && self.pick.contains(&i);
+            canvas.ball(x, y, z, r, color, picked, outlined, ratio);
         }
         if self.style != Style::Sphere {
             let mut bond_order: Vec<usize> = (0..self.bonds.len())
@@ -730,13 +797,15 @@ impl App {
                 }
             }
         }
-        for (row, (help, active)) in self.menu_items().iter().enumerate() {
-            let color = match active {
-                Some(true) => 0x1e293b,
-                Some(false) => 0x86909c,
-                None => 0x475569,
-            };
-            canvas.text(8, 8 + row as i32 * 12 * scale, help, color, scale);
+        if !for_export {
+            for (row, (help, active)) in self.menu_items().iter().enumerate() {
+                let color = match active {
+                    Some(true) => 0x1e293b,
+                    Some(false) => 0x86909c,
+                    None => 0x475569,
+                };
+                canvas.text(8, 8 + row as i32 * 12 * scale, help, color, scale);
+            }
         }
         if self.axes {
             for &(dx, dy, _, name, color) in &triad {
@@ -744,7 +813,7 @@ impl App {
                 canvas.text(x as i32 - 4 * scale, y as i32 - 4 * scale, name, color, scale);
             }
         }
-        if self.show_info {
+        if !for_export && self.show_info {
             let (bx, by, box_w, box_h, lines) = self.info_box();
             let pad_x = 14 * scale;
             let pad_y = 12 * scale;
@@ -937,7 +1006,12 @@ impl ApplicationHandler for App {
                     Key::Character("h" | "H") => self.show_h = !self.show_h,
                     Key::Character("l" | "L") => self.symbols = !self.symbols,
                     Key::Character("n" | "N") => self.numbers = !self.numbers,
+                    Key::Character("\u{0013}") => self.save_coordinates(),
+                    Key::Character("s" | "S") if self.mods.control_key() => self.save_coordinates(),
                     Key::Character("s" | "S") => self.cycle_style(),
+                    Key::Character("e" | "E") => self.save_coordinates(),
+                    Key::Character("\u{0010}") => self.export_image(),
+                    Key::Character("p" | "P") => self.export_image(),
                     Key::Character("r" | "R") => self.reset(),
                     Key::Character("a" | "A") => self.axes = !self.axes,
                     Key::Character("k" | "K") => self.kekule = !self.kekule,
@@ -1061,7 +1135,7 @@ mod tests {
 
         let r = 40.0f32;
         let half = 10.0f32;
-        canvas.ball(200.0, 200.0, 0.0, r, 0xff0000, false, true);
+        canvas.ball(200.0, 200.0, 0.0, r, 0xff0000, false, true, 1.0);
         canvas.cylinder([200.0, 200.0, 0.0], [300.0, 200.0, 100.0], half * 2.0, 0x0000ff, 0x0000ff);
         canvas.resolve();
 
@@ -1090,8 +1164,8 @@ mod tests {
         buf.reset(px.len());
         let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
 
-        canvas.ball(100.0, 100.0, 0.0, 30.0, 0x00ff00, false, true);
-        canvas.ball(100.0, 100.0, 80.0, 30.0, 0xff0000, false, true);
+        canvas.ball(100.0, 100.0, 0.0, 30.0, 0x00ff00, false, true, 1.0);
+        canvas.ball(100.0, 100.0, 80.0, 30.0, 0xff0000, false, true, 1.0);
         canvas.cylinder([100.0, 100.0, 0.0], [100.0, 100.0, 80.0], 16.0, 0x0000ff, 0x0000ff);
         canvas.resolve();
 
@@ -1245,7 +1319,7 @@ mod tests {
         assert!(app.kekule);
 
         assert!(!app.show_info);
-        click_row(&mut app, 8); // I: Info
+        click_row(&mut app, 10); // I: Info
         assert!(app.show_info);
         let px = render(&mut app, 500, 300);
         assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
@@ -1456,6 +1530,63 @@ CARTESIAN COORDINATES (A.U.)\n\
             assert_eq!(atoms[3].s, "H");
             assert!((atoms[0].p[0] - (-0.55)).abs() < 1e-4);
             assert!((atoms[3].p[1] - (-0.85)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn export_publication_png_has_high_resolution_and_valid_chunks() {
+        let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+        let mut app = load_xyz(&c2h4);
+        app.last_size = (900, 700);
+        app.rotate(0.5, 0.7);
+        app.axes = false;
+        let (w, h, px) = app.render_publication();
+        assert!(w >= 2400 && h >= 1800, "expected high-res publication image, got {w}x{h}");
+        // Góc trên trái không có thanh menu (phải là nền trắng tinh)
+        assert_eq!(px[(20 * w + 20) as usize], 0xffffff);
+
+        let png = export::encode_png(w, h, &px);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.windows(4).any(|c| c == b"IHDR"));
+        assert!(png.windows(4).any(|c| c == b"pHYs"));
+        assert!(png.windows(4).any(|c| c == b"IDAT"));
+        assert!(png.ends_with(b"IEND\xaeB`\x82"));
+        // Đảm bảo nén thực sự hiệu quả (< 2 MB cho ảnh ~2800x2178)
+        assert!(png.len() < 2_000_000, "PNG unexpectedly large: {} bytes", png.len());
+
+        if let Ok(path) = std::env::var("CMDVIEW_TEST_PNG") {
+            std::fs::write(path, &png).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb() {
+        let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+        let mut app = load_xyz(&c2h4);
+        app.origin = [-2.0, -0.4, 0.4];
+        let ref_cc = len(sub(app.atoms[0].p, app.atoms[1].p));
+
+        let outputs = [
+            ("xyz", export::format_xyz(&app.atoms, app.origin)),
+            ("mol", export::format_mol(&app.atoms, &app.bonds, app.origin)),
+            ("mol2", export::format_mol2(&app.atoms, &app.bonds, app.origin)),
+            ("cif", export::format_cif(&app.atoms, app.origin)),
+            ("pdb", export::format_pdb(&app.atoms, &app.bonds, app.origin)),
+        ];
+
+        for (ext, text) in outputs {
+            let (atoms, bonds) = formats::parse(ext, &text)
+                .unwrap_or_else(|| panic!("failed to re-parse exported {ext}:\n{text}"));
+            assert_eq!(atoms.len(), app.atoms.len(), "{ext}: atom count mismatch");
+            for (orig, parsed) in app.atoms.iter().zip(&atoms) {
+                assert_eq!(orig.s, parsed.s, "{ext}: symbol mismatch");
+            }
+            let cc = len(sub(atoms[0].p, atoms[1].p));
+            assert!((cc - ref_cc).abs() < 1e-2, "{ext}: C-C distance {cc} vs {ref_cc}");
+            if matches!(ext, "mol" | "mol2") {
+                assert_eq!(bonds.len(), app.bonds.len(), "{ext}: bond count mismatch");
+                assert!(bonds.iter().any(|b| b.2 == 2), "{ext}: C=C double bond should be preserved");
+            }
         }
     }
 }

@@ -20,7 +20,8 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 
 - **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), and **Gaussian** / **ORCA** output files (`.log`, `.out`).
 - **Pure-CPU 3D Rendering**: Per-pixel depth-buffered spheres and 3D bond cylinders with anti-aliasing, CPK coloring, and both ball-and-stick and space-fill (van der Waals) modes.
-- **Bond Perception**: Single, double, triple, and aromatic (dashed or Kekulé) bonds via valence, bond-length, single-only, or file-defined algorithms.
+- **Bond Perception**: Single, double, triple, aromatic (dashed or Kekulé), and dative/transition-state (dashed) bonds via valence, bond-length, single-only, or file-defined algorithms.
+- **Publication Export & Save**: Export high-resolution 300 DPI PNG images (`P` / `Ctrl+P`) and save coordinates to `XYZ`, `MOL`, `MOL2`, `CIF`, or `PDB` (`E` / `Ctrl+S`).
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
 
 ## Quick Start
@@ -59,6 +60,8 @@ cargo run --release -- tests/C2H4.xyz
 | **`B`** | Cycle bond-order method (`valence`, `length`, `single`, `from file`) |
 | **`Ctrl + B`** | Form a single bond between two selected atoms |
 | **`K`** | Toggle Kekulé / aromatic ring display |
+| **`P`** / **`Ctrl + P`** | Export high-resolution (300 DPI) PNG image for publication |
+| **`E`** / **`Ctrl + S`** | Save coordinates (`XYZ`, `MOL`, `MOL2`, `CIF`, `PDB`) |
 | **`I`** | Show / hide developer and version info |
 | **`R`** / **`Esc`** | Reset view / clear selection |
 
