@@ -1,0 +1,1070 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Vẽ hoàn toàn bằng CPU (softbuffer): không cần OpenGL, DirectX hay driver GPU
+mod bonds;
+mod elements;
+mod formats;
+use bonds::{Bond, Method};
+use font8x8::UnicodeFonts;
+use std::{num::NonZeroU32, path::Path, rc::Rc};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Icon, Window, WindowId};
+
+struct Atom { s: String, p: [f32; 3] }
+
+/// (màu, bán kính cộng hóa trị, bán kính van der Waals)
+fn element(s: &str) -> (u32, f32, f32) {
+    elements::TABLE.iter().find(|e| e.0 == s).map_or(elements::UNKNOWN, |e| (e.1, e.2, e.3))
+}
+fn is_metal(s: &str) -> bool {
+    !["H", "He", "B", "C", "N", "O", "F", "Ne", "Si", "P", "S", "Cl", "Ar", "Ge", "As", "Se", "Br", "Kr",
+      "Sb", "Te", "I", "Xe", "At", "Rn"].contains(&s)
+}
+/// Chấp nhận "CL", "cr1" hoặc số hiệu nguyên tử "24"; D (deuteri) coi như H
+fn symbol(raw: &str) -> String {
+    if let Ok(z) = raw.parse::<usize>() {
+        if let Some(e) = elements::TABLE.get(z.wrapping_sub(1)) { return e.0.to_string(); }
+    }
+    let name: String = raw.chars().take_while(|c| c.is_alphabetic()).enumerate()
+        .map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() })
+        .collect();
+    if name == "D" { "H".into() } else { name }
+}
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn len(a: [f32; 3]) -> f32 { dot(a, a).sqrt() }
+
+
+const MAX_ZOOM: f32 = 8.0;
+
+/// Bộ đệm độ sâu và lớp viền bán trong suốt phía trước (tái sử dụng giữa các khung hình)
+#[derive(Default)]
+struct Buffers {
+    z: Vec<f32>,
+    fg_px: Vec<u32>,
+    fg_cov: Vec<u8>,
+    fg_z: Vec<f32>,
+}
+
+impl Buffers {
+    fn reset(&mut self, len: usize) {
+        if self.z.len() != len {
+            self.z.resize(len, f32::NEG_INFINITY);
+            self.fg_px.resize(len, 0);
+            self.fg_cov.resize(len, 0);
+            self.fg_z.resize(len, f32::NEG_INFINITY);
+        }
+        self.z.fill(f32::NEG_INFINITY);
+        self.fg_cov.fill(0);
+    }
+}
+
+/// Vẽ 3D theo độ sâu tại từng điểm ảnh (z lớn hơn = gần người nhìn hơn).
+/// Lớp đặc gần nhất nằm trong `px`/`z`, lớp viền bán trong suốt phía trước nằm trong `fg_*` để khử răng cưa.
+struct Canvas<'a> { px: &'a mut [u32], buf: &'a mut Buffers, w: i32, h: i32 }
+
+impl Canvas<'_> {
+    fn set(&mut self, x: i32, y: i32, color: u32) {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            self.px[(y * self.w + x) as usize] = color;
+        }
+    }
+    /// Ghi một điểm ảnh 3D với độ sâu `z`, độ phủ `cover` và vùng giao cắt mượt `soft_z`
+    fn plot(&mut self, x: i32, y: i32, z: f32, color: u32, cover: f32, soft_z: f32) {
+        let i = (y * self.w + x) as usize;
+        let bg_z = self.buf.z[i];
+        let z_cov = if soft_z > 0.0 && bg_z.is_finite() {
+            let dz = z - bg_z;
+            if dz <= -soft_z { return; }
+            if dz >= soft_z { 1.0 } else { (dz / (2.0 * soft_z) + 0.5).clamp(0.0, 1.0) }
+        } else {
+            if z <= bg_z { return; }
+            1.0
+        };
+
+        if cover >= 1.0 {
+            if z_cov >= 1.0 {
+                self.px[i] = color;
+                self.buf.z[i] = z;
+                if self.buf.fg_cov[i] > 0 && z >= self.buf.fg_z[i] {
+                    self.buf.fg_cov[i] = 0;
+                }
+            } else {
+                self.px[i] = lerp(self.px[i], color, z_cov);
+                if z > bg_z {
+                    self.buf.z[i] = z;
+                    if self.buf.fg_cov[i] > 0 && z >= self.buf.fg_z[i] {
+                        self.buf.fg_cov[i] = 0;
+                    }
+                }
+            }
+            return;
+        }
+
+        let a = ((cover * z_cov).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if a == 0 { return; }
+        let old_cov = self.buf.fg_cov[i] as u32;
+        if old_cov == 0 {
+            self.buf.fg_px[i] = scale_rgb(color, a);
+            self.buf.fg_cov[i] = a as u8;
+            self.buf.fg_z[i] = z;
+        } else if z > self.buf.fg_z[i] {
+            // Viền mới nằm phía trước viền cũ: new OVER old
+            let keep = 255 - a;
+            self.buf.fg_px[i] = add_rgb(scale_rgb(color, a), scale_rgb(self.buf.fg_px[i], keep));
+            self.buf.fg_cov[i] = (a + (old_cov * keep + 127) / 255).min(255) as u8;
+            self.buf.fg_z[i] = z;
+        } else {
+            // Viền mới nằm phía sau viền cũ: new UNDER old
+            let add = (a * (255 - old_cov) + 127) / 255;
+            if add == 0 { return; }
+            self.buf.fg_px[i] = add_rgb(self.buf.fg_px[i], scale_rgb(color, add));
+            self.buf.fg_cov[i] = (old_cov + add).min(255) as u8;
+        }
+    }
+    /// Ghép lớp viền khử răng cưa lên lớp nền 3D đã vẽ
+    fn resolve(&mut self) {
+        for i in 0..self.px.len() {
+            let cov = self.buf.fg_cov[i] as u32;
+            if cov == 0 { continue; }
+            self.px[i] = add_rgb(self.buf.fg_px[i], scale_rgb(self.px[i], 255 - cov));
+        }
+    }
+    /// Hình cầu 3D: tính độ sâu mặt trước z = cz + sqrt(r² - d²) tại từng điểm ảnh
+    fn ball(&mut self, x: f32, y: f32, z: f32, r: f32, color: u32, picked: bool) {
+        if r < 1e-3 { return; }
+        let rim = if picked { 3.0 } else { 1.2 };
+        let r2 = r * r;
+        let soft_z = (r * 0.25).min(0.5);
+        for py in ((y - r - 1.0) as i32).max(0)..((y + r + 2.0) as i32).min(self.h) {
+            let dy = py as f32 + 0.5 - y;
+            // Chỉ duyệt đoạn của hàng này nằm trong hình tròn
+            let span = ((r + 1.0).powi(2) - dy * dy).max(0.0).sqrt();
+            for px in ((x - span) as i32).max(0)..((x + span + 1.0) as i32).min(self.w) {
+                let dx = px as f32 + 0.5 - x;
+                let d2 = dx * dx + dy * dy;
+                let d = d2.sqrt();
+                let cover = r - d + 0.5;
+                if cover <= 0.0 { continue; }
+                let pz = z + (r2 - d2).max(0.0).sqrt();
+                let i = (py * self.w + px) as usize;
+                if pz <= self.buf.z[i] - soft_z { continue; }
+                let (hx, hy) = (dx / r + 0.35, dy / r + 0.35);
+                let light = hx * hx + hy * hy;
+                let gloss = (1.0 - light * 6.0).max(0.0);
+                let mut c = shade(color, (1.25 - 0.4 * light).max(0.55) + 0.5 * gloss * gloss);
+                let edge = (d - (r - rim) + 0.5).clamp(0.0, 1.0);
+                if edge > 0.0 {
+                    let rim_color = if picked { 0xf59e0b } else { shade(color, 0.45) };
+                    c = lerp(c, rim_color, edge);
+                }
+                self.plot(px, py, pz, c, cover, soft_z);
+            }
+        }
+    }
+    /// Liên kết dạng hình trụ 3D từ `a` tới `b`: phần nằm trong quả cầu có z nhỏ hơn nên tự động bị ẩn
+    fn cylinder(&mut self, a: [f32; 3], b: [f32; 3], width: f32, color_a: u32, color_b: u32) {
+        let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        let length = (dx * dx + dy * dy + dz * dz).sqrt();
+        if length < 1e-5 { return; }
+        let (ux, uy, uz) = (dx / length, dy / length, dz / length);
+        let uxy2 = ux * ux + uy * uy;
+        let uxy = uxy2.sqrt();
+        let half = width * 0.5;
+        let half2 = half * half;
+        let reach = half + 1.0;
+        let soft_z = (half * 0.5).min(0.5);
+        let mid = length * 0.5;
+        let top = ((a[1].min(b[1]) - reach) as i32).max(0);
+        let bottom = ((a[1].max(b[1]) + reach + 1.0) as i32).min(self.h);
+        for py in top..bottom {
+            let y = py as f32 + 0.5;
+            // Phần của đoạn thẳng đủ gần hàng này
+            let (mut t0, mut t1) = (0.0f32, 1.0f32);
+            if dy.abs() > 1e-3 {
+                let (u, v) = ((y - reach - a[1]) / dy, (y + reach - a[1]) / dy);
+                t0 = u.min(v).max(0.0);
+                t1 = u.max(v).min(1.0);
+                if t0 > t1 { t0 = t0.min(1.0); t1 = t0; }
+            }
+            let (xa, xb) = (a[0] + dx * t0, a[0] + dx * t1);
+            let left = ((xa.min(xb) - reach) as i32).max(0);
+            let right = ((xa.max(xb) + reach + 1.0) as i32).min(self.w);
+            for px in left..right {
+                let x = px as f32 + 0.5;
+                let (qx, qy) = (x - a[0], y - a[1]);
+                let (pz, s_hit, d_perp, cover, is_cap) = if uxy > 1e-4 {
+                    let d_perp = (qx * uy - qy * ux).abs() / uxy;
+                    let cover_side = half - d_perp + 0.5;
+                    if cover_side <= 0.0 { continue; }
+                    let s_xy = qx * ux + qy * uy;
+                    let h = (half2 - d_perp * d_perp).max(0.0).sqrt() / uxy;
+                    let c_mid = uz * s_xy / uxy2;
+                    let (c_min, c_max) = (c_mid - h, c_mid + h);
+                    if uz.abs() > 1e-4 {
+                        let (z0, z1) = (-s_xy / uz, (length - s_xy) / uz);
+                        let (p_min, p_max) = (z0.min(z1), z0.max(z1));
+                        let end_margin = (c_max - p_min).min(p_max - c_min) * uz.abs() * uxy;
+                        let cover_end = end_margin + 0.5;
+                        if cover_end <= 0.0 { continue; }
+                        let qz = c_max.clamp(p_min, p_max);
+                        (a[2] + qz, s_xy + qz * uz, d_perp, cover_side.min(cover_end), p_max < c_max)
+                    } else {
+                        let cover_end = s_xy.min(length - s_xy) + 0.5;
+                        if cover_end <= 0.0 { continue; }
+                        (a[2] + c_max, s_xy, d_perp, cover_side.min(cover_end), false)
+                    }
+                } else {
+                    // Trụ hướng thẳng dọc trục Z: hình chiếu là hình tròn mặt cắt
+                    let d_perp = qx.hypot(qy);
+                    let cover = half - d_perp + 0.5;
+                    if cover <= 0.0 { continue; }
+                    let (pz, s_hit) = if b[2] >= a[2] { (b[2], length) } else { (a[2], 0.0) };
+                    (pz, s_hit, d_perp, cover, true)
+                };
+
+                let i = (py * self.w + px) as usize;
+                if pz <= self.buf.z[i] - soft_z { continue; }
+
+                let base = if color_a == color_b {
+                    color_a
+                } else {
+                    let mix = if uxy > 1e-4 {
+                        ((s_hit - mid) * uxy + 0.5).clamp(0.0, 1.0)
+                    } else {
+                        if s_hit >= mid { 1.0 } else { 0.0 }
+                    };
+                    lerp(color_a, color_b, mix)
+                };
+                let shaded = if is_cap {
+                    shade(base, 0.9)
+                } else {
+                    let across = (d_perp / half).min(1.0);
+                    shade(base, 1.15 - 0.55 * across * across)
+                };
+                self.plot(px, py, pz, shaded, cover, soft_z);
+            }
+        }
+    }
+    /// Đoạn thẳng 2D khử răng cưa vẽ đè lên khung hình đã hoàn thiện (dùng cho trục tọa độ)
+    fn line_2d(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let half = width / 2.0;
+        let reach = half + 1.0;
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        let top = ((a.1.min(b.1) - reach) as i32).max(0);
+        let bottom = ((a.1.max(b.1) + reach + 1.0) as i32).min(self.h);
+        for py in top..bottom {
+            let y = py as f32 + 0.5;
+            let (mut t0, mut t1) = (0.0f32, 1.0f32);
+            if dy.abs() > 1e-3 {
+                let (u, v) = ((y - reach - a.1) / dy, (y + reach - a.1) / dy);
+                t0 = u.min(v).max(0.0);
+                t1 = u.max(v).min(1.0);
+                if t0 > t1 { t0 = t0.min(1.0); t1 = t0; }
+            }
+            let (xa, xb) = (a.0 + dx * t0, a.0 + dx * t1);
+            let left = ((xa.min(xb) - reach) as i32).max(0);
+            let right = ((xa.max(xb) + reach + 1.0) as i32).min(self.w);
+            for px in left..right {
+                let x = px as f32 + 0.5;
+                let t = (((x - a.0) * dx + (y - a.1) * dy) / len2).clamp(0.0, 1.0);
+                let (ex, ey) = (x - a.0 - dx * t, y - a.1 - dy * t);
+                let cover = (half - (ex * ex + ey * ey).sqrt() + 0.5).clamp(0.0, 1.0);
+                if cover <= 0.0 { continue; }
+                let across = (((x - a.0) * dy - (y - a.1) * dx).abs() / len2.sqrt() / half).min(1.0);
+                let c = shade(color, 1.15 - 0.55 * across * across);
+                let i = (py * self.w + px) as usize;
+                self.px[i] = lerp(self.px[i], c, cover);
+            }
+        }
+    }
+    /// Vẽ chữ gắn trên bề mặt trước của quả cầu 3D (bị che khuất nếu nằm sau nguyên tử/liên kết khác)
+    fn text_on_ball(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32, cx: f32, cy: f32, cz: f32, r: f32) {
+        let r2 = r * r;
+        for (n, ch) in text.chars().enumerate() {
+            let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else { continue };
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..8 {
+                    if bits >> col & 1 == 0 { continue; }
+                    for k in 0..scale * scale {
+                        let px = x + (n as i32 * 8 + col) * scale + k % scale;
+                        let py = y + row as i32 * scale + k / scale;
+                        if px < 0 || py < 0 || px >= self.w || py >= self.h { continue; }
+                        let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+                        let pz = cz + (r2 - (dx * dx + dy * dy)).max(0.0).sqrt() + 0.05;
+                        self.plot(px, py, pz, color, 1.0, 0.0);
+                    }
+                }
+            }
+        }
+    }
+    /// Vẽ hộp chữ nhật bán trong suốt có viền mảnh (dùng cho bảng thông tin)
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, fill: u32, border: u32, alpha: f32) {
+        let (x0, y0) = (x.max(0), y.max(0));
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        for py in y0..y1 {
+            let on_y = py == y || py == y + h - 1;
+            for px in x0..x1 {
+                let on_x = px == x || px == x + w - 1;
+                let i = (py * self.w + px) as usize;
+                self.px[i] = if on_x || on_y { border } else { lerp(self.px[i], fill, alpha) };
+            }
+        }
+    }
+    fn text(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
+        for (n, ch) in text.chars().enumerate() {
+            let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else { continue };
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..8 {
+                    if bits >> col & 1 == 0 { continue; }
+                    for k in 0..scale * scale {
+                        self.set(x + (n as i32 * 8 + col) * scale + k % scale, y + row as i32 * scale + k / scale, color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scale_rgb(c: u32, f: u32) -> u32 {
+    let part = |s: u32| (((c >> s & 255) * f + 127) / 255) << s;
+    part(16) | part(8) | part(0)
+}
+
+fn add_rgb(a: u32, b: u32) -> u32 {
+    let part = |s: u32| ((a >> s & 255) + (b >> s & 255)).min(255) << s;
+    part(16) | part(8) | part(0)
+}
+
+fn lerp(a: u32, b: u32, t: f32) -> u32 {
+    let part = |s: u32| (((a >> s & 255) as f32 * (1.0 - t) + (b >> s & 255) as f32 * t) as u32) << s;
+    part(16) | part(8) | part(0)
+}
+
+fn shade(c: u32, f: f32) -> u32 {
+    let part = |s: u32| (((c >> s & 255) as f32 * f) as u32).min(255) << s;
+    part(16) | part(8) | part(0)
+}
+
+struct App {
+    window: Option<Rc<Window>>,
+    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    atoms: Vec<Atom>,
+    bonds: Vec<Bond>,
+    pairs: Vec<(usize, usize)>,
+    file_bonds: formats::FileBonds,
+    method: Method,
+    kekule: bool,
+    view: Vec<(f32, f32, f32, f32)>, // x, y, độ sâu, bán kính
+    rot: [[f32; 3]; 3],
+    zoom: f32,
+    pan: (f32, f32),
+    size: f32,
+    pick: Vec<usize>,
+    show_h: bool,
+    symbols: bool, // tên nguyên tố (phím L)
+    numbers: bool,
+    axes: bool,   // trục tọa độ (phím A) // số thứ tự (phím N)
+    space_fill: bool,
+    show_info: bool,
+    mouse: (f32, f32),
+    drag: Option<MouseButton>,
+    moved: f32,
+    mods: ModifiersState,
+    message: String,
+    buf: Buffers,
+}
+
+impl App {
+    fn new() -> Self {
+        let mut a = App {
+            window: None, surface: None, atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
+            rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
+            show_h: true, symbols: false, numbers: false, axes: true, space_fill: false, show_info: false, mouse: (0.0, 0.0), drag: None,
+            moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, or cif file into the window".into(),
+            buf: Buffers::default(),
+        };
+        a.reset();
+        a
+    }
+    fn reset(&mut self) {
+        self.rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.pick.clear();
+    }
+    fn open(&mut self, path: &Path) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let Some((mut atoms, file_bonds)) = text.ok().and_then(|t| formats::parse(&ext, &t)) else {
+            self.message = format!("Failed to read file: {}", path.display());
+            return;
+        };
+        // Tâm quay: nguyên tử kim loại đầu tiên, nếu không có thì tâm hình học
+        let n = atoms.len() as f32;
+        let center = atoms.iter().find(|a| is_metal(&a.s)).map(|a| a.p).unwrap_or_else(|| {
+            atoms.iter().fold([0.0; 3], |c, a| [c[0] + a.p[0] / n, c[1] + a.p[1] / n, c[2] + a.p[2] / n])
+        });
+        for a in &mut atoms { a.p = sub(a.p, center); }
+        self.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
+        self.pairs.clear();
+        for i in 0..atoms.len() {
+            for j in i + 1..atoms.len() {
+                let (a, b) = (&atoms[i], &atoms[j]);
+                let h = a.s == "H" || b.s == "H";
+                if a.s == "H" && b.s == "H" { continue; }
+                let metal = is_metal(&a.s) || is_metal(&b.s);
+                // Ngưỡng = tổng bán kính cộng hóa trị + dung sai (M–H chặt hơn)
+                let tolerance = if !metal { 0.4 } else if h { 0.2 } else { 0.45 };
+                let max = element(&a.s).1 + element(&b.s).1 + tolerance;
+                let d = len(sub(a.p, b.p));
+                if d > 0.4 && d < max { self.pairs.push((i, j)); }
+            }
+        }
+        self.message = format!("{}: {} atoms", path.display(), atoms.len());
+        self.atoms = atoms;
+        // Ưu tiên bậc liên kết có sẵn trong file; thiếu H thì dùng độ dài
+        self.method = if !file_bonds.is_empty() { Method::File }
+            else if self.atoms.iter().any(|a| a.s == "H") { Method::Valence }
+            else { Method::Length };
+        self.file_bonds = file_bonds;
+        self.perceive();
+        self.reset();
+    }
+    fn perceive(&mut self) {
+        self.bonds = bonds::perceive(&self.atoms, &self.pairs, &self.file_bonds, self.method);
+    }
+    fn rotate(&mut self, ax: f32, ay: f32) {
+        let (s, c) = ax.sin_cos();
+        let (t, d) = ay.sin_cos();
+        let m = [[d, t * s, t * c], [0.0, c, -s], [-t, d * s, d * c]];
+        let old = self.rot;
+        for i in 0..3 {
+            for j in 0..3 {
+                self.rot[i][j] = (0..3).map(|k| m[i][k] * old[k][j]).sum();
+            }
+        }
+    }
+    fn measure(&self) -> String {
+        let name = |i: usize| format!("{}{}", self.atoms[i].s, i + 1);
+        let p = |i: usize| self.atoms[i].p;
+        match self.pick[..] {
+            [a] => format!("Selected {}", name(a)),
+            [a, b] => format!("{}–{}: {:.3} Å", name(a), name(b), len(sub(p(a), p(b)))),
+            [a, b, c] => {
+                let (u, v) = (sub(p(a), p(b)), sub(p(c), p(b)));
+                let angle = (dot(u, v) / len(u) / len(v)).clamp(-1.0, 1.0).acos().to_degrees();
+                format!("Angle {}–{}–{}: {:.2}°", name(a), name(b), name(c), angle)
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn visible(&self, i: usize) -> bool { self.show_h || self.atoms[i].s != "H" }
+
+    fn draw(&mut self) {
+        let (Some(window), Some(mut surface)) = (self.window.clone(), self.surface.take()) else { return };
+        let size = window.inner_size();
+        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+            surface.resize(w, h).expect("failed to resize drawing surface");
+            let mut buffer = surface.buffer_mut().expect("failed to acquire drawing buffer");
+            buffer.fill(0xffffff);
+            let mut buf = std::mem::take(&mut self.buf);
+            buf.reset(buffer.len());
+            let mut canvas = Canvas { px: &mut buffer, buf: &mut buf, w: w.get() as i32, h: h.get() as i32 };
+            self.paint(&mut canvas);
+            self.buf = buf;
+            buffer.present().expect("failed to present buffer");
+        }
+        self.surface = Some(surface);
+        let info = if self.pick.is_empty() { self.message.clone() } else { self.measure() };
+        window.set_title(&format!("XYZ Viewer | {info}"));
+    }
+
+    fn scale(&self) -> i32 {
+        self.window.as_ref().map_or(1.0, |x| x.scale_factor()).round().max(1.0) as i32
+    }
+
+    fn menu_items(&self) -> [(String, Option<bool>); 9] {
+        let method = match self.method {
+            Method::Valence => "Valence",
+            Method::Length => "Length",
+            Method::Single => "Single",
+            Method::File => "from file",
+        };
+        [
+            ("H: Show H".to_string(), Some(self.show_h)),
+            ("L: Name".to_string(), Some(self.symbols)),
+            ("N: Number".to_string(), Some(self.numbers)),
+            ("S: Sphere".to_string(), Some(self.space_fill)),
+            ("A: Axes".to_string(), Some(self.axes)),
+            ("R: Reset".to_string(), None),
+            (format!("B: {method}"), None),
+            ("K: Kekule".to_string(), Some(self.kekule)),
+            ("I: Info".to_string(), Some(self.show_info)),
+        ]
+    }
+
+    fn cycle_method(&mut self) {
+        self.method = match self.method {
+            Method::Valence => Method::Length,
+            Method::Length => Method::Single,
+            Method::Single if !self.file_bonds.is_empty() => Method::File,
+            Method::Single | Method::File => Method::Valence,
+        };
+        self.perceive();
+    }
+
+    fn trigger_menu(&mut self, index: usize) {
+        match index {
+            0 => self.show_h = !self.show_h,
+            1 => self.symbols = !self.symbols,
+            2 => self.numbers = !self.numbers,
+            3 => self.space_fill = !self.space_fill,
+            4 => self.axes = !self.axes,
+            5 => self.reset(),
+            6 => self.cycle_method(),
+            7 => self.kekule = !self.kekule,
+            8 => self.show_info = !self.show_info,
+            _ => {}
+        }
+    }
+
+    fn click_menu(&mut self) -> bool {
+        let scale = self.scale();
+        let (mx, my) = self.mouse;
+        let items = self.menu_items();
+        for (row, (label, _)) in items.iter().enumerate() {
+            let y0 = (8 + row as i32 * 12 * scale - 2 * scale) as f32;
+            let y1 = y0 + (12 * scale) as f32;
+            let x0 = 4.0;
+            let x1 = (12 + label.chars().count() as i32 * 8 * scale) as f32;
+            if mx >= x0 && mx <= x1 && my >= y0 && my < y1 {
+                self.trigger_menu(row);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas) {
+        let (w, h) = (canvas.w as f32, canvas.h as f32);
+        let scale = self.scale();
+        let k = w.min(h) / 2.0 / self.size * self.zoom;
+        self.view = self.atoms.iter().map(|a| {
+            let v = self.rot.map(|row| dot(row, a.p));
+            let (_, cov, vdw) = element(&a.s);
+            let r = k * if self.space_fill { vdw } else { cov * 0.4 };
+            (w / 2.0 + self.pan.0 + v[0] * k, h / 2.0 + self.pan.1 - v[1] * k, v[2] * k, r)
+        }).collect();
+        // Vẽ tất cả nguyên tử trước (từ xa tới gần), sau đó vẽ các liên kết trụ 3D theo bộ đệm độ sâu
+        let mut atoms: Vec<usize> = (0..self.view.len()).filter(|&i| self.visible(i)).collect();
+        atoms.sort_by(|&a, &b| self.view[a].2.total_cmp(&self.view[b].2));
+        for &i in &atoms {
+            let (x, y, z, r) = self.view[i];
+            let color = element(&self.atoms[i].s).0;
+            canvas.ball(x, y, z, r, color, self.pick.contains(&i));
+        }
+        if !self.space_fill {
+            let mut bond_order: Vec<usize> = (0..self.bonds.len())
+                .filter(|&n| self.visible(self.bonds[n].a) && self.visible(self.bonds[n].b))
+                .collect();
+            bond_order.sort_by(|&m, &n| {
+                let zm = self.view[self.bonds[m].a].2 + self.view[self.bonds[m].b].2;
+                let zn = self.view[self.bonds[n].a].2 + self.view[self.bonds[n].b].2;
+                zm.total_cmp(&zn)
+            });
+            for n in bond_order {
+                let bond = &self.bonds[n];
+                let (va, vb) = (self.view[bond.a], self.view[bond.b]);
+                let (ca, cb) = (element(&self.atoms[bond.a].s).0, element(&self.atoms[bond.b].s).0);
+                let (dx, dy, dz) = (vb.0 - va.0, vb.1 - va.1, vb.2 - va.2);
+                // Pháp tuyến trên màn hình vuông góc với trục liên kết, hướng về phía `side`
+                let side = self.rot.map(|row| dot(row, bond.side));
+                let l = dx.hypot(dy);
+                let (mut nx, mut ny) = if l > 1e-3 {
+                    (-dy / l, dx / l)
+                } else {
+                    let sl = side[0].hypot(side[1]);
+                    if sl > 1e-3 { (side[0] / sl, -side[1] / sl) } else { (1.0, 0.0) }
+                };
+                if nx * side[0] - ny * side[1] < 0.0 { (nx, ny) = (-nx, -ny); }
+                let mut stroke = |off: f32, width: f32, from: f32, to: f32, c0: u32, c1: u32| {
+                    let p = |t: f32| [va.0 + dx * t + nx * off * k, va.1 + dy * t + ny * off * k, va.2 + dz * t];
+                    canvas.cylinder(p(from), p(to), (k * width).max(1.0), c0, c1);
+                };
+                if bond.aromatic && !self.kekule {
+                    stroke(0.0, 0.13, 0.0, 1.0, ca, cb);
+                    stroke(0.2, 0.06, 0.125, 0.275, ca, ca);
+                    stroke(0.2, 0.06, 0.4, 0.6, ca, cb);
+                    stroke(0.2, 0.06, 0.725, 0.875, cb, cb);
+                } else {
+                    match bond.order {
+                        // Hai nét bằng nhau, đối xứng qua trục, luôn vuông góc với hướng nhìn
+                        2 => { for off in [-0.1, 0.1] { stroke(off, 0.085, 0.0, 1.0, ca, cb); } }
+                        3 => { for off in [-0.15, 0.0, 0.15] { stroke(off, 0.075, 0.0, 1.0, ca, cb); } }
+                        _ => stroke(0.0, 0.16, 0.0, 1.0, ca, cb),
+                    }
+                }
+            }
+        }
+        if self.symbols || self.numbers {
+            for &i in &atoms {
+                let a = &self.atoms[i];
+                if a.s == "H" { continue; }
+                let (vx, vy, vz, vr) = self.view[i];
+                let symbol = if self.symbols { a.s.as_str() } else { "" };
+                let number = if self.numbers { (i + 1).to_string() } else { String::new() };
+                let label = format!("{symbol}{number}");
+                let text_w = (label.chars().count() as f32 * 8.0 - 1.0).max(0.0) * scale as f32;
+                let text_h = 7.0 * scale as f32;
+                let tx = (vx - text_w * 0.5).round() as i32;
+                let ty = (vy - text_h * 0.5).round() as i32;
+                let c = element(&a.s).0;
+                let lum = 0.299 * (c >> 16 & 255) as f32 + 0.587 * (c >> 8 & 255) as f32 + 0.114 * (c & 255) as f32;
+                let text_color = if lum < 110.0 { 0xffffff } else { 0x101418 };
+                canvas.text_on_ball(tx, ty, &label, text_color, scale, vx, vy, vz, vr);
+            }
+        }
+        canvas.resolve();
+        // Trục tọa độ ở góc dưới trái, vẽ đè lên phân tử từ xa tới gần
+        let unit = scale as f32;
+        let origin = (60.0 * unit, h - 60.0 * unit);
+        let mut triad: Vec<(f32, f32, f32, &str, u32)> = [("X", 0xd62728), ("Y", 0x2ca02c), ("Z", 0x1f4fd6)]
+            .into_iter().enumerate()
+            .map(|(n, (name, color))| (self.rot[0][n], -self.rot[1][n], self.rot[2][n], name, color))
+            .collect();
+        triad.sort_by(|a, b| a.2.total_cmp(&b.2));
+        if self.axes {
+            for &(dx, dy, _, _, color) in &triad {
+                let tip = (origin.0 + dx * 40.0 * unit, origin.1 + dy * 40.0 * unit);
+                canvas.line_2d(origin, tip, 3.0 * unit, color);
+                for side in [-1.0, 1.0] {
+                    let back = (tip.0 - (dx * 9.0 + side * dy * 5.0) * unit, tip.1 - (dy * 9.0 - side * dx * 5.0) * unit);
+                    canvas.line_2d(tip, back, 2.5 * unit, color);
+                }
+            }
+        }
+        for (row, (help, active)) in self.menu_items().iter().enumerate() {
+            let color = match active {
+                Some(true) => 0x1e293b,
+                Some(false) => 0x86909c,
+                None => 0x475569,
+            };
+            canvas.text(8, 8 + row as i32 * 12 * scale, help, color, scale);
+        }
+        if self.axes {
+            for &(dx, dy, _, name, color) in &triad {
+                let (x, y) = (origin.0 + dx * 51.0 * unit, origin.1 + dy * 51.0 * unit);
+                canvas.text(x as i32 - 4 * scale, y as i32 - 4 * scale, name, color, scale);
+            }
+        }
+        if self.show_info {
+            let lines = [
+                format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+                "Chemistry, Materials & Drug Discovery View".to_string(),
+                "Developer: Le Nhan Pham".to_string(),
+                "GitHub: github.com/lenhanpham/CMDView".to_string(),
+                "(Click I: Info or press I / Esc to close)".to_string(),
+            ];
+            let max_chars = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as i32;
+            let pad_x = 14 * scale;
+            let pad_y = 12 * scale;
+            let line_h = 14 * scale;
+            let box_w = max_chars * 8 * scale + pad_x * 2;
+            let box_h = lines.len() as i32 * line_h + pad_y * 2 - 4 * scale;
+            let bx = (canvas.w - box_w) / 2;
+            let by = (canvas.h - box_h) / 2;
+            canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.94);
+            for (idx, line) in lines.iter().enumerate() {
+                let color = if idx == 0 { 0x0f172a } else if idx == lines.len() - 1 { 0x64748b } else { 0x334155 };
+                canvas.text(bx + pad_x, by + pad_y + idx as i32 * line_h, line, color, scale);
+            }
+        }
+    }
+
+    fn click(&mut self) {
+        if self.click_menu() { return; }
+        let hit = (0..self.view.len())
+            .filter(|&i| {
+                let v = self.view[i];
+                self.visible(i) && (v.0 - self.mouse.0).hypot(v.1 - self.mouse.1) < v.3.max(6.0)
+            })
+            .max_by(|&a, &b| self.view[a].2.total_cmp(&self.view[b].2));
+        match hit {
+            None => self.pick.clear(),
+            Some(i) => {
+                if self.pick.len() == 3 { self.pick.clear(); }
+                if !self.pick.contains(&i) { self.pick.push(i); }
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() { return; }
+        let attrs = Window::default_attributes().with_title("XYZ Viewer").with_inner_size(LogicalSize::new(900, 700))
+            // Icon trên thanh tiêu đề và thanh tác vụ (ảnh RGBA 64×64)
+            .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).ok());
+        let window = Rc::new(el.create_window(attrs).expect("failed to create window"));
+        let context = softbuffer::Context::new(window.clone()).expect("failed to create graphics context");
+        self.surface = Some(softbuffer::Surface::new(&context, window.clone()).expect("failed to create drawing surface"));
+        window.request_redraw();
+        self.window = Some(window);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => return el.exit(),
+            WindowEvent::RedrawRequested => return self.draw(),
+            WindowEvent::Resized(_) => {}
+            WindowEvent::DroppedFile(path) => self.open(&path),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32, position.y as f32);
+                let (dx, dy) = (x - self.mouse.0, y - self.mouse.1);
+                self.mouse = (x, y);
+                let Some(button) = self.drag else { return };
+                self.moved += dx.abs() + dy.abs();
+                if button == MouseButton::Right || self.mods.shift_key() {
+                    self.pan.0 += dx;
+                    self.pan.1 += dy;
+                } else {
+                    self.rotate(dy * 0.01, dx * 0.01);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    self.drag = Some(button);
+                    self.moved = 0.0;
+                } else {
+                    self.drag = None;
+                    if button == MouseButton::Left && self.moved < 5.0 { self.click(); }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
+                };
+                // Giới hạn mức thu phóng
+                self.zoom = (self.zoom * (steps * 0.1).exp()).clamp(0.2, MAX_ZOOM);
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.logical_key.as_ref() {
+                    Key::Character("h" | "H") => self.show_h = !self.show_h,
+                    Key::Character("l" | "L") => self.symbols = !self.symbols,
+                    Key::Character("n" | "N") => self.numbers = !self.numbers,
+                    Key::Character("s" | "S") => self.space_fill = !self.space_fill,
+                    Key::Character("r" | "R") => self.reset(),
+                    Key::Character("a" | "A") => self.axes = !self.axes,
+                    Key::Character("k" | "K") => self.kekule = !self.kekule,
+                    Key::Character("b" | "B") => self.cycle_method(),
+                    Key::Character("i" | "I") => self.show_info = !self.show_info,
+                    Key::Named(NamedKey::Escape) => { self.show_info = false; self.pick.clear(); }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        if let Some(w) = &self.window { w.request_redraw(); }
+    }
+}
+
+/// Ghi lỗi ra file log; trên Windows còn hiện hộp thoại vì không có cửa sổ dòng lệnh
+fn report(error: &str) {
+    let log = std::env::temp_dir().join("xyzview-error.log");
+    let _ = std::fs::write(&log, error);
+    eprintln!("{error}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(window: *mut core::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
+        }
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = wide(&format!("{error}\n\nSaved to: {}", log.display()));
+        let title = wide("XYZ Viewer Error");
+        // 0x10: biểu tượng lỗi
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x10) };
+    }
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| report(&info.to_string())));
+    let mut app = App::new();
+    if let Some(path) = std::env::args_os().nth(1) { app.open(Path::new(&path)); }
+    if let Err(e) = EventLoop::new().and_then(|el| el.run_app(&mut app)) {
+        report(&e.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(app: &mut App, w: i32, h: i32) -> Vec<u32> {
+        let mut px = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        buf.reset(px.len());
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+        app.paint(&mut canvas);
+        px
+    }
+
+    fn load_xyz(text: &str) -> App {
+        let mut app = App::new();
+        let (mut atoms, file_bonds) = formats::parse("xyz", text).unwrap();
+        let n = atoms.len() as f32;
+        let center = atoms.iter().fold([0.0; 3], |c, a| [c[0] + a.p[0] / n, c[1] + a.p[1] / n, c[2] + a.p[2] / n]);
+        for a in &mut atoms { a.p = sub(a.p, center); }
+        app.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
+        for i in 0..atoms.len() {
+            for j in i + 1..atoms.len() {
+                let (a, b) = (&atoms[i], &atoms[j]);
+                if a.s == "H" && b.s == "H" { continue; }
+                let max = element(&a.s).1 + element(&b.s).1 + 0.4;
+                let d = len(sub(a.p, b.p));
+                if d > 0.4 && d < max { app.pairs.push((i, j)); }
+            }
+        }
+        app.atoms = atoms;
+        app.file_bonds = file_bonds;
+        app.method = Method::Valence;
+        app.perceive();
+        app.axes = false;
+        app
+    }
+
+    #[test]
+    fn bond_starts_at_sphere_surface_not_center_across_rotations() {
+        // Hai nguyên tử O (đỏ) và N (xanh dương) nối đơn, xoay nhiều góc 3D
+        let mut app = load_xyz("2\n\nO -0.7 0.0 0.0\nN 0.7 0.0 0.0\n");
+        let (w, h) = (400, 400);
+        for deg in [0.0f32, 20.0, 45.0, 65.0, -35.0, -70.0] {
+            app.reset();
+            app.axes = false;
+            app.rotate(0.25, deg.to_radians());
+            let mut px = vec![0xffffffu32; (w * h) as usize];
+            let mut buf = Buffers::default();
+            buf.reset(px.len());
+            let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+            app.paint(&mut canvas);
+
+            // Tại tâm hình chiếu của từng quả cầu, độ sâu phải thuộc mặt cầu (không bị que đè lên)
+            for &(vx, vy, vz, vr) in &app.view {
+                let (ix, iy) = (vx as i32, vy as i32);
+                let z_center = buf.z[(iy * w + ix) as usize];
+                let expected_sphere_z = vz + vr;
+                // Nếu liên kết hướng gần thẳng về phía mắt, một phần ống có thể trồi ra ở tâm;
+                // ở các góc <= 70° tâm hình chiếu phải luôn là mặt cầu (hoặc che bởi quả cầu phía trước).
+                assert!(
+                    z_center >= expected_sphere_z - 1.0,
+                    "deg={deg}: center depth {z_center} < sphere front {expected_sphere_z}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sphere_occludes_interior_of_tilted_cylinder() {
+        // Thử trực tiếp 1 quả cầu tại (200, 200, 0) bán kính 40 và 1 trụ đi từ tâm ra phía trước góc 45°
+        let (w, h) = (400, 400);
+        let mut px = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        buf.reset(px.len());
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+
+        let r = 40.0f32;
+        let half = 10.0f32;
+        canvas.ball(200.0, 200.0, 0.0, r, 0xff0000, false);
+        canvas.cylinder([200.0, 200.0, 0.0], [300.0, 200.0, 100.0], half * 2.0, 0x0000ff, 0x0000ff);
+        canvas.resolve();
+
+        // Điểm giao chính xác dọc trục y=200: x + sqrt(2)*half = sqrt(r^2 - x^2)
+        // Với r=40, half=10: x ≈ 20.11
+        let is_red_dominant = |c: u32| (c >> 16 & 255) > (c & 255) + 40;
+        let is_blue_dominant = |c: u32| (c & 255) > (c >> 16 & 255) + 40;
+
+        // Tâm quả cầu và phần bên trong quả cầu (dx = 0..16) phải là màu đỏ của quả cầu
+        for dx in 0..=16 {
+            let c = px[(200 * w + 200 + dx) as usize];
+            assert!(is_red_dominant(c), "dx={dx}: expected red sphere, got #{c:06x}");
+        }
+        // Phần nhô ra ngoài mặt cầu (dx = 24..70) phải là màu xanh của que liên kết
+        for dx in 24..=70 {
+            let c = px[(200 * w + 200 + dx) as usize];
+            assert!(is_blue_dominant(c), "dx={dx}: expected blue cylinder, got #{c:06x}");
+        }
+    }
+
+    #[test]
+    fn cylinder_aligned_with_z_axis_hidden_behind_front_sphere() {
+        let (w, h) = (200, 200);
+        let mut px = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        buf.reset(px.len());
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+
+        canvas.ball(100.0, 100.0, 0.0, 30.0, 0x00ff00, false);
+        canvas.ball(100.0, 100.0, 80.0, 30.0, 0xff0000, false);
+        canvas.cylinder([100.0, 100.0, 0.0], [100.0, 100.0, 80.0], 16.0, 0x0000ff, 0x0000ff);
+        canvas.resolve();
+
+        // Quả cầu đỏ phía trước che hoàn toàn liên kết xanh dọc trục Z
+        let c = px[(100 * w + 100) as usize];
+        assert!((c >> 16 & 255) > 150 && (c & 255) < 50, "expected red front sphere, got #{c:06x}");
+    }
+
+    #[test]
+    fn multi_bonds_and_space_fill_render_cleanly() {
+        for path in ["tests/C2H2.xyz", "tests/C2H4.xyz"] {
+            let text = std::fs::read_to_string(path).unwrap();
+            let mut app = load_xyz(&text);
+            app.axes = true;
+            for &(ax, ay) in &[(0.0f32, 0.0f32), (0.5, 0.8), (0.2, 1.35)] {
+                app.reset();
+                app.rotate(ax, ay);
+                let px = render(&mut app, 300, 240);
+                assert!(px.iter().any(|&c| c != 0xffffff));
+            }
+            app.space_fill = true;
+            let px = render(&mut app, 300, 240);
+            assert!(px.iter().any(|&c| c != 0xffffff));
+        }
+    }
+
+    #[test]
+    fn labels_and_numbers_are_centered_on_atoms() {
+        let mut app = load_xyz("1\n\nC 0.0 0.0 0.0\n");
+        let (w, h) = (200, 200);
+        for (symbols, numbers) in [(true, false), (false, true), (true, true)] {
+            app.symbols = symbols;
+            app.numbers = numbers;
+            let px = render(&mut app, w, h);
+            let (cx, cy) = (app.view[0].0, app.view[0].1);
+            // Tìm hộp bao các điểm ảnh chữ (màu #101418 trên nguyên tử C sáng) trong vùng quả cầu
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0, h, 0);
+            for y in 60..140 {
+                for x in 60..140 {
+                    if px[(y * w + x) as usize] == 0x101418 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(min_x <= max_x && min_y <= max_y, "label pixels not found");
+            let mid_x = (min_x + max_x) as f32 * 0.5;
+            let mid_y = (min_y + max_y) as f32 * 0.5;
+            assert!((mid_x - cx).abs() <= 2.0, "symbols={symbols} numbers={numbers}: mid_x={mid_x}, cx={cx}");
+            assert!((mid_y - cy).abs() <= 2.0, "symbols={symbols} numbers={numbers}: mid_y={mid_y}, cy={cy}");
+        }
+    }
+
+    #[test]
+    fn label_hidden_behind_front_atom_and_front_bond() {
+        // Trường hợp 1: Nguyên tử C (nhãn tối #101418) nằm ngay phía sau nguyên tử O (đỏ, nhãn trắng #ffffff)
+        let mut app = load_xyz("2\n\nC 0.0 0.0 -2.0\nO 0.0 0.0 2.0\n");
+        app.symbols = true;
+        app.numbers = true;
+        let (w, h) = (200, 200);
+        let px = render(&mut app, w, h);
+        // Nhãn tối (#101418) của C phía sau không được phép xuất hiện đè lên O phía trước
+        let mut dark_label_pixels = 0;
+        let mut white_label_pixels = 0;
+        for y in 70..130 {
+            for x in 70..130 {
+                let c = px[(y * w + x) as usize];
+                if c == 0x101418 { dark_label_pixels += 1; }
+                if c == 0xffffff { white_label_pixels += 1; }
+            }
+        }
+        assert_eq!(dark_label_pixels, 0, "back atom's label leaked through front atom");
+        assert!(white_label_pixels > 10, "front atom's label should be visible");
+
+        // Trường hợp 2: Một liên kết nằm phía trước che ngang tâm nguyên tử C phía sau
+        let mut app = load_xyz("3\n\nC 0.0 0.0 -2.0\nN -0.7 0.0 2.0\nN 0.7 0.0 2.0\n");
+        app.symbols = true;
+        let px = render(&mut app, w, h);
+        // Đường ngang y=100 (giữa liên kết N-N ở z=+2.0) không được bị nhãn đen của C đè lên
+        let mut dark_on_bond = 0;
+        for x in 90..110 {
+            if px[(100 * w + x) as usize] == 0x101418 { dark_on_bond += 1; }
+        }
+        assert_eq!(dark_on_bond, 0, "back atom's label leaked through front bond");
+
+        // Trường hợp 3: Liên kết mọc ra từ mặt trước của chính nguyên tử C hướng về phía mắt phải che phần nhãn phía sau nó
+        let mut app = load_xyz("2\n\nC 0.0 0.0 -1.0\nN 0.0 0.0 0.5\n");
+        app.symbols = true;
+        app.rotate(0.0, 0.15);
+        let px = render(&mut app, w, h);
+        // N phía trước che phần lớn hoặc toàn bộ nhãn C phía sau khi nhìn gần dọc trục
+        let mut white_n = 0;
+        for y in 70..130 {
+            for x in 70..130 {
+                if px[(y * w + x) as usize] == 0xffffff { white_n += 1; }
+            }
+        }
+        assert!(white_n > 5, "front N label should remain visible");
+    }
+
+    #[test]
+    fn left_click_on_menu_options_toggles_state() {
+        let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+        let mut app = load_xyz(&c2h4);
+        app.axes = true;
+        app.zoom = 2.0;
+
+        let click_row = |app: &mut App, row: i32| {
+            app.mouse = (20.0, (8 + row * 12 + 4) as f32);
+            app.click();
+        };
+
+        assert!(app.show_h);
+        click_row(&mut app, 0);
+        assert!(!app.show_h);
+
+        assert!(!app.symbols);
+        click_row(&mut app, 1);
+        assert!(app.symbols);
+
+        assert!(!app.numbers);
+        click_row(&mut app, 2);
+        assert!(app.numbers);
+
+        assert!(!app.space_fill);
+        click_row(&mut app, 3);
+        assert!(app.space_fill);
+
+        assert!(app.axes);
+        click_row(&mut app, 4);
+        assert!(!app.axes);
+
+        assert_eq!(app.zoom, 2.0);
+        click_row(&mut app, 5); // R: Reset
+        assert_eq!(app.zoom, 1.0);
+
+        assert!(app.method == Method::Valence);
+        click_row(&mut app, 6); // B: Bond order
+        assert!(app.method == Method::Length);
+
+        assert!(!app.kekule);
+        click_row(&mut app, 7); // K: Kekule
+        assert!(app.kekule);
+
+        assert!(!app.show_info);
+        click_row(&mut app, 8); // I: Info
+        assert!(app.show_info);
+        let px = render(&mut app, 500, 300);
+        assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
+        click_row(&mut app, 8); // Toggle off
+        assert!(!app.show_info);
+    }
+}

@@ -1,0 +1,28 @@
+// Nhúng icon vào file .exe khi biên dịch trên Windows
+
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+
+    #[cfg(windows)]
+    {
+        let manifest_dir = PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR").unwrap()
+        );
+
+        let icon_path = manifest_dir.join("assets").join("icon.ico");
+
+        if !icon_path.exists() {
+            panic!("Icon file not found: {}", icon_path.display());
+        }
+
+        if let Err(e) = winresource::WindowsResource::new()
+            .set_icon(icon_path.to_str().unwrap())
+            .compile()
+        {
+            panic!("Failed to embed Windows icon: {e}");
+        }
+    }
+}
+

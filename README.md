@@ -1,0 +1,67 @@
+<p align="center">
+  <a href="https://github.com/lenhanpham/CMDView">
+    <picture>
+      <img src="resources/CMDView-logo.png" alt="CMDView" style="width: 50%;">
+    </picture>
+  </a>
+</p>
+<p align="center">
+  <a href="https://www.rust-lang.org/">
+    <img src="https://img.shields.io/badge/Rust-1.70+-orange.svg" alt="Rust">
+  </a>
+  <a href="https://github.com/lenhanpham/CMDView/actions/workflows/build.yml">
+    <img src="https://github.com/lenhanpham/CMDView/actions/workflows/build.yml/badge.svg" alt="Build Status">
+  </a>
+</p>
+
+CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight, pure-CPU 3D molecular and crystal structure viewer written in Rust—no OpenGL, DirectX, or GPU driver required.
+
+## Features
+
+- **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, and `CIF`/`mmCIF` (with symmetry expansion).
+- **Pure-CPU 3D Rendering**: Per-pixel depth-buffered spheres and 3D bond cylinders with anti-aliasing, CPK coloring, and both ball-and-stick and space-fill (van der Waals) modes.
+- **Bond Perception**: Single, double, triple, and aromatic (dashed or Kekulé) bonds via valence, bond-length, single-only, or file-defined algorithms.
+- **Interactive Measurements**: Click 2 atoms for bond distance (Å) or 3 atoms for bond angle (°), with centered atom labels, numbers, and 3D coordinate axes.
+
+## Quick Start
+
+```bash
+# Clone the repository
+git clone https://github.com/lenhanpham/CMDView
+cd CMDView
+
+# Build in release mode
+cargo build --release
+
+# Run all tests
+cargo test
+
+# Open a structure file (or launch and drag-and-drop a file into the window)
+cargo run --release -- tests/C2H4.xyz
+```
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| **Left drag** | Rotate 3D structure |
+| **Right drag** / **Shift + Left drag** | Pan |
+| **Scroll wheel** | Zoom in / out |
+| **Left click** | Select atoms to measure distance (2) or angle (3) |
+| **Drag & drop** | Open a structure file |
+| **`H`** | Show / hide hydrogens |
+| **`L`** / **`N`** | Toggle centered element labels / atom numbers |
+| **`S`** | Toggle space-fill (spheres) mode |
+| **`A`** | Toggle 3D coordinate axes |
+| **`B`** | Cycle bond-order method (`valence`, `length`, `single`, `from file`) |
+| **`K`** | Toggle Kekulé / aromatic ring display |
+| **`I`** | Show / hide developer and version info |
+| **`R`** / **`Esc`** | Reset view / clear selection |
+
+## License
+
+Not decided
+
+## Contributing
+
+Le Nhan Pham
