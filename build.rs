@@ -19,6 +19,8 @@ fn main() {
 
         if let Err(e) = winresource::WindowsResource::new()
             .set_icon(icon_path.to_str().unwrap())
+            .set("CompanyName", "Le Nhan Pham")
+            .set("LegalCopyright", "Copyright (c) Le Nhan Pham")
             .compile()
         {
             panic!("Failed to embed Windows icon: {e}");
