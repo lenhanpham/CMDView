@@ -1,5 +1,6 @@
 // Nhúng icon vào file .exe khi biên dịch trên Windows
 
+#[cfg(windows)]
 use std::path::PathBuf;
 
 fn main() {
