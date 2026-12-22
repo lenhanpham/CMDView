@@ -1,7 +1,7 @@
 <p align="center">
   <a href="https://github.com/lenhanpham/CMDView">
     <picture>
-      <img src="resources/CMDView-logo.png" alt="CMDView" style="width: 50%;">
+      <img src="resources/CMDView-logo.png" alt="CMDView" style="width: 25%;">
     </picture>
   </a>
 </p>
