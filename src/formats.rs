@@ -1,9 +1,27 @@
-//! Đọc file XYZ, PDB, MOL/SDF (V2000, V3000), MOL2 và CIF
+//! Đọc file XYZ, PDB, MOL/SDF (V2000, V3000), MOL2, CIF và output Gaussian/ORCA (.log, .out)
 use crate::{element, is_metal, len, sub, symbol, Atom};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
 
 /// (nguyên tử 1, nguyên tử 2, bậc); bậc 4 = liên kết thơm
 pub type FileBonds = Vec<(usize, usize, u8)>;
 pub type Structure = (Vec<Atom>, FileBonds);
+
+const OUTPUT_CHUNK: usize = 64 * 1024;
+const OUTPUT_OVERLAP: usize = 64;
+
+/// Đọc cấu trúc từ đường dẫn file; với output Gaussian/ORCA (.log, .out) chỉ đọc ngược từ cuối theo từng khối nhỏ
+pub fn open(path: &Path) -> Option<Structure> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if matches!(ext.as_str(), "log" | "out") {
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        return parse_output_reader(&mut file, len, OUTPUT_CHUNK);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    parse(&ext, &text)
+}
 
 pub fn parse(ext: &str, text: &str) -> Option<Structure> {
     let s = match ext {
@@ -11,6 +29,11 @@ pub fn parse(ext: &str, text: &str) -> Option<Structure> {
         "mol" | "sdf" => mol(text),
         "mol2" => mol2(text),
         "cif" | "mmcif" => cif(text),
+        "log" | "out" => {
+            let bytes = text.as_bytes();
+            let mut cur = Cursor::new(bytes);
+            parse_output_reader(&mut cur, bytes.len() as u64, OUTPUT_CHUNK)
+        }
         _ => xyz(text),
     }?;
     let n = s.0.len();
@@ -274,4 +297,169 @@ fn grow(cell: [f32; 6], mut ops: Vec<[[f32; 4]; 3]>, sites: Vec<(String, [f32; 3
         }
     }
     Some(out.into_iter().map(|(i, f)| Atom { s: unit[i].0.clone(), p: cart(f) }).collect())
+}
+
+#[derive(Clone, Copy)]
+enum OutputKind {
+    Gaussian,
+    Orca,
+}
+
+const HEADERS: [(&[u8], OutputKind); 4] = [
+    (b"Standard orientation:", OutputKind::Gaussian),
+    (b"Input orientation:", OutputKind::Gaussian),
+    (b"Z-Matrix orientation:", OutputKind::Gaussian),
+    (b"CARTESIAN COORDINATES (ANGSTROEM)", OutputKind::Orca),
+];
+
+fn is_dashes(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 10 && t.bytes().all(|b| b == b'-')
+}
+
+fn read_lossy_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> Option<String> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf).ok()?;
+    (n > 0).then(|| String::from_utf8_lossy(buf).into_owned())
+}
+
+/// Đọc ngược từ cuối file theo từng khối `chunk_size` để trích xuất bộ tọa độ cuối cùng (Gaussian / ORCA)
+pub fn parse_output_reader<R: Read + Seek>(file: &mut R, len: u64, chunk_size: usize) -> Option<Structure> {
+    if len == 0 { return None; }
+    let chunk_size = chunk_size.max(OUTPUT_OVERLAP);
+    let mut buf = vec![0u8; chunk_size + OUTPUT_OVERLAP];
+    let mut pos = len;
+    let mut fallback: Option<Vec<Atom>> = None;
+
+    while pos > 0 {
+        let start = pos.saturating_sub(chunk_size as u64);
+        let read_end = pos.saturating_add(OUTPUT_OVERLAP as u64).min(len);
+        let buf_len = (read_end - start) as usize;
+        let fresh_len = (pos - start) as usize;
+
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut buf[..buf_len]).ok()?;
+
+        // Tìm tất cả tiêu đề khối tọa độ bắt đầu trong vùng mới đọc [0..fresh_len)
+        let mut hits: Vec<(usize, OutputKind)> = vec![];
+        for &(needle, kind) in &HEADERS {
+            if buf_len < needle.len() { continue; }
+            let limit = fresh_len.min(buf_len - needle.len() + 1);
+            let first = needle[0];
+            let mut i = 0;
+            while i < limit {
+                if buf[i] == first && buf[i..i + needle.len()] == *needle {
+                    hits.push((i, kind));
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // Duyệt từ dưới lên trên (offset lớn nhất trước)
+        hits.sort_by(|a, b| b.0.cmp(&a.0));
+
+        for (idx, kind) in hits {
+            let offset = start + idx as u64;
+            if let Some((atoms, complete)) = parse_block_at(file, offset, kind) {
+                if !atoms.is_empty() {
+                    if complete {
+                        return Some((atoms, vec![]));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(atoms);
+                    }
+                }
+            }
+        }
+        pos = start;
+    }
+    fallback.map(|atoms| (atoms, vec![]))
+}
+
+fn parse_block_at<R: Read + Seek>(file: &mut R, offset: u64, kind: OutputKind) -> Option<(Vec<Atom>, bool)> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    match kind {
+        OutputKind::Gaussian => parse_gaussian_block(&mut reader),
+        OutputKind::Orca => parse_orca_block(&mut reader),
+    }
+}
+
+fn parse_gaussian_block<R: BufRead>(reader: &mut R) -> Option<(Vec<Atom>, bool)> {
+    let mut raw = Vec::new();
+    let header = read_lossy_line(reader, &mut raw)?;
+    if !matches!(
+        header.trim(),
+        "Standard orientation:" | "Input orientation:" | "Z-Matrix orientation:"
+    ) {
+        return None;
+    }
+    // Bỏ qua 2 dòng phân cách '-----' bao quanh tiêu đề cột
+    let mut dashes = 0;
+    for _ in 0..6 {
+        let line = read_lossy_line(reader, &mut raw)?;
+        if is_dashes(&line) {
+            dashes += 1;
+            if dashes == 2 { break; }
+        }
+    }
+    if dashes < 2 { return None; }
+
+    let mut atoms = vec![];
+    while let Some(line) = read_lossy_line(reader, &mut raw) {
+        if is_dashes(&line) {
+            return (!atoms.is_empty()).then_some((atoms, true));
+        }
+        let w = words(&line);
+        let parsed = match w[..] {
+            // Gaussian 03/09/16: Center, Atomic Number, Atomic Type, X, Y, Z
+            [center, z, atype, x, y, zc]
+                if center.parse::<usize>().is_ok() && atype.parse::<i32>().is_ok() =>
+            {
+                let z_num: i32 = z.parse().ok()?;
+                Some((z_num, z, x, y, zc))
+            }
+            // Gaussian 98: Center, Atomic Number, X, Y, Z
+            [center, z, x, y, zc] if center.parse::<usize>().is_ok() => {
+                let z_num: i32 = z.parse().ok()?;
+                Some((z_num, z, x, y, zc))
+            }
+            _ => None,
+        }?;
+        let (z_num, z_str, x, y, zc) = parsed;
+        if z_num <= 0 { continue; } // Bỏ nguyên tử giả (X / Bq)
+        atoms.push(atom(z_str, x, y, zc)?);
+    }
+    (!atoms.is_empty()).then_some((atoms, false))
+}
+
+fn parse_orca_block<R: BufRead>(reader: &mut R) -> Option<(Vec<Atom>, bool)> {
+    let mut raw = Vec::new();
+    let header = read_lossy_line(reader, &mut raw)?;
+    if header.trim() != "CARTESIAN COORDINATES (ANGSTROEM)" {
+        return None;
+    }
+    let sep = read_lossy_line(reader, &mut raw)?;
+    if !is_dashes(&sep) { return None; }
+
+    let mut atoms = vec![];
+    while let Some(line) = read_lossy_line(reader, &mut raw) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_dashes(trimmed) {
+            return (!atoms.is_empty()).then_some((atoms, true));
+        }
+        let w = words(trimmed);
+        if let [sym, x, y, z] = w[..] {
+            if sym.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic()) {
+                if sym.eq_ignore_ascii_case("DA") { continue; } // Bỏ nguyên tử giả (DA)
+                if let Some(a) = atom(sym, x, y, z) {
+                    atoms.push(a);
+                    continue;
+                }
+            }
+        }
+        return (!atoms.is_empty()).then_some((atoms, true));
+    }
+    (!atoms.is_empty()).then_some((atoms, false))
 }

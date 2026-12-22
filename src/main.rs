@@ -391,7 +391,7 @@ impl App {
             window: None, surface: None, atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
             rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_info: false, mouse: (0.0, 0.0), drag: None,
-            moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, or cif file into the window".into(),
+            moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, cif, log, or out file into the window".into(),
             buf: Buffers::default(), last_k: 1.0, last_bond_click: None,
         };
         a.reset();
@@ -404,9 +404,7 @@ impl App {
         self.pick.clear();
     }
     fn open(&mut self, path: &Path) {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned());
-        let Some((mut atoms, file_bonds)) = text.ok().and_then(|t| formats::parse(&ext, &t)) else {
+        let Some((mut atoms, file_bonds)) = formats::open(path) else {
             self.message = format!("Failed to read file: {}", path.display());
             return;
         };
@@ -1317,5 +1315,111 @@ mod tests {
         // Trans (180°): D ngược hướng -Y với A
         app.atoms[3].p = [app.atoms[2].p[0], app.atoms[2].p[1] - 1.0, app.atoms[2].p[2]];
         assert_eq!(app.measure(), "Dihedral C1–C2–C3–C4: 180.00°");
+    }
+
+    #[test]
+    fn gaussian_output_reads_last_coordinates_backward_across_chunks() {
+        let mut log = String::new();
+        // Bước tối ưu hóa 1 (cũ - không được chọn)
+        log.push_str(
+            "                         Standard orientation:\n\
+ ---------------------------------------------------------------------\n\
+ Center     Atomic      Atomic             Coordinates (Angstroms)\n\
+ Number     Number       Type             X           Y           Z\n\
+ ---------------------------------------------------------------------\n\
+      1          6           0        9.999999    0.000000    0.000000\n\
+      2          8           0        8.888888    0.000000    0.000000\n\
+ ---------------------------------------------------------------------\n",
+        );
+        // Phần đệm lớn ở giữa
+        for _ in 0..40 { log.push_str(" SCF Done:  E(RB3LYP) =  -113.30000000     A.U. after 10 cycles\n"); }
+        // Bước tối ưu hóa cuối (phải được trích xuất)
+        log.push_str(
+            "                         Standard orientation:\n\
+ ---------------------------------------------------------------------\n\
+ Center     Atomic      Atomic             Coordinates (Angstroms)\n\
+ Number     Number       Type             X           Y           Z\n\
+ ---------------------------------------------------------------------\n\
+      1          6           0       -0.600000    0.100000    0.200000\n\
+      2          8           0        0.600000   -0.100000   -0.200000\n\
+      3          1           0       -1.100000    0.900000    0.000000\n\
+ ---------------------------------------------------------------------\n",
+        );
+        // Phần tần số / thông tin cuối file dài hơn kích thước chunk nhỏ
+        for _ in 0..30 { log.push_str(" Frequencies --   1500.0000   1600.0000   3100.0000\n"); }
+        log.push_str(" Normal termination of Gaussian 16.\n");
+
+        // Kiểm tra với nhiều kích thước chunk nhỏ (kể cả khi tiêu đề/bảng bị cắt ngang ranh giới chunk)
+        for chunk in [64usize, 113, 256, 64 * 1024] {
+            let mut cur = std::io::Cursor::new(log.as_bytes());
+            let (atoms, bonds) = formats::parse_output_reader(&mut cur, log.len() as u64, chunk).unwrap();
+            assert!(bonds.is_empty());
+            assert_eq!(atoms.len(), 3);
+            assert_eq!(atoms[0].s, "C");
+            assert_eq!(atoms[1].s, "O");
+            assert_eq!(atoms[2].s, "H");
+            assert!((atoms[0].p[0] - (-0.6)).abs() < 1e-4);
+            assert!((atoms[1].p[0] - 0.6).abs() < 1e-4);
+        }
+
+        // Trường hợp bảng cuối bị cắt dở do job dừng giữa chừng: lùi về bảng hoàn chỉnh trước đó
+        let mut crashed = log.clone();
+        crashed.push_str(
+            "                         Standard orientation:\n\
+ ---------------------------------------------------------------------\n\
+ Center     Atomic      Atomic             Coordinates (Angstroms)\n\
+ Number     Number       Type             X           Y           Z\n\
+ ---------------------------------------------------------------------\n\
+      1          6           0        5.555555    0.000000    0.000000\n",
+        );
+        let mut cur = std::io::Cursor::new(crashed.as_bytes());
+        let (atoms, _) = formats::parse_output_reader(&mut cur, crashed.len() as u64, 128).unwrap();
+        assert_eq!(atoms.len(), 3);
+        assert!((atoms[0].p[0] - (-0.6)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orca_output_reads_last_coordinates_backward_across_chunks() {
+        let mut out = String::new();
+        out.push_str(
+            "---------------------------------\n\
+CARTESIAN COORDINATES (ANGSTROEM)\n\
+---------------------------------\n\
+  C     9.000000    0.000000    0.000000\n\
+  H     9.900000    0.000000    0.000000\n\
+\n\
+----------------------------\n\
+CARTESIAN COORDINATES (A.U.)\n\
+----------------------------\n",
+        );
+        for _ in 0..30 { out.push_str("  ITERATION    1   -78.123456789\n"); }
+        out.push_str(
+            "---------------------------------\n\
+CARTESIAN COORDINATES (ANGSTROEM)\n\
+---------------------------------\n\
+  N     -0.550000    0.000000    0.000000\n\
+  N      0.550000    0.000000    0.000000\n\
+  H     -1.050000    0.850000    0.000000\n\
+  H      1.050000   -0.850000    0.000000\n\
+\n\
+----------------------------\n\
+CARTESIAN COORDINATES (A.U.)\n\
+----------------------------\n\
+  0 N     7.0000   0   14.007  -1.039349   0.000000   0.000000\n",
+        );
+        for _ in 0..25 { out.push_str("                         ****ORCA TERMINATED NORMALLY****\n"); }
+
+        for chunk in [64usize, 97, 256, 64 * 1024] {
+            let mut cur = std::io::Cursor::new(out.as_bytes());
+            let (atoms, bonds) = formats::parse_output_reader(&mut cur, out.len() as u64, chunk).unwrap();
+            assert!(bonds.is_empty());
+            assert_eq!(atoms.len(), 4);
+            assert_eq!(atoms[0].s, "N");
+            assert_eq!(atoms[1].s, "N");
+            assert_eq!(atoms[2].s, "H");
+            assert_eq!(atoms[3].s, "H");
+            assert!((atoms[0].p[0] - (-0.55)).abs() < 1e-4);
+            assert!((atoms[3].p[1] - (-0.85)).abs() < 1e-4);
+        }
     }
 }
