@@ -4,8 +4,8 @@ use crate::Atom;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Mã hóa bộ đệm màu `0x00RRGGBB` thành ảnh PNG RGB 300 DPI (nén zlib/DEFLATE thuần Rust)
-pub fn encode_png(w: u32, h: u32, px: &[u32]) -> Vec<u8> {
+/// Mã hóa bộ đệm màu `0x00RRGGBB` thành ảnh PNG RGB theo mật độ `dpi` (nén zlib/DEFLATE thuần Rust)
+pub fn encode_png(w: u32, h: u32, px: &[u32], dpi: u32) -> Vec<u8> {
     assert_eq!(px.len(), (w as usize) * (h as usize));
     let row_bytes = (w as usize) * 3;
     let mut filtered = Vec::with_capacity((row_bytes + 1) * h as usize);
@@ -34,10 +34,11 @@ pub fn encode_png(w: u32, h: u32, px: &[u32]) -> Vec<u8> {
     ihdr[9] = 2; // RGB
     push_chunk(&mut out, *b"IHDR", &ihdr);
 
-    // Khai báo mật độ 300 DPI (11811 pixel/mét) cho ảnh xuất bản
+    // Khai báo mật độ điểm ảnh (pixel/mét = dpi / 0.0254) cho ảnh xuất bản
+    let ppm = ((dpi.max(1) as f64) / 0.0254).round() as u32;
     let mut phys = [0u8; 9];
-    phys[0..4].copy_from_slice(&11811u32.to_be_bytes());
-    phys[4..8].copy_from_slice(&11811u32.to_be_bytes());
+    phys[0..4].copy_from_slice(&ppm.to_be_bytes());
+    phys[4..8].copy_from_slice(&ppm.to_be_bytes());
     phys[8] = 1; // đơn vị: mét
     push_chunk(&mut out, *b"pHYs", &phys);
 
@@ -46,8 +47,8 @@ pub fn encode_png(w: u32, h: u32, px: &[u32]) -> Vec<u8> {
     out
 }
 
-pub fn save_png(path: &Path, w: u32, h: u32, px: &[u32]) -> Result<(), String> {
-    let bytes = encode_png(w, h, px);
+pub fn save_png(path: &Path, w: u32, h: u32, px: &[u32], dpi: u32) -> Result<(), String> {
+    let bytes = encode_png(w, h, px, dpi);
     std::fs::write(path, bytes).map_err(|e| format!("Failed to write PNG: {e}"))
 }
 

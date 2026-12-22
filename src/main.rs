@@ -387,6 +387,9 @@ struct App {
     last_bond_click: Option<(usize, Instant)>,
     source_path: Option<PathBuf>,
     origin: [f32; 3],
+    export_dpi: u32,
+    export_prompt: Option<String>,
+    dpi_fresh: bool,
 }
 
 impl App {
@@ -397,7 +400,7 @@ impl App {
             show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_info: false, mouse: (0.0, 0.0), drag: None,
             moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, cif, log, or out file into the window".into(),
             buf: Buffers::default(), last_k: 1.0, last_size: (900, 700), last_bond_click: None,
-            source_path: None, origin: [0.0; 3],
+            source_path: None, origin: [0.0; 3], export_dpi: 300, export_prompt: None, dpi_fresh: false,
         };
         a.reset();
         a
@@ -575,7 +578,7 @@ impl App {
             5 => self.reset(),
             6 => self.cycle_method(),
             7 => self.kekule = !self.kekule,
-            8 => self.export_image(),
+            8 => self.open_export_prompt(),
             9 => self.save_coordinates(),
             10 => self.show_info = !self.show_info,
             _ => {}
@@ -625,12 +628,63 @@ impl App {
         mx >= bx as f32 && mx < (bx + box_w) as f32 && my >= by as f32 && my < (by + box_h) as f32
     }
 
-    /// Kết xuất ảnh độ phân giải cao (~2800 px cạnh dài, 300 DPI) không kèm thanh menu hay khung chọn
-    fn render_publication(&mut self) -> (u32, u32, Vec<u32>) {
+    fn export_dims(&self, dpi: u32) -> (i32, i32, f32) {
         let (base_w, base_h) = (self.last_size.0.max(300), self.last_size.1.max(200));
-        let ratio = (2800.0 / base_w.max(base_h) as f32).clamp(2.0, 4.0);
-        let out_w = (base_w as f32 * ratio).round() as i32;
-        let out_h = (base_h as f32 * ratio).round() as i32;
+        let dpi = dpi.clamp(36, 2400);
+        let mut ratio = dpi as f32 / 96.0;
+        let long = base_w.max(base_h) as f32;
+        if long * ratio > 10_000.0 {
+            ratio = 10_000.0 / long;
+        }
+        let out_w = (base_w as f32 * ratio).round().max(100.0) as i32;
+        let out_h = (base_h as f32 * ratio).round().max(100.0) as i32;
+        (out_w, out_h, ratio)
+    }
+
+    fn parsed_prompt_dpi(&self) -> u32 {
+        self.export_prompt
+            .as_deref()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&d| d > 0)
+            .unwrap_or(300)
+            .clamp(36, 2400)
+    }
+
+    fn export_box(&self) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+        let scale = self.scale();
+        let box_w = 340 * scale;
+        let box_h = 114 * scale;
+        let bx = (self.last_size.0 - box_w) / 2;
+        let by = (self.last_size.1 - box_h) / 2;
+        let btn_w = 88 * scale;
+        let btn_h = 24 * scale;
+        let btn_y = by + box_h - btn_h - 12 * scale;
+        let ok_rect = (bx + box_w - btn_w * 2 - 22 * scale, btn_y, btn_w, btn_h);
+        let cancel_rect = (bx + box_w - btn_w - 12 * scale, btn_y, btn_w, btn_h);
+        ((bx, by, box_w, box_h), ok_rect, cancel_rect)
+    }
+
+    fn open_export_prompt(&mut self) {
+        if self.atoms.is_empty() {
+            self.message = "No structure loaded to export".into();
+            return;
+        }
+        self.show_info = false;
+        self.export_prompt = Some(self.export_dpi.to_string());
+        self.dpi_fresh = true;
+    }
+
+    fn confirm_export_prompt(&mut self) {
+        let dpi = self.parsed_prompt_dpi();
+        self.export_dpi = dpi;
+        self.export_prompt = None;
+        self.dpi_fresh = false;
+        self.export_image(dpi);
+    }
+
+    /// Kết xuất ảnh độ phân giải cao theo mật độ `dpi` (mặc định 300 DPI), không kèm thanh menu hay khung chọn
+    fn render_publication(&mut self, dpi: u32) -> (u32, u32, Vec<u32>) {
+        let (out_w, out_h, ratio) = self.export_dims(dpi);
         let pub_scale = (self.scale() as f32 * ratio).round().max(1.0) as i32;
 
         let mut px = vec![0xffffffu32; (out_w * out_h) as usize];
@@ -645,7 +699,7 @@ impl App {
         (out_w as u32, out_h as u32, px)
     }
 
-    fn export_image(&mut self) {
+    fn export_image(&mut self, dpi: u32) {
         if self.atoms.is_empty() {
             self.message = "No structure loaded to export".into();
             return;
@@ -653,9 +707,10 @@ impl App {
         let Some(path) = export::pick_save_path(export::SaveDialog::Png, self.source_path.as_deref()) else {
             return;
         };
-        let (w, h, px) = self.render_publication();
-        self.message = match export::save_png(&path, w, h, &px) {
-            Ok(()) => format!("Exported PNG ({w}x{h}, 300 DPI): {}", path.display()),
+        let dpi = dpi.clamp(36, 2400);
+        let (w, h, px) = self.render_publication(dpi);
+        self.message = match export::save_png(&path, w, h, &px, dpi) {
+            Ok(()) => format!("Exported PNG ({w}x{h}, {dpi} DPI): {}", path.display()),
             Err(e) => e,
         };
     }
@@ -824,6 +879,31 @@ impl App {
                 canvas.text(bx + pad_x, by + pad_y + idx as i32 * line_h, line, color, scale);
             }
         }
+        if !for_export {
+            if let Some(input) = &self.export_prompt {
+                let ((bx, by, box_w, box_h), ok_r, cancel_r) = self.export_box();
+                let dpi = self.parsed_prompt_dpi();
+                let (pw, ph, _) = self.export_dims(dpi);
+                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.96);
+                canvas.text(bx + 14 * scale, by + 12 * scale, "Export Publication PNG", 0x0f172a, scale);
+                canvas.text(bx + 14 * scale, by + 34 * scale, "Resolution (DPI):", 0x334155, scale);
+                // Ô nhập giá trị DPI
+                let fx = bx + 158 * scale;
+                let fy = by + 29 * scale;
+                let fw = 96 * scale;
+                let fh = 18 * scale;
+                canvas.rect(fx, fy, fw, fh, 0xffffff, 0x3b82f6, 1.0);
+                let shown = if input.is_empty() { "_".to_string() } else { format!("{input}_") };
+                canvas.text(fx + 6 * scale, fy + 5 * scale, &shown, 0x0f172a, scale);
+                let size_text = format!("Output: {pw} x {ph} px ({dpi} DPI)");
+                canvas.text(bx + 14 * scale, by + 56 * scale, &size_text, 0x64748b, scale);
+                // Nút Export và Cancel
+                canvas.rect(ok_r.0, ok_r.1, ok_r.2, ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
+                canvas.text(ok_r.0 + 20 * scale, ok_r.1 + 8 * scale, "Export", 0xffffff, scale);
+                canvas.rect(cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, 0xe2e8f0, 0x94a3b8, 1.0);
+                canvas.text(cancel_r.0 + 20 * scale, cancel_r.1 + 8 * scale, "Cancel", 0x334155, scale);
+            }
+        }
     }
 
     fn hit_atom(&self) -> Option<(usize, f32)> {
@@ -877,6 +957,21 @@ impl App {
     }
 
     fn click(&mut self) {
+        if self.export_prompt.is_some() {
+            self.last_bond_click = None;
+            let (box_r, ok_r, cancel_r) = self.export_box();
+            let in_rect = |r: (i32, i32, i32, i32)| {
+                let (mx, my) = self.mouse;
+                mx >= r.0 as f32 && mx < (r.0 + r.2) as f32 && my >= r.1 as f32 && my < (r.1 + r.3) as f32
+            };
+            if in_rect(ok_r) {
+                self.confirm_export_prompt();
+            } else if in_rect(cancel_r) || !in_rect(box_r) {
+                self.export_prompt = None;
+                self.dpi_fresh = false;
+            }
+            return;
+        }
         if self.show_info {
             self.last_bond_click = None;
             if !self.in_info_box() {
@@ -932,6 +1027,17 @@ impl App {
     }
 
     fn right_click(&mut self) {
+        if self.export_prompt.is_some() {
+            let (box_r, _, _) = self.export_box();
+            let (mx, my) = self.mouse;
+            let inside = mx >= box_r.0 as f32 && mx < (box_r.0 + box_r.2) as f32
+                && my >= box_r.1 as f32 && my < (box_r.1 + box_r.3) as f32;
+            if !inside {
+                self.export_prompt = None;
+                self.dpi_fresh = false;
+            }
+            return;
+        }
         if self.show_info {
             if !self.in_info_box() {
                 self.show_info = false;
@@ -1002,6 +1108,31 @@ impl ApplicationHandler for App {
                 self.zoom = (self.zoom * (steps * 0.1).exp()).clamp(0.2, MAX_ZOOM);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let Some(input) = self.export_prompt.as_mut() {
+                    match event.logical_key.as_ref() {
+                        Key::Named(NamedKey::Enter) => self.confirm_export_prompt(),
+                        Key::Named(NamedKey::Escape) => {
+                            self.export_prompt = None;
+                            self.dpi_fresh = false;
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            self.dpi_fresh = false;
+                            input.pop();
+                        }
+                        Key::Character(s) if s.len() == 1 && s.bytes().all(|b| b.is_ascii_digit()) => {
+                            if self.dpi_fresh {
+                                input.clear();
+                                self.dpi_fresh = false;
+                            }
+                            if input.len() < 4 {
+                                input.push_str(s);
+                            }
+                        }
+                        _ => return,
+                    }
+                    if let Some(w) = &self.window { w.request_redraw(); }
+                    return;
+                }
                 match event.logical_key.as_ref() {
                     Key::Character("h" | "H") => self.show_h = !self.show_h,
                     Key::Character("l" | "L") => self.symbols = !self.symbols,
@@ -1010,8 +1141,8 @@ impl ApplicationHandler for App {
                     Key::Character("s" | "S") if self.mods.control_key() => self.save_coordinates(),
                     Key::Character("s" | "S") => self.cycle_style(),
                     Key::Character("e" | "E") => self.save_coordinates(),
-                    Key::Character("\u{0010}") => self.export_image(),
-                    Key::Character("p" | "P") => self.export_image(),
+                    Key::Character("\u{0010}") => self.open_export_prompt(),
+                    Key::Character("p" | "P") => self.open_export_prompt(),
                     Key::Character("r" | "R") => self.reset(),
                     Key::Character("a" | "A") => self.axes = !self.axes,
                     Key::Character("k" | "K") => self.kekule = !self.kekule,
@@ -1540,12 +1671,12 @@ CARTESIAN COORDINATES (A.U.)\n\
         app.last_size = (900, 700);
         app.rotate(0.5, 0.7);
         app.axes = false;
-        let (w, h, px) = app.render_publication();
+        let (w, h, px) = app.render_publication(300);
         assert!(w >= 2400 && h >= 1800, "expected high-res publication image, got {w}x{h}");
         // Góc trên trái không có thanh menu (phải là nền trắng tinh)
         assert_eq!(px[(20 * w + 20) as usize], 0xffffff);
 
-        let png = export::encode_png(w, h, &px);
+        let png = export::encode_png(w, h, &px, 300);
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png.windows(4).any(|c| c == b"IHDR"));
         assert!(png.windows(4).any(|c| c == b"pHYs"));
@@ -1553,6 +1684,21 @@ CARTESIAN COORDINATES (A.U.)\n\
         assert!(png.ends_with(b"IEND\xaeB`\x82"));
         // Đảm bảo nén thực sự hiệu quả (< 2 MB cho ảnh ~2800x2178)
         assert!(png.len() < 2_000_000, "PNG unexpectedly large: {} bytes", png.len());
+
+        // Kiểm tra tùy chọn DPI khác (150 DPI và 600 DPI) và hộp thoại nhập DPI mặc định 300
+        let (w150, h150, _) = app.export_dims(150);
+        let (w600, h600, _) = app.export_dims(600);
+        assert!(w150 < w as i32 && w600 > w as i32 && h150 < h as i32 && h600 > h as i32);
+
+        app.open_export_prompt();
+        assert_eq!(app.export_prompt.as_deref(), Some("300"));
+        assert_eq!(app.parsed_prompt_dpi(), 300);
+        let modal_px = render(&mut app, 900, 700);
+        assert!(modal_px.iter().any(|&c| c == 0x2563eb), "Export button should be rendered");
+        // Nhấp ngoài hộp thoại sẽ đóng hộp thoại
+        app.mouse = (10.0, 690.0);
+        app.click();
+        assert!(app.export_prompt.is_none());
 
         if let Ok(path) = std::env::var("CMDVIEW_TEST_PNG") {
             std::fs::write(path, &png).unwrap();
