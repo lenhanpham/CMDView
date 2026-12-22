@@ -14,7 +14,7 @@
   </a>
 </p>
 
-CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight, pure-CPU 3D molecular and crystal structure viewer written in Rust—no OpenGL, DirectX, or GPU driver required.
+CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D molecular and crystal structure viewer.
 
 ## Features
 
