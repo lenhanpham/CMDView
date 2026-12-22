@@ -41,6 +41,9 @@ cargo test
 cargo run --release -- tests/C2H4.xyz
 ```
 
+Windows users can download the binary file and run it directly on your windows
+[https://github.com/lenhanpham/CMDView/releases](https://github.com/lenhanpham/CMDView/releases/)
+
 ## Controls
 
 | Input | Action |
