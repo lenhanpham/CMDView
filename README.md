@@ -47,11 +47,14 @@ cargo run --release -- tests/C2H4.xyz
 | **Left drag** | Rotate 3D structure |
 | **Right drag** / **Shift + Left drag** | Pan |
 | **Scroll wheel** | Zoom in / out |
-| **Left click** | Select atoms to measure distance (2) or angle (3) |
+| **Left click (atom)** | Select atoms to measure distance (2) or angle (3) |
+| **Left click (bond)** | Cycle bond order (`single` → `double` → `triple` → `single`) |
+| **Double left-click (bond)** | Convert bond to a dative / transition-state (dashed) bond |
+| **Right click (bond)** | Delete the bond |
 | **Drag & drop** | Open a structure file |
 | **`H`** | Show / hide hydrogens |
 | **`L`** / **`N`** | Toggle centered element labels / atom numbers |
-| **`S`** | Toggle space-fill (spheres) mode |
+| **`S`** | Cycle display style (`Ball & Stick` → `Sphere` → `Stick`) |
 | **`A`** | Toggle 3D coordinate axes |
 | **`B`** | Cycle bond-order method (`valence`, `length`, `single`, `from file`) |
 | **`K`** | Toggle Kekulé / aromatic ring display |

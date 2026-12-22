@@ -5,7 +5,7 @@ mod elements;
 mod formats;
 use bonds::{Bond, Method};
 use font8x8::UnicodeFonts;
-use std::{num::NonZeroU32, path::Path, rc::Rc};
+use std::{num::NonZeroU32, path::Path, rc::Rc, time::{Duration, Instant}};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -134,9 +134,9 @@ impl Canvas<'_> {
         }
     }
     /// Hình cầu 3D: tính độ sâu mặt trước z = cz + sqrt(r² - d²) tại từng điểm ảnh
-    fn ball(&mut self, x: f32, y: f32, z: f32, r: f32, color: u32, picked: bool) {
+    fn ball(&mut self, x: f32, y: f32, z: f32, r: f32, color: u32, picked: bool, outlined: bool) {
         if r < 1e-3 { return; }
-        let rim = if picked { 3.0 } else { 1.2 };
+        let rim = if picked { 3.0 } else if outlined { 1.2 } else { 0.0 };
         let r2 = r * r;
         let soft_z = (r * 0.25).min(0.5);
         for py in ((y - r - 1.0) as i32).max(0)..((y + r + 2.0) as i32).min(self.h) {
@@ -350,6 +350,9 @@ fn shade(c: u32, f: f32) -> u32 {
     part(16) | part(8) | part(0)
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Style { BallAndStick, Sphere, Stick }
+
 struct App {
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -369,7 +372,7 @@ struct App {
     symbols: bool, // tên nguyên tố (phím L)
     numbers: bool,
     axes: bool,   // trục tọa độ (phím A) // số thứ tự (phím N)
-    space_fill: bool,
+    style: Style,
     show_info: bool,
     mouse: (f32, f32),
     drag: Option<MouseButton>,
@@ -377,6 +380,8 @@ struct App {
     mods: ModifiersState,
     message: String,
     buf: Buffers,
+    last_k: f32,
+    last_bond_click: Option<(usize, Instant)>,
 }
 
 impl App {
@@ -384,9 +389,9 @@ impl App {
         let mut a = App {
             window: None, surface: None, atoms: vec![], bonds: vec![], pairs: vec![], file_bonds: vec![], method: Method::Valence, kekule: false, view: vec![],
             rot: [[0.0; 3]; 3], zoom: 1.0, pan: (0.0, 0.0), size: 1.0, pick: vec![],
-            show_h: true, symbols: false, numbers: false, axes: true, space_fill: false, show_info: false, mouse: (0.0, 0.0), drag: None,
+            show_h: true, symbols: false, numbers: false, axes: true, style: Style::BallAndStick, show_info: false, mouse: (0.0, 0.0), drag: None,
             moved: 0.0, mods: ModifiersState::empty(), message: "Drag and drop an xyz, pdb, mol, sdf, mol2, or cif file into the window".into(),
-            buf: Buffers::default(),
+            buf: Buffers::default(), last_k: 1.0, last_bond_click: None,
         };
         a.reset();
         a
@@ -437,6 +442,7 @@ impl App {
     }
     fn perceive(&mut self) {
         self.bonds = bonds::perceive(&self.atoms, &self.pairs, &self.file_bonds, self.method);
+        self.last_bond_click = None;
     }
     fn rotate(&mut self, ax: f32, ay: f32) {
         let (s, c) = ax.sin_cos();
@@ -496,17 +502,30 @@ impl App {
             Method::Single => "Single",
             Method::File => "from file",
         };
+        let style = match self.style {
+            Style::BallAndStick => "S: Ball & Stick",
+            Style::Sphere => "S: Sphere",
+            Style::Stick => "S: Stick",
+        };
         [
             ("H: Show H".to_string(), Some(self.show_h)),
             ("L: Name".to_string(), Some(self.symbols)),
             ("N: Number".to_string(), Some(self.numbers)),
-            ("S: Sphere".to_string(), Some(self.space_fill)),
+            (style.to_string(), None),
             ("A: Axes".to_string(), Some(self.axes)),
             ("R: Reset".to_string(), None),
             (format!("B: {method}"), None),
             ("K: Kekule".to_string(), Some(self.kekule)),
             ("I: Info".to_string(), Some(self.show_info)),
         ]
+    }
+
+    fn cycle_style(&mut self) {
+        self.style = match self.style {
+            Style::BallAndStick => Style::Sphere,
+            Style::Sphere => Style::Stick,
+            Style::Stick => Style::BallAndStick,
+        };
     }
 
     fn cycle_method(&mut self) {
@@ -524,7 +543,7 @@ impl App {
             0 => self.show_h = !self.show_h,
             1 => self.symbols = !self.symbols,
             2 => self.numbers = !self.numbers,
-            3 => self.space_fill = !self.space_fill,
+            3 => self.cycle_style(),
             4 => self.axes = !self.axes,
             5 => self.reset(),
             6 => self.cycle_method(),
@@ -555,21 +574,27 @@ impl App {
         let (w, h) = (canvas.w as f32, canvas.h as f32);
         let scale = self.scale();
         let k = w.min(h) / 2.0 / self.size * self.zoom;
+        self.last_k = k;
         self.view = self.atoms.iter().map(|a| {
             let v = self.rot.map(|row| dot(row, a.p));
             let (_, cov, vdw) = element(&a.s);
-            let r = k * if self.space_fill { vdw } else { cov * 0.4 };
+            let r = match self.style {
+                Style::BallAndStick => k * cov * 0.4,
+                Style::Sphere => k * vdw,
+                Style::Stick => (k * 0.08).max(0.5),
+            };
             (w / 2.0 + self.pan.0 + v[0] * k, h / 2.0 + self.pan.1 - v[1] * k, v[2] * k, r)
         }).collect();
         // Vẽ tất cả nguyên tử trước (từ xa tới gần), sau đó vẽ các liên kết trụ 3D theo bộ đệm độ sâu
         let mut atoms: Vec<usize> = (0..self.view.len()).filter(|&i| self.visible(i)).collect();
         atoms.sort_by(|&a, &b| self.view[a].2.total_cmp(&self.view[b].2));
+        let outlined = self.style != Style::Stick;
         for &i in &atoms {
             let (x, y, z, r) = self.view[i];
             let color = element(&self.atoms[i].s).0;
-            canvas.ball(x, y, z, r, color, self.pick.contains(&i));
+            canvas.ball(x, y, z, r, color, self.pick.contains(&i), outlined);
         }
-        if !self.space_fill {
+        if self.style != Style::Sphere {
             let mut bond_order: Vec<usize> = (0..self.bonds.len())
                 .filter(|&n| self.visible(self.bonds[n].a) && self.visible(self.bonds[n].b))
                 .collect();
@@ -597,7 +622,17 @@ impl App {
                     let p = |t: f32| [va.0 + dx * t + nx * off * k, va.1 + dy * t + ny * off * k, va.2 + dz * t];
                     canvas.cylinder(p(from), p(to), (k * width).max(1.0), c0, c1);
                 };
-                if bond.aromatic && !self.kekule {
+                if bond.dative {
+                    // Liên kết cho-nhận / trạng thái chuyển tiếp: dạng nét đứt dọc trục 3D
+                    const DASHES: [(f32, f32); 7] = [
+                        (0.03, 0.11), (0.17, 0.25), (0.31, 0.39), (0.46, 0.54),
+                        (0.61, 0.69), (0.75, 0.83), (0.89, 0.97),
+                    ];
+                    for (from, to) in DASHES {
+                        let (c0, c1) = if to <= 0.5 { (ca, ca) } else if from >= 0.5 { (cb, cb) } else { (ca, cb) };
+                        stroke(0.0, 0.11, from, to, c0, c1);
+                    }
+                } else if bond.aromatic && !self.kekule {
                     stroke(0.0, 0.13, 0.0, 1.0, ca, cb);
                     stroke(0.2, 0.06, 0.125, 0.275, ca, ca);
                     stroke(0.2, 0.06, 0.4, 0.6, ca, cb);
@@ -687,21 +722,112 @@ impl App {
         }
     }
 
-    fn click(&mut self) {
-        if self.click_menu() { return; }
-        let hit = (0..self.view.len())
-            .filter(|&i| {
+    fn hit_atom(&self) -> Option<(usize, f32)> {
+        (0..self.view.len())
+            .filter_map(|i| {
                 let v = self.view[i];
-                self.visible(i) && (v.0 - self.mouse.0).hypot(v.1 - self.mouse.1) < v.3.max(6.0)
+                if !self.visible(i) { return None; }
+                let d = (v.0 - self.mouse.0).hypot(v.1 - self.mouse.1);
+                if d < v.3.max(6.0) {
+                    let z = v.2 + (v.3 * v.3 - d * d).max(0.0).sqrt();
+                    Some((i, z))
+                } else {
+                    None
+                }
             })
-            .max_by(|&a, &b| self.view[a].2.total_cmp(&self.view[b].2));
-        match hit {
-            None => self.pick.clear(),
-            Some(i) => {
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    fn hit_bond(&self) -> Option<(usize, f32)> {
+        if self.style == Style::Sphere { return None; }
+        let (mx, my) = self.mouse;
+        let k = self.last_k;
+        self.bonds.iter().enumerate()
+            .filter_map(|(n, bond)| {
+                if !self.visible(bond.a) || !self.visible(bond.b) { return None; }
+                let (va, vb) = (self.view[bond.a], self.view[bond.b]);
+                let (dx, dy) = (vb.0 - va.0, vb.1 - va.1);
+                let len2 = dx * dx + dy * dy;
+                if len2 < 1e-4 { return None; }
+                let t = (((mx - va.0) * dx + (my - va.1) * dy) / len2).clamp(0.0, 1.0);
+                let dist = (mx - (va.0 + dx * t)).hypot(my - (va.1 + dy * t));
+                let tol = if bond.dative {
+                    (k * 0.08).max(6.0)
+                } else if bond.aromatic && !self.kekule {
+                    (k * 0.22).max(8.0)
+                } else {
+                    match bond.order {
+                        2 => (k * 0.16).max(7.0),
+                        3 => (k * 0.22).max(8.0),
+                        _ => (k * 0.08).max(6.0),
+                    }
+                };
+                if dist <= tol {
+                    let z = va.2 + (vb.2 - va.2) * t;
+                    Some((n, z))
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    fn click(&mut self) {
+        if self.click_menu() {
+            self.last_bond_click = None;
+            return;
+        }
+        let atom = self.hit_atom();
+        let bond = self.hit_bond();
+        match (atom, bond) {
+            (Some((i, za)), Some((_, zb))) if za >= zb => {
+                self.last_bond_click = None;
                 if self.pick.len() == 3 { self.pick.clear(); }
                 if !self.pick.contains(&i) { self.pick.push(i); }
             }
+            (Some((i, _)), None) => {
+                self.last_bond_click = None;
+                if self.pick.len() == 3 { self.pick.clear(); }
+                if !self.pick.contains(&i) { self.pick.push(i); }
+            }
+            (_, Some((n, _))) => {
+                let now = Instant::now();
+                let is_double = self.last_bond_click
+                    .is_some_and(|(prev, t)| prev == n && now.duration_since(t) <= Duration::from_millis(400));
+                let bond = &mut self.bonds[n];
+                if is_double {
+                    // Nhấp đúp chuột trái: chuyển sang liên kết cho-nhận / trạng thái chuyển tiếp (nét đứt)
+                    bond.dative = true;
+                    bond.aromatic = false;
+                    bond.order = 1;
+                    self.last_bond_click = None;
+                } else {
+                    // Nhấp chuột trái: tăng bậc liên kết 1 -> 2 -> 3 -> 1 (từ dative quay về liên kết đơn)
+                    if bond.dative {
+                        bond.dative = false;
+                        bond.order = 1;
+                    } else {
+                        bond.aromatic = false;
+                        bond.order = (bond.order % 3) + 1;
+                    }
+                    self.last_bond_click = Some((n, now));
+                }
+            }
+            (None, None) => {
+                self.last_bond_click = None;
+                self.pick.clear();
+            }
         }
+    }
+
+    fn right_click(&mut self) {
+        let Some((n, zb)) = self.hit_bond() else { return };
+        if let Some((_, za)) = self.hit_atom() {
+            if za >= zb { return; }
+        }
+        // Nhấp chuột phải vào liên kết để xóa liên kết đó
+        self.bonds.remove(n);
+        self.last_bond_click = None;
     }
 }
 
@@ -744,7 +870,10 @@ impl ApplicationHandler for App {
                     self.moved = 0.0;
                 } else {
                     self.drag = None;
-                    if button == MouseButton::Left && self.moved < 5.0 { self.click(); }
+                    if self.moved < 5.0 {
+                        if button == MouseButton::Left { self.click(); }
+                        else if button == MouseButton::Right { self.right_click(); }
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -760,7 +889,7 @@ impl ApplicationHandler for App {
                     Key::Character("h" | "H") => self.show_h = !self.show_h,
                     Key::Character("l" | "L") => self.symbols = !self.symbols,
                     Key::Character("n" | "N") => self.numbers = !self.numbers,
-                    Key::Character("s" | "S") => self.space_fill = !self.space_fill,
+                    Key::Character("s" | "S") => self.cycle_style(),
                     Key::Character("r" | "R") => self.reset(),
                     Key::Character("a" | "A") => self.axes = !self.axes,
                     Key::Character("k" | "K") => self.kekule = !self.kekule,
@@ -882,7 +1011,7 @@ mod tests {
 
         let r = 40.0f32;
         let half = 10.0f32;
-        canvas.ball(200.0, 200.0, 0.0, r, 0xff0000, false);
+        canvas.ball(200.0, 200.0, 0.0, r, 0xff0000, false, true);
         canvas.cylinder([200.0, 200.0, 0.0], [300.0, 200.0, 100.0], half * 2.0, 0x0000ff, 0x0000ff);
         canvas.resolve();
 
@@ -911,8 +1040,8 @@ mod tests {
         buf.reset(px.len());
         let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
 
-        canvas.ball(100.0, 100.0, 0.0, 30.0, 0x00ff00, false);
-        canvas.ball(100.0, 100.0, 80.0, 30.0, 0xff0000, false);
+        canvas.ball(100.0, 100.0, 0.0, 30.0, 0x00ff00, false, true);
+        canvas.ball(100.0, 100.0, 80.0, 30.0, 0xff0000, false, true);
         canvas.cylinder([100.0, 100.0, 0.0], [100.0, 100.0, 80.0], 16.0, 0x0000ff, 0x0000ff);
         canvas.resolve();
 
@@ -933,9 +1062,11 @@ mod tests {
                 let px = render(&mut app, 300, 240);
                 assert!(px.iter().any(|&c| c != 0xffffff));
             }
-            app.space_fill = true;
-            let px = render(&mut app, 300, 240);
-            assert!(px.iter().any(|&c| c != 0xffffff));
+            for style in [Style::Sphere, Style::Stick] {
+                app.style = style;
+                let px = render(&mut app, 300, 240);
+                assert!(px.iter().any(|&c| c != 0xffffff));
+            }
         }
     }
 
@@ -1039,9 +1170,13 @@ mod tests {
         click_row(&mut app, 2);
         assert!(app.numbers);
 
-        assert!(!app.space_fill);
+        assert_eq!(app.style, Style::BallAndStick);
         click_row(&mut app, 3);
-        assert!(app.space_fill);
+        assert_eq!(app.style, Style::Sphere);
+        click_row(&mut app, 3);
+        assert_eq!(app.style, Style::Stick);
+        click_row(&mut app, 3);
+        assert_eq!(app.style, Style::BallAndStick);
 
         assert!(app.axes);
         click_row(&mut app, 4);
@@ -1066,5 +1201,62 @@ mod tests {
         assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
         click_row(&mut app, 8); // Toggle off
         assert!(!app.show_info);
+    }
+
+    #[test]
+    fn bond_click_cycles_order_sets_dative_and_deletes() {
+        // Hai nguyên tử O-N cách nhau 1.4 Å theo trục X, nằm tại z=0
+        let mut app = load_xyz("2\n\nO -0.7 0.0 0.0\nN 0.7 0.0 0.0\n");
+        app.method = Method::Single;
+        app.perceive();
+        let _ = render(&mut app, 400, 400);
+        assert_eq!(app.bonds.len(), 1);
+        assert_eq!(app.bonds[0].order, 1);
+        assert!(!app.bonds[0].dative);
+
+        // Đặt con trỏ vào đúng trung điểm liên kết (giữa hai quả cầu)
+        let mid_x = (app.view[0].0 + app.view[1].0) * 0.5;
+        let mid_y = (app.view[0].1 + app.view[1].1) * 0.5;
+        app.mouse = (mid_x, mid_y);
+
+        // Nhấp chuột trái (cách nhau > 400ms): 1 -> 2 -> 3 -> 1
+        app.click();
+        assert_eq!(app.bonds[0].order, 2);
+        assert!(!app.bonds[0].dative);
+
+        app.last_bond_click = None;
+        app.click();
+        assert_eq!(app.bonds[0].order, 3);
+        assert!(!app.bonds[0].dative);
+
+        app.last_bond_click = None;
+        app.click();
+        assert_eq!(app.bonds[0].order, 1);
+        assert!(!app.bonds[0].dative);
+
+        // Nhấp đúp chuột trái (hai lần liên tiếp trong <= 400ms): chuyển thành dative / TS bond
+        app.last_bond_click = None;
+        app.click();
+        app.click();
+        assert!(app.bonds[0].dative);
+        let px = render(&mut app, 400, 400);
+        assert!(px.iter().any(|&c| c != 0xffffff));
+
+        // Nhấp chuột trái 1 lần vào dative bond quay lại liên kết đơn
+        app.click();
+        assert!(!app.bonds[0].dative);
+        assert_eq!(app.bonds[0].order, 1);
+
+        // Nhấp chuột trái vào quả cầu nguyên tử chọn nguyên tử (không đổi bậc liên kết)
+        app.mouse = (app.view[0].0, app.view[0].1);
+        app.click();
+        assert_eq!(app.bonds.len(), 1);
+        assert_eq!(app.bonds[0].order, 1);
+        assert_eq!(app.pick, vec![0]);
+
+        // Nhấp chuột phải vào giữa liên kết sẽ xóa liên kết đó
+        app.mouse = (mid_x, mid_y);
+        app.right_click();
+        assert!(app.bonds.is_empty());
     }
 }

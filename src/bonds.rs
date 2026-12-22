@@ -9,6 +9,7 @@ pub struct Bond {
     pub b: usize,
     pub order: u8,
     pub aromatic: bool,
+    pub dative: bool,
     /// Hướng (3D) đặt nét thứ hai; bằng 0 nếu không xác định
     pub side: [f32; 3],
 }
@@ -18,7 +19,7 @@ type Adj = Vec<Vec<(usize, usize)>>; // (nguyên tử kề, chỉ số liên k�
 pub fn perceive(atoms: &[Atom], pairs: &[(usize, usize)], file: &[(usize, usize, u8)], method: Method) -> Vec<Bond> {
     let listed: Vec<(usize, usize)> = if method == Method::File { file.iter().map(|f| (f.0, f.1)).collect() } else { pairs.to_vec() };
     let mut bonds: Vec<Bond> = listed.iter()
-        .map(|&(a, b)| Bond { a, b, order: 1, aromatic: false, side: [0.0; 3] }).collect();
+        .map(|&(a, b)| Bond { a, b, order: 1, aromatic: false, dative: false, side: [0.0; 3] }).collect();
     let mut adj: Adj = vec![vec![]; atoms.len()]; // không gồm kim loại
     for (n, b) in bonds.iter().enumerate() {
         if is_metal(&atoms[b.a].s) || is_metal(&atoms[b.b].s) { continue; }
