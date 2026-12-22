@@ -21,7 +21,7 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 - **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, and `CIF`/`mmCIF` (with symmetry expansion).
 - **Pure-CPU 3D Rendering**: Per-pixel depth-buffered spheres and 3D bond cylinders with anti-aliasing, CPK coloring, and both ball-and-stick and space-fill (van der Waals) modes.
 - **Bond Perception**: Single, double, triple, and aromatic (dashed or Kekulé) bonds via valence, bond-length, single-only, or file-defined algorithms.
-- **Interactive Measurements**: Click 2 atoms for bond distance (Å) or 3 atoms for bond angle (°), with centered atom labels, numbers, and 3D coordinate axes.
+- **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
 
 ## Quick Start
 
@@ -47,7 +47,7 @@ cargo run --release -- tests/C2H4.xyz
 | **Left drag** | Rotate 3D structure |
 | **Right drag** / **Shift + Left drag** | Pan |
 | **Scroll wheel** | Zoom in / out |
-| **Left click (atom)** | Select atoms to measure distance (2) or angle (3) |
+| **Left click (atom)** | Select atoms to measure distance (2), angle (3), or dihedral (4) |
 | **Left click (bond)** | Cycle bond order (`single` → `double` → `triple` → `single`) |
 | **Double left-click (bond)** | Convert bond to a dative / transition-state (dashed) bond |
 | **Right click (bond)** | Delete the bond |
@@ -57,6 +57,7 @@ cargo run --release -- tests/C2H4.xyz
 | **`S`** | Cycle display style (`Ball & Stick` → `Sphere` → `Stick`) |
 | **`A`** | Toggle 3D coordinate axes |
 | **`B`** | Cycle bond-order method (`valence`, `length`, `single`, `from file`) |
+| **`Ctrl + B`** | Form a single bond between two selected atoms |
 | **`K`** | Toggle Kekulé / aromatic ring display |
 | **`I`** | Show / hide developer and version info |
 | **`R`** / **`Esc`** | Reset view / clear selection |

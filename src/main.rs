@@ -35,6 +35,7 @@ fn symbol(raw: &str) -> String {
 }
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
 fn len(a: [f32; 3]) -> f32 { dot(a, a).sqrt() }
 
 
@@ -466,6 +467,14 @@ impl App {
                 let angle = (dot(u, v) / len(u) / len(v)).clamp(-1.0, 1.0).acos().to_degrees();
                 format!("Angle {}–{}–{}: {:.2}°", name(a), name(b), name(c), angle)
             }
+            [a, b, c, d] => {
+                let (b1, b2, b3) = (sub(p(b), p(a)), sub(p(c), p(b)), sub(p(d), p(c)));
+                let (n1, n2) = (cross(b1, b2), cross(b2, b3));
+                let l2 = len(b2).max(1e-6);
+                let y = dot(cross(n1, n2), [b2[0] / l2, b2[1] / l2, b2[2] / l2]);
+                let dihedral = y.atan2(dot(n1, n2)).to_degrees();
+                format!("Dihedral {}–{}–{}–{}: {:.2}°", name(a), name(b), name(c), name(d), dihedral)
+            }
             _ => String::new(),
         }
     }
@@ -536,6 +545,17 @@ impl App {
             Method::Single | Method::File => Method::Valence,
         };
         self.perceive();
+    }
+
+    fn add_bond(&mut self) {
+        let [a, b] = self.pick[..] else { return };
+        if a == b { return; }
+        let exists = self.bonds.iter().any(|x| (x.a == a && x.b == b) || (x.a == b && x.b == a));
+        if !exists {
+            self.bonds.push(Bond { a, b, order: 1, aromatic: false, dative: false, side: [0.0; 3] });
+        }
+        self.pick.clear();
+        self.last_bond_click = None;
     }
 
     fn trigger_menu(&mut self, index: usize) {
@@ -782,12 +802,12 @@ impl App {
         match (atom, bond) {
             (Some((i, za)), Some((_, zb))) if za >= zb => {
                 self.last_bond_click = None;
-                if self.pick.len() == 3 { self.pick.clear(); }
+                if self.pick.len() == 4 { self.pick.clear(); }
                 if !self.pick.contains(&i) { self.pick.push(i); }
             }
             (Some((i, _)), None) => {
                 self.last_bond_click = None;
-                if self.pick.len() == 3 { self.pick.clear(); }
+                if self.pick.len() == 4 { self.pick.clear(); }
                 if !self.pick.contains(&i) { self.pick.push(i); }
             }
             (_, Some((n, _))) => {
@@ -893,6 +913,8 @@ impl ApplicationHandler for App {
                     Key::Character("r" | "R") => self.reset(),
                     Key::Character("a" | "A") => self.axes = !self.axes,
                     Key::Character("k" | "K") => self.kekule = !self.kekule,
+                    Key::Character("\u{0002}") => self.add_bond(),
+                    Key::Character("b" | "B") if self.mods.control_key() => self.add_bond(),
                     Key::Character("b" | "B") => self.cycle_method(),
                     Key::Character("i" | "I") => self.show_info = !self.show_info,
                     Key::Named(NamedKey::Escape) => { self.show_info = false; self.pick.clear(); }
@@ -1258,5 +1280,42 @@ mod tests {
         app.mouse = (mid_x, mid_y);
         app.right_click();
         assert!(app.bonds.is_empty());
+
+        // Chọn hai nguyên tử rồi tạo lại liên kết bằng Ctrl+B (add_bond)
+        app.pick = vec![0, 1];
+        app.add_bond();
+        assert_eq!(app.bonds.len(), 1);
+        assert_eq!(app.bonds[0].order, 1);
+        assert!(app.pick.is_empty());
+
+        // Gọi lại trên cùng cặp nguyên tử không tạo liên kết trùng
+        app.pick = vec![1, 0];
+        app.add_bond();
+        assert_eq!(app.bonds.len(), 1);
+    }
+
+    #[test]
+    fn dihedral_measurement_for_four_selected_atoms() {
+        // Bố trí 4 nguyên tử có góc nhị diện +90°, -90°, 0° và 180°
+        let mut app = load_xyz(
+            "4\n\nC 0.0 1.0 0.0\nC 0.0 0.0 0.0\nC 0.0 0.0 -1.0\nC 1.0 0.0 -1.0\n",
+        );
+        app.pick = vec![0, 1, 2, 3];
+        assert_eq!(app.measure(), "Dihedral C1–C2–C3–C4: 90.00°");
+
+        // Đảo chiều D sang x = -1 -> -90°
+        app.atoms[3].p = sub([-1.0, 0.0, -1.0], [0.25, 0.25, -0.5]);
+        app.atoms[3].p[0] = app.atoms[2].p[0] - 1.0;
+        app.atoms[3].p[1] = app.atoms[2].p[1];
+        app.atoms[3].p[2] = app.atoms[2].p[2];
+        assert_eq!(app.measure(), "Dihedral C1–C2–C3–C4: -90.00°");
+
+        // Cis (0°): D cùng hướng +Y với A
+        app.atoms[3].p = [app.atoms[2].p[0], app.atoms[2].p[1] + 1.0, app.atoms[2].p[2]];
+        assert_eq!(app.measure(), "Dihedral C1–C2–C3–C4: 0.00°");
+
+        // Trans (180°): D ngược hướng -Y với A
+        app.atoms[3].p = [app.atoms[2].p[0], app.atoms[2].p[1] - 1.0, app.atoms[2].p[2]];
+        assert_eq!(app.measure(), "Dihedral C1–C2–C3–C4: 180.00°");
     }
 }
