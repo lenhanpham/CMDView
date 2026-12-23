@@ -56,18 +56,31 @@ impl TextInput {
         }
     }
 
-    fn char_index_at(&self, mouse_x: f32, field_x: i32, scale: i32) -> usize {
-        let tx = (field_x + 6 * scale) as f32;
-        let cw = (8 * scale) as f32;
-        ((mouse_x - tx) / cw).round().clamp(0.0, self.text.len() as f32) as usize
+    fn char_index_at(&self, mouse_x: f32, field_x: i32, scale: f32) -> usize {
+        let tx = (field_x + crate::ui::px(6, scale)) as f32;
+        let rel = mouse_x - tx;
+        if rel <= 0.0 {
+            return 0;
+        }
+        let mut best_i = 0usize;
+        let mut best_d = rel.abs();
+        for i in 1..=self.text.len() {
+            let x = Canvas::measure_text(&self.text[..i], scale) as f32;
+            let d = (rel - x).abs();
+            if d <= best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        best_i
     }
 
-    pub(crate) fn mouse_down(&mut self, mouse_x: f32, field_x: i32, scale: i32, just_opened: bool) {
+    pub(crate) fn mouse_down(&mut self, mouse_x: f32, field_x: i32, scale: f32, just_opened: bool) {
         let now = Instant::now();
         let is_double = !just_opened
             && self.last_click.is_some_and(|(t, px)| {
                 now.duration_since(t) <= Duration::from_millis(400)
-                    && (mouse_x - px).abs() <= 6.0 * scale as f32
+                    && (mouse_x - px).abs() <= 6.0 * scale
             });
         if is_double {
             self.select_all();
@@ -84,7 +97,7 @@ impl TextInput {
         self.last_click = Some((now, mouse_x));
     }
 
-    pub(crate) fn mouse_move(&mut self, mouse_x: f32, field_x: i32, scale: i32) -> bool {
+    pub(crate) fn mouse_move(&mut self, mouse_x: f32, field_x: i32, scale: f32) -> bool {
         if !self.dragging {
             return false;
         }
@@ -200,26 +213,30 @@ impl TextInput {
         }
     }
 
-    pub(crate) fn paint(&self, canvas: &mut Canvas, r: (i32, i32, i32, i32), scale: i32) {
+    pub(crate) fn paint(&self, canvas: &mut Canvas, r: (i32, i32, i32, i32), scale: f32) {
+        let p = |v: i32| crate::ui::px(v, scale);
         canvas.rect(r.0, r.1, r.2, r.3, 0xffffff, 0x2563eb, 1.0);
-        let tx = r.0 + 6 * scale;
-        let ty = r.1 + (r.3 - 8 * scale) / 2;
+        let tx = r.0 + p(6);
+        let ty = r.1 + (r.3 - p(8)) / 2;
         let (s0, s1) = self.sel_range();
         if s0 < s1 {
-            let sx = tx + s0 as i32 * 8 * scale;
-            let sw = (s1 - s0) as i32 * 8 * scale;
-            let sy = (ty - 2 * scale).max(r.1 + 1);
-            let sh = (12 * scale).min(r.3 - 2);
+            let x0 = Canvas::measure_text(&self.text[..s0], scale);
+            let x1 = Canvas::measure_text(&self.text[..s1], scale);
+            let sx = tx + x0;
+            let sw = (x1 - x0).max(p(2));
+            let sy = (r.1 + p(2)).min(r.1 + r.3 - 2);
+            let sh = (r.3 - p(4)).max(2);
             canvas.rect(sx, sy, sw, sh, 0x2563eb, 0x2563eb, 1.0);
             canvas.text(tx, ty, &self.text[..s0], 0x0f172a, scale);
             canvas.text(sx, ty, &self.text[s0..s1], 0xffffff, scale);
             canvas.text(sx + sw, ty, &self.text[s1..], 0x0f172a, scale);
         } else {
             canvas.text(tx, ty, &self.text, 0x0f172a, scale);
-            let cx = (tx + self.cursor as i32 * 8 * scale - scale).clamp(r.0 + 2, r.0 + r.2 - 3);
-            let cy = (ty - 2 * scale).max(r.1 + 1);
-            let ch = (12 * scale).min(r.3 - 2);
-            canvas.rect(cx, cy, (2 * scale).max(1), ch, 0x0f172a, 0x0f172a, 1.0);
+            let cw = Canvas::measure_text(&self.text[..self.cursor], scale);
+            let cx = (tx + cw).clamp(r.0 + 2, r.0 + r.2 - 3);
+            let cy = (r.1 + p(2)).min(r.1 + r.3 - 2);
+            let ch = (r.3 - p(4)).max(2);
+            canvas.rect(cx, cy, p(1).max(1), ch, 0x0f172a, 0x0f172a, 1.0);
         }
     }
 }

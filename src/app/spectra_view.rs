@@ -5,14 +5,14 @@ use crate::io::trajectory::Program;
 use crate::io::vibrations::SpectrumKind;
 use crate::render::Canvas;
 use crate::ui::{
-    rect,
+    px, rect,
     widgets::{ToolbarButton, TooltipSpec},
     SpectraLayout,
 };
 use std::time::Instant;
 
 impl App {
-    pub(crate) fn spectra_scale(&self) -> i32 {
+    pub(crate) fn spectra_scale(&self) -> f32 {
         self.spectra.win.scale()
     }
 
@@ -40,33 +40,33 @@ impl App {
         true
     }
 
-    pub(crate) fn spectra_layout(&self, w: i32, h: i32, scale: i32) -> SpectraLayout {
-        let header_h = 70 * scale;
-        let btn_h = 22 * scale;
-        let btn_y = 42 * scale;
-        let gap = 6 * scale;
+    pub(crate) fn spectra_layout(&self, w: i32, h: i32, scale: f32) -> SpectraLayout {
+        let header_h = px(70, scale);
+        let btn_h = px(22, scale);
+        let btn_y = px(42, scale);
+        let gap = px(6, scale);
 
         // Nhóm chuyển đổi loại phổ ở bên trái thanh công cụ
-        let ir_r = (12 * scale, btn_y, 32 * scale, btn_h);
-        let raman_r = (ir_r.0 + ir_r.2 + 4 * scale, btn_y, 54 * scale, btn_h);
+        let ir_r = (px(12, scale), btn_y, px(32, scale), btn_h);
+        let raman_r = (ir_r.0 + ir_r.2 + px(4, scale), btn_y, px(54, scale), btn_h);
 
         // Nhóm tùy chọn hiển thị & xuất dữ liệu ở bên phải
-        let csv_w = 38 * scale;
-        let png_w = 38 * scale;
-        let mode_w = 68 * scale;
-        let sticks_w = 56 * scale;
-        let grid_w = 42 * scale;
-        let csv_r = (w - 12 * scale - csv_w, btn_y, csv_w, btn_h);
+        let csv_w = px(38, scale);
+        let png_w = px(38, scale);
+        let mode_w = px(68, scale);
+        let sticks_w = px(56, scale);
+        let grid_w = px(42, scale);
+        let csv_r = (w - px(12, scale) - csv_w, btn_y, csv_w, btn_h);
         let png_r = (csv_r.0 - gap - png_w, btn_y, png_w, btn_h);
         let mode_r = (png_r.0 - gap - mode_w, btn_y, mode_w, btn_h);
         let sticks_r = (mode_r.0 - gap - sticks_w, btn_y, sticks_w, btn_h);
         let grid_r = (sticks_r.0 - gap - grid_w, btn_y, grid_w, btn_h);
 
-        let left = 72 * scale;
-        let right = 24 * scale;
-        let top = header_h + 24 * scale;
-        let bottom = 42 * scale;
-        let plot_r = (left, top, (w - left - right).max(80 * scale), (h - top - bottom).max(80 * scale));
+        let left = px(72, scale);
+        let right = px(24, scale);
+        let top = header_h + px(24, scale);
+        let bottom = px(42, scale);
+        let plot_r = (left, top, (w - left - right).max(px(80, scale)), (h - top - bottom).max(px(80, scale)));
         SpectraLayout { plot_r, ir_r, raman_r, grid_r, sticks_r, mode_r, png_r, csv_r }
     }
 
@@ -262,14 +262,14 @@ impl App {
         (0.0, hi)
     }
 
-    pub(crate) fn paint_spectra(&self, canvas: &mut Canvas, scale: i32) {
+    pub(crate) fn paint_spectra(&self, canvas: &mut Canvas, scale: f32) {
         let (w, h) = (canvas.w, canvas.h);
         let lay = self.spectra_layout(w, h, scale);
         let plot_r = lay.plot_r;
-        canvas.rect(0, 0, w, 70 * scale, 0xf8fafc, 0xcbd5e1, 1.0);
+        canvas.rect(0, 0, w, px(70, scale), 0xf8fafc, 0xcbd5e1, 1.0);
 
         let Some(vib) = &self.vib.vibrations else {
-            canvas.text(12 * scale, 16 * scale, "No spectrum data", 0x475569, scale);
+            canvas.text(px(12, scale), px(16, scale), "No spectrum data", 0x475569, scale);
             return;
         };
         let kind = self.spectra.kind;
@@ -283,7 +283,7 @@ impl App {
         } else {
             format!("{prog} {spec_name} Spectrum (FWHM 24 cm-1)")
         };
-        canvas.text(12 * scale, 8 * scale, &title, 0x0f172a, scale);
+        canvas.text(px(12, scale), px(8, scale), &title, 0x0f172a, scale);
         let subtitle = if let Some(idx) = self.vib.mode {
             let m = &vib.modes[idx];
             let ir_s = m.ir_intensity.map(|v| format!(" | IR={v:.1} km/mol")).unwrap_or_default();
@@ -292,7 +292,7 @@ impl App {
         } else {
             "Click any peak to animate mode".to_string()
         };
-        canvas.text(12 * scale, 24 * scale, &subtitle, 0x334155, scale);
+        canvas.text(px(12, scale), px(24, scale), &subtitle, 0x334155, scale);
 
         let toolbar_btns = self.spectra_toolbar_buttons(&lay);
         self.spectra.win.paint_toolbar(canvas, &toolbar_btns, scale);
@@ -341,14 +341,14 @@ impl App {
                     canvas.line_2d(
                         ((plot_r.0 + 1) as f32, py as f32),
                         ((plot_r.0 + plot_r.2 - 1) as f32, py as f32),
-                        scale as f32,
+                        scale,
                         0xe2e8f0,
                     );
                 } else {
                     canvas.line_2d(
-                        ((plot_r.0 - 4 * scale) as f32, py as f32),
+                        ((plot_r.0 - px(4, scale)) as f32, py as f32),
                         (plot_r.0 as f32, py as f32),
-                        scale as f32,
+                        scale,
                         0x64748b,
                     );
                 }
@@ -358,49 +358,49 @@ impl App {
             } else {
                 format!("{:.0}", frac * y_scale_max)
             };
-            let tw = lbl.chars().count() as i32 * 8 * scale;
-            canvas.text((plot_r.0 - 6 * scale - tw).max(4), py - 4 * scale, &lbl, 0x475569, scale);
+            let tw = Canvas::measure_text(&lbl, scale);
+            canvas.text((plot_r.0 - px(6, scale) - tw).max(4), py - px(4, scale), &lbl, 0x475569, scale);
         }
 
         // Nhãn trục X (bội của 500 cm⁻¹) + lưới dọc hoặc vạch chia ngắn
         let mut nu = nu_min;
         while nu <= nu_max + 1.0 {
-            let px = nu_to_x(nu) as i32;
+            let px_x = nu_to_x(nu) as i32;
             if nu > nu_min && nu < nu_max {
                 if self.spectra.show_grid {
                     canvas.line_2d(
-                        (px as f32, (plot_r.1 + 1) as f32),
-                        (px as f32, (plot_r.1 + plot_r.3 - 1) as f32),
-                        scale as f32,
+                        (px_x as f32, (plot_r.1 + 1) as f32),
+                        (px_x as f32, (plot_r.1 + plot_r.3 - 1) as f32),
+                        scale,
                         0xf1f5f9,
                     );
                 } else {
                     canvas.line_2d(
-                        (px as f32, (plot_r.1 + plot_r.3) as f32),
-                        (px as f32, (plot_r.1 + plot_r.3 + 4 * scale) as f32),
-                        scale as f32,
+                        (px_x as f32, (plot_r.1 + plot_r.3) as f32),
+                        (px_x as f32, (plot_r.1 + plot_r.3 + px(4, scale)) as f32),
+                        scale,
                         0x64748b,
                     );
                 }
             }
             let lbl = format!("{:.0}", nu);
-            let tw = lbl.chars().count() as i32 * 8 * scale;
-            canvas.text(px - tw / 2, plot_r.1 + plot_r.3 + 6 * scale, &lbl, 0x475569, scale);
+            let tw = Canvas::measure_text(&lbl, scale);
+            canvas.text(px_x - tw / 2, plot_r.1 + plot_r.3 + px(6, scale), &lbl, 0x475569, scale);
             nu += 500.0;
         }
         let x_title = match kind {
             SpectrumKind::Ir => "Wavenumber (cm-1)",
             SpectrumKind::Raman => "Raman Shift (cm-1)",
         };
-        let x_tw = x_title.len() as i32 * 8 * scale;
-        canvas.text(plot_r.0 + (plot_r.2 - x_tw) / 2, h - 14 * scale, x_title, 0x334155, scale);
+        let x_tw = Canvas::measure_text(x_title, scale);
+        canvas.text(plot_r.0 + (plot_r.2 - x_tw) / 2, h - px(14, scale), x_title, 0x334155, scale);
         let y_title = match kind {
             SpectrumKind::Raman => "Raman Activ (A^4/amu)",
             SpectrumKind::Ir if use_trans => "Transmittance (%)",
             SpectrumKind::Ir if vib.has_ir_intensities() => "IR Inten (km/mol)",
             SpectrumKind::Ir => "Rel. Intensity",
         };
-        canvas.text(8 * scale, plot_r.1 - 18 * scale, y_title, 0x334155, scale);
+        canvas.text(px(8, scale), plot_r.1 - px(18, scale), y_title, 0x334155, scale);
 
         // Vạch phổ dọc (stick spectrum) cho từng mode dương (có thể ẩn qua nút Sticks)
         if self.spectra.show_sticks {
@@ -412,7 +412,7 @@ impl App {
                 let x = nu_to_x(f);
                 let y = val_to_y(inten);
                 let selected = self.vib.mode == Some(i);
-                let (col, lw) = if selected { (0xf59e0b, 2.5 * scale as f32) } else { (0x94a3b8, scale as f32) };
+                let (col, lw) = if selected { (0xf59e0b, 2.5 * scale) } else { (0x94a3b8, scale) };
                 canvas.line_2d((x, base_y), (x, y), lw, col);
             }
         }
@@ -420,7 +420,7 @@ impl App {
         // Đường phổ Lorentzian liên tục (cùng màu xanh dương #2563EB cho cả IR và Raman)
         let pts: Vec<(f32, f32)> = curve.iter().map(|&(nu, inten)| (nu_to_x(nu), val_to_y(inten))).collect();
         for seg in pts.windows(2) {
-            canvas.line_2d(seg[0], seg[1], 1.8 * scale as f32, 0x2563eb);
+            canvas.line_2d(seg[0], seg[1], 1.8 * scale, 0x2563eb);
         }
 
         // Chấm cam nổi bật tại mode đang chọn
@@ -429,7 +429,7 @@ impl App {
             if f > 0.0 {
                 let x = nu_to_x(f);
                 let y = val_to_y(vib.spectrum_intensity_at(kind, f, fwhm, sf));
-                canvas.circle_2d(x, y, 5.0 * scale as f32, 0xf59e0b, 0x92400e);
+                canvas.circle_2d(x, y, 5.0 * scale, 0xf59e0b, 0x92400e);
             }
         }
         self.spectra.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);

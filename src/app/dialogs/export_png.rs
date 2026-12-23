@@ -3,7 +3,7 @@
 use crate::app::{cell_corners, App, Style};
 use crate::chem::{dot, element, len};
 use crate::io::formats;
-use crate::ui::{rect, ExportBoxLayout, TextInput};
+use crate::ui::{px, rect, ExportBoxLayout, TextInput};
 use winit::keyboard::{Key, NamedKey};
 
 impl App {
@@ -21,7 +21,7 @@ impl App {
             max_y = max_y.max(y + r);
         };
 
-        let scale = self.scale() as f32;
+        let scale = self.scale();
         for i in 0..self.mol.atoms.len() {
             if !self.visible(i) {
                 continue;
@@ -114,16 +114,16 @@ impl App {
 
     pub(crate) fn export_box(&self) -> ExportBoxLayout {
         let scale = self.scale();
-        let box_w = 340 * scale;
-        let box_h = 114 * scale;
+        let box_w = px(340, scale);
+        let box_h = px(114, scale);
         let bx = (self.view.last_size.0 - box_w) / 2;
         let by = (self.view.last_size.1 - box_h) / 2;
-        let btn_w = 88 * scale;
-        let btn_h = 24 * scale;
-        let btn_y = by + box_h - btn_h - 12 * scale;
-        let field_r = (bx + 158 * scale, by + 29 * scale, 96 * scale, 18 * scale);
-        let ok_r = (bx + box_w - btn_w * 2 - 22 * scale, btn_y, btn_w, btn_h);
-        let cancel_r = (bx + box_w - btn_w - 12 * scale, btn_y, btn_w, btn_h);
+        let btn_w = px(88, scale);
+        let btn_h = px(24, scale);
+        let btn_y = by + box_h - btn_h - px(12, scale);
+        let field_r = (bx + px(158, scale), by + px(29, scale), px(96, scale), px(20, scale));
+        let ok_r = (bx + box_w - btn_w * 2 - px(22, scale), btn_y, btn_w, btn_h);
+        let cancel_r = (bx + box_w - btn_w - px(12, scale), btn_y, btn_w, btn_h);
         ExportBoxLayout { box_r: (bx, by, box_w, box_h), field_r, ok_r, cancel_r }
     }
 

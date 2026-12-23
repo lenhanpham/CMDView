@@ -3,8 +3,9 @@
 use super::{App, Style};
 use crate::chem::{dot, element, len};
 use crate::io::formats;
-use crate::render::Canvas;
 use crate::io::trajectory::Program;
+use crate::render::Canvas;
+use crate::ui::px;
 
 impl App {
     pub(crate) fn rotate(&mut self, ax: f32, ay: f32) {
@@ -30,7 +31,7 @@ impl App {
     pub(crate) fn paint_scene(
         &mut self,
         canvas: &mut Canvas,
-        scale: i32,
+        scale: f32,
         ratio: f32,
         for_export: bool,
         export_cam: Option<(f32, f32, f32)>,
@@ -166,14 +167,10 @@ impl App {
                 let symbol = if self.view.symbols { a.s.as_str() } else { "" };
                 let number = if self.view.numbers { (i + 1).to_string() } else { String::new() };
                 let label = format!("{symbol}{number}");
-                let text_w = (label.chars().count() as f32 * 8.0 - 1.0).max(0.0) * scale as f32;
-                let text_h = 7.0 * scale as f32;
-                let tx = (vx - text_w * 0.5).round() as i32;
-                let ty = (vy - text_h * 0.5).round() as i32;
                 let c = element(&a.s).0;
                 let lum = 0.299 * (c >> 16 & 255) as f32 + 0.587 * (c >> 8 & 255) as f32 + 0.114 * (c & 255) as f32;
                 let text_color = if lum < 110.0 { 0xffffff } else { 0x101418 };
-                canvas.text_on_ball(tx, ty, &label, text_color, scale, vx, vy, vz, vr);
+                canvas.text_on_ball(&label, text_color, scale, vx, vy, vz, vr);
             }
         }
         // Vẽ khung ô mạng đơn vị (12 cạnh, kiểm tra độ sâu theo bộ đệm z và hỗ trợ xuất PNG)
@@ -203,8 +200,8 @@ impl App {
             }
         }
         canvas.resolve();
-        // Trục tọa độ ở góc dưới trái, vẽ đè lên phân tử từ xa tới gần
-        let unit = scale as f32;
+        // Trục tọa độ ở góc dưới trái, vẽ trước lớp menu để không đè lên nút menu
+        let unit = scale;
         let origin = (60.0 * unit, h - 60.0 * unit);
         let mut triad: Vec<(f32, f32, f32, &str, u32)> = [("X", 0xd62728), ("Y", 0x2ca02c), ("Z", 0x1f4fd6)]
             .into_iter().enumerate()
@@ -220,48 +217,54 @@ impl App {
                     canvas.line_2d(tip, back, 2.5 * unit, color);
                 }
             }
+            let axis_px = 12.5 * unit;
+            for &(dx, dy, _, name, color) in &triad {
+                let (x, y) = (origin.0 + dx * 51.0 * unit, origin.1 + dy * 51.0 * unit);
+                let tw = Canvas::measure_text_ui(name, axis_px, true);
+                canvas.text_ui(x.round() as i32 - tw / 2, y.round() as i32, name, color, axis_px, true, 1.0);
+            }
         }
         if !for_export {
             // Bảng menu bo góc bên trái kèm tiêu đề `☰ CMDView` (nhấp tiêu đề hoặc phím M để ẩn/hiện)
-            let panel = self.menu_panel_rect();
-            let hdr = self.menu_toggle_rect();
+            let panel = self.menu_panel_rect_at(scale);
+            let hdr = self.menu_toggle_rect_at(scale);
             canvas.rounded_rect(
                 panel.0,
                 panel.1,
                 panel.2,
                 panel.3,
-                8.0 * scale as f32,
+                8.0 * scale,
                 0xffffff,
                 0xe2e8f0,
                 0.96,
             );
-            let icon_x = hdr.0 + 8 * scale;
-            let icon_y = hdr.1 + (hdr.3 - 8 * scale) / 2;
+            let icon_x = hdr.0 + px(8, scale);
+            let icon_cy = hdr.1 + hdr.3 / 2;
+            let bar_h = (1.4 * scale).round().max(1.0) as i32;
+            let bar_w = px(11, scale);
+            let bar_step = px(3, scale).max(bar_h + 1);
+            let icon_y0 = icon_cy - bar_step - bar_h / 2;
             let bar_color = 0x1f2937;
             for k in 0..3 {
-                let by = icon_y + k * 3 * scale;
-                for dy in 0..scale {
-                    for dx in 0..(11 * scale) {
+                let by = icon_y0 + k * bar_step;
+                for dy in 0..bar_h {
+                    for dx in 0..bar_w {
                         canvas.set(icon_x + dx, by + dy, bar_color);
                     }
                 }
             }
-            canvas.text_prop(icon_x + 16 * scale, icon_y, "CMDView", 0x1f2937, scale);
+            canvas.text_ui(icon_x + px(16, scale), icon_cy, "CMDView", 0x1f2937, 13.5 * scale, true, 1.0);
             if self.view.show_menu {
                 // Ba chấm nhỏ ở góc phải tiêu đề menu, căn thẳng mép phải các nút
-                let dot_y = hdr.1 + hdr.3 / 2;
-                let dot_x0 = hdr.0 + hdr.2 - 18 * scale;
+                let dot_y = icon_cy;
+                let dot_r = (1.1 * scale).max(1.0);
+                let dot_x0 = (hdr.0 + hdr.2 - px(18, scale)) as f32;
                 for k in 0..3 {
-                    let dx0 = dot_x0 + k * 4 * scale;
-                    for dy in 0..(2 * scale).max(1) {
-                        for dx in 0..(2 * scale).max(1) {
-                            canvas.set(dx0 + dx, dot_y - scale / 2 + dy, 0x64748b);
-                        }
-                    }
+                    canvas.circle_2d(dot_x0 + k as f32 * 4.0 * scale, dot_y as f32, dot_r, 0x64748b, 0x64748b);
                 }
                 let items = self.menu_items();
                 for (row, item) in items.iter().enumerate() {
-                    let r = self.menu_item_rect(row);
+                    let r = self.menu_item_rect_at(row, scale);
                     let is_active = item.active == Some(true);
                     let is_hovered = self.view.menu_hover == Some(row) || self.view.menu_focus == Some(row);
                     crate::ui::widgets::draw_menu_button(canvas, r, &item.label, is_active, is_hovered, scale);
@@ -273,7 +276,7 @@ impl App {
                 {
                     if let Some((row, opacity)) = self.view.tooltip.render_state_at(std::time::Instant::now()) {
                         if let Some(item) = items.get(row) {
-                            let (tip_r, lines) = self.menu_tooltip_layout(row, canvas.w, canvas.h);
+                            let (tip_r, lines) = self.menu_tooltip_layout_at(row, canvas.w, canvas.h, scale);
                             crate::ui::widgets::draw_tooltip_box(
                                 canvas,
                                 tip_r,
@@ -287,17 +290,11 @@ impl App {
                 }
             }
         }
-        if self.view.axes {
-            for &(dx, dy, _, name, color) in &triad {
-                let (x, y) = (origin.0 + dx * 51.0 * unit, origin.1 + dy * 51.0 * unit);
-                canvas.text(x as i32 - 4 * scale, y as i32 - 4 * scale, name, color, scale);
-            }
-        }
         if !for_export && self.view.show_info {
             let (bx, by, box_w, box_h, lines) = self.info_box();
-            let pad_x = 14 * scale;
-            let pad_y = 12 * scale;
-            let line_h = 14 * scale;
+            let pad_x = px(14, scale);
+            let pad_y = px(12, scale);
+            let line_h = px(15, scale);
             canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.94);
             for (idx, line) in lines.iter().enumerate() {
                 let color = if idx == 0 { 0x0f172a } else if idx == lines.len() - 1 { 0x64748b } else { 0x334155 };
@@ -311,12 +308,12 @@ impl App {
                 let dpi = self.parsed_prompt_dpi();
                 let (pw, ph, _) = self.export_dims(dpi);
                 canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.96);
-                canvas.text(bx + 14 * scale, by + 12 * scale, "Export Publication PNG", 0x0f172a, scale);
-                canvas.text(bx + 14 * scale, by + 34 * scale, "Resolution (DPI):", 0x334155, scale);
+                canvas.text(bx + px(14, scale), by + px(12, scale), "Export Publication PNG", 0x0f172a, scale);
+                canvas.text(bx + px(14, scale), by + px(34, scale), "Resolution (DPI):", 0x334155, scale);
                 // Ô nhập giá trị DPI (hỗ trợ bôi đen, mũi tên trái/phải, Delete)
                 input.paint(canvas, lay.field_r, scale);
                 let size_text = format!("Output: {pw} x {ph} px ({dpi} DPI)");
-                canvas.text(bx + 14 * scale, by + 56 * scale, &size_text, 0x64748b, scale);
+                canvas.text(bx + px(14, scale), by + px(56, scale), &size_text, 0x64748b, scale);
                 // Nút Export và Cancel đồng bộ giao diện nút bo góc
                 let m = self.input.mouse;
                 crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Export", true, crate::ui::rect::contains(lay.ok_r, m), scale);
@@ -333,21 +330,21 @@ impl App {
                     Program::Pdb => "Load PDB Trajectory",
                     _ => "Load Trajectory",
                 };
-                canvas.text(bx + 14 * scale, by + 12 * scale, heading, 0x0f172a, scale);
+                canvas.text(bx + px(14, scale), by + px(12, scale), heading, 0x0f172a, scale);
                 let fname = prompt.path.file_name().and_then(|s| s.to_str()).unwrap_or("trajectory");
                 let subtitle = format!("{fname} ({} atoms, {} frames)", prompt.natom, prompt.total_frames);
                 let sub_trim: String = subtitle.chars().take(46).collect();
-                canvas.text(bx + 14 * scale, by + 30 * scale, &sub_trim, 0x64748b, scale);
+                canvas.text(bx + px(14, scale), by + px(30, scale), &sub_trim, 0x64748b, scale);
 
                 let labels = ["Start frame:", "Stop frame:", "Interval (step):"];
                 for (i, label) in labels.iter().enumerate() {
                     let fr = lay.field_r[i];
-                    canvas.text(bx + 14 * scale, fr.1 + (fr.3 - 8 * scale) / 2, label, 0x334155, scale);
+                    canvas.text(bx + px(14, scale), fr.1 + (fr.3 - px(8, scale)) / 2, label, 0x334155, scale);
                     if i == prompt.focused {
                         prompt.fields[i].paint(canvas, fr, scale);
                     } else {
                         canvas.rect(fr.0, fr.1, fr.2, fr.3, 0xffffff, 0x94a3b8, 1.0);
-                        canvas.text(fr.0 + 6 * scale, fr.1 + (fr.3 - 8 * scale) / 2, &prompt.fields[i].text, 0x0f172a, scale);
+                        canvas.text(fr.0 + px(6, scale), fr.1 + (fr.3 - px(8, scale)) / 2, &prompt.fields[i].text, 0x0f172a, scale);
                     }
                 }
                 let preview = if interval == 1 {
@@ -355,7 +352,7 @@ impl App {
                 } else {
                     format!("Will load: {count} frames ({start}..={stop}, step {interval})")
                 };
-                canvas.text(bx + 14 * scale, by + 132 * scale, &preview, 0x2563eb, scale);
+                canvas.text(bx + px(14, scale), by + px(132, scale), &preview, 0x2563eb, scale);
 
                 let m = self.input.mouse;
                 crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Load", true, crate::ui::rect::contains(lay.ok_r, m), scale);
@@ -364,9 +361,9 @@ impl App {
             if let Some(lines) = &self.dialogs.error_prompt {
                 let (bx, by, box_w, box_h, ok_r) = self.error_box(lines);
                 canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0xdc2626, 1.0);
-                canvas.text(bx + 14 * scale, by + 12 * scale, "Cannot Load DCD Trajectory", 0xb91c1c, scale);
+                canvas.text(bx + px(14, scale), by + px(12, scale), "Cannot Load DCD Trajectory", 0xb91c1c, scale);
                 for (i, line) in lines.iter().enumerate() {
-                    canvas.text(bx + 14 * scale, by + 34 * scale + i as i32 * 14 * scale, line, 0x1e293b, scale);
+                    canvas.text(bx + px(14, scale), by + px(34, scale) + i as i32 * px(15, scale), line, 0x1e293b, scale);
                 }
                 crate::ui::widgets::draw_button_ex(canvas, ok_r, "OK", true, crate::ui::rect::contains(ok_r, self.input.mouse), scale);
             }

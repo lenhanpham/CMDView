@@ -37,7 +37,7 @@ impl App {
                     }
                 }
                 if self.plot.dragging {
-                    if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
+                    if let Some(i) = self.nearest_plot_point(18.0 * scale, true) {
                         if i != self.traj.current_step {
                             self.select_step(i);
                             self.request_redraw_all();
@@ -46,7 +46,7 @@ impl App {
                     return;
                 }
                 let mut redraw = self.update_plot_toolbar_hover();
-                let hover = self.nearest_plot_point(16.0 * scale as f32, false);
+                let hover = self.nearest_plot_point(16.0 * scale, false);
                 if hover != self.plot.hover {
                     self.plot.hover = hover;
                     redraw = true;
@@ -83,7 +83,7 @@ impl App {
                     }
                     self.plot.dragging = true;
                     self.traj.playing = false;
-                    if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
+                    if let Some(i) = self.nearest_plot_point(18.0 * scale, true) {
                         self.select_step(i);
                     }
                 } else {

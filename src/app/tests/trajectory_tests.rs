@@ -52,7 +52,7 @@ FINAL SINGLE POINT ENERGY       -39.95000000
     assert!(app.measure().contains("2.500"));
 
     // Nhấp vào điểm đầu tiên (bước 1: 1.10 Å) trên biểu đồ năng lượng
-    let lay = app.plot_layout(680, 420, 1);
+    let lay = app.plot_layout(680, 420, 1.0);
     let (plot_r, unit_r, csv_r) = (lay.plot_r, lay.unit_r, lay.csv_r);
     assert!(csv_r.0 > unit_r.0 && csv_r.2 > 0);
     let coords = app.plot_point_coords(plot_r);
@@ -81,7 +81,7 @@ FINAL SINGLE POINT ENERGY       -39.95000000
     let mut px = vec![0xffffffu32; 680 * 420];
     let mut buf = Buffers::default();
     let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 680, h: 420 };
-    app.paint_plot(&mut canvas, 1);
+    app.paint_plot(&mut canvas, 1.0);
     assert!(px.iter().any(|&c| (c & 255) > (c >> 16 & 255) + 80), "blue trajectory line should be rendered");
     assert!(px.iter().any(|&c| c == 0xf59e0b));
 
@@ -134,7 +134,7 @@ fn xyz_and_pdb_trajectory_files_load_all_frames_with_straight_line() {
     app.traj.trajectory = Some(xyz_traj);
     app.plot.win.size = (680, 420);
     app.select_step(0);
-    let plot_r = app.plot_layout(680, 420, 1).plot_r;
+    let plot_r = app.plot_layout(680, 420, 1.0).plot_r;
     let coords = app.plot_point_coords(plot_r);
     let y0 = coords[0].1;
     assert!(coords.iter().all(|&(_, y)| (y - y0).abs() < 1e-3), "trajectory plot line should be flat");
@@ -247,16 +247,16 @@ fn plot_decimation_large_trajectory_and_unit_cell_occlusion() {
     let mut px = vec![0xffffffu32; 680 * 420];
     let mut buf = Buffers::default();
     let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 680, h: 420 };
-    app.paint_plot(&mut canvas, 1);
+    app.paint_plot(&mut canvas, 1.0);
     assert!(px.iter().any(|&c| (c & 255) > (c >> 16 & 255) + 80), "blue trajectory line should be rendered");
     assert!(px.iter().any(|&c| c == 0xf59e0b));
 
-    let plot_r = app.plot_layout(680, 420, 1).plot_r;
+    let plot_r = app.plot_layout(680, 420, 1.0).plot_r;
     app.plot.win.mouse = ((plot_r.0 + plot_r.2 / 2) as f32, (plot_r.1 + plot_r.3 / 2) as f32);
     let picked = app.nearest_plot_point(18.0, true).unwrap();
     assert!((picked as i64 - 50_000).abs() <= 1, "expected ~50000, got {picked}");
 
-    let lay = app.plot_layout(680, 420, 1);
+    let lay = app.plot_layout(680, 420, 1.0);
     assert_eq!(app.stride(), 1);
     app.plot.win.mouse = ((lay.stride_plus_r.0 + 4) as f32, (lay.stride_plus_r.1 + 4) as f32);
     assert!(app.click_plot());

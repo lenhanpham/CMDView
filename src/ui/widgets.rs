@@ -1,6 +1,6 @@
 //! Các hàm vẽ nút bấm và ngắt dòng văn bản dùng chung cho cửa sổ phụ & hộp thoại.
 
-use super::layout::Rect;
+use super::layout::{px, Rect};
 use crate::render::Canvas;
 
 /// Vẽ nút bo góc đồng nhất theo bảng màu chuẩn của CMDView
@@ -13,7 +13,7 @@ pub(crate) fn draw_ui_button_state(
     hovered: bool,
     enabled: bool,
     left_align: bool,
-    scale: i32,
+    scale: f32,
 ) {
     let (bg, border, fg) = if !enabled {
         (0xf8fafc, 0xe2e8f0, 0x94a3b8)
@@ -25,15 +25,17 @@ pub(crate) fn draw_ui_button_state(
             (false, false) => (0xf3f4f6, 0xcbd5e1, 0x1f2937),
         }
     };
-    let radius = 4.0 * scale as f32;
+    let radius = 4.0 * scale;
     canvas.rounded_rect(r.0, r.1, r.2, r.3, radius, bg, border, 1.0);
+    let font_px = if left_align { 13.0 * scale } else { 12.0 * scale };
+    let bold = left_align && active;
     let tx = if left_align {
-        r.0 + 10 * scale
+        r.0 + px(10, scale)
     } else {
-        let tw = Canvas::measure_text_prop(label, scale);
+        let tw = Canvas::measure_text_ui(label, font_px, bold);
         r.0 + (r.2 - tw) / 2
     };
-    canvas.text_prop(tx, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
+    canvas.text_ui(tx, r.1 + r.3 / 2, label, fg, font_px, bold, 1.0);
 }
 
 pub(crate) fn draw_ui_button(
@@ -43,7 +45,7 @@ pub(crate) fn draw_ui_button(
     active: bool,
     hovered: bool,
     left_align: bool,
-    scale: i32,
+    scale: f32,
 ) {
     draw_ui_button_state(canvas, r, label, active, hovered, true, left_align, scale);
 }
@@ -55,7 +57,7 @@ pub(crate) fn draw_button_ex(
     label: &str,
     active: bool,
     hovered: bool,
-    scale: i32,
+    scale: f32,
 ) {
     draw_ui_button_state(canvas, r, label, active, hovered, true, false, scale);
 }
@@ -68,7 +70,7 @@ pub(crate) fn draw_button_state(
     active: bool,
     hovered: bool,
     enabled: bool,
-    scale: i32,
+    scale: f32,
 ) {
     draw_ui_button_state(canvas, r, label, active, hovered, enabled, false, scale);
 }
@@ -80,7 +82,7 @@ pub(crate) fn draw_menu_button(
     label: &str,
     active: bool,
     hovered: bool,
-    scale: i32,
+    scale: f32,
 ) {
     draw_ui_button(canvas, r, label, active, hovered, true, scale);
 }
@@ -101,8 +103,8 @@ pub(crate) struct TooltipSpec<'a> {
     pub(crate) desc: &'a str,
 }
 
-/// Ngắt dòng theo chiều rộng pixel thực tế của `text_prop`.
-pub(crate) fn wrap_text_prop(msg: &str, max_width: i32, scale: i32) -> Vec<String> {
+/// Ngắt dòng theo chiều rộng pixel thực tế tại cỡ chữ `font_px`.
+pub(crate) fn wrap_text_ui(msg: &str, max_width: i32, font_px: f32, bold: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in msg.split('\n') {
         let mut cur = String::new();
@@ -112,7 +114,7 @@ pub(crate) fn wrap_text_prop(msg: &str, max_width: i32, scale: i32) -> Vec<Strin
             } else {
                 format!("{cur} {word}")
             };
-            if !cur.is_empty() && Canvas::measure_text_prop(&candidate, scale) > max_width {
+            if !cur.is_empty() && Canvas::measure_text_ui(&candidate, font_px, bold) > max_width {
                 lines.push(std::mem::take(&mut cur));
                 cur.push_str(word);
             } else {
@@ -129,23 +131,27 @@ pub(crate) fn wrap_text_prop(msg: &str, max_width: i32, scale: i32) -> Vec<Strin
 fn measure_tooltip_box(
     spec: &TooltipSpec<'_>,
     canvas_w: i32,
-    scale: i32,
+    scale: f32,
 ) -> (i32, i32, Vec<String>) {
-    let margin = 4 * scale;
-    let pad_x = 8 * scale;
-    let pad_y = 6 * scale;
-    let min_w = 80 * scale;
-    let max_w = (260 * scale).min((canvas_w - 2 * margin).max(min_w));
-    let max_content_w = (max_w - 2 * pad_x).max(40 * scale);
+    let margin = px(4, scale);
+    let pad_x = px(9, scale);
+    let pad_y = px(7, scale);
+    let min_w = px(80, scale);
+    let max_w = px(260, scale).min((canvas_w - 2 * margin).max(min_w));
+    let max_content_w = (max_w - 2 * pad_x).max(px(40, scale));
 
-    let title_w = Canvas::measure_text_prop(spec.title, scale);
+    let title_px = 12.5 * scale;
+    let desc_px = 11.5 * scale;
+    let badge_px = 11.0 * scale;
+
+    let title_w = Canvas::measure_text_ui(spec.title, title_px, true);
     let badge_w = if spec.shortcut.is_empty() {
         0
     } else {
-        Canvas::measure_text_prop(spec.shortcut, scale) + 8 * scale
+        Canvas::measure_text_ui(spec.shortcut, badge_px, true) + px(9, scale)
     };
     let header_w = if badge_w > 0 {
-        title_w + 6 * scale + badge_w
+        title_w + px(7, scale) + badge_w
     } else {
         title_w
     };
@@ -153,22 +159,22 @@ fn measure_tooltip_box(
     let desc_lines = if spec.desc.is_empty() {
         Vec::new()
     } else {
-        wrap_text_prop(spec.desc, max_content_w, scale)
+        wrap_text_ui(spec.desc, max_content_w, desc_px, false)
     };
     let desc_max_w = desc_lines
         .iter()
-        .map(|l| Canvas::measure_text_prop(l, scale))
+        .map(|l| Canvas::measure_text_ui(l, desc_px, false))
         .max()
         .unwrap_or(0);
 
     let content_w = header_w.max(desc_max_w).min(max_content_w);
     let w = (content_w + 2 * pad_x).clamp(min_w, max_w);
-    let title_h = 12 * scale;
-    let line_step = 11 * scale;
+    let title_h = px(15, scale);
+    let line_step = px(14, scale);
     let h = if desc_lines.is_empty() {
         title_h + 2 * pad_y
     } else {
-        pad_y + title_h + 3 * scale + (desc_lines.len() as i32 - 1) * line_step + 8 * scale + pad_y
+        pad_y + title_h + px(4, scale) + desc_lines.len() as i32 * line_step + pad_y - px(2, scale)
     };
     (w, h, desc_lines)
 }
@@ -180,20 +186,20 @@ pub(crate) fn layout_tooltip(
     spec: &TooltipSpec<'_>,
     canvas_w: i32,
     canvas_h: i32,
-    scale: i32,
+    scale: f32,
 ) -> (Rect, Vec<String>) {
-    let margin = 4 * scale;
+    let margin = px(4, scale);
     let (w, h, desc_lines) = measure_tooltip_box(spec, canvas_w, scale);
-    let gap_x = 9 * scale;
+    let gap_x = px(9, scale);
     let right_x = panel_right + gap_x;
     let (raw_x, raw_y) = if right_x + w <= canvas_w - margin {
         (right_x, anchor.1 + (anchor.3 - h) / 2)
     } else {
-        let below_y = anchor.1 + anchor.3 + 6 * scale;
+        let below_y = anchor.1 + anchor.3 + px(6, scale);
         let y = if below_y + h <= canvas_h - margin {
             below_y
         } else {
-            anchor.1 - h - 6 * scale
+            anchor.1 - h - px(6, scale)
         };
         (anchor.0, y)
     };
@@ -208,15 +214,15 @@ pub(crate) fn layout_toolbar_tooltip(
     spec: &TooltipSpec<'_>,
     canvas_w: i32,
     canvas_h: i32,
-    scale: i32,
+    scale: f32,
 ) -> (Rect, Vec<String>) {
-    let margin = 4 * scale;
+    let margin = px(4, scale);
     let (w, h, desc_lines) = measure_tooltip_box(spec, canvas_w, scale);
-    let below_y = anchor.1 + anchor.3 + 8 * scale;
+    let below_y = anchor.1 + anchor.3 + px(8, scale);
     let raw_y = if below_y + h <= canvas_h - margin {
         below_y
     } else {
-        anchor.1 - h - 8 * scale
+        anchor.1 - h - px(8, scale)
     };
     let raw_x = anchor.0 + (anchor.2 - w) / 2;
     let tx = raw_x.clamp(margin, (canvas_w - w - margin).max(margin));
@@ -231,27 +237,29 @@ pub(crate) fn draw_tooltip_box(
     spec: &TooltipSpec<'_>,
     desc_lines: &[String],
     opacity: f32,
-    scale: i32,
+    scale: f32,
 ) {
     let op = opacity.clamp(0.0, 1.0);
     if op <= 0.001 {
         return;
     }
-    let radius = 6.0 * scale as f32;
+    let radius = 6.0 * scale;
+    let s1 = px(1, scale).max(1);
+    let s2 = px(2, scale).max(1);
     // Bóng đổ mềm nhẹ phía dưới tooltip
     canvas.rounded_rect(
-        r.0 - scale,
-        r.1 + scale,
-        r.2 + 2 * scale,
-        r.3 + 2 * scale,
-        radius + scale as f32,
+        r.0 - s1,
+        r.1 + s1,
+        r.2 + 2 * s1,
+        r.3 + 2 * s1,
+        radius + scale,
         0x000000,
         0x000000,
         0.07 * op,
     );
     canvas.rounded_rect(
         r.0,
-        r.1 + 2 * scale,
+        r.1 + s2,
         r.2,
         r.3,
         radius,
@@ -262,38 +270,45 @@ pub(crate) fn draw_tooltip_box(
     // Nền than đậm `#1F2937`, viền `#374151`
     canvas.rounded_rect(r.0, r.1, r.2, r.3, radius, 0x1f2937, 0x374151, op);
 
-    let pad_x = 8 * scale;
-    let pad_y = 6 * scale;
-    let title_y = r.1 + pad_y + 2 * scale;
-    canvas.text_prop_alpha(r.0 + pad_x, title_y, spec.title, 0xffffff, op, scale);
+    let pad_x = px(9, scale);
+    let pad_y = px(7, scale);
+    let title_px = 12.5 * scale;
+    let desc_px = 11.5 * scale;
+    let badge_px = 11.0 * scale;
+    let title_h = px(15, scale);
+    let title_cy = r.1 + pad_y + title_h / 2;
+    canvas.text_ui(r.0 + pad_x, title_cy, spec.title, 0xffffff, title_px, true, op);
 
     if !spec.shortcut.is_empty() {
-        let title_w = Canvas::measure_text_prop(spec.title, scale);
-        let key_w = Canvas::measure_text_prop(spec.shortcut, scale);
-        let bx = r.0 + pad_x + title_w + 6 * scale;
-        let bw = key_w + 8 * scale;
-        let bh = 12 * scale;
+        let title_w = Canvas::measure_text_ui(spec.title, title_px, true);
+        let key_w = Canvas::measure_text_ui(spec.shortcut, badge_px, true);
+        let bx = r.0 + pad_x + title_w + px(7, scale);
+        let bw = key_w + px(9, scale);
+        let bh = title_h;
         let by = r.1 + pad_y;
-        canvas.rounded_rect(bx, by, bw, bh, 3.0 * scale as f32, 0x374151, 0x4b5563, op);
-        canvas.text_prop_alpha(
+        canvas.rounded_rect(bx, by, bw, bh, 3.0 * scale, 0x374151, 0x4b5563, op);
+        canvas.text_ui(
             bx + (bw - key_w) / 2,
-            by + (bh - 8 * scale) / 2,
+            by + bh / 2,
             spec.shortcut,
             0xffffff,
+            badge_px,
+            true,
             op,
-            scale,
         );
     }
 
-    let desc_y0 = r.1 + pad_y + 15 * scale;
+    let desc_y0 = r.1 + pad_y + title_h + px(4, scale);
+    let line_step = px(14, scale);
     for (i, line) in desc_lines.iter().enumerate() {
-        canvas.text_prop_alpha(
+        canvas.text_ui(
             r.0 + pad_x,
-            desc_y0 + i as i32 * 11 * scale,
+            desc_y0 + i as i32 * line_step + line_step / 2 - px(1, scale),
             line,
             0xcbd5e1,
+            desc_px,
+            false,
             op,
-            scale,
         );
     }
 }

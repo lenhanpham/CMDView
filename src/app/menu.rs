@@ -3,7 +3,7 @@
 use super::{App, Style};
 use crate::chem::bonds::Method;
 use crate::ui::{
-    layout::Rect,
+    layout::{px, Rect},
     rect,
     widgets::{layout_tooltip, TooltipSpec},
 };
@@ -179,39 +179,47 @@ impl App {
 
     /// Khung tiêu đề menu góc trên trái (`☰ CMDView`), nhấp để ẩn/hiện toàn bộ menu.
     pub(crate) fn menu_toggle_rect(&self) -> Rect {
-        let scale = self.scale();
-        (6 * scale, 6 * scale, 128 * scale, 28 * scale)
+        self.menu_toggle_rect_at(self.scale())
     }
 
-    pub(crate) fn menu_top(&self) -> i32 {
-        36 * self.scale()
+    pub(crate) fn menu_toggle_rect_at(&self, scale: f32) -> Rect {
+        (px(6, scale), px(6, scale), px(128, scale), px(28, scale))
     }
 
     /// Khung bảng menu bao ngoài (thu gọn chỉ gồm tiêu đề `☰ CMDView`, mở rộng gồm đủ 14 nút).
     pub(crate) fn menu_panel_rect(&self) -> Rect {
-        let scale = self.scale();
-        let hdr = self.menu_toggle_rect();
+        self.menu_panel_rect_at(self.scale())
+    }
+
+    pub(crate) fn menu_panel_rect_at(&self, scale: f32) -> Rect {
+        let hdr = self.menu_toggle_rect_at(scale);
         if !self.view.show_menu {
-            return (hdr.0, hdr.1, 96 * scale, hdr.3);
+            return (hdr.0, hdr.1, px(102, scale), hdr.3);
         }
-        let last = self.menu_item_rect(13);
-        let pad = 8 * scale;
+        let last = self.menu_item_rect_at(13, scale);
+        let pad = px(8, scale);
         (hdr.0, hdr.1, hdr.2, (last.1 + last.3 + pad) - hdr.1)
     }
 
     /// Khung chữ nhật bo góc đồng nhất cho mỗi mục menu bên trái (khoảng cách 4 px, cao 24 px).
     pub(crate) fn menu_item_rect(&self, row: usize) -> Rect {
-        let scale = self.scale();
-        let top = self.menu_top();
-        (14 * scale, top + row as i32 * 28 * scale, 112 * scale, 24 * scale)
+        self.menu_item_rect_at(row, self.scale())
+    }
+
+    pub(crate) fn menu_item_rect_at(&self, row: usize, scale: f32) -> Rect {
+        let top = px(36, scale);
+        (px(14, scale), top + px(row as i32 * 28, scale), px(112, scale), px(24, scale))
     }
 
     pub(crate) fn menu_tooltip_layout(&self, row: usize, canvas_w: i32, canvas_h: i32) -> (Rect, Vec<String>) {
-        let scale = self.scale();
+        self.menu_tooltip_layout_at(row, canvas_w, canvas_h, self.scale())
+    }
+
+    pub(crate) fn menu_tooltip_layout_at(&self, row: usize, canvas_w: i32, canvas_h: i32, scale: f32) -> (Rect, Vec<String>) {
         let items = self.menu_items();
         let item = &items[row.min(items.len() - 1)];
-        let anchor = self.menu_item_rect(row);
-        let panel = self.menu_panel_rect();
+        let anchor = self.menu_item_rect_at(row, scale);
+        let panel = self.menu_panel_rect_at(scale);
         layout_tooltip(anchor, panel.0 + panel.2, &item.tooltip_spec(), canvas_w, canvas_h, scale)
     }
 

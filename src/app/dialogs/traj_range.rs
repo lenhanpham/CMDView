@@ -2,7 +2,7 @@
 
 use crate::app::App;
 use crate::io::trajectory::{Program, Trajectory};
-use crate::ui::{rect, TextInput, TrajBoxLayout};
+use crate::ui::{px, rect, TextInput, TrajBoxLayout};
 use std::path::PathBuf;
 use winit::keyboard::{Key, NamedKey};
 
@@ -34,23 +34,23 @@ impl App {
 
     pub(crate) fn traj_box(&self) -> TrajBoxLayout {
         let scale = self.scale();
-        let box_w = 396 * scale;
-        let box_h = 188 * scale;
+        let box_w = px(396, scale);
+        let box_h = px(188, scale);
         let bx = (self.view.last_size.0 - box_w) / 2;
         let by = (self.view.last_size.1 - box_h) / 2;
-        let fx = bx + 178 * scale;
-        let fw = 112 * scale;
-        let fh = 18 * scale;
+        let fx = bx + px(178, scale);
+        let fw = px(112, scale);
+        let fh = px(20, scale);
         let field_r = [
-            (fx, by + 54 * scale, fw, fh),
-            (fx, by + 80 * scale, fw, fh),
-            (fx, by + 106 * scale, fw, fh),
+            (fx, by + px(54, scale), fw, fh),
+            (fx, by + px(80, scale), fw, fh),
+            (fx, by + px(106, scale), fw, fh),
         ];
-        let btn_w = 88 * scale;
-        let btn_h = 24 * scale;
-        let btn_y = by + box_h - btn_h - 12 * scale;
-        let ok_r = (bx + box_w - btn_w * 2 - 22 * scale, btn_y, btn_w, btn_h);
-        let cancel_r = (bx + box_w - btn_w - 12 * scale, btn_y, btn_w, btn_h);
+        let btn_w = px(88, scale);
+        let btn_h = px(24, scale);
+        let btn_y = by + box_h - btn_h - px(12, scale);
+        let ok_r = (bx + box_w - btn_w * 2 - px(22, scale), btn_y, btn_w, btn_h);
+        let cancel_r = (bx + box_w - btn_w - px(12, scale), btn_y, btn_w, btn_h);
         TrajBoxLayout { box_r: (bx, by, box_w, box_h), field_r, ok_r, cancel_r }
     }
 

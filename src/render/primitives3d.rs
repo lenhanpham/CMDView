@@ -203,20 +203,81 @@ impl Canvas<'_> {
         }
     }
 
-    /// Vẽ chữ gắn trên bề mặt trước của quả cầu 3D (bị che khuất nếu nằm sau nguyên tử/liên kết khác)
+    /// Vẽ chữ mượt gắn chính giữa trên bề mặt trước của quả cầu 3D (bị che khuất nếu nằm sau nguyên tử/liên kết khác)
     pub(crate) fn text_on_ball(
         &mut self,
-        x: i32,
-        y: i32,
         text: &str,
         color: u32,
-        scale: i32,
+        scale: f32,
         cx: f32,
         cy: f32,
         cz: f32,
         r: f32,
     ) {
         let r2 = r * r;
+        let px_size = (12.0 * scale).max(8.0);
+        if let Some(glyphs) = super::font::layout_glyphs(text, px_size, true) {
+            let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+            let (mut min_y, mut max_y) = (i32::MAX, i32::MIN);
+            for (gx, g) in &glyphs {
+                if g.w <= 0 || g.h <= 0 {
+                    continue;
+                }
+                let x0 = gx.round() as i32 + g.xmin;
+                let y0 = g.ymin;
+                for row in 0..g.h {
+                    let ro = (row * g.w) as usize;
+                    for col in 0..g.w {
+                        if g.alpha[ro + col as usize] >= 128 {
+                            min_x = min_x.min(x0 + col);
+                            max_x = max_x.max(x0 + col);
+                            min_y = min_y.min(y0 + row);
+                            max_y = max_y.max(y0 + row);
+                        }
+                    }
+                }
+            }
+            if min_x > max_x || min_y > max_y {
+                return;
+            }
+            let ox = (cx - 0.5 * (min_x + max_x) as f32).round() as i32;
+            let oy = (cy - 0.5 * (min_y + max_y) as f32).round() as i32;
+            for (gx, g) in glyphs {
+                if g.w <= 0 || g.h <= 0 {
+                    continue;
+                }
+                let x0 = ox + gx.round() as i32 + g.xmin;
+                let y0 = oy + g.ymin;
+                for row in 0..g.h {
+                    let py = y0 + row;
+                    if py < 0 || py >= self.h {
+                        continue;
+                    }
+                    let ro = (row * g.w) as usize;
+                    for col in 0..g.w {
+                        let cov_u8 = g.alpha[ro + col as usize];
+                        if cov_u8 == 0 {
+                            continue;
+                        }
+                        let px = x0 + col;
+                        if px < 0 || px >= self.w {
+                            continue;
+                        }
+                        let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+                        let pz = cz + (r2 - (dx * dx + dy * dy)).max(0.0).sqrt() + 0.05;
+                        let cov = if cov_u8 >= 175 { 1.0 } else { cov_u8 as f32 / 255.0 };
+                        self.plot(px, py, pz, color, cov, 0.0);
+                    }
+                }
+            }
+            return;
+        }
+        // Fallback font8x8 nếu hệ thống không có phông TrueType
+        let s = scale.round().max(1.0) as i32;
+        let text_w = (text.chars().count() as f32 * 8.0 - 1.0).max(0.0) * s as f32;
+        let text_h = 7.0 * s as f32;
+        let x = (cx - text_w * 0.5).round() as i32;
+        let y = (cy - text_h * 0.5).round() as i32;
         for (n, ch) in text.chars().enumerate() {
             let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else {
                 continue;
@@ -226,9 +287,9 @@ impl Canvas<'_> {
                     if bits >> col & 1 == 0 {
                         continue;
                     }
-                    for k in 0..scale * scale {
-                        let px = x + (n as i32 * 8 + col) * scale + k % scale;
-                        let py = y + row as i32 * scale + k / scale;
+                    for k in 0..s * s {
+                        let px = x + (n as i32 * 8 + col) * s + k % s;
+                        let py = y + row as i32 * s + k / s;
                         if px < 0 || py < 0 || px >= self.w || py >= self.h {
                             continue;
                         }

@@ -398,7 +398,7 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
     // 1. Cửa sổ Trajectory: kiểm tra màu nút chuẩn, hover #DBEAFE và tooltip sau 450 ms
     let (w, h) = (680, 420);
     app.plot.win.size = (w, h);
-    let lay = app.plot_layout(w, h, 1);
+    let lay = app.plot_layout(w, h, 1.0);
     let t0 = Instant::now();
     app.plot.win.mouse = ((lay.csv_r.0 + 6) as f32, (lay.csv_r.1 + 6) as f32);
     assert!(app.update_plot_toolbar_hover_at(t0));
@@ -413,13 +413,13 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
     let mut buf = Buffers::default();
     buf.reset(px.len());
     let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
-    app.paint_plot(&mut canvas, 1);
+    app.paint_plot(&mut canvas, 1.0);
     // Nút Play (không active, không hover) có nền #F3F4F6, nút CSV (đang hover) có nền #DBEAFE
     assert_eq!(px[((lay.play_r.1 + 4) * w + lay.play_r.0 + 4) as usize], 0xf3f4f6);
     assert_eq!(px[((lay.csv_r.1 + 4) * w + lay.csv_r.0 + 4) as usize], 0xdbeafe);
     // Tooltip nền than đậm #1F2937 hiện ngay phía dưới nút CSV và nằm gọn trong cửa sổ
     let btns = app.plot_toolbar_buttons(&lay);
-    let (tip_r, _) = crate::ui::widgets::layout_toolbar_tooltip(lay.csv_r, &btns[6].tooltip, w, h, 1);
+    let (tip_r, _) = crate::ui::widgets::layout_toolbar_tooltip(lay.csv_r, &btns[6].tooltip, w, h, 1.0);
     assert!(tip_r.0 >= 4 && tip_r.0 + tip_r.2 <= w - 4);
     assert_eq!(px[((tip_r.1 + 4) * w + tip_r.0 + 4) as usize], 0x1f2937);
 
@@ -439,7 +439,7 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
             disp: vec![[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]],
         }],
     });
-    let sp_lay = app.spectra_layout(iw, ih, 1);
+    let sp_lay = app.spectra_layout(iw, ih, 1.0);
     app.spectra.win.mouse = ((sp_lay.png_r.0 + 6) as f32, (sp_lay.png_r.1 + 6) as f32);
     assert!(app.update_spectra_toolbar_hover_at(t0));
     assert_eq!(app.spectra.win.btn_hover, Some(5));
@@ -447,7 +447,7 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
     let mut ibuf = Buffers::default();
     ibuf.reset(ipx.len());
     let mut icanvas = Canvas { px: &mut ipx, buf: &mut ibuf, w: iw, h: ih };
-    app.paint_spectra(&mut icanvas, 1);
+    app.paint_spectra(&mut icanvas, 1.0);
     assert_eq!(ipx[((sp_lay.ir_r.1 + 4) * iw + sp_lay.ir_r.0 + 4) as usize], 0x2563eb);
     assert_eq!(ipx[((sp_lay.raman_r.1 + 4) * iw + sp_lay.raman_r.0 + 4) as usize], 0xf8fafc);
     assert_eq!(ipx[((sp_lay.grid_r.1 + 4) * iw + sp_lay.grid_r.0 + 4) as usize], 0x2563eb);
@@ -472,12 +472,12 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
     assert!(app.vib_win.win.step_toolbar_focus(7, 1));
     assert_eq!(app.vib_win.win.btn_focus, Some(0));
     assert_eq!(app.vib_win.win.tooltip.active_row(), Some(0));
-    let vlay = app.vib_layout(vw, vh, 1);
+    let vlay = app.vib_layout(vw, vh, 1.0);
     let mut vpx = vec![0xffffffu32; (vw * vh) as usize];
     let mut vbuf = Buffers::default();
     vbuf.reset(vpx.len());
     let mut vcanvas = Canvas { px: &mut vpx, buf: &mut vbuf, w: vw, h: vh };
-    app.paint_vib(&mut vcanvas, 1);
+    app.paint_vib(&mut vcanvas, 1.0);
     assert_eq!(vpx[((vlay.vec_r.1 + 4) * vw + vlay.vec_r.0 + 4) as usize], 0x2563eb);
     assert_eq!(vpx[((vlay.play_r.1 + 4) * vw + vlay.play_r.0 + 4) as usize], 0xdbeafe);
 }
@@ -555,4 +555,33 @@ fn reset_prioritizes_unit_cell_when_available() {
     }
     assert!(((min_x + max_x) * 0.5 - w as f32 * 0.5).abs() < 1.0);
     assert!(((min_y + max_y) * 0.5 - h as f32 * 0.5).abs() < 1.0);
+}
+
+#[test]
+fn smooth_truetype_font_renders_cleanly_at_150_percent_dpi() {
+    use crate::render::{Buffers, Canvas};
+    assert!(crate::render::font::has_ttf(), "system TrueType font should be discovered");
+
+    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+    app.view.axes = true;
+    app.view.symbols = true;
+    app.view.menu_hover = Some(1);
+    app.view.tooltip.phase = Some(crate::ui::tooltip::TooltipPhase::Visible { row: 1 });
+
+    // Mô phỏng màn hình Windows 150% DPI (scale = 1.5, cửa sổ 900x700 logic -> 1350x1050 vật lý)
+    let (w, h) = (1350, 1050);
+    let mut px = vec![0xffffffu32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    buf.reset(px.len());
+    {
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+        app.paint_scene(&mut canvas, 1.5, 1.0, false, None);
+    }
+    // Kiểm tra có điểm ảnh khử răng cưa trung gian (không phải chỉ đen/trắng nhị phân như font8x8)
+    let has_aa = px.iter().any(|&c| {
+        let (r, g, b) = ((c >> 16) & 255, (c >> 8) & 255, c & 255);
+        r > 40 && r < 220 && r == g && g == b
+    });
+    assert!(has_aa, "expected smooth anti-aliased grayscale glyph pixels");
 }

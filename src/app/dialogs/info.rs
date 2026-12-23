@@ -2,7 +2,8 @@
 
 use crate::app::App;
 use crate::io::trajectory::{Program, Trajectory};
-use crate::ui::rect;
+use crate::render::Canvas;
+use crate::ui::{px, rect};
 
 impl App {
     pub(crate) fn info_box(&self) -> (i32, i32, i32, i32, Vec<String>) {
@@ -75,12 +76,12 @@ impl App {
             lines.push(format!("Unit Cell: a={a:.3} b={b:.3} c={c:.3} A | {al:.1} {be:.1} {ga:.1} deg"));
         }
         lines.push("(Click outside or press I / Esc to close)".to_string());
-        let max_chars = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as i32;
-        let pad_x = 14 * scale;
-        let pad_y = 12 * scale;
-        let line_h = 14 * scale;
-        let box_w = max_chars * 8 * scale + pad_x * 2;
-        let box_h = lines.len() as i32 * line_h + pad_y * 2 - 4 * scale;
+        let max_tw = lines.iter().map(|s| Canvas::measure_text(s, scale)).max().unwrap_or(0);
+        let pad_x = px(14, scale);
+        let pad_y = px(12, scale);
+        let line_h = px(15, scale);
+        let box_w = max_tw + pad_x * 2;
+        let box_h = lines.len() as i32 * line_h + pad_y * 2 - px(4, scale);
         let bx = (self.view.last_size.0 - box_w) / 2;
         let by = (self.view.last_size.1 - box_h) / 2;
         (bx, by, box_w, box_h, lines)

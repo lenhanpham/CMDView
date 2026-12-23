@@ -6,7 +6,7 @@ use crate::io::trajectory::Program;
 use crate::io::vibrations::{SpectrumKind, Vibrations};
 use crate::render::Canvas;
 use crate::ui::{
-    rect,
+    px, rect,
     widgets::{ToolbarButton, TooltipSpec},
     TextInput, VibLayout,
 };
@@ -171,32 +171,32 @@ impl App {
         }
     }
 
-    pub(crate) fn vib_scale(&self) -> i32 {
+    pub(crate) fn vib_scale(&self) -> f32 {
         self.vib_win.win.scale()
     }
 
     pub(crate) fn vib_visible_rows(&self) -> usize {
         let scale = self.vib_scale();
-        let table_top = 74 * scale;
-        let row_h = 20 * scale;
+        let table_top = px(74, scale);
+        let row_h = px(20, scale).max(1);
         ((self.vib_win.win.size.1 - table_top).max(0) / row_h) as usize
     }
 
-    pub(crate) fn vib_layout(&self, _w: i32, _h: i32, scale: i32) -> VibLayout {
-        let by = 26 * scale;
-        let bh = 22 * scale;
-        let gap = 6 * scale;
-        let play_r = (10 * scale, by, 54 * scale, bh);
-        let minus_r = (play_r.0 + play_r.2 + gap, by, 22 * scale, bh);
-        let amp_w = 48 * scale;
-        let amp_r = (minus_r.0 + minus_r.2 + 2 * scale, by, amp_w, bh);
-        let plus_r = (amp_r.0 + amp_r.2 + 2 * scale, by, 22 * scale, bh);
-        let vec_r = (plus_r.0 + plus_r.2 + gap * 2, by, 44 * scale, bh);
-        let spectra_r = (vec_r.0 + vec_r.2 + gap, by, 54 * scale, bh);
-        let csv_r = (spectra_r.0 + spectra_r.2 + gap, by, 42 * scale, bh);
-        let coords_r = (csv_r.0 + csv_r.2 + gap, by, 54 * scale, bh);
-        let scale_lbl_x = coords_r.0 + coords_r.2 + 8 * scale;
-        let scale_r = (scale_lbl_x + 50 * scale, by, 76 * scale, bh);
+    pub(crate) fn vib_layout(&self, _w: i32, _h: i32, scale: f32) -> VibLayout {
+        let by = px(26, scale);
+        let bh = px(22, scale);
+        let gap = px(6, scale);
+        let play_r = (px(10, scale), by, px(54, scale), bh);
+        let minus_r = (play_r.0 + play_r.2 + gap, by, px(22, scale), bh);
+        let amp_w = px(48, scale);
+        let amp_r = (minus_r.0 + minus_r.2 + px(2, scale), by, amp_w, bh);
+        let plus_r = (amp_r.0 + amp_r.2 + px(2, scale), by, px(22, scale), bh);
+        let vec_r = (plus_r.0 + plus_r.2 + gap * 2, by, px(44, scale), bh);
+        let spectra_r = (vec_r.0 + vec_r.2 + gap, by, px(54, scale), bh);
+        let csv_r = (spectra_r.0 + spectra_r.2 + gap, by, px(42, scale), bh);
+        let coords_r = (csv_r.0 + csv_r.2 + gap, by, px(54, scale), bh);
+        let scale_lbl_x = coords_r.0 + coords_r.2 + px(8, scale);
+        let scale_r = (scale_lbl_x + px(44, scale), by, px(76, scale), bh);
         VibLayout {
             play_r,
             minus_r,
@@ -208,19 +208,18 @@ impl App {
             coords_r,
             scale_lbl_x,
             scale_r,
-            table_top: 74 * scale,
-            row_h: 20 * scale,
+            table_top: px(74, scale),
+            row_h: px(20, scale),
         }
     }
 
-
-    pub(crate) fn paint_vib(&self, canvas: &mut Canvas, scale: i32) {
+    pub(crate) fn paint_vib(&self, canvas: &mut Canvas, scale: f32) {
         let (w, h) = (canvas.w, canvas.h);
         let lay = self.vib_layout(w, h, scale);
-        canvas.rect(0, 0, w, 54 * scale, 0xf8fafc, 0xcbd5e1, 1.0);
+        canvas.rect(0, 0, w, px(54, scale), 0xf8fafc, 0xcbd5e1, 1.0);
 
         let Some(vib) = &self.vib.vibrations else {
-            canvas.text(12 * scale, 16 * scale, "No vibrational data", 0x475569, scale);
+            canvas.text(px(12, scale), px(16, scale), "No vibrational data", 0x475569, scale);
             return;
         };
         let prog = match vib.program { Program::Gaussian => "Gaussian", Program::Orca => "ORCA", _ => "" };
@@ -230,7 +229,7 @@ impl App {
         } else {
             format!("{prog} Vibrations ({} modes)", vib.modes.len())
         };
-        canvas.text(10 * scale, 8 * scale, &header, 0x0f172a, scale);
+        canvas.text(px(10, scale), px(8, scale), &header, 0x0f172a, scale);
 
         let toolbar_btns = self.vib_toolbar_buttons(&lay);
         self.vib_win.win.paint_toolbar(canvas, &toolbar_btns, scale);
@@ -239,28 +238,28 @@ impl App {
         } else {
             canvas.rect(lay.amp_r.0, lay.amp_r.1, lay.amp_r.2, lay.amp_r.3, 0xffffff, 0x94a3b8, 1.0);
             let amp_txt = format!("{:.2}", self.vib.amp);
-            canvas.text(lay.amp_r.0 + 6 * scale, lay.amp_r.1 + (lay.amp_r.3 - 8 * scale) / 2, &amp_txt, 0x0f172a, scale);
+            canvas.text(lay.amp_r.0 + px(6, scale), lay.amp_r.1 + (lay.amp_r.3 - px(8, scale)) / 2, &amp_txt, 0x0f172a, scale);
         }
 
         // Ô nhập hệ số hiệu chỉnh tần số (Scale factor, mặc định 1.0000)
-        canvas.text(lay.scale_lbl_x, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, "Scale:", 0x334155, scale);
+        canvas.text(lay.scale_lbl_x, lay.scale_r.1 + (lay.scale_r.3 - px(8, scale)) / 2, "Scale:", 0x334155, scale);
         if let Some(inp) = &self.vib.scale_input {
             inp.paint(canvas, lay.scale_r, scale);
         } else {
             canvas.rect(lay.scale_r.0, lay.scale_r.1, lay.scale_r.2, lay.scale_r.3, 0xffffff, 0x94a3b8, 1.0);
             let scale_txt = format!("{:.4}", self.vib.scale_factor);
-            canvas.text(lay.scale_r.0 + 6 * scale, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, &scale_txt, 0x0f172a, scale);
+            canvas.text(lay.scale_r.0 + px(6, scale), lay.scale_r.1 + (lay.scale_r.3 - px(8, scale)) / 2, &scale_txt, 0x0f172a, scale);
         }
 
         // Thanh tiêu đề cột bảng tần số (tự động thêm cột Raman khi tệp có dữ liệu Raman)
         let has_raman = vib.has_raman_activities();
-        canvas.rect(0, 54 * scale, w, 20 * scale, 0xe2e8f0, 0xcbd5e1, 1.0);
+        canvas.rect(0, px(54, scale), w, px(20, scale), 0xe2e8f0, 0xcbd5e1, 1.0);
         let (c_idx, c_freq, c_sym, c_ir, c_raman) = if has_raman {
-            (10 * scale, 46 * scale, 152 * scale, 212 * scale, 326 * scale)
+            (px(10, scale), px(46, scale), px(152, scale), px(212, scale), px(326, scale))
         } else {
-            (12 * scale, 64 * scale, 210 * scale, 300 * scale, 0)
+            (px(12, scale), px(64, scale), px(210, scale), px(300, scale), 0)
         };
-        let hdr_y = 60 * scale;
+        let hdr_y = px(60, scale);
         canvas.text(c_idx, hdr_y, "#", 0x1e293b, scale);
         canvas.text(c_freq, hdr_y, "Freq (cm-1)", 0x1e293b, scale);
         canvas.text(c_sym, hdr_y, "Sym", 0x1e293b, scale);
@@ -269,7 +268,7 @@ impl App {
             canvas.text(c_raman, hdr_y, "Raman (A^4/amu)", 0x1e293b, scale);
         }
 
-        let visible = ((h - lay.table_top).max(0) / lay.row_h) as usize;
+        let visible = ((h - lay.table_top).max(0) / lay.row_h.max(1)) as usize;
         let max_scroll = vib.modes.len().saturating_sub(visible);
         let scroll = self.vib_win.scroll.min(max_scroll);
 
@@ -291,9 +290,9 @@ impl App {
             };
             canvas.rect(0, ry, w, lay.row_h, bg, 0xe2e8f0, 1.0);
             if selected {
-                canvas.rect(0, ry, 4 * scale, lay.row_h, 0x2563eb, 0x2563eb, 1.0);
+                canvas.rect(0, ry, px(4, scale), lay.row_h, 0x2563eb, 0x2563eb, 1.0);
             }
-            let ty = ry + (lay.row_h - 8 * scale) / 2;
+            let ty = ry + (lay.row_h - px(8, scale)) / 2;
             let scaled_f = m.freq_cm1 * self.vib.scale_factor;
             let fg = if scaled_f < 0.0 { 0xdc2626 } else { 0x0f172a };
             canvas.text(c_idx, ty, &format!("{}", m.index), 0x475569, scale);
@@ -315,10 +314,10 @@ impl App {
         // Thanh cuộn dọc mảnh bên phải nếu danh sách dài hơn khung hiển thị
         if vib.modes.len() > visible && visible > 0 {
             let track_h = (h - lay.table_top).max(1);
-            let thumb_h = ((visible as f32 / vib.modes.len() as f32) * track_h as f32).max(20.0 * scale as f32) as i32;
+            let thumb_h = ((visible as f32 / vib.modes.len() as f32) * track_h as f32).max(20.0 * scale) as i32;
             let thumb_y = lay.table_top + ((scroll as f32 / max_scroll.max(1) as f32) * (track_h - thumb_h) as f32) as i32;
-            canvas.rect(w - 8 * scale, lay.table_top, 8 * scale, track_h, 0xf1f5f9, 0xe2e8f0, 1.0);
-            canvas.rect(w - 7 * scale, thumb_y, 6 * scale, thumb_h, 0x94a3b8, 0x64748b, 1.0);
+            canvas.rect(w - px(8, scale), lay.table_top, px(8, scale), track_h, 0xf1f5f9, 0xe2e8f0, 1.0);
+            canvas.rect(w - px(7, scale), thumb_y, px(6, scale), thumb_h, 0x94a3b8, 0x64748b, 1.0);
         }
         self.vib_win.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
     }

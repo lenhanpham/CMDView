@@ -44,7 +44,7 @@ impl App {
         let mut px = vec![0xffffffu32; (w * h) as usize];
         let mut buf = Buffers::default();
         let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
-        self.paint_spectra(&mut canvas, 2);
+        self.paint_spectra(&mut canvas, 2.0);
         let label = kind.label();
         let msg = match export::save_png(&path, w as u32, h as u32, &px, 300) {
             Ok(()) => format!("Exported {label} PNG: {}", path.display()),
@@ -60,7 +60,7 @@ impl App {
     pub(crate) fn render_publication(&mut self, dpi: u32) -> (u32, u32, Vec<u32>) {
         let (cx_rel, cy_rel, _, _, k_screen) = self.export_bounds();
         let (out_w, out_h, ratio) = self.export_dims(dpi);
-        let pub_scale = (self.scale() as f32 * ratio).round().max(1.0) as i32;
+        let pub_scale = (self.scale() * ratio).max(1.0);
         let export_cam = Some((k_screen * ratio, -cx_rel * ratio, -cy_rel * ratio));
 
         let mut px = vec![0xffffffu32; (out_w * out_h) as usize];

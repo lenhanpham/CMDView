@@ -124,14 +124,14 @@ impl SubWindow {
         false
     }
 
-    pub(crate) fn paint_toolbar(&self, canvas: &mut Canvas, btns: &[ToolbarButton<'_>], scale: i32) {
+    pub(crate) fn paint_toolbar(&self, canvas: &mut Canvas, btns: &[ToolbarButton<'_>], scale: f32) {
         for (i, b) in btns.iter().enumerate() {
             let hovered = b.enabled && (self.btn_hover == Some(i) || self.btn_focus == Some(i));
             draw_button_state(canvas, b.rect, b.label, b.active, hovered, b.enabled, scale);
         }
     }
 
-    pub(crate) fn paint_toolbar_tooltip(&self, canvas: &mut Canvas, btns: &[ToolbarButton<'_>], scale: i32) {
+    pub(crate) fn paint_toolbar_tooltip(&self, canvas: &mut Canvas, btns: &[ToolbarButton<'_>], scale: f32) {
         if let Some((idx, opacity)) = self.tooltip.render_state_at(Instant::now()) {
             if let Some(b) = btns.get(idx) {
                 let (tip_r, lines) = layout_toolbar_tooltip(b.rect, &b.tooltip, canvas.w, canvas.h, scale);
@@ -144,12 +144,11 @@ impl SubWindow {
         self.window.as_ref().is_some_and(|w| w.id() == wid)
     }
 
-    pub(crate) fn scale(&self) -> i32 {
+    pub(crate) fn scale(&self) -> f32 {
         self.window
             .as_ref()
             .map_or(1.0, |w| w.scale_factor())
-            .round()
-            .max(1.0) as i32
+            .max(1.0) as f32
     }
 
     pub(crate) fn request_redraw(&self) {
@@ -199,7 +198,7 @@ impl SubWindow {
     pub(crate) fn render_into(
         window: Option<&Rc<Window>>,
         surface: &mut softbuffer::Surface<Rc<Window>, Rc<Window>>,
-        paint: impl FnOnce(&mut Canvas, i32),
+        paint: impl FnOnce(&mut Canvas, f32),
     ) -> Option<(i32, i32)> {
         let win = window?;
         let size = win.inner_size();
@@ -208,7 +207,7 @@ impl SubWindow {
         let mut buffer = surface.buffer_mut().expect("failed to acquire subwindow buffer");
         buffer.fill(0xffffff);
         let mut buf = Buffers::default();
-        let scale = win.scale_factor().round().max(1.0) as i32;
+        let scale = win.scale_factor().max(1.0) as f32;
         let mut canvas = Canvas {
             px: &mut buffer,
             buf: &mut buf,
@@ -248,8 +247,8 @@ impl App {
         window.set_title(&format!("CMDView | {info}"));
     }
 
-    pub(crate) fn scale(&self) -> i32 {
-        self.window.as_ref().map_or(1.0, |x| x.scale_factor()).round().max(1.0) as i32
+    pub(crate) fn scale(&self) -> f32 {
+        self.window.as_ref().map_or(1.0, |x| x.scale_factor()).max(1.0) as f32
     }
 
     pub(crate) fn sync_subwindows(&mut self, el: &ActiveEventLoop) {

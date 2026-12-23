@@ -5,7 +5,7 @@ use crate::chem::{sub, Atom};
 use crate::io::trajectory::{CalcKind, EnergyUnit, Program, Trajectory};
 use crate::render::Canvas;
 use crate::ui::{
-    rect,
+    px, rect,
     widgets::{ToolbarButton, TooltipSpec},
     PlotLayout, TextInput,
 };
@@ -156,36 +156,36 @@ impl App {
         self.select_step(next);
     }
 
-    pub(crate) fn plot_scale(&self) -> i32 {
+    pub(crate) fn plot_scale(&self) -> f32 {
         self.plot.win.scale()
     }
 
     /// Bố cục cửa sổ biểu đồ năng lượng / quỹ đạo (gồm nút chọn bước nhảy stride)
-    pub(crate) fn plot_layout(&self, w: i32, h: i32, scale: i32) -> PlotLayout {
-        let header_h = 46 * scale;
-        let btn_h = 22 * scale;
-        let btn_y = 12 * scale;
-        let csv_w = 40 * scale;
-        let unit_w = 74 * scale;
-        let stride_btn_w = 20 * scale;
-        let stride_box_w = 42 * scale;
-        let play_w = 50 * scale;
-        let step_w = 22 * scale;
-        let gap = 4 * scale;
-        let csv_r = (w - 10 * scale - csv_w, btn_y, csv_w, btn_h);
+    pub(crate) fn plot_layout(&self, w: i32, h: i32, scale: f32) -> PlotLayout {
+        let header_h = px(46, scale);
+        let btn_h = px(22, scale);
+        let btn_y = px(12, scale);
+        let csv_w = px(40, scale);
+        let unit_w = px(74, scale);
+        let stride_btn_w = px(20, scale);
+        let stride_box_w = px(42, scale);
+        let play_w = px(50, scale);
+        let step_w = px(22, scale);
+        let gap = px(4, scale);
+        let csv_r = (w - px(10, scale) - csv_w, btn_y, csv_w, btn_h);
         let unit_r = (csv_r.0 - gap - unit_w, btn_y, unit_w, btn_h);
         let stride_plus_r = (unit_r.0 - gap - stride_btn_w, btn_y, stride_btn_w, btn_h);
-        let stride_r = (stride_plus_r.0 - 2 * scale - stride_box_w, btn_y, stride_box_w, btn_h);
-        let stride_minus_r = (stride_r.0 - 2 * scale - stride_btn_w, btn_y, stride_btn_w, btn_h);
+        let stride_r = (stride_plus_r.0 - px(2, scale) - stride_box_w, btn_y, stride_box_w, btn_h);
+        let stride_minus_r = (stride_r.0 - px(2, scale) - stride_btn_w, btn_y, stride_btn_w, btn_h);
         let next_r = (stride_minus_r.0 - gap - step_w, btn_y, step_w, btn_h);
         let play_r = (next_r.0 - gap - play_w, btn_y, play_w, btn_h);
         let prev_r = (play_r.0 - gap - step_w, btn_y, step_w, btn_h);
 
-        let left = 92 * scale;
-        let right = 24 * scale;
-        let top = header_h + 24 * scale;
-        let bottom = 42 * scale;
-        let plot_r = (left, top, (w - left - right).max(60 * scale), (h - top - bottom).max(60 * scale));
+        let left = px(92, scale);
+        let right = px(24, scale);
+        let top = header_h + px(24, scale);
+        let bottom = px(42, scale);
+        let plot_r = (left, top, (w - left - right).max(px(60, scale)), (h - top - bottom).max(px(60, scale)));
         PlotLayout { plot_r, prev_r, play_r, next_r, stride_minus_r, stride_r, stride_plus_r, unit_r, csv_r }
     }
 
@@ -369,15 +369,15 @@ impl App {
         (0..traj.len()).map(|i| self.plot_screen_pos(traj, plot_r, i)).collect()
     }
 
-    pub(crate) fn paint_plot(&self, canvas: &mut Canvas, scale: i32) {
+    pub(crate) fn paint_plot(&self, canvas: &mut Canvas, scale: f32) {
         let (w, h) = (canvas.w, canvas.h);
         let lay = self.plot_layout(w, h, scale);
         let plot_r = lay.plot_r;
-        let header_h = 46 * scale;
+        let header_h = px(46, scale);
         canvas.rect(0, 0, w, header_h, 0xf8fafc, 0xcbd5e1, 1.0);
 
         let Some(traj) = &self.traj.trajectory else {
-            canvas.text(16 * scale, 18 * scale, "No trajectory loaded", 0x475569, scale);
+            canvas.text(px(16, scale), px(18, scale), "No trajectory loaded", 0x475569, scale);
             return;
         };
         let n = traj.len();
@@ -390,7 +390,7 @@ impl App {
             Program::Dcd => "DCD",
         };
         let title = format!("{} {} ({n} pts)", prog, traj.kind.title());
-        canvas.text(12 * scale, 8 * scale, &title, 0x0f172a, scale);
+        canvas.text(px(12, scale), px(8, scale), &title, 0x0f172a, scale);
 
         let idx = self.traj.current_step.min(n - 1);
         let ref_e = traj.min_energy_eh();
@@ -408,7 +408,7 @@ impl App {
                 _ => format!("Pt {}/{}{} | dE={:+.2} {}", idx + 1, n, tag, rel, self.traj.energy_unit.label()),
             }
         };
-        canvas.text(12 * scale, 26 * scale, &status, 0x334155, scale);
+        canvas.text(px(12, scale), px(26, scale), &status, 0x334155, scale);
 
         // Các nút điều khiển trên thanh tiêu đề (đồng bộ giao diện bo góc & tooltip với menu chính)
         let toolbar_btns = self.plot_toolbar_buttons(&lay);
@@ -418,7 +418,7 @@ impl App {
         } else {
             canvas.rect(lay.stride_r.0, lay.stride_r.1, lay.stride_r.2, lay.stride_r.3, 0xffffff, 0x94a3b8, 1.0);
             let stride_txt = format!("{stride}");
-            canvas.text(lay.stride_r.0 + 6 * scale, lay.stride_r.1 + (lay.stride_r.3 - 8 * scale) / 2, &stride_txt, 0x0f172a, scale);
+            canvas.text(lay.stride_r.0 + px(6, scale), lay.stride_r.1 + (lay.stride_r.3 - px(8, scale)) / 2, &stride_txt, 0x0f172a, scale);
         }
 
         // Khung vùng vẽ biểu đồ
@@ -434,7 +434,7 @@ impl App {
                 canvas.line_2d(
                     ((plot_r.0 + 1) as f32, py as f32),
                     ((plot_r.0 + plot_r.2 - 1) as f32, py as f32),
-                    scale as f32,
+                    scale,
                     0xe2e8f0,
                 );
             }
@@ -444,12 +444,12 @@ impl App {
                     EnergyUnit::Hartree => format!("{val:.4}"),
                     _ => format!("{val:.2}"),
                 };
-                let tw = lbl.chars().count() as i32 * 8 * scale;
-                canvas.text((plot_r.0 - 6 * scale - tw).max(4), py - 4 * scale, &lbl, 0x475569, scale);
+                let tw = Canvas::measure_text(&lbl, scale);
+                canvas.text((plot_r.0 - px(6, scale) - tw).max(4), py - px(4, scale), &lbl, 0x475569, scale);
             } else if k == 2 {
                 let lbl = "N/A";
-                let tw = lbl.chars().count() as i32 * 8 * scale;
-                canvas.text((plot_r.0 - 6 * scale - tw).max(4), py - 4 * scale, lbl, 0x94a3b8, scale);
+                let tw = Canvas::measure_text(lbl, scale);
+                canvas.text((plot_r.0 - px(6, scale) - tw).max(4), py - px(4, scale), lbl, 0x94a3b8, scale);
             }
         }
 
@@ -457,12 +457,12 @@ impl App {
         let ticks = n.min(6);
         for t in 0..ticks {
             let i = if ticks <= 1 { 0 } else { t * (n - 1) / (ticks - 1) };
-            let px = self.plot_screen_pos(traj, plot_r, i).0 as i32;
+            let px_x = self.plot_screen_pos(traj, plot_r, i).0 as i32;
             if t > 0 && t + 1 < ticks {
                 canvas.line_2d(
-                    (px as f32, (plot_r.1 + 1) as f32),
-                    (px as f32, (plot_r.1 + plot_r.3 - 1) as f32),
-                    scale as f32,
+                    (px_x as f32, (plot_r.1 + 1) as f32),
+                    (px_x as f32, (plot_r.1 + plot_r.3 - 1) as f32),
+                    scale,
                     0xf1f5f9,
                 );
             }
@@ -472,15 +472,15 @@ impl App {
             } else {
                 format!("{}", traj.step(i))
             };
-            let tw = lbl.chars().count() as i32 * 8 * scale;
-            canvas.text(px - tw / 2, plot_r.1 + plot_r.3 + 6 * scale, &lbl, 0x475569, scale);
+            let tw = Canvas::measure_text(&lbl, scale);
+            canvas.text(px_x - tw / 2, plot_r.1 + plot_r.3 + px(6, scale), &lbl, 0x475569, scale);
         }
 
         // Tiêu đề trục X và đơn vị trục Y
-        let x_title_w = traj.x_label.chars().count() as i32 * 8 * scale;
+        let x_title_w = Canvas::measure_text(&traj.x_label, scale);
         canvas.text(
             plot_r.0 + (plot_r.2 - x_title_w) / 2,
-            h - 14 * scale,
+            h - px(14, scale),
             &traj.x_label,
             0x334155,
             scale,
@@ -494,19 +494,19 @@ impl App {
                 EnergyUnit::KjMol => "dE (kJ/mol)",
             }
         };
-        canvas.text(8 * scale, plot_r.1 - 18 * scale, y_title, 0x334155, scale);
+        canvas.text(px(8, scale), plot_r.1 - px(18, scale), y_title, 0x334155, scale);
 
         // Đường gióng dọc tại điểm đang chọn
         let active_p = self.plot_screen_pos(traj, plot_r, idx);
         canvas.line_2d(
             (active_p.0, (plot_r.1 + 1) as f32),
             (active_p.0, (plot_r.1 + plot_r.3 - 1) as f32),
-            scale as f32,
+            scale,
             0xfde68a,
         );
 
         // Đường nối giữa các điểm năng lượng (rút gọn theo cột điểm ảnh khi số khung hình > chiều rộng vùng vẽ)
-        let lw = 2.0 * scale as f32;
+        let lw = 2.0 * scale;
         if !traj.has_energy {
             if n >= 2 {
                 let p0 = self.plot_screen_pos(traj, plot_r, 0);
@@ -552,17 +552,17 @@ impl App {
                 let (cx, cy) = self.plot_screen_pos(traj, plot_r, i);
                 let hovered = self.plot.hover == Some(i);
                 let (r, fill, border) = if hovered {
-                    (5.2 * scale as f32, 0x0ea5e9, 0x0369a1)
+                    (5.2 * scale, 0x0ea5e9, 0x0369a1)
                 } else {
-                    (3.8 * scale as f32, 0x2563eb, 0xffffff)
+                    (3.8 * scale, 0x2563eb, 0xffffff)
                 };
                 canvas.circle_2d(cx, cy, r, fill, border);
             }
         } else if let Some(hi) = self.plot.hover.filter(|&h| h < n && h != idx) {
             let (cx, cy) = self.plot_screen_pos(traj, plot_r, hi);
-            canvas.circle_2d(cx, cy, 5.2 * scale as f32, 0x0ea5e9, 0x0369a1);
+            canvas.circle_2d(cx, cy, 5.2 * scale, 0x0ea5e9, 0x0369a1);
         }
-        canvas.circle_2d(active_p.0, active_p.1, 6.0 * scale as f32, 0xf59e0b, 0x92400e);
+        canvas.circle_2d(active_p.0, active_p.1, 6.0 * scale, 0xf59e0b, 0x92400e);
         self.plot.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
     }
 
@@ -671,7 +671,7 @@ impl App {
             return self.trigger_plot_button(idx);
         }
         if rect::contains(lay.plot_r, mouse) {
-            if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
+            if let Some(i) = self.nearest_plot_point(18.0 * scale, true) {
                 self.traj.playing = false;
                 self.select_step(i);
                 return true;

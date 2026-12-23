@@ -2,6 +2,12 @@
 
 pub(crate) type Rect = (i32, i32, i32, i32);
 
+/// Quy đổi kích thước logic sang pixel vật lý theo hệ số DPI thực (hỗ trợ 1.0, 1.25, 1.5, 2.0...).
+#[inline]
+pub(crate) fn px(v: i32, scale: f32) -> i32 {
+    (v as f32 * scale).round() as i32
+}
+
 pub(crate) struct PlotLayout {
     pub(crate) plot_r: Rect,
     pub(crate) prev_r: Rect,

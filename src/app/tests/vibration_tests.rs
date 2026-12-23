@@ -106,7 +106,7 @@ IR SPECTRUM
     app.view.size = 2.0;
 
     // Nhấp vào dòng thứ 2 (mode #2: 1638.45 cm-1) trong bảng tần số
-    let lay = app.vib_layout(540, 520, 1);
+    let lay = app.vib_layout(540, 520, 1.0);
     assert!(lay.scale_r.0 + lay.scale_r.2 < 540);
     app.vib_win.win.mouse = (120.0, (lay.table_top + lay.row_h + lay.row_h / 2) as f32);
     assert!(app.click_vib());
@@ -178,7 +178,7 @@ IR SPECTRUM
     assert_eq!(app.spectra.kind, SpectrumKind::Ir);
     assert!(!app.has_raman());
 
-    let sp_lay = app.spectra_layout(700, 420, 1);
+    let sp_lay = app.spectra_layout(700, 420, 1.0);
     // Nhấp vào nút Raman khi bị vô hiệu hóa không đổi sang Raman
     app.spectra.win.mouse = ((sp_lay.raman_r.0 + sp_lay.raman_r.2 / 2) as f32, (sp_lay.raman_r.1 + sp_lay.raman_r.3 / 2) as f32);
     assert!(!app.click_spectra());
@@ -210,7 +210,7 @@ IR SPECTRUM
     let mut clean_px = vec![0xffffffu32; 700 * 420];
     let mut clean_buf = Buffers::default();
     let mut clean_can = Canvas { px: &mut clean_px, buf: &mut clean_buf, w: 700, h: 420 };
-    app.paint_spectra(&mut clean_can, 1);
+    app.paint_spectra(&mut clean_can, 1.0);
     let mid_y = (sp_lay.plot_r.1 + sp_lay.plot_r.3 * 3 / 4) as usize;
     let peak_x = x_3802_scaled.round() as usize;
     assert_eq!(clean_px[mid_y * 700 + peak_x], 0xffffff, "vertical stick line should be hidden");
@@ -271,7 +271,7 @@ IR SPECTRUM
         let mut vpx = vec![0xffffffu32; 540 * 520];
         let mut vbuf = Buffers::default();
         let mut vcan = Canvas { px: &mut vpx, buf: &mut vbuf, w: 540, h: 520 };
-        app.paint_vib(&mut vcan, 1);
+        app.paint_vib(&mut vcan, 1.0);
         export::save_png(Path::new(&format!("{dir}/vib_table.png")), 540, 520, &vpx, 96).unwrap();
 
         app.spectra.transmittance = false;
@@ -280,14 +280,14 @@ IR SPECTRUM
         let mut ipx = vec![0xffffffu32; 700 * 420];
         let mut ibuf = Buffers::default();
         let mut ican = Canvas { px: &mut ipx, buf: &mut ibuf, w: 700, h: 420 };
-        app.paint_spectra(&mut ican, 1);
+        app.paint_spectra(&mut ican, 1.0);
         export::save_png(Path::new(&format!("{dir}/ir_spectrum_clean.png")), 700, 420, &ipx, 96).unwrap();
 
         app.spectra.show_sticks = true;
         app.spectra.show_grid = true;
         ipx.fill(0xffffff);
         let mut ican2 = Canvas { px: &mut ipx, buf: &mut ibuf, w: 700, h: 420 };
-        app.paint_spectra(&mut ican2, 1);
+        app.paint_spectra(&mut ican2, 1.0);
         export::save_png(Path::new(&format!("{dir}/ir_spectrum.png")), 700, 420, &ipx, 96).unwrap();
 
         let mpx = render(&mut app, 600, 480);
@@ -351,14 +351,14 @@ fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
     app.vib_win.win.size = (540, 520);
     app.spectra.win.size = (700, 420);
 
-    let vlay = app.vib_layout(540, 520, 1);
+    let vlay = app.vib_layout(540, 520, 1.0);
     app.vib_win.win.mouse = ((vlay.spectra_r.0 + vlay.spectra_r.2 / 2) as f32, (vlay.spectra_r.1 + vlay.spectra_r.3 / 2) as f32);
     assert!(app.click_vib());
     assert!(app.spectra.want);
     assert_eq!(app.spectra.kind, SpectrumKind::Ir);
 
     // Nhấp nút Raman trong cửa sổ Spectra -> chuyển sang Raman, nút Absorb/Trans % bị vô hiệu hóa
-    let slay = app.spectra_layout(700, 420, 1);
+    let slay = app.spectra_layout(700, 420, 1.0);
     app.spectra.win.mouse = ((slay.raman_r.0 + slay.raman_r.2 / 2) as f32, (slay.raman_r.1 + slay.raman_r.3 / 2) as f32);
     assert!(app.click_spectra());
     assert_eq!(app.spectra.kind, SpectrumKind::Raman);
@@ -384,7 +384,7 @@ fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
     let mut spx = vec![0xffffffu32; 700 * 420];
     let mut sbuf = Buffers::default();
     let mut scan = Canvas { px: &mut spx, buf: &mut sbuf, w: 700, h: 420 };
-    app.paint_spectra(&mut scan, 1);
+    app.paint_spectra(&mut scan, 1.0);
     assert_eq!(spx[((slay.raman_r.1 + 4) * 700 + slay.raman_r.0 + 4) as usize], 0x2563eb);
     assert_eq!(spx[((slay.ir_r.1 + 4) * 700 + slay.ir_r.0 + 4) as usize], 0xf3f4f6);
     assert_eq!(spx[((slay.mode_r.1 + 4) * 700 + slay.mode_r.0 + 4) as usize], 0xf8fafc);
@@ -393,7 +393,7 @@ fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
     let mut vpx = vec![0xffffffu32; 540 * 520];
     let mut vbuf = Buffers::default();
     let mut vcan = Canvas { px: &mut vpx, buf: &mut vbuf, w: 540, h: 520 };
-    app.paint_vib(&mut vcan, 1);
+    app.paint_vib(&mut vcan, 1.0);
     assert!(vpx.iter().any(|&c| c != 0xffffff));
 
     // Kiểm tra điều hướng Tab trong cửa sổ Spectra bỏ qua nút Absorb khi đang xem Raman

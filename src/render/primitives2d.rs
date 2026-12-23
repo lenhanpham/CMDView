@@ -122,76 +122,81 @@ impl Canvas<'_> {
         }
     }
 
-    pub(crate) fn text(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
-        for (n, ch) in text.chars().enumerate() {
-            let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else {
-                continue;
-            };
-            for (row, bits) in glyph.iter().enumerate() {
-                for col in 0..8 {
-                    if bits >> col & 1 == 0 {
-                        continue;
-                    }
-                    for k in 0..scale * scale {
-                        self.set(
-                            x + (n as i32 * 8 + col) * scale + k % scale,
-                            y + row as i32 * scale + k / scale,
-                            color,
-                        );
-                    }
-                }
-            }
-        }
+    /// Đo chiều rộng (pixel) của chuỗi văn bản thường (`text`) tại hệ số tỷ lệ `scale` (hỗ trợ DPI lẻ như 1.25, 1.5)
+    pub(crate) fn measure_text(text: &str, scale: f32) -> i32 {
+        Self::measure_text_ui(text, 12.0 * scale, false)
     }
 
-    /// Đo chiều rộng (pixel) của chuỗi khi vẽ bằng `text_prop` (căn khoảng cách tỷ lệ theo ký tự)
-    pub(crate) fn measure_text_prop(text: &str, scale: i32) -> i32 {
-        let mut cursor = 0i32;
-        for ch in text.chars() {
-            if ch == ' ' {
-                cursor += 4 * scale;
-                continue;
-            }
-            let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else {
-                continue;
-            };
-            let (mut min_c, mut max_c) = (8i32, -1i32);
-            for &bits in &glyph {
-                for col in 0..8 {
-                    if bits >> col & 1 != 0 {
-                        min_c = min_c.min(col);
-                        max_c = max_c.max(col);
-                    }
-                }
-            }
-            if max_c >= min_c {
-                cursor += (max_c - min_c + 2) * scale;
-            } else {
-                cursor += 4 * scale;
-            }
-        }
-        (cursor - scale).max(0)
+    /// Đo chiều rộng (pixel) của chuỗi văn bản UI tại cỡ chữ `px_size` (em-height)
+    pub(crate) fn measure_text_ui(text: &str, px_size: f32, bold: bool) -> i32 {
+        super::font::measure_text(text, px_size, bold).ceil() as i32
     }
 
-    /// Vẽ văn bản với khoảng cách ký tự tỷ lệ (gọn, tự nhiên hơn cho menu và tooltip)
-    pub(crate) fn text_prop(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
-        self.text_prop_alpha(x, y, text, color, 1.0, scale);
+    /// Vẽ văn bản mượt (TrueType khử răng cưa, tự lùi về font8x8 nếu thiếu phông hệ thống).
+    /// Tọa độ `y` tương thích quy ước cũ (mép trên hộp chữ cao `8 * scale`), tự căn giữa theo `cap_height`.
+    pub(crate) fn text(&mut self, x: i32, y: i32, text: &str, color: u32, scale: f32) {
+        let cy = y + (4.0 * scale).round() as i32;
+        self.text_ui(x, cy, text, color, 12.0 * scale, false, 1.0);
     }
 
-    /// Vẽ văn bản tỷ lệ có độ mờ `alpha` (dùng cho hiệu ứng fade-in / fade-out của tooltip)
-    pub(crate) fn text_prop_alpha(
+    /// Vẽ văn bản mượt căn giữa theo chiều dọc quanh `y_center` tại cỡ `px_size`, hỗ trợ `bold` và `alpha`.
+    pub(crate) fn text_ui(
         &mut self,
         x: i32,
-        y: i32,
+        y_center: i32,
         text: &str,
         color: u32,
+        px_size: f32,
+        bold: bool,
         alpha: f32,
-        scale: i32,
     ) {
         let a = alpha.clamp(0.0, 1.0);
-        if a <= 0.0 {
+        if a <= 0.0 || text.is_empty() {
             return;
         }
+        if let Some(glyphs) = super::font::layout_glyphs(text, px_size, bold) {
+            let cap_h = super::font::cap_height(px_size, bold);
+            let base_y = (y_center as f32 + cap_h * 0.5).round() as i32;
+            for (gx_f, g) in glyphs {
+                if g.w <= 0 || g.h <= 0 {
+                    continue;
+                }
+                let x0 = x + gx_f.round() as i32 + g.xmin;
+                let y0 = base_y + g.ymin;
+                for row in 0..g.h {
+                    let py = y0 + row;
+                    if py < 0 || py >= self.h {
+                        continue;
+                    }
+                    let row_off = (row * g.w) as usize;
+                    let dst_row = (py * self.w) as usize;
+                    for col in 0..g.w {
+                        let cov = g.alpha[row_off + col as usize];
+                        if cov == 0 {
+                            continue;
+                        }
+                        let px = x0 + col;
+                        if px < 0 || px >= self.w {
+                            continue;
+                        }
+                        let eff = (cov as f32 / 255.0) * a;
+                        let i = dst_row + px as usize;
+                        self.px[i] = if eff >= 0.999 {
+                            color
+                        } else {
+                            lerp(self.px[i], color, eff)
+                        };
+                    }
+                }
+            }
+            return;
+        }
+        // Fallback sang font8x8 nếu hệ thống không có phông TrueType
+        let s = (px_size / 12.0).round().max(1.0) as i32;
+        self.text_8x8_fallback(x, y_center - 4 * s, text, color, a, s);
+    }
+
+    fn text_8x8_fallback(&mut self, x: i32, y: i32, text: &str, color: u32, alpha: f32, scale: i32) {
         let mut cursor = x;
         for ch in text.chars() {
             if ch == ' ' {
@@ -226,10 +231,10 @@ impl Canvas<'_> {
                             let (px, py) = (gx + dx, gy + dy);
                             if px >= 0 && py >= 0 && px < self.w && py < self.h {
                                 let i = (py * self.w + px) as usize;
-                                self.px[i] = if a >= 1.0 {
+                                self.px[i] = if alpha >= 0.999 {
                                     color
                                 } else {
-                                    lerp(self.px[i], color, a)
+                                    lerp(self.px[i], color, alpha)
                                 };
                             }
                         }

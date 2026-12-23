@@ -1,6 +1,7 @@
 //! Bộ dựng hình phần mềm 3D/2D thuần CPU với bộ đệm độ sâu theo từng điểm ảnh.
 
 pub(crate) mod color;
+pub(crate) mod font;
 mod primitives2d;
 mod primitives3d;
 
