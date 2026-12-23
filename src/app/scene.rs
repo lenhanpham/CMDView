@@ -307,11 +307,10 @@ impl App {
                 input.paint(canvas, lay.field_r, scale);
                 let size_text = format!("Output: {pw} x {ph} px ({dpi} DPI)");
                 canvas.text(bx + 14 * scale, by + 56 * scale, &size_text, 0x64748b, scale);
-                // Nút Export và Cancel
-                canvas.rect(lay.ok_r.0, lay.ok_r.1, lay.ok_r.2, lay.ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
-                canvas.text(lay.ok_r.0 + 20 * scale, lay.ok_r.1 + 8 * scale, "Export", 0xffffff, scale);
-                canvas.rect(lay.cancel_r.0, lay.cancel_r.1, lay.cancel_r.2, lay.cancel_r.3, 0xe2e8f0, 0x94a3b8, 1.0);
-                canvas.text(lay.cancel_r.0 + 20 * scale, lay.cancel_r.1 + 8 * scale, "Cancel", 0x334155, scale);
+                // Nút Export và Cancel đồng bộ giao diện nút bo góc
+                let m = self.input.mouse;
+                crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Export", true, crate::ui::rect::contains(lay.ok_r, m), scale);
+                crate::ui::widgets::draw_button_ex(canvas, lay.cancel_r, "Cancel", false, crate::ui::rect::contains(lay.cancel_r, m), scale);
             }
             if let Some(prompt) = &self.dialogs.traj_prompt {
                 let lay = self.traj_box();
@@ -348,10 +347,9 @@ impl App {
                 };
                 canvas.text(bx + 14 * scale, by + 132 * scale, &preview, 0x2563eb, scale);
 
-                canvas.rect(lay.ok_r.0, lay.ok_r.1, lay.ok_r.2, lay.ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
-                canvas.text(lay.ok_r.0 + 28 * scale, lay.ok_r.1 + 8 * scale, "Load", 0xffffff, scale);
-                canvas.rect(lay.cancel_r.0, lay.cancel_r.1, lay.cancel_r.2, lay.cancel_r.3, 0xe2e8f0, 0x94a3b8, 1.0);
-                canvas.text(lay.cancel_r.0 + 20 * scale, lay.cancel_r.1 + 8 * scale, "Cancel", 0x334155, scale);
+                let m = self.input.mouse;
+                crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Load", true, crate::ui::rect::contains(lay.ok_r, m), scale);
+                crate::ui::widgets::draw_button_ex(canvas, lay.cancel_r, "Cancel", false, crate::ui::rect::contains(lay.cancel_r, m), scale);
             }
             if let Some(lines) = &self.dialogs.error_prompt {
                 let (bx, by, box_w, box_h, ok_r) = self.error_box(lines);
@@ -360,8 +358,7 @@ impl App {
                 for (i, line) in lines.iter().enumerate() {
                     canvas.text(bx + 14 * scale, by + 34 * scale + i as i32 * 14 * scale, line, 0x1e293b, scale);
                 }
-                canvas.rect(ok_r.0, ok_r.1, ok_r.2, ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
-                canvas.text(ok_r.0 + 36 * scale, ok_r.1 + 8 * scale, "OK", 0xffffff, scale);
+                crate::ui::widgets::draw_button_ex(canvas, ok_r, "OK", true, crate::ui::rect::contains(ok_r, self.input.mouse), scale);
             }
         }
     }

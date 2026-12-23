@@ -14,7 +14,7 @@ impl App {
                 self.stop_vibration_and_restore();
             }
             WindowEvent::RedrawRequested => return self.draw_vib(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.vib_win.win.request_redraw();
                 return;
             }
@@ -25,6 +25,16 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.vib_win.win.mouse = (position.x as f32, position.y as f32);
                 if self.vib_mouse_move() {
+                    self.vib_win.win.request_redraw();
+                }
+                return;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let mut redraw = self.vib_win.win.clear_toolbar_hover_at(std::time::Instant::now());
+                if self.vib_win.hover.take().is_some() {
+                    redraw = true;
+                }
+                if redraw {
                     self.vib_win.win.request_redraw();
                 }
                 return;
@@ -83,6 +93,16 @@ impl App {
                     }
                     Key::Named(NamedKey::Space) => self.toggle_vib_play(),
                     Key::Character("c" | "C") => self.export_vibrations_csv(),
+                    Key::Named(NamedKey::Tab) => {
+                        let delta = if self.input.mods.shift_key() { -1 } else { 1 };
+                        self.vib_win.win.step_toolbar_focus(7, delta);
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let Some(idx) = self.vib_win.win.btn_focus else { return };
+                        if !self.trigger_vib_button(idx) {
+                            return;
+                        }
+                    }
                     Key::Character("v" | "V") | Key::Named(NamedKey::Escape) => {
                         self.vib_win.want = false;
                         self.ir.want = false;

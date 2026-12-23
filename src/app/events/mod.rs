@@ -88,6 +88,24 @@ impl ApplicationHandler for App {
         if let Some(t) = self.view.tooltip.next_wake(now) {
             schedule(t);
         }
+        if self.plot.win.tooltip.tick_at(now) {
+            self.plot.win.request_redraw();
+        }
+        if let Some(t) = self.plot.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
+        if self.vib_win.win.tooltip.tick_at(now) {
+            self.vib_win.win.request_redraw();
+        }
+        if let Some(t) = self.vib_win.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
+        if self.ir.win.tooltip.tick_at(now) {
+            self.ir.win.request_redraw();
+        }
+        if let Some(t) = self.ir.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
 
         if self.vib.playing && self.vib.mode.is_some() && self.vib.vibrations.is_some() {
             let dt = self

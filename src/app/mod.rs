@@ -69,7 +69,7 @@ struct ViewState {
     show_menu: bool,
     menu_hover: Option<usize>,
     menu_focus: Option<usize>,
-    tooltip: menu::TooltipState,
+    tooltip: crate::ui::TooltipState,
     show_info: bool,
     projected: Vec<(f32, f32, f32, f32)>, // x, y, độ sâu, bán kính
     last_k: f32,
@@ -190,7 +190,7 @@ impl App {
                 show_menu: true,
                 menu_hover: None,
                 menu_focus: None,
-                tooltip: menu::TooltipState::default(),
+                tooltip: crate::ui::TooltipState::default(),
                 show_info: false,
                 projected: vec![],
                 last_k: 1.0,

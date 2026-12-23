@@ -3,8 +3,14 @@
 use super::App;
 use crate::io::trajectory::Program;
 use crate::render::{Buffers, Canvas};
+use crate::ui::{
+    rect,
+    widgets::{draw_button_ex, draw_tooltip_box, layout_toolbar_tooltip, ToolbarButton},
+    TooltipState,
+};
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::time::Instant;
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Icon, Window, WindowId};
@@ -15,6 +21,9 @@ pub(crate) struct SubWindow {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) mouse: (f32, f32),
     pub(crate) size: (i32, i32),
+    pub(crate) btn_hover: Option<usize>,
+    pub(crate) btn_focus: Option<usize>,
+    pub(crate) tooltip: TooltipState,
 }
 
 impl SubWindow {
@@ -24,6 +33,86 @@ impl SubWindow {
             surface: None,
             mouse: (0.0, 0.0),
             size: default_size,
+            btn_hover: None,
+            btn_focus: None,
+            tooltip: TooltipState::default(),
+        }
+    }
+
+    /// Cập nhật trạng thái hover và tooltip (kèm vùng cầu nối tránh nhấp nháy) cho thanh công cụ cửa sổ phụ.
+    pub(crate) fn update_toolbar_hover_at(&mut self, btns: &[ToolbarButton<'_>], now: Instant) -> bool {
+        let pt = self.mouse;
+        let direct = btns.iter().position(|b| rect::contains(b.rect, pt));
+        let mut changed = false;
+        if direct.is_some() && self.btn_focus.take().is_some() {
+            changed = true;
+        }
+        let scale = self.scale();
+        let (cw, ch) = self.size;
+        let effective = direct.or_else(|| {
+            let idx = self.tooltip.active_row()?;
+            let btn = btns.get(idx)?;
+            if cw <= 0 || ch <= 0 {
+                return None;
+            }
+            let (tip_r, _) = layout_toolbar_tooltip(btn.rect, &btn.tooltip, cw, ch, scale);
+            if rect::contains(tip_r, pt) {
+                return Some(idx);
+            }
+            let x0 = btn.rect.0.min(tip_r.0);
+            let x1 = (btn.rect.0 + btn.rect.2).max(tip_r.0 + tip_r.2);
+            let y0 = btn.rect.1.min(tip_r.1);
+            let y1 = (btn.rect.1 + btn.rect.3).max(tip_r.1 + tip_r.3);
+            rect::contains((x0, y0, x1 - x0, y1 - y0), pt).then_some(idx)
+        });
+        if effective != self.btn_hover {
+            self.btn_hover = effective;
+            changed = true;
+        }
+        let target = self.btn_hover.or(self.btn_focus);
+        if self.tooltip.set_target_at(target, now, false) {
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn clear_toolbar_hover_at(&mut self, now: Instant) -> bool {
+        let mut changed = self.btn_hover.take().is_some();
+        let target = self.btn_focus;
+        if self.tooltip.set_target_at(target, now, false) {
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn step_toolbar_focus(&mut self, count: usize, delta: isize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let n = count as isize;
+        let next = match self.btn_focus {
+            None => if delta >= 0 { 0 } else { (n - 1) as usize },
+            Some(cur) => ((cur as isize + delta).rem_euclid(n)) as usize,
+        };
+        self.btn_focus = Some(next);
+        self.btn_hover = None;
+        self.tooltip.set_target_at(Some(next), Instant::now(), true);
+        true
+    }
+
+    pub(crate) fn paint_toolbar(&self, canvas: &mut Canvas, btns: &[ToolbarButton<'_>], scale: i32) {
+        for (i, b) in btns.iter().enumerate() {
+            let hovered = self.btn_hover == Some(i) || self.btn_focus == Some(i);
+            draw_button_ex(canvas, b.rect, b.label, b.active, hovered, scale);
+        }
+    }
+
+    pub(crate) fn paint_toolbar_tooltip(&self, canvas: &mut Canvas, btns: &[ToolbarButton<'_>], scale: i32) {
+        if let Some((idx, opacity)) = self.tooltip.render_state_at(Instant::now()) {
+            if let Some(b) = btns.get(idx) {
+                let (tip_r, lines) = layout_toolbar_tooltip(b.rect, &b.tooltip, canvas.w, canvas.h, scale);
+                draw_tooltip_box(canvas, tip_r, &b.tooltip, &lines, opacity, scale);
+            }
         }
     }
 
@@ -77,6 +166,9 @@ impl SubWindow {
         let was_open = self.window.is_some();
         self.surface = None;
         self.window = None;
+        self.btn_hover = None;
+        self.btn_focus = None;
+        self.tooltip.clear();
         was_open
     }
 

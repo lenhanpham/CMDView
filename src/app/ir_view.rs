@@ -3,7 +3,12 @@
 use super::{App, SubWindow};
 use crate::io::trajectory::Program;
 use crate::render::Canvas;
-use crate::ui::{rect, widgets::draw_button, IrLayout};
+use crate::ui::{
+    rect,
+    widgets::{ToolbarButton, TooltipSpec},
+    IrLayout,
+};
+use std::time::Instant;
 
 impl App {
     pub(crate) fn ir_scale(&self) -> i32 {
@@ -31,6 +36,108 @@ impl App {
         let bottom = 42 * scale;
         let plot_r = (left, top, (w - left - right).max(80 * scale), (h - top - bottom).max(80 * scale));
         IrLayout { plot_r, grid_r, sticks_r, mode_r, png_r, csv_r }
+    }
+
+    pub(crate) fn ir_toolbar_buttons(&self, lay: &IrLayout) -> [ToolbarButton<'_>; 5] {
+        [
+            ToolbarButton {
+                rect: lay.grid_r,
+                label: "Grid",
+                active: self.ir.show_grid,
+                tooltip: TooltipSpec {
+                    title: "Toggle grid",
+                    shortcut: "G",
+                    desc: "Show or hide background plot grid lines.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.sticks_r,
+                label: "Sticks",
+                active: self.ir.show_sticks,
+                tooltip: TooltipSpec {
+                    title: "Stick spectrum",
+                    shortcut: "S",
+                    desc: "Show or hide vertical peak intensity sticks.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.mode_r,
+                label: if self.ir.transmittance { "Trans %" } else { "Absorb" },
+                active: self.ir.transmittance,
+                tooltip: TooltipSpec {
+                    title: "Spectrum mode",
+                    shortcut: "",
+                    desc: "Switch between Absorbance and Transmittance %.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.png_r,
+                label: "PNG",
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Export PNG",
+                    shortcut: "P",
+                    desc: "Save the IR spectrum chart as a PNG image.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.csv_r,
+                label: "CSV",
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Export CSV",
+                    shortcut: "C",
+                    desc: "Save frequencies and IR intensities to CSV.",
+                },
+            },
+        ]
+    }
+
+    pub(crate) fn update_ir_toolbar_hover(&mut self) -> bool {
+        self.update_ir_toolbar_hover_at(Instant::now())
+    }
+
+    pub(crate) fn update_ir_toolbar_hover_at(&mut self, now: Instant) -> bool {
+        let scale = self.ir_scale();
+        let lay = self.ir_layout(self.ir.win.size.0, self.ir.win.size.1, scale);
+        let grid = self.ir.show_grid;
+        let sticks = self.ir.show_sticks;
+        let trans = self.ir.transmittance;
+        let mode_lbl = if trans { "Trans %" } else { "Absorb" };
+        let btns = [
+            ToolbarButton { rect: lay.grid_r, label: "Grid", active: grid, tooltip: TooltipSpec { title: "Toggle grid", shortcut: "G", desc: "Show or hide background plot grid lines." } },
+            ToolbarButton { rect: lay.sticks_r, label: "Sticks", active: sticks, tooltip: TooltipSpec { title: "Stick spectrum", shortcut: "S", desc: "Show or hide vertical peak intensity sticks." } },
+            ToolbarButton { rect: lay.mode_r, label: mode_lbl, active: trans, tooltip: TooltipSpec { title: "Spectrum mode", shortcut: "", desc: "Switch between Absorbance and Transmittance %." } },
+            ToolbarButton { rect: lay.png_r, label: "PNG", active: false, tooltip: TooltipSpec { title: "Export PNG", shortcut: "P", desc: "Save the IR spectrum chart as a PNG image." } },
+            ToolbarButton { rect: lay.csv_r, label: "CSV", active: false, tooltip: TooltipSpec { title: "Export CSV", shortcut: "C", desc: "Save frequencies and IR intensities to CSV." } },
+        ];
+        self.ir.win.update_toolbar_hover_at(&btns, now)
+    }
+
+    pub(crate) fn trigger_ir_button(&mut self, idx: usize) -> bool {
+        match idx {
+            0 => {
+                self.ir.show_grid = !self.ir.show_grid;
+                true
+            }
+            1 => {
+                self.ir.show_sticks = !self.ir.show_sticks;
+                true
+            }
+            2 => {
+                self.ir.transmittance = !self.ir.transmittance;
+                true
+            }
+            3 => {
+                self.export_ir_png();
+                true
+            }
+            4 => {
+                self.export_vibrations_csv();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn ir_wavenumber_range(&self) -> (f32, f32) {
@@ -69,11 +176,8 @@ impl App {
         };
         canvas.text(12 * scale, 26 * scale, &subtitle, 0x334155, scale);
 
-        draw_button(canvas, lay.grid_r, "Grid", self.ir.show_grid, scale);
-        draw_button(canvas, lay.sticks_r, "Sticks", self.ir.show_sticks, scale);
-        draw_button(canvas, lay.mode_r, if self.ir.transmittance { "Trans %" } else { "Absorb" }, false, scale);
-        draw_button(canvas, lay.png_r, "PNG", false, scale);
-        draw_button(canvas, lay.csv_r, "CSV", false, scale);
+        let toolbar_btns = self.ir_toolbar_buttons(&lay);
+        self.ir.win.paint_toolbar(canvas, &toolbar_btns, scale);
 
         canvas.rect(plot_r.0, plot_r.1, plot_r.2, plot_r.3, 0xffffff, 0x94a3b8, 1.0);
 
@@ -208,6 +312,7 @@ impl App {
                 canvas.circle_2d(x, y, 5.0 * scale as f32, 0xf59e0b, 0x92400e);
             }
         }
+        self.ir.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
     }
 
 
@@ -215,25 +320,10 @@ impl App {
         let scale = self.ir_scale();
         let lay = self.ir_layout(self.ir.win.size.0, self.ir.win.size.1, scale);
         let mouse = self.ir.win.mouse;
-        if rect::contains(lay.grid_r, mouse) {
-            self.ir.show_grid = !self.ir.show_grid;
-            return true;
-        }
-        if rect::contains(lay.sticks_r, mouse) {
-            self.ir.show_sticks = !self.ir.show_sticks;
-            return true;
-        }
-        if rect::contains(lay.mode_r, mouse) {
-            self.ir.transmittance = !self.ir.transmittance;
-            return true;
-        }
-        if rect::contains(lay.png_r, mouse) {
-            self.export_ir_png();
-            return true;
-        }
-        if rect::contains(lay.csv_r, mouse) {
-            self.export_vibrations_csv();
-            return true;
+        let btn_rects = [lay.grid_r, lay.sticks_r, lay.mode_r, lay.png_r, lay.csv_r];
+        if let Some(idx) = btn_rects.iter().position(|&r| rect::contains(r, mouse)) {
+            self.ir.win.btn_focus = None;
+            return self.trigger_ir_button(idx);
         }
         if rect::contains(lay.plot_r, mouse) {
             let (nu_min, nu_max) = self.ir_wavenumber_range();

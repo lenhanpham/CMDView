@@ -28,7 +28,10 @@ impl App {
                     return;
                 }
                 let Some(button) = self.input.drag else {
-                    if self.update_menu_hover() {
+                    let modal_open = self.dialogs.export_prompt.is_some()
+                        || self.dialogs.traj_prompt.is_some()
+                        || self.dialogs.error_prompt.is_some();
+                    if self.update_menu_hover() || modal_open {
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }

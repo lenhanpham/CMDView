@@ -15,8 +15,12 @@ impl App {
                 self.traj.playing = false;
             }
             WindowEvent::RedrawRequested => return self.draw_plot(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.plot.win.request_redraw();
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.input.mods = m.state();
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -31,9 +35,23 @@ impl App {
                     }
                     return;
                 }
+                let mut redraw = self.update_plot_toolbar_hover();
                 let hover = self.nearest_plot_point(16.0 * scale as f32, false);
                 if hover != self.plot.hover {
                     self.plot.hover = hover;
+                    redraw = true;
+                }
+                if redraw {
+                    self.plot.win.request_redraw();
+                }
+                return;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let mut redraw = self.plot.win.clear_toolbar_hover_at(Instant::now());
+                if self.plot.hover.take().is_some() {
+                    redraw = true;
+                }
+                if redraw {
                     self.plot.win.request_redraw();
                 }
                 return;
@@ -104,6 +122,16 @@ impl App {
                         self.select_step(idx);
                     }
                     Key::Character("c" | "C") => self.export_trajectory_csv(),
+                    Key::Named(NamedKey::Tab) => {
+                        let delta = if self.input.mods.shift_key() { -1 } else { 1 };
+                        self.plot.win.step_toolbar_focus(7, delta);
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let Some(idx) = self.plot.win.btn_focus else { return };
+                        if !self.trigger_plot_button(idx) {
+                            return;
+                        }
+                    }
                     Key::Character("t" | "T") | Key::Named(NamedKey::Escape) => {
                         self.plot.want = false;
                         self.traj.playing = false;

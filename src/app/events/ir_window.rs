@@ -12,12 +12,25 @@ impl App {
                 self.ir.want = false;
             }
             WindowEvent::RedrawRequested => return self.draw_ir(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.ir.win.request_redraw();
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.input.mods = m.state();
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.ir.win.mouse = (position.x as f32, position.y as f32);
+                if self.update_ir_toolbar_hover() {
+                    self.ir.win.request_redraw();
+                }
+                return;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.ir.win.clear_toolbar_hover_at(std::time::Instant::now()) {
+                    self.ir.win.request_redraw();
+                }
                 return;
             }
             WindowEvent::MouseInput {
@@ -38,6 +51,16 @@ impl App {
                     Key::Character("s" | "S") => self.ir.show_sticks = !self.ir.show_sticks,
                     Key::Character("c" | "C") => self.export_vibrations_csv(),
                     Key::Character("p" | "P") => self.export_ir_png(),
+                    Key::Named(NamedKey::Tab) => {
+                        let delta = if self.input.mods.shift_key() { -1 } else { 1 };
+                        self.ir.win.step_toolbar_focus(5, delta);
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let Some(idx) = self.ir.win.btn_focus else { return };
+                        if !self.trigger_ir_button(idx) {
+                            return;
+                        }
+                    }
                     Key::Named(NamedKey::Escape) => self.ir.want = false,
                     _ => return,
                 }

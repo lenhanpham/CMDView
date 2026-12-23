@@ -367,3 +367,89 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     assert_eq!(app.view.menu_hover, None);
     let _ = panel;
 }
+
+#[test]
+fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
+    use crate::io::trajectory::Trajectory;
+    use crate::render::{Buffers, Canvas};
+    use std::time::{Duration, Instant};
+
+    // Dùng tệp đa khung hình XYZ để kiểm tra cửa sổ Trajectory và IR/Vibrations
+    let multi = "2\nstep 1\nC 0.0 0.0 0.0\nO 1.2 0.0 0.0\n2\nstep 2\nC 0.0 0.0 0.0\nO 1.3 0.0 0.0\n";
+    let tmp = std::env::temp_dir().join("cmdview_subwin_btn_test.xyz");
+    std::fs::write(&tmp, multi).unwrap();
+    let mut app = load_xyz("2\n\nC 0.0 0.0 0.0\nO 1.2 0.0 0.0\n");
+    app.traj.trajectory = Trajectory::from_file(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+
+    // 1. Cửa sổ Trajectory: kiểm tra màu nút chuẩn, hover #DBEAFE và tooltip sau 450 ms
+    let (w, h) = (680, 420);
+    app.plot.win.size = (w, h);
+    let lay = app.plot_layout(w, h, 1);
+    let t0 = Instant::now();
+    app.plot.win.mouse = ((lay.csv_r.0 + 6) as f32, (lay.csv_r.1 + 6) as f32);
+    assert!(app.update_plot_toolbar_hover_at(t0));
+    assert_eq!(app.plot.win.btn_hover, Some(6));
+    assert!(app.plot.win.tooltip.render_state_at(t0 + Duration::from_millis(300)).is_none());
+    let t_show = t0 + Duration::from_millis(450);
+    assert!(app.plot.win.tooltip.tick_at(t_show));
+    assert!(app.plot.win.tooltip.tick_at(t_show + Duration::from_millis(120)));
+    assert_eq!(app.plot.win.tooltip.render_state_at(t_show + Duration::from_secs(5)), Some((6, 1.0)));
+
+    let mut px = vec![0xffffffu32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    buf.reset(px.len());
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+    app.paint_plot(&mut canvas, 1);
+    // Nút Play (không active, không hover) có nền #F3F4F6, nút CSV (đang hover) có nền #DBEAFE
+    assert_eq!(px[((lay.play_r.1 + 4) * w + lay.play_r.0 + 4) as usize], 0xf3f4f6);
+    assert_eq!(px[((lay.csv_r.1 + 4) * w + lay.csv_r.0 + 4) as usize], 0xdbeafe);
+    // Tooltip nền than đậm #1F2937 hiện ngay phía dưới nút CSV và nằm gọn trong cửa sổ
+    let btns = app.plot_toolbar_buttons(&lay);
+    let (tip_r, _) = crate::ui::widgets::layout_toolbar_tooltip(lay.csv_r, &btns[6].tooltip, w, h, 1);
+    assert!(tip_r.0 >= 4 && tip_r.0 + tip_r.2 <= w - 4);
+    assert_eq!(px[((tip_r.1 + 4) * w + tip_r.0 + 4) as usize], 0x1f2937);
+
+    // 2. Cửa sổ IR: kiểm tra màu nút Active (#2563EB cho Grid), Hover (#DBEAFE cho PNG) và điều hướng Tab
+    let (iw, ih) = (680, 400);
+    app.ir.win.size = (iw, ih);
+    app.ir.show_grid = true;
+    app.vib.vibrations = Some(crate::io::vibrations::Vibrations {
+        program: crate::io::trajectory::Program::Gaussian,
+        base_atoms: app.mol.atoms.clone(),
+        modes: vec![crate::io::vibrations::VibMode {
+            index: 1,
+            freq_cm1: 1700.0,
+            symmetry: "A1".into(),
+            ir_intensity: Some(80.0),
+            disp: vec![[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]],
+        }],
+    });
+    let ir_lay = app.ir_layout(iw, ih, 1);
+    app.ir.win.mouse = ((ir_lay.png_r.0 + 6) as f32, (ir_lay.png_r.1 + 6) as f32);
+    assert!(app.update_ir_toolbar_hover_at(t0));
+    assert_eq!(app.ir.win.btn_hover, Some(3));
+    let mut ipx = vec![0xffffffu32; (iw * ih) as usize];
+    let mut ibuf = Buffers::default();
+    ibuf.reset(ipx.len());
+    let mut icanvas = Canvas { px: &mut ipx, buf: &mut ibuf, w: iw, h: ih };
+    app.paint_ir(&mut icanvas, 1);
+    assert_eq!(ipx[((ir_lay.grid_r.1 + 4) * iw + ir_lay.grid_r.0 + 4) as usize], 0x2563eb);
+    assert_eq!(ipx[((ir_lay.png_r.1 + 4) * iw + ir_lay.png_r.0 + 4) as usize], 0xdbeafe);
+
+    // 3. Cửa sổ Vibrations: kiểm tra Tab focus & tooltip tức thì + màu active cho Vec
+    let (vw, vh) = (540, 520);
+    app.vib_win.win.size = (vw, vh);
+    app.vib.vectors = true;
+    assert!(app.vib_win.win.step_toolbar_focus(7, 1));
+    assert_eq!(app.vib_win.win.btn_focus, Some(0));
+    assert_eq!(app.vib_win.win.tooltip.active_row(), Some(0));
+    let vlay = app.vib_layout(vw, vh, 1);
+    let mut vpx = vec![0xffffffu32; (vw * vh) as usize];
+    let mut vbuf = Buffers::default();
+    vbuf.reset(vpx.len());
+    let mut vcanvas = Canvas { px: &mut vpx, buf: &mut vbuf, w: vw, h: vh };
+    app.paint_vib(&mut vcanvas, 1);
+    assert_eq!(vpx[((vlay.vec_r.1 + 4) * vw + vlay.vec_r.0 + 4) as usize], 0x2563eb);
+    assert_eq!(vpx[((vlay.play_r.1 + 4) * vw + vlay.play_r.0 + 4) as usize], 0xdbeafe);
+}

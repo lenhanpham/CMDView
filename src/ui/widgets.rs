@@ -3,24 +3,15 @@
 use super::layout::Rect;
 use crate::render::Canvas;
 
-pub(crate) fn draw_button(canvas: &mut Canvas, r: Rect, label: &str, active: bool, scale: i32) {
-    let (bg, border, fg) = if active {
-        (0x2563eb, 0x1d4ed8, 0xffffff)
-    } else {
-        (0xe2e8f0, 0x94a3b8, 0x1e293b)
-    };
-    canvas.rect(r.0, r.1, r.2, r.3, bg, border, 1.0);
-    let tw = label.chars().count() as i32 * 8 * scale;
-    canvas.text(r.0 + (r.2 - tw) / 2, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
-}
-
-/// Vẽ nút menu bo góc theo bảng màu chuẩn (Active `#2563EB`, Hover `#DBEAFE`, Inactive `#F3F4F6`, Border `#CBD5E1`).
-pub(crate) fn draw_menu_button(
+/// Vẽ nút bo góc đồng nhất theo bảng màu chuẩn của CMDView
+/// (Active `#2563EB`, Hover `#DBEAFE`, Inactive `#F3F4F6`, Border `#CBD5E1`, góc bo 4 px).
+pub(crate) fn draw_ui_button(
     canvas: &mut Canvas,
     r: Rect,
     label: &str,
     active: bool,
     hovered: bool,
+    left_align: bool,
     scale: i32,
 ) {
     let (bg, border, fg) = match (active, hovered) {
@@ -31,7 +22,45 @@ pub(crate) fn draw_menu_button(
     };
     let radius = 4.0 * scale as f32;
     canvas.rounded_rect(r.0, r.1, r.2, r.3, radius, bg, border, 1.0);
-    canvas.text_prop(r.0 + 10 * scale, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
+    let tx = if left_align {
+        r.0 + 10 * scale
+    } else {
+        let tw = Canvas::measure_text_prop(label, scale);
+        r.0 + (r.2 - tw) / 2
+    };
+    canvas.text_prop(tx, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
+}
+
+/// Vẽ nút thanh công cụ / hộp thoại căn giữa chữ theo phong cách đồng nhất.
+pub(crate) fn draw_button_ex(
+    canvas: &mut Canvas,
+    r: Rect,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    scale: i32,
+) {
+    draw_ui_button(canvas, r, label, active, hovered, false, scale);
+}
+
+/// Vẽ nút menu bên trái căn lề trái chữ theo bảng màu chuẩn.
+pub(crate) fn draw_menu_button(
+    canvas: &mut Canvas,
+    r: Rect,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    scale: i32,
+) {
+    draw_ui_button(canvas, r, label, active, hovered, true, scale);
+}
+
+/// Mô tả một nút bấm trên thanh công cụ cửa sổ phụ (gồm hình chữ nhật, nhãn, trạng thái bật và tooltip).
+pub(crate) struct ToolbarButton<'a> {
+    pub(crate) rect: Rect,
+    pub(crate) label: &'a str,
+    pub(crate) active: bool,
+    pub(crate) tooltip: TooltipSpec<'a>,
 }
 
 /// Nội dung chú giải (tiêu đề, phím tắt nổi bật và mô tả ngắn).
@@ -66,15 +95,11 @@ pub(crate) fn wrap_text_prop(msg: &str, max_width: i32, scale: i32) -> Vec<Strin
     lines
 }
 
-/// Tính vị trí và kích thước vừa khít nội dung cho tooltip (`min 80px`, `max 260px`, tự động xuống dưới & sang trái nếu thiếu chỗ).
-pub(crate) fn layout_tooltip(
-    anchor: Rect,
-    panel_right: i32,
+fn measure_tooltip_box(
     spec: &TooltipSpec<'_>,
     canvas_w: i32,
-    canvas_h: i32,
     scale: i32,
-) -> (Rect, Vec<String>) {
+) -> (i32, i32, Vec<String>) {
     let margin = 4 * scale;
     let pad_x = 8 * scale;
     let pad_y = 6 * scale;
@@ -114,14 +139,25 @@ pub(crate) fn layout_tooltip(
     } else {
         pad_y + title_h + 3 * scale + (desc_lines.len() as i32 - 1) * line_step + 8 * scale + pad_y
     };
+    (w, h, desc_lines)
+}
 
+/// Tính vị trí và kích thước vừa khít nội dung cho tooltip menu dọc (`min 80px`, `max 260px`).
+pub(crate) fn layout_tooltip(
+    anchor: Rect,
+    panel_right: i32,
+    spec: &TooltipSpec<'_>,
+    canvas_w: i32,
+    canvas_h: i32,
+    scale: i32,
+) -> (Rect, Vec<String>) {
+    let margin = 4 * scale;
+    let (w, h, desc_lines) = measure_tooltip_box(spec, canvas_w, scale);
     let gap_x = 9 * scale;
     let right_x = panel_right + gap_x;
     let (raw_x, raw_y) = if right_x + w <= canvas_w - margin {
-        // Mặc định: bên phải nút và căn giữa theo chiều dọc so với nút
         (right_x, anchor.1 + (anchor.3 - h) / 2)
     } else {
-        // Thiếu chỗ bên phải: chuyển xuống dưới và căn trái đè lên menu
         let below_y = anchor.1 + anchor.3 + 6 * scale;
         let y = if below_y + h <= canvas_h - margin {
             below_y
@@ -130,7 +166,28 @@ pub(crate) fn layout_tooltip(
         };
         (anchor.0, y)
     };
+    let tx = raw_x.clamp(margin, (canvas_w - w - margin).max(margin));
+    let ty = raw_y.clamp(margin, (canvas_h - h - margin).max(margin));
+    ((tx, ty, w, h), desc_lines)
+}
 
+/// Tính vị trí tooltip cho nút trên thanh công cụ ngang (mặc định ngay phía dưới nút, căn giữa ngang và luôn trong cửa sổ).
+pub(crate) fn layout_toolbar_tooltip(
+    anchor: Rect,
+    spec: &TooltipSpec<'_>,
+    canvas_w: i32,
+    canvas_h: i32,
+    scale: i32,
+) -> (Rect, Vec<String>) {
+    let margin = 4 * scale;
+    let (w, h, desc_lines) = measure_tooltip_box(spec, canvas_w, scale);
+    let below_y = anchor.1 + anchor.3 + 8 * scale;
+    let raw_y = if below_y + h <= canvas_h - margin {
+        below_y
+    } else {
+        anchor.1 - h - 8 * scale
+    };
+    let raw_x = anchor.0 + (anchor.2 - w) / 2;
     let tx = raw_x.clamp(margin, (canvas_w - w - margin).max(margin));
     let ty = raw_y.clamp(margin, (canvas_h - h - margin).max(margin));
     ((tx, ty, w, h), desc_lines)

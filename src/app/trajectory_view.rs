@@ -4,7 +4,11 @@ use super::{App, SubWindow, STRIDES};
 use crate::chem::{sub, Atom};
 use crate::io::trajectory::{CalcKind, EnergyUnit, Program, Trajectory};
 use crate::render::Canvas;
-use crate::ui::{rect, widgets::draw_button, PlotLayout};
+use crate::ui::{
+    rect,
+    widgets::{ToolbarButton, TooltipSpec},
+    PlotLayout,
+};
 use std::time::{Duration, Instant};
 
 impl App {
@@ -142,6 +146,142 @@ impl App {
         PlotLayout { plot_r, prev_r, play_r, next_r, stride_minus_r, stride_plus_r, unit_r, csv_r }
     }
 
+    pub(crate) fn plot_toolbar_buttons(&self, lay: &PlotLayout) -> [ToolbarButton<'_>; 7] {
+        [
+            ToolbarButton {
+                rect: lay.prev_r,
+                label: "<",
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Previous step",
+                    shortcut: "Left",
+                    desc: "Step backward by the current stride.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.play_r,
+                label: if self.traj.playing { "Pause" } else { "Play" },
+                active: self.traj.playing,
+                tooltip: TooltipSpec {
+                    title: "Play / pause",
+                    shortcut: "Space",
+                    desc: "Start or pause trajectory playback.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.next_r,
+                label: ">",
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Next step",
+                    shortcut: "Right",
+                    desc: "Step forward by the current stride.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.stride_minus_r,
+                label: "-",
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Decrease stride",
+                    shortcut: "[",
+                    desc: "Use a smaller frame step interval.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.stride_plus_r,
+                label: "+",
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Increase stride",
+                    shortcut: "]",
+                    desc: "Skip more frames per step for fast browsing.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.unit_r,
+                label: self.traj.energy_unit.label(),
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Energy unit",
+                    shortcut: "U",
+                    desc: "Cycle kcal/mol, kJ/mol, eV, and Hartree.",
+                },
+            },
+            ToolbarButton {
+                rect: lay.csv_r,
+                label: "CSV",
+                active: false,
+                tooltip: TooltipSpec {
+                    title: "Export CSV",
+                    shortcut: "C",
+                    desc: "Save trajectory energies to a CSV file.",
+                },
+            },
+        ]
+    }
+
+    pub(crate) fn update_plot_toolbar_hover(&mut self) -> bool {
+        self.update_plot_toolbar_hover_at(Instant::now())
+    }
+
+    pub(crate) fn update_plot_toolbar_hover_at(&mut self, now: Instant) -> bool {
+        let scale = self.plot_scale();
+        let lay = self.plot_layout(self.plot.win.size.0, self.plot.win.size.1, scale);
+        let play_label = if self.traj.playing { "Pause" } else { "Play" };
+        let unit_label = self.traj.energy_unit.label();
+        let playing = self.traj.playing;
+        let btns = [
+            ToolbarButton { rect: lay.prev_r, label: "<", active: false, tooltip: TooltipSpec { title: "Previous step", shortcut: "Left", desc: "Step backward by the current stride." } },
+            ToolbarButton { rect: lay.play_r, label: play_label, active: playing, tooltip: TooltipSpec { title: "Play / pause", shortcut: "Space", desc: "Start or pause trajectory playback." } },
+            ToolbarButton { rect: lay.next_r, label: ">", active: false, tooltip: TooltipSpec { title: "Next step", shortcut: "Right", desc: "Step forward by the current stride." } },
+            ToolbarButton { rect: lay.stride_minus_r, label: "-", active: false, tooltip: TooltipSpec { title: "Decrease stride", shortcut: "[", desc: "Use a smaller frame step interval." } },
+            ToolbarButton { rect: lay.stride_plus_r, label: "+", active: false, tooltip: TooltipSpec { title: "Increase stride", shortcut: "]", desc: "Skip more frames per step for fast browsing." } },
+            ToolbarButton { rect: lay.unit_r, label: unit_label, active: false, tooltip: TooltipSpec { title: "Energy unit", shortcut: "U", desc: "Cycle kcal/mol, kJ/mol, eV, and Hartree." } },
+            ToolbarButton { rect: lay.csv_r, label: "CSV", active: false, tooltip: TooltipSpec { title: "Export CSV", shortcut: "C", desc: "Save trajectory energies to a CSV file." } },
+        ];
+        self.plot.win.update_toolbar_hover_at(&btns, now)
+    }
+
+    pub(crate) fn trigger_plot_button(&mut self, idx: usize) -> bool {
+        match idx {
+            0 => {
+                self.traj.playing = false;
+                self.step_by(-1);
+                true
+            }
+            1 => {
+                self.traj.playing = !self.traj.playing;
+                self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(140));
+                true
+            }
+            2 => {
+                self.traj.playing = false;
+                self.step_by(1);
+                true
+            }
+            3 => {
+                self.change_stride(-1);
+                true
+            }
+            4 => {
+                self.change_stride(1);
+                true
+            }
+            5 => {
+                self.traj.energy_unit = self.traj.energy_unit.next();
+                let idx = self.traj.current_step;
+                self.select_step(idx);
+                true
+            }
+            6 => {
+                self.export_trajectory_csv();
+                true
+            }
+            _ => false,
+        }
+    }
+
 
     pub(crate) fn plot_y_bounds(&self, traj: &Trajectory) -> (f64, f64) {
         let ref_e = traj.min_energy_eh();
@@ -220,18 +360,13 @@ impl App {
         };
         canvas.text(12 * scale, 26 * scale, &status, 0x334155, scale);
 
-        // Các nút điều khiển trên thanh tiêu đề
-        draw_button(canvas, lay.prev_r, "<", false, scale);
-        draw_button(canvas, lay.play_r, if self.traj.playing { "Pause" } else { "Play" }, self.traj.playing, scale);
-        draw_button(canvas, lay.next_r, ">", false, scale);
-        draw_button(canvas, lay.stride_minus_r, "-", false, scale);
+        // Các nút điều khiển trên thanh tiêu đề (đồng bộ giao diện bo góc & tooltip với menu chính)
+        let toolbar_btns = self.plot_toolbar_buttons(&lay);
+        self.plot.win.paint_toolbar(canvas, &toolbar_btns, scale);
         let stride_txt = format!("x{stride}");
         let sx = lay.stride_minus_r.0 + lay.stride_minus_r.2
             + (36 * scale - stride_txt.len() as i32 * 8 * scale) / 2;
         canvas.text(sx, lay.stride_minus_r.1 + (lay.stride_minus_r.3 - 8 * scale) / 2, &stride_txt, 0x334155, scale);
-        draw_button(canvas, lay.stride_plus_r, "+", false, scale);
-        draw_button(canvas, lay.unit_r, self.traj.energy_unit.label(), false, scale);
-        draw_button(canvas, lay.csv_r, "CSV", false, scale);
 
         // Khung vùng vẽ biểu đồ
         canvas.rect(plot_r.0, plot_r.1, plot_r.2, plot_r.3, 0xffffff, 0x94a3b8, 1.0);
@@ -375,6 +510,7 @@ impl App {
             canvas.circle_2d(cx, cy, 5.2 * scale as f32, 0x0ea5e9, 0x0369a1);
         }
         canvas.circle_2d(active_p.0, active_p.1, 6.0 * scale as f32, 0xf59e0b, 0x92400e);
+        self.plot.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
     }
 
     pub(crate) fn nearest_plot_point(&self, max_dist: f32, allow_x_fallback: bool) -> Option<usize> {
@@ -438,38 +574,12 @@ impl App {
         let scale = self.plot_scale();
         let lay = self.plot_layout(self.plot.win.size.0, self.plot.win.size.1, scale);
         let mouse = self.plot.win.mouse;
-        if rect::contains(lay.prev_r, mouse) {
-            self.traj.playing = false;
-            self.step_by(-1);
-            return true;
-        }
-        if rect::contains(lay.next_r, mouse) {
-            self.traj.playing = false;
-            self.step_by(1);
-            return true;
-        }
-        if rect::contains(lay.play_r, mouse) {
-            self.traj.playing = !self.traj.playing;
-            self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(140));
-            return true;
-        }
-        if rect::contains(lay.stride_minus_r, mouse) {
-            self.change_stride(-1);
-            return true;
-        }
-        if rect::contains(lay.stride_plus_r, mouse) {
-            self.change_stride(1);
-            return true;
-        }
-        if rect::contains(lay.unit_r, mouse) {
-            self.traj.energy_unit = self.traj.energy_unit.next();
-            let idx = self.traj.current_step;
-            self.select_step(idx);
-            return true;
-        }
-        if rect::contains(lay.csv_r, mouse) {
-            self.export_trajectory_csv();
-            return true;
+        let btn_rects = [
+            lay.prev_r, lay.play_r, lay.next_r, lay.stride_minus_r, lay.stride_plus_r, lay.unit_r, lay.csv_r,
+        ];
+        if let Some(idx) = btn_rects.iter().position(|&r| rect::contains(r, mouse)) {
+            self.plot.win.btn_focus = None;
+            return self.trigger_plot_button(idx);
         }
         if rect::contains(lay.plot_r, mouse) {
             if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
