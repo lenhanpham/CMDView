@@ -4,10 +4,9 @@
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/icon.ico");
-
     #[cfg(windows)]
     {
+        println!("cargo:rerun-if-changed=assets/icon.ico");
         let manifest_dir = PathBuf::from(
             std::env::var("CARGO_MANIFEST_DIR").unwrap()
         );
