@@ -4872,12 +4872,12 @@ FINAL SINGLE POINT ENERGY       -39.95000000
         // Mọi điểm có năng lượng 0.0 -> đường thẳng ngang trong biểu đồ
         assert!((0..xyz_traj.len()).all(|i| xyz_traj.energy(i) == 0.0));
 
-        // 2. File quỹ đạo PDB thực tế (tests/ComSO2Cl-StyreneCF3-pos-1.pdb: CP2K PDB tách khung bằng END)
-        let first_pdb = formats::open(Path::new("tests/ComSO2Cl-StyreneCF3-pos-1.pdb")).unwrap();
+        // 2. File quỹ đạo PDB thực tế (tests/cp2k-traj.pdb: CP2K PDB tách khung bằng END)
+        let first_pdb = formats::open(Path::new("tests/cp2k-traj.pdb")).unwrap();
         assert_eq!(first_pdb.atoms.len(), 83, "formats::open should load only the first PDB frame (83 atoms)");
         assert!(first_pdb.cell.is_some(), "PDB CRYST1 cell should be parsed");
 
-        let mut pdb_traj = Trajectory::from_file(Path::new("tests/ComSO2Cl-StyreneCF3-pos-1.pdb")).unwrap();
+        let mut pdb_traj = Trajectory::from_file(Path::new("tests/cp2k-traj.pdb")).unwrap();
         assert_eq!(pdb_traj.program, Program::Pdb);
         assert_eq!(pdb_traj.kind, CalcKind::Trajectory);
         assert!(!pdb_traj.has_energy);
@@ -5512,7 +5512,7 @@ IR SPECTRUM
         }
 
         let mut app = App::new();
-        for path in ["tests/Uracil.cif", "tests/ComSO2Cl-StyreneCF3-pos-1.pdb", "tests/Uracil.cif"] {
+        for path in ["tests/Uracil.cif", "tests/cp2k-traj.pdb", "tests/Uracil.cif"] {
             app.open(Path::new(path));
             let expected = brute_pairs(&app.atoms);
             assert_eq!(app.pairs, expected, "grid pairs mismatch after switching to {path}");
@@ -5665,9 +5665,9 @@ IR SPECTRUM
         let (_, _, _, _, info_lines) = app.info_box();
         assert!(info_lines.iter().any(|l| l.contains("XYZ Trajectory: 6/24 frames, 3..=23 step 4")));
 
-        // 3. Multi-frame PDB (tests/ComSO2Cl-StyreneCF3-pos-1.pdb): cancel keeps frame 0, T reopens prompt
+        // 3. Multi-frame PDB (tests/cp2k-traj.pdb): cancel keeps frame 0, T reopens prompt
         let mut pdb_app = App::new();
-        pdb_app.open(Path::new("tests/ComSO2Cl-StyreneCF3-pos-1.pdb"));
+        pdb_app.open(Path::new("tests/cp2k-traj.pdb"));
         assert_eq!(pdb_app.atoms.len(), 83);
         assert!(pdb_app.traj_prompt.is_some());
         assert!(pdb_app.handle_traj_prompt_key(&Key::Named(NamedKey::Escape)));
