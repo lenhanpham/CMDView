@@ -19,7 +19,7 @@ pub(crate) use dialogs::{PendingTraj, TrajPrompt};
 pub(crate) use windows::SubWindow;
 
 use crate::chem::bonds::{Bond, Method};
-use crate::chem::{Atom, PairGrid};
+use crate::chem::{len, sub, Atom, PairGrid};
 use crate::io::formats;
 use crate::io::trajectory::{EnergyUnit, Trajectory};
 use crate::io::vibrations::Vibrations;
@@ -261,5 +261,81 @@ impl App {
         self.view.zoom = 1.0;
         self.view.pan = (0.0, 0.0);
         self.input.pick.clear();
+        if let Some(cell_vecs) = self.mol.cell.and_then(formats::cell_vectors) {
+            let world_center = cell_center(cell_vecs);
+            let delta = sub(world_center, self.mol.origin);
+            for a in &mut self.mol.atoms {
+                a.p = sub(a.p, delta);
+            }
+            self.mol.origin = world_center;
+            let max_r = cell_corners(cell_vecs, world_center)
+                .into_iter()
+                .map(len)
+                .fold(1.0, f32::max);
+            self.view.size = max_r + 1.0;
+        } else if !self.mol.atoms.is_empty() {
+            let has_visible = (0..self.mol.atoms.len()).any(|i| self.visible(i));
+            let delta = if has_visible {
+                bounding_center((0..self.mol.atoms.len()).filter(|&i| self.visible(i)).map(|i| self.mol.atoms[i].p))
+            } else {
+                bounding_center(self.mol.atoms.iter().map(|a| a.p))
+            };
+            for a in &mut self.mol.atoms {
+                a.p = sub(a.p, delta);
+            }
+            self.mol.origin = [
+                self.mol.origin[0] + delta[0],
+                self.mol.origin[1] + delta[1],
+                self.mol.origin[2] + delta[2],
+            ];
+            let max_r = (0..self.mol.atoms.len())
+                .filter(|&i| !has_visible || self.visible(i))
+                .map(|i| len(self.mol.atoms[i].p))
+                .fold(1.0, f32::max);
+            self.view.size = max_r + 1.0;
+        }
     }
+}
+
+/// Tâm hình học của ô mạng đơn vị trong tọa độ thực: `0.5 * (va + vb + vc)`.
+pub(crate) fn cell_center([va, vb, vc]: [[f32; 3]; 3]) -> [f32; 3] {
+    [
+        0.5 * (va[0] + vb[0] + vc[0]),
+        0.5 * (va[1] + vb[1] + vc[1]),
+        0.5 * (va[2] + vb[2] + vc[2]),
+    ]
+}
+
+/// Tọa độ 8 đỉnh ô mạng đơn vị sau khi dịch tâm về `origin`.
+pub(crate) fn cell_corners([va, vb, vc]: [[f32; 3]; 3], origin: [f32; 3]) -> [[f32; 3]; 8] {
+    let mut corners = [[0.0; 3]; 8];
+    for (idx, c) in corners.iter_mut().enumerate() {
+        let fa = (idx & 1) as f32;
+        let fb = ((idx >> 1) & 1) as f32;
+        let fc = ((idx >> 2) & 1) as f32;
+        *c = [
+            fa * va[0] + fb * vb[0] + fc * vc[0] - origin[0],
+            fa * va[1] + fb * vb[1] + fc * vc[1] - origin[1],
+            fa * va[2] + fb * vb[2] + fc * vc[2] - origin[2],
+        ];
+    }
+    corners
+}
+
+/// Tính trung điểm hộp bao (bounding box center) của tập hợp điểm 3D.
+pub(crate) fn bounding_center(pts: impl Iterator<Item = [f32; 3]>) -> [f32; 3] {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for p in pts {
+        any = true;
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    if !any {
+        return [0.0; 3];
+    }
+    [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5]
 }

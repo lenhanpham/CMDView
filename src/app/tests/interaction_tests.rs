@@ -453,3 +453,78 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
     assert_eq!(vpx[((vlay.vec_r.1 + 4) * vw + vlay.vec_r.0 + 4) as usize], 0x2563eb);
     assert_eq!(vpx[((vlay.play_r.1 + 4) * vw + vlay.play_r.0 + 4) as usize], 0xdbeafe);
 }
+
+#[test]
+fn reset_centers_quantum_dot_in_main_window() {
+    let mut app = App::new();
+    app.open(std::path::Path::new("tests/QD.mol2"));
+    assert_eq!(app.mol.atoms.len(), 1960);
+
+    // Di chuyển, thu phóng và xoay lệch khỏi tâm rồi bấm Reset
+    app.view.pan = (180.0, -140.0);
+    app.view.zoom = 2.5;
+    app.rotate(0.6, 0.9);
+    let orig_first = [
+        app.mol.atoms[0].p[0] + app.mol.origin[0],
+        app.mol.atoms[0].p[1] + app.mol.origin[1],
+        app.mol.atoms[0].p[2] + app.mol.origin[2],
+    ];
+
+    app.reset();
+    let (w, h) = (900, 700);
+    let _ = render(&mut app, w, h);
+
+    // Hộp bao hình chiếu của hệ chấm lượng tử phải nằm đúng chính giữa cửa sổ (w/2, h/2)
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &(vx, vy, _, _) in &app.view.projected {
+        min_x = min_x.min(vx);
+        max_x = max_x.max(vx);
+        min_y = min_y.min(vy);
+        max_y = max_y.max(vy);
+    }
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    assert!((cx - w as f32 * 0.5).abs() < 1.0, "expected centered x ~ {}, got {cx}", w as f32 * 0.5);
+    assert!((cy - h as f32 * 0.5).abs() < 1.0, "expected centered y ~ {}, got {cy}", h as f32 * 0.5);
+
+    // Tọa độ gốc thực (atoms[i].p + origin) vẫn được bảo toàn
+    for k in 0..3 {
+        let now = app.mol.atoms[0].p[k] + app.mol.origin[k];
+        assert!((now - orig_first[k]).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn reset_prioritizes_unit_cell_when_available() {
+    let mut app = load_xyz("2\n\nC 1.0 1.0 1.0\nO 2.2 1.0 1.0\n");
+    // Ô mạng 20 x 10 x 10 Å với các nguyên tử chỉ nằm ở một góc gần (1, 1, 1)
+    let cell = [20.0f64, 10.0, 10.0, 90.0, 90.0, 90.0];
+    app.mol.cell = Some(cell);
+    app.view.pan = (120.0, -80.0);
+    app.rotate(0.5, 0.7);
+
+    app.reset();
+    // Tâm phải nằm đúng tại trung điểm ô mạng (10, 5, 5), không phải trung điểm nguyên tử (1.6, 1, 1)
+    assert!((app.mol.origin[0] - 10.0).abs() < 1e-4);
+    assert!((app.mol.origin[1] - 5.0).abs() < 1e-4);
+    assert!((app.mol.origin[2] - 5.0).abs() < 1e-4);
+
+    let (w, h) = (900, 700);
+    let _ = render(&mut app, w, h);
+    let k = (w.min(h) as f32) / 2.0 / app.view.size * app.view.zoom;
+    let vecs = formats::cell_vectors(cell).unwrap();
+    let corners = crate::app::cell_corners(vecs, app.mol.origin);
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for c in corners {
+        let sx = w as f32 * 0.5 + c[0] * k;
+        let sy = h as f32 * 0.5 - c[1] * k;
+        min_x = min_x.min(sx);
+        max_x = max_x.max(sx);
+        min_y = min_y.min(sy);
+        max_y = max_y.max(sy);
+    }
+    assert!(((min_x + max_x) * 0.5 - w as f32 * 0.5).abs() < 1.0);
+    assert!(((min_y + max_y) * 0.5 - h as f32 * 0.5).abs() < 1.0);
+}

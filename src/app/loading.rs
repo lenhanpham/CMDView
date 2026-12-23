@@ -2,7 +2,7 @@
 
 use super::{App, PendingTraj, TrajPrompt};
 use crate::chem::bonds::Method;
-use crate::chem::{is_metal, len, sub};
+use crate::chem::{len, sub};
 use crate::io::formats;
 use crate::io::trajectory::{Program, Trajectory};
 use crate::ui::TextInput;
@@ -18,11 +18,11 @@ impl App {
             self.message = format!("Failed to read file: {}", path.display());
             return;
         };
-        // Tâm quay: nguyên tử kim loại đầu tiên, nếu không có thì tâm hình học
-        let n = atoms.len() as f32;
-        let center = atoms.iter().find(|a| is_metal(&a.s)).map(|a| a.p).unwrap_or_else(|| {
-            atoms.iter().fold([0.0; 3], |c, a| [c[0] + a.p[0] / n, c[1] + a.p[1] / n, c[2] + a.p[2] / n])
-        });
+        // Ưu tiên căn tâm theo ô mạng đơn vị nếu có; ngược lại dùng tâm hộp bao hệ phân tử
+        let center = cell
+            .and_then(formats::cell_vectors)
+            .map(super::cell_center)
+            .unwrap_or_else(|| super::bounding_center(atoms.iter().map(|a| a.p)));
         for a in &mut atoms { a.p = sub(a.p, center); }
         self.mol.origin = center;
         self.mol.source_path = Some(path.to_path_buf());
@@ -179,16 +179,14 @@ impl App {
                 return;
             }
         };
-        // Dừng dao động nếu đang chạy và căn tâm quay theo khung hình đầu tiên trong khoảng chọn
+        // Dừng dao động nếu đang chạy; ưu tiên căn tâm theo ô mạng đơn vị nếu có
         self.vib.playing = false;
         self.vib.mode = None;
-        let nf = natom as f32;
-        let center = self.mol.atoms.iter().enumerate()
-            .find(|(_, a)| is_metal(&a.s))
-            .map(|(i, _)| self.traj.frame_buf[i])
-            .unwrap_or_else(|| {
-                self.traj.frame_buf.iter().fold([0.0; 3], |c, p| [c[0] + p[0] / nf, c[1] + p[1] / nf, c[2] + p[2] / nf])
-            });
+        let active_cell = extras.cell.or(self.mol.cell);
+        let center = active_cell
+            .and_then(formats::cell_vectors)
+            .map(super::cell_center)
+            .unwrap_or_else(|| super::bounding_center(self.traj.frame_buf.iter().copied()));
         self.mol.origin = center;
         for (a, &p) in self.mol.atoms.iter_mut().zip(&self.traj.frame_buf) {
             a.p = sub(p, center);
