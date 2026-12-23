@@ -18,10 +18,10 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 
 ## Features
 
-- **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), and **Gaussian** / **ORCA** output files (`.log`, `.out`).
-- **Pure-CPU 3D Rendering**: Per-pixel depth-buffered spheres and 3D bond cylinders with anti-aliasing, CPK coloring, and both ball-and-stick and space-fill (van der Waals) modes.
+- **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), **Gaussian** / **ORCA** output files (`.log`, `.out`), and `.dcd` (CP2K and others).
+- **Pure-CPU 3D Rendering**: Per-pixel depth-buffered spheres and 3D bond cylinders with anti-aliasing, CPK coloring, and both ball-and-stick and sphere (van der Waals) modes.
 - **Bond Perception**: Single, double, triple, aromatic (dashed or Kekulé), and dative/transition-state (dashed) bonds via valence, bond-length, single-only, or file-defined algorithms.
-- **Energy Evolution & Trajectory Plot**: Extract all steps and energies from **Gaussian** and **ORCA** **Geometry Optimization**, **IRC**, and **PES Scan** outputs—as well as multi-frame **XYZ** and **PDB** trajectories (`T`)—displayed in a separate interactive window where clicking any point jumps to its 3D geometry with live bond updates and measurements.
+- **Energy Evolution & Trajectory Plot**: Energy evolution vs geometry (Optimisation, IRC, and Scanning).
 - **Vibrational Frequencies & IR Spectrum**: Visualisation of vibrational modes and IR spectra.
 - **Publication Export & Save**: Export high-resolution PNG images at custom DPI (default `300` DPI, `P` / `Ctrl+P`) and save coordinates to `XYZ`, `MOL`, `MOL2`, `CIF`, or `PDB` (`E` / `Ctrl+S`).
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
