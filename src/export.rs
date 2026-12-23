@@ -392,30 +392,42 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-/// Xuất chuỗi điểm năng lượng (Optimization / IRC / Scan / Trajectory) thành bảng CSV
-pub fn format_trajectory_csv(traj: &Trajectory) -> String {
+/// Ghi chuỗi điểm năng lượng (Optimization / IRC / Scan / Trajectory) theo luồng CSV (không cấp phát chuỗi lớn)
+pub fn write_trajectory_csv<W: std::io::Write>(w: &mut W, traj: &Trajectory) -> std::io::Result<()> {
     let ref_e = traj.min_energy_eh();
-    let mut s = String::from("Point,Step,X_Value,Energy_Hartree,Rel_Energy_kcal_mol,Rel_Energy_kJ_mol,Label\n");
-    for (i, pt) in traj.points.iter().enumerate() {
-        let label = pt.label.as_deref().map(csv_escape).unwrap_or_default();
+    writeln!(w, "Point,Step,X_Value,Energy_Hartree,Rel_Energy_kcal_mol,Rel_Energy_kJ_mol,Label")?;
+    for i in 0..traj.len() {
+        let step = traj.step(i);
+        let x_val = traj.x_val(i);
+        let label = traj.label(i).map(csv_escape).unwrap_or_default();
         if traj.has_energy {
-            let kcal = EnergyUnit::KcalMol.convert(pt.energy_eh, ref_e);
-            let kj = EnergyUnit::KjMol.convert(pt.energy_eh, ref_e);
-            let _ = writeln!(
-                s,
+            let energy_eh = traj.energy(i);
+            let kcal = EnergyUnit::KcalMol.convert(energy_eh, ref_e);
+            let kj = EnergyUnit::KjMol.convert(energy_eh, ref_e);
+            writeln!(
+                w,
                 "{},{},{:.6},{:.8},{:.6},{:.6},{}",
-                i + 1, pt.step, pt.x_val, pt.energy_eh, kcal, kj, label
-            );
+                i + 1, step, x_val, energy_eh, kcal, kj, label
+            )?;
         } else {
-            let _ = writeln!(s, "{},{},{:.6},,,,{}", i + 1, pt.step, pt.x_val, label);
+            writeln!(w, "{},{},{:.6},,,,{}", i + 1, step, x_val, label)?;
         }
     }
-    s
+    Ok(())
+}
+
+/// Xuất chuỗi điểm năng lượng thành chuỗi CSV (dùng cho test / file nhỏ)
+#[cfg(test)]
+pub fn format_trajectory_csv(traj: &Trajectory) -> String {
+    let mut buf = Vec::new();
+    let _ = write_trajectory_csv(&mut buf, traj);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 pub fn save_trajectory_csv(path: &Path, traj: &Trajectory) -> Result<(), String> {
-    let content = format_trajectory_csv(traj);
-    std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
+    let file = std::fs::File::create(path).map_err(|e| format!("Failed to create CSV: {e}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    write_trajectory_csv(&mut writer, traj).map_err(|e| format!("Failed to write CSV: {e}"))
 }
 
 /// Xuất bảng tần số dao động (gốc & đã nhân hệ số scale) và cường độ IR ra file CSV
