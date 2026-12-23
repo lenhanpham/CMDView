@@ -1,0 +1,53 @@
+//! Mô hình hóa học cốt lõi: nguyên tử, bảng nguyên tố, nhận diện liên kết và toán vector 3D.
+
+pub(crate) mod bonds;
+pub(crate) mod elements;
+pub(crate) mod math;
+pub(crate) mod neighbors;
+
+pub(crate) use math::{cross, dot, len, sub};
+pub(crate) use neighbors::PairGrid;
+
+#[derive(Clone)]
+pub(crate) struct Atom {
+    pub(crate) s: String,
+    pub(crate) p: [f32; 3],
+}
+
+/// (màu, bán kính cộng hóa trị, bán kính van der Waals)
+pub(crate) fn element(s: &str) -> (u32, f32, f32) {
+    elements::TABLE
+        .iter()
+        .find(|e| e.0 == s)
+        .map_or(elements::UNKNOWN, |e| (e.1, e.2, e.3))
+}
+
+pub(crate) fn is_metal(s: &str) -> bool {
+    ![
+        "H", "He", "B", "C", "N", "O", "F", "Ne", "Si", "P", "S", "Cl", "Ar", "Ge", "As", "Se",
+        "Br", "Kr", "Sb", "Te", "I", "Xe", "At", "Rn",
+    ]
+    .contains(&s)
+}
+
+/// Chấp nhận "CL", "cr1" hoặc số hiệu nguyên tử "24"; D (deuteri) coi như H
+pub(crate) fn symbol(raw: &str) -> String {
+    if let Ok(z) = raw.parse::<usize>() {
+        if let Some(e) = elements::TABLE.get(z.wrapping_sub(1)) {
+            return e.0.to_string();
+        }
+    }
+    let name: String = raw
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .enumerate()
+        .map(|(i, c)| {
+            if i == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if name == "D" { "H".into() } else { name }
+}

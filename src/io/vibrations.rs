@@ -1,6 +1,7 @@
-//! Trích xuất tần số dao động điều hòa, đối xứng mode, cường độ IR và vector dịch chuyển từ Gaussian & ORCA
-use crate::trajectory::Program;
-use crate::{symbol, Atom};
+//! Đọc tần số dao động, mode dịch chuyển chuẩn và cường độ IR từ output Gaussian (.log/.out) và ORCA (.out)
+use crate::chem::{symbol, Atom};
+use crate::io::text::{is_dashes, read_lossy_line};
+use crate::io::trajectory::Program;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -92,17 +93,6 @@ fn normalize_disp(disp: &mut [[f32; 3]]) {
             v[2] /= max_len;
         }
     }
-}
-
-fn read_lossy_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> Option<String> {
-    buf.clear();
-    let n = reader.read_until(b'\n', buf).ok()?;
-    (n > 0).then(|| String::from_utf8_lossy(buf).into_owned())
-}
-
-fn is_dashes(line: &str) -> bool {
-    let t = line.trim();
-    t.len() >= 10 && t.bytes().all(|b| b == b'-')
 }
 
 fn detect_program<R: Read + Seek>(file: &mut R) -> Option<Program> {

@@ -1,0 +1,9 @@
+//! Thành phần giao diện tái sử dụng (bố cục, kiểm tra va chạm chữ nhật, nút bấm, ô nhập số).
+
+pub(crate) mod layout;
+pub(crate) mod rect;
+pub(crate) mod text_input;
+pub(crate) mod widgets;
+
+pub(crate) use layout::{ExportBoxLayout, IrLayout, PlotLayout, TrajBoxLayout, VibLayout};
+pub(crate) use text_input::TextInput;

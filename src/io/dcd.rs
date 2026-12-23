@@ -440,3 +440,234 @@ fn read_f64(b: &[u8], big_endian: bool) -> f64 {
     let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
     if big_endian { f64::from_be_bytes(arr) } else { f64::from_le_bytes(arr) }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use crate::io::dcd;
+
+    fn write_dcd_rec(out: &mut Vec<u8>, payload: &[u8], be: bool, m64: bool) {
+        let len = payload.len();
+        if m64 {
+            let b = if be { (len as i64).to_be_bytes() } else { (len as i64).to_le_bytes() };
+            out.extend_from_slice(&b);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&b);
+        } else {
+            let b = if be { (len as i32).to_be_bytes() } else { (len as i32).to_le_bytes() };
+            out.extend_from_slice(&b);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&b);
+        }
+    }
+
+    fn push_i32(v: &mut Vec<u8>, x: i32, be: bool) {
+        v.extend_from_slice(&if be { x.to_be_bytes() } else { x.to_le_bytes() });
+    }
+
+    fn push_f32(v: &mut Vec<u8>, x: f32, be: bool) {
+        v.extend_from_slice(&if be { x.to_be_bytes() } else { x.to_le_bytes() });
+    }
+
+    fn push_f64(v: &mut Vec<u8>, x: f64, be: bool) {
+        v.extend_from_slice(&if be { x.to_be_bytes() } else { x.to_le_bytes() });
+    }
+
+    pub(crate) fn build_synthetic_dcd(
+        frames: &[Vec<[f32; 3]>],
+        cells: Option<&[[f64; 6]]>,
+        be: bool,
+        m64: bool,
+        has_4d: bool,
+        nset_override: Option<i32>,
+        fixed_indices_0based: &[usize],
+    ) -> Vec<u8> {
+        let natom = frames[0].len();
+        let free_idx: Vec<usize> = (0..natom).filter(|i| !fixed_indices_0based.contains(i)).collect();
+        let namnf = fixed_indices_0based.len() as i32;
+
+        let mut out = Vec::new();
+        let mut h1 = Vec::with_capacity(84);
+        h1.extend_from_slice(b"CORD");
+        let mut icntrl = [0i32; 20];
+        icntrl[0] = nset_override.unwrap_or(frames.len() as i32);
+        icntrl[1] = 0;
+        icntrl[2] = 5;
+        icntrl[8] = namnf;
+        icntrl[9] = 1.0f32.to_bits() as i32;
+        icntrl[10] = if cells.is_some() { 1 } else { 0 };
+        icntrl[11] = if has_4d { 1 } else { 0 };
+        icntrl[19] = 24;
+        for v in icntrl { push_i32(&mut h1, v, be); }
+        write_dcd_rec(&mut out, &h1, be, m64);
+
+        let mut h2 = Vec::new();
+        push_i32(&mut h2, 1, be);
+        let mut line = [b' '; 80];
+        let msg = b"REMARK synthetic test DCD";
+        line[..msg.len()].copy_from_slice(msg);
+        h2.extend_from_slice(&line);
+        write_dcd_rec(&mut out, &h2, be, m64);
+
+        let mut h3 = Vec::new();
+        push_i32(&mut h3, natom as i32, be);
+        write_dcd_rec(&mut out, &h3, be, m64);
+
+        if namnf > 0 {
+            let mut h4 = Vec::new();
+            for &fi in &free_idx {
+                push_i32(&mut h4, (fi + 1) as i32, be);
+            }
+            write_dcd_rec(&mut out, &h4, be, m64);
+        }
+
+        for (fi, coords) in frames.iter().enumerate() {
+            if let Some(cs) = cells {
+                let mut cb = Vec::with_capacity(48);
+                for &v in &cs[fi] { push_f64(&mut cb, v, be); }
+                write_dcd_rec(&mut out, &cb, be, m64);
+            }
+            let indices: Vec<usize> = if fi == 0 || namnf == 0 {
+                (0..natom).collect()
+            } else {
+                free_idx.clone()
+            };
+            for axis in 0..3 {
+                let mut ab = Vec::with_capacity(indices.len() * 4);
+                for &k in &indices { push_f32(&mut ab, coords[k][axis], be); }
+                write_dcd_rec(&mut out, &ab, be, m64);
+            }
+            if has_4d {
+                let mut d4 = Vec::with_capacity(indices.len() * 4);
+                for _ in &indices { push_f32(&mut d4, 0.0, be); }
+                write_dcd_rec(&mut out, &d4, be, m64);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dcd_reader_variants_fixed_atoms_errors_and_bounded_memory() {
+        let frames = vec![
+            vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+            vec![[1.0, 2.0, 3.0], [4.5, 5.5, 6.5], [7.5, 8.5, 9.5]],
+            vec![[1.0, 2.0, 3.0], [5.0, 6.0, 7.0], [8.0, 9.0, 10.0]],
+        ];
+        let cells_deg = [
+            [10.0, 90.0, 11.0, 90.0, 90.0, 12.0],
+            [10.5, 90.0, 11.5, 90.0, 90.0, 12.5],
+            [11.0, 90.0, 12.0, 90.0, 90.0, 13.0],
+        ];
+        let cells_cos = [
+            [10.0, 0.0, 11.0, 0.0, 0.0, 12.0],
+            [10.5, 0.5, 11.5, 0.0, 0.0, 12.5],
+            [11.0, 0.0, 12.0, 0.0, 0.0, 13.0],
+        ];
+
+        for (be, m64, has_4d, use_cos) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, true, true),
+        ] {
+            let cells = if use_cos { &cells_cos[..] } else { &cells_deg[..] };
+            let mut bytes = build_synthetic_dcd(&frames, Some(cells), be, m64, has_4d, Some(0), &[]);
+            bytes.extend_from_slice(&[0u8; 25]); // truncated tail frame ignored cleanly
+            let flen = bytes.len() as u64;
+            let mut reader = dcd::DcdReader::open(std::io::Cursor::new(bytes), flen).unwrap();
+            assert_eq!(reader.hdr.natom, 3);
+            assert_eq!(reader.hdr.n_frames, 3);
+            assert!(!reader.hdr.nset_mismatch());
+            let mut out = vec![[0.0f32; 3]; 3];
+            for idx in [2, 0, 1] {
+                let cell = reader.read_frame(idx, &mut out).unwrap().unwrap();
+                assert_eq!(out, frames[idx]);
+                assert!((cell[0] - cells[idx][0]).abs() < 1e-6);
+                assert!((cell[1] - cells[idx][2]).abs() < 1e-6);
+                assert!((cell[2] - cells[idx][5]).abs() < 1e-6);
+                if use_cos && idx == 1 {
+                    assert!((cell[5] - 60.0).abs() < 1e-5);
+                } else {
+                    assert!((cell[5] - 90.0).abs() < 1e-5);
+                }
+            }
+        }
+
+        // Fixed atoms (NAMNF = 1, atom 0 fixed) + NSET mismatch detection
+        let fixed_bytes = build_synthetic_dcd(&frames, None, false, false, false, Some(99), &[0]);
+        let flen = fixed_bytes.len() as u64;
+        let mut reader = dcd::DcdReader::open(std::io::Cursor::new(fixed_bytes), flen).unwrap();
+        assert_eq!(reader.hdr.nfree, 2);
+        assert!(reader.hdr.nset_mismatch());
+        let mut out = vec![[0.0f32; 3]; 3];
+        reader.read_frame(2, &mut out).unwrap();
+        assert_eq!(out[0], [1.0, 2.0, 3.0]);
+        assert_eq!(out[1], [5.0, 6.0, 7.0]);
+        assert_eq!(out[2], [8.0, 9.0, 10.0]);
+
+        // Corrupt / huge NATOM inputs return Err without panicking or allocating
+        assert!(dcd::DcdReader::open(std::io::Cursor::new(b"not a dcd file".to_vec()), 14).is_err());
+        let mut bad_natom = build_synthetic_dcd(&frames, None, false, false, false, None, &[]);
+        let pos_natom = 92 + 8 + 84 + 4;
+        bad_natom[pos_natom..pos_natom + 4].copy_from_slice(&500_000_000i32.to_le_bytes());
+        let flen = bad_natom.len() as u64;
+        assert!(dcd::DcdReader::open(std::io::Cursor::new(bad_natom), flen).is_err());
+
+        // Bounded memory: virtual Read+Seek stub representing 200,000 frames
+        struct VirtualDcd {
+            header: Vec<u8>,
+            frame: Vec<u8>,
+            n_frames: u64,
+            pos: u64,
+        }
+        impl std::io::Read for VirtualDcd {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let total = self.header.len() as u64 + self.n_frames * self.frame.len() as u64;
+                if self.pos >= total { return Ok(0); }
+                let hlen = self.header.len() as u64;
+                let flen = self.frame.len() as u64;
+                let mut written = 0usize;
+                while written < buf.len() && self.pos < total {
+                    if self.pos < hlen {
+                        let avail = (hlen - self.pos) as usize;
+                        let take = avail.min(buf.len() - written);
+                        buf[written..written + take]
+                            .copy_from_slice(&self.header[self.pos as usize..self.pos as usize + take]);
+                        self.pos += take as u64;
+                        written += take;
+                    } else {
+                        let foff = ((self.pos - hlen) % flen) as usize;
+                        let avail = self.frame.len() - foff;
+                        let take = avail.min(buf.len() - written);
+                        buf[written..written + take].copy_from_slice(&self.frame[foff..foff + take]);
+                        self.pos += take as u64;
+                        written += take;
+                    }
+                }
+                Ok(written)
+            }
+        }
+        impl std::io::Seek for VirtualDcd {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                let total = self.header.len() as u64 + self.n_frames * self.frame.len() as u64;
+                let next = match pos {
+                    std::io::SeekFrom::Start(s) => s as i64,
+                    std::io::SeekFrom::End(e) => total as i64 + e,
+                    std::io::SeekFrom::Current(c) => self.pos as i64 + c,
+                };
+                self.pos = next.max(0) as u64;
+                Ok(self.pos)
+            }
+        }
+        let one_frame_dcd = build_synthetic_dcd(&frames[..1], None, false, false, false, Some(200_000), &[]);
+        let header_end = 92 + (8 + 84) + 12;
+        let v_header = one_frame_dcd[..header_end].to_vec();
+        let v_frame = one_frame_dcd[header_end..].to_vec();
+        let v_total = v_header.len() as u64 + 200_000 * v_frame.len() as u64;
+        let vsrc = VirtualDcd { header: v_header, frame: v_frame, n_frames: 200_000, pos: 0 };
+        let mut vreader = dcd::DcdReader::open(vsrc, v_total).unwrap();
+        assert_eq!(vreader.hdr.n_frames, 200_000);
+        let mut vout = vec![[0.0f32; 3]; 3];
+        vreader.read_frame(199_999, &mut vout).unwrap();
+        assert_eq!(vout, frames[0]);
+    }
+
+}

@@ -1,0 +1,95 @@
+//! Phân tích và chuyển đổi thông số ô mạng đơn vị `[a, b, c, alpha, beta, gamma]`.
+
+/// Chuyển thông số ô mạng `[a, b, c, alpha, beta, gamma]` (Å, độ) thành 3 vector cơ sở `[va, vb, vc]`
+pub fn cell_vectors(cell: [f64; 6]) -> Option<[[f32; 3]; 3]> {
+    let [a, b, c, al, be, ga] = cell;
+    if !cell.iter().all(|v| v.is_finite()) || a <= 0.0 || b <= 0.0 || c <= 0.0 {
+        return None;
+    }
+    if al <= 0.0 || al >= 180.0 || be <= 0.0 || be >= 180.0 || ga <= 0.0 || ga >= 180.0 {
+        return None;
+    }
+    let ca = al.to_radians().cos();
+    let cb = be.to_radians().cos();
+    let cg = ga.to_radians().cos();
+    let sg = ga.to_radians().sin();
+    if sg.abs() < 1e-6 {
+        return None;
+    }
+    let cy = c * (ca - cb * cg) / sg;
+    let cz2 = c * c - (c * cb).powi(2) - cy * cy;
+    if cz2 <= 0.0 {
+        return None;
+    }
+    let cz = cz2.sqrt();
+    Some([
+        [a as f32, 0.0, 0.0],
+        [(b * cg) as f32, (b * sg) as f32, 0.0],
+        [(c * cb) as f32, cy as f32, cz as f32],
+    ])
+}
+
+/// Phân tích dòng PDB `CRYST1` -> `[a, b, c, alpha, beta, gamma]`
+pub fn parse_cryst1(line: &str) -> Option<[f64; 6]> {
+    if !line.starts_with("CRYST1") {
+        return None;
+    }
+    let fixed = || -> Option<[f64; 6]> {
+        let a = line.get(6..15)?.trim().parse::<f64>().ok()?;
+        let b = line.get(15..24)?.trim().parse::<f64>().ok()?;
+        let c = line.get(24..33)?.trim().parse::<f64>().ok()?;
+        let al = line.get(33..40)?.trim().parse::<f64>().ok()?;
+        let be = line.get(40..47)?.trim().parse::<f64>().ok()?;
+        let ga = line.get(47..54)?.trim().parse::<f64>().ok()?;
+        Some([a, b, c, al, be, ga])
+    };
+    let vals = fixed().or_else(|| {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if w.len() < 7 { return None; }
+        Some([
+            w[1].parse().ok()?,
+            w[2].parse().ok()?,
+            w[3].parse().ok()?,
+            w[4].parse().ok()?,
+            w[5].parse().ok()?,
+            w[6].parse().ok()?,
+        ])
+    })?;
+    cell_vectors(vals).map(|_| vals)
+}
+
+/// Phân tích chuỗi `Lattice="ax ay az bx by bz cx cy cz"` trong dòng chú thích extended-XYZ
+pub fn parse_extxyz_lattice(comment: &str) -> Option<[f64; 6]> {
+    let lower = comment.to_ascii_lowercase();
+    let idx = lower.find("lattice=")?;
+    let rest = &comment[idx + 8..];
+    let inner = if let Some(after) = rest.strip_prefix('"') {
+        after.split('"').next()?
+    } else if let Some(after) = rest.strip_prefix('\'') {
+        after.split('\'').next()?
+    } else {
+        rest
+    };
+    let nums: Vec<f64> = inner
+        .split_whitespace()
+        .take(9)
+        .map(|s| s.parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if nums.len() != 9 || !nums.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let va = [nums[0], nums[1], nums[2]];
+    let vb = [nums[3], nums[4], nums[5]];
+    let vc = [nums[6], nums[7], nums[8]];
+    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot64 = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let (a, b, c) = (norm(va), norm(vb), norm(vc));
+    if a <= 0.0 || b <= 0.0 || c <= 0.0 {
+        return None;
+    }
+    let angle = |u: [f64; 3], v: [f64; 3], lu: f64, lv: f64| {
+        (dot64(u, v) / (lu * lv)).clamp(-1.0, 1.0).acos().to_degrees()
+    };
+    let vals = [a, b, c, angle(vb, vc, b, c), angle(va, vc, a, c), angle(va, vb, a, b)];
+    cell_vectors(vals).map(|_| vals)
+}

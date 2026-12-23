@@ -1,0 +1,94 @@
+//! Hộp thoại thông tin ứng dụng, cấu trúc, quỹ đạo và ô mạng đơn vị.
+
+use crate::app::App;
+use crate::io::trajectory::{Program, Trajectory};
+use crate::ui::rect;
+
+impl App {
+    pub(crate) fn info_box(&self) -> (i32, i32, i32, i32, Vec<String>) {
+        let scale = self.scale();
+        let mut lines = vec![
+            format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+            "Chemistry, Materials & Drug Discovery View".to_string(),
+            "Developer: Le Nhan Pham".to_string(),
+            "GitHub: github.com/lenhanpham/CMDView".to_string(),
+        ];
+        if let Some(p) = &self.mol.source_path {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !name.is_empty() {
+                lines.push(format!("Topology: {name} ({} atoms)", self.mol.atoms.len()));
+            }
+        }
+        if let Some(p) = &self.traj.trajectory_path {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !name.is_empty() {
+                let n = self.traj.trajectory.as_ref().map_or(0, Trajectory::len);
+                let range_str = self
+                    .traj
+                    .trajectory
+                    .as_ref()
+                    .and_then(|t| t.range)
+                    .filter(|r| r.is_sliced())
+                    .map(|r| format!("/{} frames, {}..={} step {}", r.total_frames, r.start_frame, r.stop_frame, r.interval))
+                    .unwrap_or_else(|| " frames".to_string());
+                lines.push(format!("DCD: {name} ({n}{range_str}, matched by atom order)"));
+            }
+        } else if let Some(traj) = &self.traj.trajectory {
+            if let Some(r) = traj.range {
+                let kind = match traj.program {
+                    Program::Xyz => "XYZ",
+                    Program::Pdb => "PDB",
+                    _ => "Trajectory",
+                };
+                if r.is_sliced() {
+                    lines.push(format!(
+                        "{kind} Trajectory: {}/{} frames, {}..={} step {}",
+                        traj.len(), r.total_frames, r.start_frame, r.stop_frame, r.interval
+                    ));
+                } else {
+                    lines.push(format!("{kind} Trajectory: {} frames", traj.len()));
+                }
+            }
+        }
+        if let Some(traj) = &self.traj.trajectory {
+            if let Some(info) = &traj.dcd_info {
+                if !info.title.is_empty() {
+                    let t: String = info.title.chars().take(68).collect();
+                    lines.push(format!("DCD title: {t}"));
+                }
+                if info.delta > 0.0 {
+                    lines.push(format!("DCD timestep: {:.4} AKMA (~{:.2} fs)", info.delta, info.delta * 48.88821));
+                }
+                if info.nset_mismatch {
+                    lines.push(format!(
+                        "Note: DCD header NSET={} differs from actual frames={}",
+                        info.nset_header,
+                        traj.len()
+                    ));
+                }
+            }
+            if let Some(note) = &traj.truncated_note {
+                lines.push(format!("Note: {note}"));
+            }
+        }
+        if let Some([a, b, c, al, be, ga]) = self.mol.cell {
+            lines.push(format!("Unit Cell: a={a:.3} b={b:.3} c={c:.3} A | {al:.1} {be:.1} {ga:.1} deg"));
+        }
+        lines.push("(Click outside or press I / Esc to close)".to_string());
+        let max_chars = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as i32;
+        let pad_x = 14 * scale;
+        let pad_y = 12 * scale;
+        let line_h = 14 * scale;
+        let box_w = max_chars * 8 * scale + pad_x * 2;
+        let box_h = lines.len() as i32 * line_h + pad_y * 2 - 4 * scale;
+        let bx = (self.view.last_size.0 - box_w) / 2;
+        let by = (self.view.last_size.1 - box_h) / 2;
+        (bx, by, box_w, box_h, lines)
+    }
+
+    pub(crate) fn in_info_box(&self) -> bool {
+        let (bx, by, box_w, box_h, _) = self.info_box();
+        rect::contains((bx, by, box_w, box_h), self.input.mouse)
+    }
+
+}

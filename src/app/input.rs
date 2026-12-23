@@ -1,0 +1,119 @@
+//! Xử lý nhấp chuột trái/phải trong cửa sổ chính.
+
+use super::App;
+use crate::ui::rect;
+use std::time::{Duration, Instant};
+
+impl App {
+    pub(crate) fn click(&mut self) {
+        if self.dialogs.error_prompt.is_some() {
+            self.input.last_bond_click = None;
+            self.dialogs.error_prompt = None;
+            return;
+        }
+        if self.dialogs.traj_prompt.is_some() {
+            self.input.last_bond_click = None;
+            let lay = self.traj_box();
+            if rect::contains(lay.ok_r, self.input.mouse) {
+                self.confirm_traj_prompt();
+            } else if rect::contains(lay.cancel_r, self.input.mouse) || !rect::contains(lay.box_r, self.input.mouse) {
+                self.dialogs.traj_prompt = None;
+            }
+            return;
+        }
+        if self.dialogs.export_prompt.is_some() {
+            self.input.last_bond_click = None;
+            let lay = self.export_box();
+            if rect::contains(lay.ok_r, self.input.mouse) {
+                self.confirm_export_prompt();
+            } else if rect::contains(lay.cancel_r, self.input.mouse) || !rect::contains(lay.box_r, self.input.mouse) {
+                self.dialogs.export_prompt = None;
+            }
+            return;
+        }
+        if self.view.show_info {
+            self.input.last_bond_click = None;
+            if !self.in_info_box() {
+                self.view.show_info = false;
+            }
+            return;
+        }
+        if self.click_menu() {
+            self.input.last_bond_click = None;
+            return;
+        }
+        let atom = self.hit_atom();
+        let bond = self.hit_bond();
+        match (atom, bond) {
+            (Some((i, za)), Some((_, zb))) if za >= zb => {
+                self.input.last_bond_click = None;
+                if self.input.pick.len() == 4 { self.input.pick.clear(); }
+                if !self.input.pick.contains(&i) { self.input.pick.push(i); }
+            }
+            (Some((i, _)), None) => {
+                self.input.last_bond_click = None;
+                if self.input.pick.len() == 4 { self.input.pick.clear(); }
+                if !self.input.pick.contains(&i) { self.input.pick.push(i); }
+            }
+            (_, Some((n, _))) => {
+                let now = Instant::now();
+                let is_double = self.input.last_bond_click
+                    .is_some_and(|(prev, t)| prev == n && now.duration_since(t) <= Duration::from_millis(400));
+                let bond = &mut self.mol.bonds[n];
+                if is_double {
+                    // Nhấp đúp chuột trái: chuyển sang liên kết cho-nhận / trạng thái chuyển tiếp (nét đứt)
+                    bond.dative = true;
+                    bond.aromatic = false;
+                    bond.order = 1;
+                    self.input.last_bond_click = None;
+                } else {
+                    // Nhấp chuột trái: tăng bậc liên kết 1 -> 2 -> 3 -> 1 (từ dative quay về liên kết đơn)
+                    if bond.dative {
+                        bond.dative = false;
+                        bond.order = 1;
+                    } else {
+                        bond.aromatic = false;
+                        bond.order = (bond.order % 3) + 1;
+                    }
+                    self.input.last_bond_click = Some((n, now));
+                }
+            }
+            (None, None) => {
+                self.input.last_bond_click = None;
+                self.input.pick.clear();
+            }
+        }
+    }
+
+    pub(crate) fn right_click(&mut self) {
+        if self.dialogs.error_prompt.is_some() {
+            self.dialogs.error_prompt = None;
+            return;
+        }
+        if self.dialogs.traj_prompt.is_some() {
+            if !rect::contains(self.traj_box().box_r, self.input.mouse) {
+                self.dialogs.traj_prompt = None;
+            }
+            return;
+        }
+        if self.dialogs.export_prompt.is_some() {
+            if !rect::contains(self.export_box().box_r, self.input.mouse) {
+                self.dialogs.export_prompt = None;
+            }
+            return;
+        }
+        if self.view.show_info {
+            if !self.in_info_box() {
+                self.view.show_info = false;
+            }
+            return;
+        }
+        let Some((n, zb)) = self.hit_bond() else { return };
+        if let Some((_, za)) = self.hit_atom() {
+            if za >= zb { return; }
+        }
+        // Nhấp chuột phải vào liên kết để xóa liên kết đó
+        self.mol.bonds.remove(n);
+        self.input.last_bond_click = None;
+    }
+}

@@ -1,5 +1,5 @@
 //! Nhận diện bậc liên kết. Liên kết với kim loại luôn là liên kết đơn và không tính vào hóa trị phối tử.
-use crate::{dot, is_metal, len, sub, Atom};
+use crate::chem::{dot, is_metal, len, sub, Atom};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Method { Valence, Length, Single, File }

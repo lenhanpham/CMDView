@@ -1,0 +1,106 @@
+//! Các phần tử 2D phủ lên trên (đoạn thẳng khử răng cưa, hình tròn biểu đồ, hộp chữ nhật và văn bản).
+
+use super::color::{lerp, shade};
+use super::Canvas;
+use font8x8::UnicodeFonts;
+
+impl Canvas<'_> {
+    /// Đoạn thẳng 2D khử răng cưa vẽ đè lên khung hình đã hoàn thiện (dùng cho trục tọa độ)
+    pub(crate) fn line_2d(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let half = width / 2.0;
+        let reach = half + 1.0;
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        let top = ((a.1.min(b.1) - reach) as i32).max(0);
+        let bottom = ((a.1.max(b.1) + reach + 1.0) as i32).min(self.h);
+        for py in top..bottom {
+            let y = py as f32 + 0.5;
+            let (mut t0, mut t1) = (0.0f32, 1.0f32);
+            if dy.abs() > 1e-3 {
+                let (u, v) = ((y - reach - a.1) / dy, (y + reach - a.1) / dy);
+                t0 = u.min(v).max(0.0);
+                t1 = u.max(v).min(1.0);
+                if t0 > t1 {
+                    t0 = t0.min(1.0);
+                    t1 = t0;
+                }
+            }
+            let (xa, xb) = (a.0 + dx * t0, a.0 + dx * t1);
+            let left = ((xa.min(xb) - reach) as i32).max(0);
+            let right = ((xa.max(xb) + reach + 1.0) as i32).min(self.w);
+            for px in left..right {
+                let x = px as f32 + 0.5;
+                let t = (((x - a.0) * dx + (y - a.1) * dy) / len2).clamp(0.0, 1.0);
+                let (ex, ey) = (x - a.0 - dx * t, y - a.1 - dy * t);
+                let cover = (half - (ex * ex + ey * ey).sqrt() + 0.5).clamp(0.0, 1.0);
+                if cover <= 0.0 {
+                    continue;
+                }
+                let across = (((x - a.0) * dy - (y - a.1) * dx).abs() / len2.sqrt() / half).min(1.0);
+                let c = shade(color, 1.15 - 0.55 * across * across);
+                let i = (py * self.w + px) as usize;
+                self.px[i] = lerp(self.px[i], c, cover);
+            }
+        }
+    }
+
+    /// Vẽ hình tròn 2D khử răng cưa có viền (dùng cho các điểm dữ liệu trên biểu đồ)
+    pub(crate) fn circle_2d(&mut self, cx: f32, cy: f32, r: f32, fill: u32, border: u32) {
+        let reach = r + 1.5;
+        for py in ((cy - reach) as i32).max(0)..((cy + reach + 1.0) as i32).min(self.h) {
+            let dy = py as f32 + 0.5 - cy;
+            for px in ((cx - reach) as i32).max(0)..((cx + reach + 1.0) as i32).min(self.w) {
+                let dx = px as f32 + 0.5 - cx;
+                let d = dx.hypot(dy);
+                let cover = (r + 0.5 - d).clamp(0.0, 1.0);
+                if cover <= 0.0 {
+                    continue;
+                }
+                let edge = (d - (r - 1.2) + 0.5).clamp(0.0, 1.0);
+                let c = if edge > 0.0 { lerp(fill, border, edge) } else { fill };
+                let i = (py * self.w + px) as usize;
+                self.px[i] = lerp(self.px[i], c, cover);
+            }
+        }
+    }
+
+    /// Vẽ hộp chữ nhật bán trong suốt có viền mảnh (dùng cho bảng thông tin)
+    pub(crate) fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, fill: u32, border: u32, alpha: f32) {
+        let (x0, y0) = (x.max(0), y.max(0));
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        for py in y0..y1 {
+            let on_y = py == y || py == y + h - 1;
+            for px in x0..x1 {
+                let on_x = px == x || px == x + w - 1;
+                let i = (py * self.w + px) as usize;
+                self.px[i] = if on_x || on_y {
+                    border
+                } else {
+                    lerp(self.px[i], fill, alpha)
+                };
+            }
+        }
+    }
+
+    pub(crate) fn text(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
+        for (n, ch) in text.chars().enumerate() {
+            let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else {
+                continue;
+            };
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..8 {
+                    if bits >> col & 1 == 0 {
+                        continue;
+                    }
+                    for k in 0..scale * scale {
+                        self.set(
+                            x + (n as i32 * 8 + col) * scale + k % scale,
+                            y + row as i32 * scale + k / scale,
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+//! Định tuyến sự kiện `winit::ApplicationHandler` tới từng cửa sổ và vòng lặp hoạt ảnh `about_to_wait`.
+
+mod ir_window;
+mod keymap;
+mod main_window;
+mod plot_window;
+mod vib_window;
+
+use super::App;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Icon, Window, WindowId};
+
+impl App {
+    /// Đóng hộp thoại báo lỗi modal khi người dùng nhấn Enter/Esc/Space (trả về `true` nếu modal đang mở)
+    pub(super) fn dismiss_error_on_key(&mut self, key: &Key) -> bool {
+        if self.dialogs.error_prompt.is_none() {
+            return false;
+        }
+        if matches!(
+            key.as_ref(),
+            Key::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Space)
+        ) {
+            self.dialogs.error_prompt = None;
+            self.request_redraw_all();
+        }
+        true
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("CMD Viewer")
+            .with_inner_size(LogicalSize::new(900, 700))
+            // Icon trên thanh tiêu đề và thanh tác vụ (ảnh RGBA 64×64)
+            .with_window_icon(
+                Icon::from_rgba(include_bytes!("../../../assets/icon.rgba").to_vec(), 64, 64).ok(),
+            );
+        let window = Rc::new(el.create_window(attrs).expect("failed to create window"));
+        let context = softbuffer::Context::new(window.clone()).expect("failed to create graphics context");
+        self.surface = Some(
+            softbuffer::Surface::new(&context, window.clone()).expect("failed to create drawing surface"),
+        );
+        window.request_redraw();
+        self.window = Some(window);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
+        if self.plot.win.is(wid) {
+            self.handle_plot_event(el, event);
+            return;
+        }
+        if self.vib_win.win.is(wid) {
+            self.handle_vib_event(el, event);
+            return;
+        }
+        if self.ir.win.is(wid) {
+            self.handle_ir_event(el, event);
+            return;
+        }
+        self.handle_main_event(el, event);
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.vib.playing && self.vib.mode.is_some() && self.vib.vibrations.is_some() {
+            let now = Instant::now();
+            let dt = self
+                .vib
+                .last_tick
+                .map_or(0.0, |t| now.duration_since(t).as_secs_f32())
+                .min(0.1);
+            if dt >= 0.030 || self.vib.last_tick.is_none() {
+                self.vib.last_tick = Some(now);
+                self.vib.phase = (self.vib.phase + dt * std::f32::consts::TAU) % std::f32::consts::TAU;
+                self.apply_vib_frame();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(33)));
+            return;
+        }
+        if self.traj.playing {
+            if let Some(traj) = &self.traj.trajectory {
+                let n = traj.len();
+                if n >= 2 {
+                    let now = Instant::now();
+                    let due = self.traj.next_frame.unwrap_or(now);
+                    if now >= due {
+                        let next = (self.traj.current_step + self.stride()) % n;
+                        self.select_step(next);
+                        let target = now + Duration::from_millis(140);
+                        self.traj.next_frame = Some(target);
+                        self.request_redraw_all();
+                        el.set_control_flow(ControlFlow::WaitUntil(target));
+                    } else {
+                        el.set_control_flow(ControlFlow::WaitUntil(due));
+                    }
+                    return;
+                }
+            }
+            self.traj.playing = false;
+        }
+        el.set_control_flow(ControlFlow::Wait);
+    }
+}

@@ -1,0 +1,171 @@
+//! Đọc file cấu trúc đơn qua bảng đăng ký `LOADERS` (dễ mở rộng sang GRO, POSCAR/CONTCAR, ...).
+
+pub(crate) mod cif;
+pub(crate) mod mol;
+pub(crate) mod mol2;
+pub(crate) mod pdb;
+pub(crate) mod qm_output;
+pub(crate) mod xyz;
+
+pub(crate) use crate::io::cell::cell_vectors;
+use crate::chem::{symbol, Atom};
+use crate::io::trajectory::Trajectory;
+use std::io::BufReader;
+#[cfg(test)]
+use std::io::Cursor;
+use std::path::Path;
+
+/// (nguyên tử 1, nguyên tử 2, bậc); bậc 4 = liên kết thơm
+pub type FileBonds = Vec<(usize, usize, u8)>;
+
+/// Cấu trúc đã nạp: nguyên tử, liên kết từ file (nếu có) và thông số ô mạng đơn vị `[a, b, c, alpha, beta, gamma]`
+pub struct Structure {
+    pub atoms: Vec<Atom>,
+    pub bonds: FileBonds,
+    pub cell: Option<[f64; 6]>,
+}
+
+/// Một bộ nạp định dạng cấu trúc (đăng ký trong `LOADERS` để tự động tích hợp vào kéo-thả, DCD topology và gợi ý UI)
+pub(crate) struct Loader {
+    pub(crate) label: &'static str,
+    pub(crate) matches: fn(&str) -> bool,
+    pub(crate) load: fn(&Path) -> Option<Structure>,
+    /// Nếu định dạng hỗ trợ quỹ đạo nhiều khung hình (như XYZ, PDB), trả về bộ lập chỉ mục để mở hộp thoại Start/Stop/Interval
+    pub(crate) range_trajectory: Option<fn(&Path) -> Option<Trajectory>>,
+}
+
+fn load_xyz_path(path: &Path) -> Option<Structure> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    xyz::xyz_first_frame(&mut reader)
+}
+
+fn load_pdb_path(path: &Path) -> Option<Structure> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    pdb::pdb_first_frame(&mut reader)
+}
+
+fn load_mol_path(path: &Path) -> Option<Structure> {
+    let bytes = std::fs::read(path).ok()?;
+    validate_structure(mol::mol(&String::from_utf8_lossy(&bytes))?)
+}
+
+fn load_mol2_path(path: &Path) -> Option<Structure> {
+    let bytes = std::fs::read(path).ok()?;
+    validate_structure(mol2::mol2(&String::from_utf8_lossy(&bytes))?)
+}
+
+fn load_cif_path(path: &Path) -> Option<Structure> {
+    let bytes = std::fs::read(path).ok()?;
+    validate_structure(cif::cif(&String::from_utf8_lossy(&bytes))?)
+}
+
+fn load_qm_output_path(path: &Path) -> Option<Structure> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    qm_output::parse_output_reader(&mut file, len, qm_output::OUTPUT_CHUNK)
+}
+
+fn validate_structure(s: Structure) -> Option<Structure> {
+    let n = s.atoms.len();
+    (n > 0 && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1)).then_some(s)
+}
+
+/// Bảng đăng ký tập trung tất cả định dạng cấu trúc được hỗ trợ.
+/// Để thêm định dạng mới (ví dụ `.gro`, `POSCAR`, `CONTCAR`), chỉ cần thêm module + 1 mục vào mảng này.
+pub(crate) const LOADERS: &[Loader] = &[
+    Loader {
+        label: "xyz",
+        matches: |id| id == "xyz",
+        load: load_xyz_path,
+        range_trajectory: Some(Trajectory::from_file),
+    },
+    Loader {
+        label: "pdb",
+        matches: |id| matches!(id, "pdb" | "ent"),
+        load: load_pdb_path,
+        range_trajectory: Some(Trajectory::from_file),
+    },
+    Loader {
+        label: "mol, sdf",
+        matches: |id| matches!(id, "mol" | "sdf"),
+        load: load_mol_path,
+        range_trajectory: None,
+    },
+    Loader {
+        label: "mol2",
+        matches: |id| id == "mol2",
+        load: load_mol2_path,
+        range_trajectory: None,
+    },
+    Loader {
+        label: "cif",
+        matches: |id| matches!(id, "cif" | "mmcif"),
+        load: load_cif_path,
+        range_trajectory: None,
+    },
+    Loader {
+        label: "log, out",
+        matches: |id| matches!(id, "log" | "out"),
+        load: load_qm_output_path,
+        range_trajectory: None,
+    },
+];
+
+/// Chuỗi liệt kê định dạng được hỗ trợ (dùng thống nhất cho thanh trạng thái và hộp thoại lỗi DCD)
+pub(crate) fn supported_formats_label() -> String {
+    LOADERS.iter().map(|l| l.label).collect::<Vec<_>>().join(", ")
+}
+
+/// Nhận diện định dạng từ đường dẫn (hỗ trợ cả đuôi mở rộng lẫn tên file đặc biệt như POSCAR/CONTCAR)
+pub fn format_id(path: &Path) -> String {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if !ext.is_empty() {
+            return ext.to_ascii_lowercase();
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn find_loader(path: &Path) -> Option<&'static Loader> {
+    let id = format_id(path);
+    LOADERS.iter().find(|l| (l.matches)(&id))
+}
+
+/// Đọc cấu trúc từ đường dẫn file qua bảng `LOADERS` (mặc định dự phòng đọc như XYZ nếu đuôi lạ)
+pub fn open(path: &Path) -> Option<Structure> {
+    if let Some(loader) = find_loader(path) {
+        return (loader.load)(path);
+    }
+    load_xyz_path(path)
+}
+
+#[cfg(test)]
+pub fn parse(ext: &str, text: &str) -> Option<Structure> {
+    let s = match ext {
+        "pdb" | "ent" => pdb::pdb(text),
+        "mol" | "sdf" => mol::mol(text),
+        "mol2" => mol2::mol2(text),
+        "cif" | "mmcif" => cif::cif(text),
+        "log" | "out" => {
+            let bytes = text.as_bytes();
+            let mut cur = Cursor::new(bytes);
+            qm_output::parse_output_reader(&mut cur, bytes.len() as u64, qm_output::OUTPUT_CHUNK)
+        }
+        _ => xyz::xyz(text),
+    }?;
+    validate_structure(s)
+}
+
+pub(super) fn atom(name: &str, x: &str, y: &str, z: &str) -> Option<Atom> {
+    let num = |v: &str| v.trim().split('(').next()?.parse::<f32>().ok();
+    Some(Atom { s: symbol(name.trim()), p: [num(x)?, num(y)?, num(z)?] })
+}
+
+pub(super) fn words(l: &str) -> Vec<&str> {
+    l.split_whitespace().collect()
+}

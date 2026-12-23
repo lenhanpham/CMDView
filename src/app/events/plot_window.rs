@@ -1,0 +1,119 @@
+//! Xử lý sự kiện cho cửa sổ biểu đồ năng lượng / điều khiển quỹ đạo.
+
+use crate::app::App;
+use crate::ui::rect;
+use std::time::{Duration, Instant};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, NamedKey};
+
+impl App {
+    pub(super) fn handle_plot_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.plot.want = false;
+                self.traj.playing = false;
+            }
+            WindowEvent::RedrawRequested => return self.draw_plot(),
+            WindowEvent::Resized(_) => {
+                self.plot.win.request_redraw();
+                return;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.plot.win.mouse = (position.x as f32, position.y as f32);
+                let scale = self.plot_scale();
+                if self.plot.dragging {
+                    if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
+                        if i != self.traj.current_step {
+                            self.select_step(i);
+                            self.request_redraw_all();
+                        }
+                    }
+                    return;
+                }
+                let hover = self.nearest_plot_point(16.0 * scale as f32, false);
+                if hover != self.plot.hover {
+                    self.plot.hover = hover;
+                    self.plot.win.request_redraw();
+                }
+                return;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let scale = self.plot_scale();
+                let plot_r = self.plot_layout(self.plot.win.size.0, self.plot.win.size.1, scale).plot_r;
+                if rect::contains(plot_r, self.plot.win.mouse) {
+                    self.plot.dragging = true;
+                    self.traj.playing = false;
+                    if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
+                        self.select_step(i);
+                    }
+                } else {
+                    return;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if self.plot.dragging {
+                    self.plot.dragging = false;
+                    return;
+                }
+                if !self.click_plot() {
+                    return;
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if self.dismiss_error_on_key(&event.logical_key) {
+                    return;
+                }
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        self.traj.playing = false;
+                        self.step_by(-1);
+                    }
+                    Key::Named(NamedKey::ArrowRight) => {
+                        self.traj.playing = false;
+                        self.step_by(1);
+                    }
+                    Key::Character("[") => self.change_stride(-1),
+                    Key::Character("]") => self.change_stride(1),
+                    Key::Named(NamedKey::Home) => {
+                        self.traj.playing = false;
+                        self.select_step(0);
+                    }
+                    Key::Named(NamedKey::End) => {
+                        if let Some(t) = &self.traj.trajectory {
+                            let last = t.len().saturating_sub(1);
+                            self.traj.playing = false;
+                            self.select_step(last);
+                        }
+                    }
+                    Key::Named(NamedKey::Space) => {
+                        self.traj.playing = !self.traj.playing;
+                        self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(140));
+                    }
+                    Key::Character("u" | "U") => {
+                        self.traj.energy_unit = self.traj.energy_unit.next();
+                        let idx = self.traj.current_step;
+                        self.select_step(idx);
+                    }
+                    Key::Character("c" | "C") => self.export_trajectory_csv(),
+                    Key::Character("t" | "T") | Key::Named(NamedKey::Escape) => {
+                        self.plot.want = false;
+                        self.traj.playing = false;
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        self.sync_subwindows(el);
+        self.request_redraw_all();
+    }
+}

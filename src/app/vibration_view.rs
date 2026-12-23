@@ -1,0 +1,399 @@
+//! Cửa sổ tần số dao động, hoạt ảnh mode chuẩn, vector dịch chuyển 3D và hệ số hiệu chỉnh Scale.
+
+use super::{App, SubWindow};
+use crate::chem::{sub, Atom};
+use crate::io::trajectory::Program;
+use crate::io::vibrations::Vibrations;
+use crate::render::Canvas;
+use crate::ui::{rect, widgets::draw_button, TextInput, VibLayout};
+use std::time::Instant;
+use winit::keyboard::{Key, NamedKey};
+
+impl App {
+    pub(crate) fn toggle_vibrations(&mut self) {
+        if self.vib.vibrations.is_none() {
+            let loaded = self.mol.source_path.as_deref().and_then(Vibrations::from_file);
+            let Some(vib) = loaded else {
+                self.message = "No vibrational frequency data found in this file".into();
+                return;
+            };
+            self.vib.vibrations = Some(vib);
+            self.vib_win.scroll = 0;
+            self.vib_win.want = true;
+            return;
+        }
+        self.vib_win.want = !self.vib_win.want;
+        if !self.vib_win.want {
+            self.stop_vibration_and_restore();
+            self.ir.want = false;
+        }
+    }
+
+    pub(crate) fn restore_vib_equilibrium(&mut self) {
+        if let Some(vib) = &self.vib.vibrations {
+            self.mol.atoms = vib.base_atoms.iter().map(|a| Atom { s: a.s.clone(), p: sub(a.p, self.mol.origin) }).collect();
+            self.input.pick.retain(|&i| i < self.mol.atoms.len());
+            self.rebuild_pairs();
+            self.perceive();
+        }
+    }
+
+    pub(crate) fn stop_vibration_and_restore(&mut self) {
+        let was_active = self.vib.mode.is_some() || self.vib.playing;
+        self.vib.playing = false;
+        self.vib.mode = None;
+        self.vib.phase = 0.0;
+        self.vib.last_tick = None;
+        self.vib.scale_input = None;
+        if was_active {
+            self.restore_vib_equilibrium();
+        }
+    }
+
+    pub(crate) fn update_vib_message(&mut self) {
+        let (Some(vib), Some(idx)) = (&self.vib.vibrations, self.vib.mode) else { return };
+        let Some(m) = vib.modes.get(idx) else { return };
+        let scaled = m.freq_cm1 * self.vib.scale_factor;
+        let ir = m.ir_intensity.map(|v| format!(" | IR: {v:.1} km/mol")).unwrap_or_default();
+        let imag = if scaled < 0.0 { " [imag]" } else { "" };
+        let sf = if (self.vib.scale_factor - 1.0).abs() > 1e-4 {
+            format!(" [x{:.4}]", self.vib.scale_factor)
+        } else {
+            String::new()
+        };
+        self.message = format!("Mode #{}: {:.2} cm-1 ({}){}{}{}", m.index, scaled, m.symmetry, imag, sf, ir);
+    }
+
+    pub(crate) fn commit_vib_scale(&mut self) {
+        if let Some(inp) = self.vib.scale_input.take() {
+            if let Ok(val) = inp.text.trim().parse::<f32>() {
+                if val.is_finite() && val > 0.0 {
+                    self.vib.scale_factor = val.clamp(0.10, 5.00);
+                }
+            }
+        }
+        self.update_vib_message();
+    }
+
+    pub(crate) fn handle_vib_scale_key(&mut self, key: &Key) -> bool {
+        let Some(input) = self.vib.scale_input.as_mut() else { return false };
+        match key.as_ref() {
+            Key::Named(NamedKey::Enter) => self.commit_vib_scale(),
+            Key::Named(NamedKey::Escape) => {
+                self.vib.scale_input = None;
+            }
+            _ => {
+                input.handle_key(key, self.input.mods);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn select_vib_mode(&mut self, idx: usize) {
+        let Some(vib) = &self.vib.vibrations else { return };
+        if idx >= vib.modes.len() { return; }
+        let mode_changed = self.vib.mode != Some(idx);
+        self.traj.playing = false;
+        self.vib.mode = Some(idx);
+        self.vib.playing = true;
+        self.vib.phase = 0.0;
+        self.vib.last_tick = Some(Instant::now());
+
+        self.update_vib_message();
+
+        // Cuộn bảng để dòng đang chọn luôn nằm trong vùng nhìn thấy
+        let visible = self.vib_visible_rows();
+        if visible > 0 {
+            if idx < self.vib_win.scroll {
+                self.vib_win.scroll = idx;
+            } else if idx >= self.vib_win.scroll + visible {
+                self.vib_win.scroll = idx + 1 - visible;
+            }
+        }
+        let need_restore = mode_changed || self.mol.atoms.len() != self.vib.vibrations.as_ref().map_or(0, |v| v.base_atoms.len());
+        if need_restore {
+            self.restore_vib_equilibrium();
+        }
+        self.apply_vib_frame();
+    }
+
+    pub(crate) fn toggle_vib_play(&mut self) {
+        if self.vib.mode.is_none() {
+            self.select_vib_mode(0);
+        } else {
+            self.vib.playing = !self.vib.playing;
+            self.vib.last_tick = self.vib.playing.then(Instant::now);
+        }
+    }
+
+    pub(crate) fn apply_vib_frame(&mut self) {
+        let (Some(vib), Some(idx)) = (&self.vib.vibrations, self.vib.mode) else { return };
+        let Some(mode) = vib.modes.get(idx) else { return };
+        if self.mol.atoms.len() != vib.base_atoms.len() || mode.disp.len() != vib.base_atoms.len() {
+            return;
+        }
+        let s = self.vib.phase.sin() * self.vib.amp;
+        for i in 0..vib.base_atoms.len() {
+            let b = sub(vib.base_atoms[i].p, self.mol.origin);
+            let d = mode.disp[i];
+            self.mol.atoms[i].p = [b[0] + s * d[0], b[1] + s * d[1], b[2] + s * d[2]];
+        }
+    }
+
+    pub(crate) fn vib_scale(&self) -> i32 {
+        self.vib_win.win.scale()
+    }
+
+    pub(crate) fn vib_visible_rows(&self) -> usize {
+        let scale = self.vib_scale();
+        let table_top = 74 * scale;
+        let row_h = 20 * scale;
+        ((self.vib_win.win.size.1 - table_top).max(0) / row_h) as usize
+    }
+
+    pub(crate) fn vib_layout(&self, _w: i32, _h: i32, scale: i32) -> VibLayout {
+        let by = 26 * scale;
+        let bh = 22 * scale;
+        let gap = 6 * scale;
+        let play_r = (10 * scale, by, 54 * scale, bh);
+        let minus_r = (play_r.0 + play_r.2 + gap, by, 22 * scale, bh);
+        let amp_lbl_w = 52 * scale;
+        let plus_r = (minus_r.0 + minus_r.2 + amp_lbl_w, by, 22 * scale, bh);
+        let vec_r = (plus_r.0 + plus_r.2 + gap * 2, by, 44 * scale, bh);
+        let ir_r = (vec_r.0 + vec_r.2 + gap, by, 38 * scale, bh);
+        let csv_r = (ir_r.0 + ir_r.2 + gap, by, 42 * scale, bh);
+        let coords_r = (csv_r.0 + csv_r.2 + gap, by, 54 * scale, bh);
+        let scale_lbl_x = coords_r.0 + coords_r.2 + 12 * scale;
+        let scale_r = (scale_lbl_x + 50 * scale, by, 76 * scale, bh);
+        VibLayout {
+            play_r,
+            minus_r,
+            plus_r,
+            vec_r,
+            ir_r,
+            csv_r,
+            coords_r,
+            scale_lbl_x,
+            scale_r,
+            table_top: 74 * scale,
+            row_h: 20 * scale,
+        }
+    }
+
+
+    pub(crate) fn paint_vib(&self, canvas: &mut Canvas, scale: i32) {
+        let (w, h) = (canvas.w, canvas.h);
+        let lay = self.vib_layout(w, h, scale);
+        canvas.rect(0, 0, w, 54 * scale, 0xf8fafc, 0xcbd5e1, 1.0);
+
+        let Some(vib) = &self.vib.vibrations else {
+            canvas.text(12 * scale, 16 * scale, "No vibrational data", 0x475569, scale);
+            return;
+        };
+        let prog = match vib.program { Program::Gaussian => "Gaussian", Program::Orca => "ORCA", _ => "" };
+        let imag = vib.imaginary_count();
+        let header = if imag > 0 {
+            format!("{prog} Vibrations ({} modes, {imag} imag)", vib.modes.len())
+        } else {
+            format!("{prog} Vibrations ({} modes)", vib.modes.len())
+        };
+        canvas.text(10 * scale, 8 * scale, &header, 0x0f172a, scale);
+
+        draw_button(canvas, lay.play_r, if self.vib.playing { "Pause" } else { "Play" }, self.vib.playing, scale);
+        draw_button(canvas, lay.minus_r, "-", false, scale);
+        let amp_txt = format!("{:.2}A", self.vib.amp);
+        let amp_x = lay.minus_r.0 + lay.minus_r.2 + (52 * scale - amp_txt.len() as i32 * 8 * scale) / 2;
+        canvas.text(amp_x, lay.minus_r.1 + (lay.minus_r.3 - 8 * scale) / 2, &amp_txt, 0x334155, scale);
+        draw_button(canvas, lay.plus_r, "+", false, scale);
+        draw_button(canvas, lay.vec_r, "Vec", self.vib.vectors, scale);
+        draw_button(canvas, lay.ir_r, "IR", self.ir.want, scale);
+        draw_button(canvas, lay.csv_r, "CSV", false, scale);
+        draw_button(canvas, lay.coords_r, "Coords", false, scale);
+
+        // Ô nhập hệ số hiệu chỉnh tần số (Scale factor, mặc định 1.0000)
+        canvas.text(lay.scale_lbl_x, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, "Scale:", 0x334155, scale);
+        if let Some(inp) = &self.vib.scale_input {
+            inp.paint(canvas, lay.scale_r, scale);
+        } else {
+            canvas.rect(lay.scale_r.0, lay.scale_r.1, lay.scale_r.2, lay.scale_r.3, 0xffffff, 0x94a3b8, 1.0);
+            let scale_txt = format!("{:.4}", self.vib.scale_factor);
+            canvas.text(lay.scale_r.0 + 6 * scale, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, &scale_txt, 0x0f172a, scale);
+        }
+
+        // Thanh tiêu đề cột bảng tần số
+        canvas.rect(0, 54 * scale, w, 20 * scale, 0xe2e8f0, 0xcbd5e1, 1.0);
+        let (c_idx, c_freq, c_sym, c_ir) = (12 * scale, 64 * scale, 210 * scale, 300 * scale);
+        let hdr_y = 60 * scale;
+        canvas.text(c_idx, hdr_y, "#", 0x1e293b, scale);
+        canvas.text(c_freq, hdr_y, "Freq (cm-1)", 0x1e293b, scale);
+        canvas.text(c_sym, hdr_y, "Sym", 0x1e293b, scale);
+        canvas.text(c_ir, hdr_y, "IR (km/mol)", 0x1e293b, scale);
+
+        let visible = ((h - lay.table_top).max(0) / lay.row_h) as usize;
+        let max_scroll = vib.modes.len().saturating_sub(visible);
+        let scroll = self.vib_win.scroll.min(max_scroll);
+
+        for slot in 0..visible {
+            let idx = scroll + slot;
+            if idx >= vib.modes.len() { break; }
+            let m = &vib.modes[idx];
+            let ry = lay.table_top + slot as i32 * lay.row_h;
+            let selected = self.vib.mode == Some(idx);
+            let hovered = self.vib_win.hover == Some(idx);
+            let bg = if selected {
+                0xdbeafe
+            } else if hovered {
+                0xe0f2fe
+            } else if idx % 2 == 0 {
+                0xffffff
+            } else {
+                0xf8fafc
+            };
+            canvas.rect(0, ry, w, lay.row_h, bg, 0xe2e8f0, 1.0);
+            if selected {
+                canvas.rect(0, ry, 4 * scale, lay.row_h, 0x2563eb, 0x2563eb, 1.0);
+            }
+            let ty = ry + (lay.row_h - 8 * scale) / 2;
+            let scaled_f = m.freq_cm1 * self.vib.scale_factor;
+            let fg = if scaled_f < 0.0 { 0xdc2626 } else { 0x0f172a };
+            canvas.text(c_idx, ty, &format!("{}", m.index), 0x475569, scale);
+            let freq_s = if scaled_f < 0.0 {
+                format!("{:8.2} i", scaled_f)
+            } else {
+                format!("{:8.2}", scaled_f)
+            };
+            canvas.text(c_freq, ty, &freq_s, fg, scale);
+            canvas.text(c_sym, ty, &m.symmetry, 0x334155, scale);
+            let ir_s = m.ir_intensity.map(|v| format!("{v:8.2}")).unwrap_or_else(|| "     -".into());
+            canvas.text(c_ir, ty, &ir_s, 0x475569, scale);
+        }
+
+        // Thanh cuộn dọc mảnh bên phải nếu danh sách dài hơn khung hiển thị
+        if vib.modes.len() > visible && visible > 0 {
+            let track_h = (h - lay.table_top).max(1);
+            let thumb_h = ((visible as f32 / vib.modes.len() as f32) * track_h as f32).max(20.0 * scale as f32) as i32;
+            let thumb_y = lay.table_top + ((scroll as f32 / max_scroll.max(1) as f32) * (track_h - thumb_h) as f32) as i32;
+            canvas.rect(w - 8 * scale, lay.table_top, 8 * scale, track_h, 0xf1f5f9, 0xe2e8f0, 1.0);
+            canvas.rect(w - 7 * scale, thumb_y, 6 * scale, thumb_h, 0x94a3b8, 0x64748b, 1.0);
+        }
+    }
+
+    pub(crate) fn vib_mouse_down(&mut self) -> bool {
+        let scale = self.vib_scale();
+        let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
+        if rect::contains(lay.scale_r, self.vib_win.win.mouse) {
+            let just_opened = self.vib.scale_input.is_none();
+            let inp = self.vib.scale_input.get_or_insert_with(|| {
+                TextInput::new_selected(format!("{:.4}", self.vib.scale_factor), true, 7)
+            });
+            inp.mouse_down(self.vib_win.win.mouse.0, lay.scale_r.0, scale, just_opened);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn vib_mouse_move(&mut self) -> bool {
+        let scale = self.vib_scale();
+        let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
+        if let Some(inp) = self.vib.scale_input.as_mut() {
+            if inp.dragging {
+                return inp.mouse_move(self.vib_win.win.mouse.0, lay.scale_r.0, scale);
+            }
+        }
+        let hover = if self.vib_win.win.mouse.1 >= lay.table_top as f32 {
+            let idx = self.vib_win.scroll + ((self.vib_win.win.mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
+            self.vib.vibrations.as_ref().filter(|v| idx < v.modes.len()).map(|_| idx)
+        } else {
+            None
+        };
+        if hover != self.vib_win.hover {
+            self.vib_win.hover = hover;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn vib_mouse_up(&mut self) -> bool {
+        if let Some(inp) = self.vib.scale_input.as_mut() {
+            if inp.dragging {
+                inp.mouse_up();
+                return true;
+            }
+        }
+        self.click_vib()
+    }
+
+    pub(crate) fn click_vib(&mut self) -> bool {
+        let scale = self.vib_scale();
+        let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
+        let mouse = self.vib_win.win.mouse;
+        if rect::contains(lay.scale_r, mouse) {
+            if self.vib.scale_input.is_none() {
+                self.vib.scale_input = Some(TextInput::new_selected(format!("{:.4}", self.vib.scale_factor), true, 7));
+            }
+            return true;
+        }
+        let mut changed = false;
+        if self.vib.scale_input.is_some() {
+            self.commit_vib_scale();
+            changed = true;
+        }
+        if rect::contains(lay.play_r, mouse) {
+            self.toggle_vib_play();
+            return true;
+        }
+        if rect::contains(lay.minus_r, mouse) {
+            self.vib.amp = (self.vib.amp - 0.10).clamp(0.10, 1.20);
+            self.apply_vib_frame();
+            return true;
+        }
+        if rect::contains(lay.plus_r, mouse) {
+            self.vib.amp = (self.vib.amp + 0.10).clamp(0.10, 1.20);
+            self.apply_vib_frame();
+            return true;
+        }
+        if rect::contains(lay.vec_r, mouse) {
+            self.vib.vectors = !self.vib.vectors;
+            if self.vib.vectors && self.vib.mode.is_none() {
+                self.select_vib_mode(0);
+            }
+            return true;
+        }
+        if rect::contains(lay.ir_r, mouse) {
+            self.ir.want = !self.ir.want;
+            return true;
+        }
+        if rect::contains(lay.csv_r, mouse) {
+            self.export_vibrations_csv();
+            return true;
+        }
+        if rect::contains(lay.coords_r, mouse) {
+            self.save_coordinates();
+            self.vib_win.win
+                .set_title(&format!("CMDView — Vibrational Frequencies | {}", self.message));
+            return true;
+        }
+        if mouse.1 >= lay.table_top as f32 {
+            let slot = ((mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
+            let idx = self.vib_win.scroll + slot;
+            if self.vib.vibrations.as_ref().is_some_and(|v| idx < v.modes.len()) {
+                self.select_vib_mode(idx);
+                return true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn draw_vib(&mut self) {
+        let Some(mut surf) = self.vib_win.win.surface.take() else { return };
+        if let Some(sz) = SubWindow::render_into(self.vib_win.win.window.as_ref(), &mut surf, |c, s| self.paint_vib(c, s)) {
+            self.vib_win.win.size = sz;
+        }
+        self.vib_win.win.surface = Some(surf);
+    }
+
+    // ========================================================================
+    // Cửa sổ Phổ IR (Lorentzian + vạch phổ, trục số sóng đảo ngược 4000 -> 0 cm⁻¹)
+    // ========================================================================
+
+}

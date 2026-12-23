@@ -1,0 +1,65 @@
+//! Bảng phím tắt cho cửa sổ chính.
+
+use crate::app::App;
+use std::time::{Duration, Instant};
+use winit::keyboard::{Key, NamedKey};
+
+impl App {
+    /// Trả về `true` nếu phím đã được xử lý và cần đồng bộ/vẽ lại cửa sổ.
+    pub(super) fn handle_main_key(&mut self, key: &Key) -> bool {
+        match key.as_ref() {
+            Key::Character("h" | "H") => self.view.show_h = !self.view.show_h,
+            Key::Character("m" | "M") => self.view.show_menu = !self.view.show_menu,
+            Key::Character("l" | "L") => self.view.symbols = !self.view.symbols,
+            Key::Character("n" | "N") => self.view.numbers = !self.view.numbers,
+            Key::Character("\u{0013}") => self.save_coordinates(),
+            Key::Character("s" | "S") if self.input.mods.control_key() => self.save_coordinates(),
+            Key::Character("s" | "S") => self.cycle_style(),
+            Key::Character("e" | "E") => self.save_coordinates(),
+            Key::Character("\u{0010}") => self.open_export_prompt(),
+            Key::Character("p" | "P") => self.open_export_prompt(),
+            Key::Character("t" | "T") => self.toggle_energy_plot(),
+            Key::Character("v" | "V") => self.toggle_vibrations(),
+            Key::Character("r" | "R") => self.reset(),
+            Key::Character("a" | "A") => self.view.axes = !self.view.axes,
+            Key::Character("u" | "U") => self.view.show_cell = !self.view.show_cell,
+            Key::Character("k" | "K") => self.view.kekule = !self.view.kekule,
+            Key::Character("\u{0002}") => self.add_bond(),
+            Key::Character("b" | "B") if self.input.mods.control_key() => self.add_bond(),
+            Key::Character("b" | "B") => self.cycle_method(),
+            Key::Character("i" | "I") => self.view.show_info = !self.view.show_info,
+            Key::Character("[") if self.traj.trajectory.is_some() => self.change_stride(-1),
+            Key::Character("]") if self.traj.trajectory.is_some() => self.change_stride(1),
+            Key::Named(NamedKey::ArrowLeft) if self.traj.trajectory.is_some() => {
+                self.traj.playing = false;
+                self.step_by(-1);
+            }
+            Key::Named(NamedKey::ArrowRight) if self.traj.trajectory.is_some() => {
+                self.traj.playing = false;
+                self.step_by(1);
+            }
+            Key::Named(NamedKey::Home) if self.traj.trajectory.is_some() => {
+                self.traj.playing = false;
+                self.select_step(0);
+            }
+            Key::Named(NamedKey::End) if self.traj.trajectory.is_some() => {
+                if let Some(t) = &self.traj.trajectory {
+                    let last = t.len().saturating_sub(1);
+                    self.traj.playing = false;
+                    self.select_step(last);
+                }
+            }
+            Key::Named(NamedKey::Space) if self.vib.mode.is_some() => self.toggle_vib_play(),
+            Key::Named(NamedKey::Space) if self.traj.trajectory.is_some() => {
+                self.traj.playing = !self.traj.playing;
+                self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(140));
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.view.show_info = false;
+                self.input.pick.clear();
+            }
+            _ => return false,
+        }
+        true
+    }
+}

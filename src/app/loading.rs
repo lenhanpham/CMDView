@@ -1,0 +1,216 @@
+//! Nạp file cấu trúc và gắn quỹ đạo DCD/XYZ/PDB vào `App`.
+
+use super::{App, PendingTraj, TrajPrompt};
+use crate::chem::bonds::Method;
+use crate::chem::{is_metal, len, sub};
+use crate::io::formats;
+use crate::io::trajectory::{Program, Trajectory};
+use crate::ui::TextInput;
+use std::path::Path;
+
+impl App {
+    pub(crate) fn open(&mut self, path: &Path) {
+        if formats::format_id(path) == "dcd" {
+            self.open_dcd(path);
+            return;
+        }
+        let Some(formats::Structure { mut atoms, bonds: file_bonds, cell }) = formats::open(path) else {
+            self.message = format!("Failed to read file: {}", path.display());
+            return;
+        };
+        // Tâm quay: nguyên tử kim loại đầu tiên, nếu không có thì tâm hình học
+        let n = atoms.len() as f32;
+        let center = atoms.iter().find(|a| is_metal(&a.s)).map(|a| a.p).unwrap_or_else(|| {
+            atoms.iter().fold([0.0; 3], |c, a| [c[0] + a.p[0] / n, c[1] + a.p[1] / n, c[2] + a.p[2] / n])
+        });
+        for a in &mut atoms { a.p = sub(a.p, center); }
+        self.mol.origin = center;
+        self.mol.source_path = Some(path.to_path_buf());
+        self.traj.trajectory = None;
+        self.traj.trajectory_path = None;
+        self.dialogs.traj_prompt = None;
+        self.dialogs.error_prompt = None;
+        self.traj.step_label = None;
+        self.traj.current_step = 0;
+        self.traj.stride_idx = 0;
+        self.traj.playing = false;
+        self.plot.dragging = false;
+        self.plot.want = false;
+        self.plot.hover = None;
+        self.vib.vibrations = None;
+        self.vib.mode = None;
+        self.vib.playing = false;
+        self.vib_win.scroll = 0;
+        self.vib_win.hover = None;
+        self.vib.scale_factor = 1.0;
+        self.vib.scale_input = None;
+        self.vib_win.want = false;
+        self.ir.want = false;
+        self.mol.cell = cell;
+        self.view.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
+        self.message = format!("{}: {} atoms", path.display(), atoms.len());
+        self.mol.atoms = atoms;
+        self.rebuild_pairs();
+        // Ưu tiên bậc liên kết có sẵn trong file; thiếu H thì dùng độ dài
+        self.mol.method = if !file_bonds.is_empty() { Method::File }
+            else if self.mol.atoms.iter().any(|a| a.s == "H") { Method::Valence }
+            else { Method::Length };
+        self.mol.file_bonds = file_bonds;
+        self.perceive();
+        self.reset();
+
+        // Nếu định dạng đăng ký hỗ trợ quỹ đạo nhiều khung hình (>= 2 khung), mở hộp thoại chọn khoảng khung hình
+        if let Some(load_traj) = formats::find_loader(path).and_then(|l| l.range_trajectory) {
+            if let Some(traj) = load_traj(path) {
+                self.open_traj_prompt_indexed(path, traj);
+            }
+        }
+    }
+    pub(crate) fn open_traj_prompt_indexed(&mut self, path: &Path, traj: Trajectory) {
+        let program = traj.program;
+        let natom = traj.natom;
+        let total = traj.len();
+        let kind_name = match program {
+            Program::Xyz => "XYZ",
+            Program::Pdb => "PDB",
+            _ => "Trajectory",
+        };
+        self.view.show_info = false;
+        self.dialogs.export_prompt = None;
+        self.dialogs.traj_prompt = Some(TrajPrompt {
+            program,
+            path: path.to_path_buf(),
+            natom,
+            total_frames: total,
+            pending: PendingTraj::Indexed(traj),
+            fields: [
+                TextInput::new_selected("1".into(), false, 9),
+                TextInput::new_selected(total.to_string(), false, 9),
+                TextInput::new_selected("1".into(), false, 9),
+            ],
+            focused: 0,
+        });
+        self.message = format!(
+            "{kind_name} trajectory ready ({natom} atoms, {total} frames): set Start, Stop, Interval and press Enter or click Load"
+        );
+    }
+
+    pub(crate) fn open_dcd(&mut self, path: &Path) {
+        if self.mol.atoms.is_empty() {
+            let fmts = formats::supported_formats_label();
+            self.show_dcd_error(&format!(
+                "DCD files contain coordinates only. Please drag and drop a supported coordinate file ({fmts}) first, then drop the DCD."
+            ));
+            return;
+        }
+        let hdr = match Trajectory::probe_dcd(path, self.mol.atoms.len()) {
+            Ok(h) => h,
+            Err(e) => {
+                self.show_dcd_error(&e);
+                return;
+            }
+        };
+        self.view.show_info = false;
+        self.dialogs.export_prompt = None;
+        self.dialogs.traj_prompt = Some(TrajPrompt {
+            program: Program::Dcd,
+            path: path.to_path_buf(),
+            natom: hdr.natom,
+            total_frames: hdr.n_frames,
+            pending: PendingTraj::Dcd(path.to_path_buf()),
+            fields: [
+                TextInput::new_selected("1".into(), false, 9),
+                TextInput::new_selected(hdr.n_frames.to_string(), false, 9),
+                TextInput::new_selected("1".into(), false, 9),
+            ],
+            focused: 0,
+        });
+        self.message = format!(
+            "DCD ready ({} atoms, {} frames): set Start, Stop, Interval and press Enter or click Load",
+            hdr.natom, hdr.n_frames
+        );
+    }
+
+    pub(crate) fn attach_indexed_traj(&mut self, path: &Path, mut traj: Trajectory, start_frame: usize, stop_frame: usize, interval: usize) {
+        traj.apply_range(start_frame, stop_frame, interval);
+        let prog_name = match traj.program {
+            Program::Xyz => "XYZ",
+            Program::Pdb => "PDB",
+            _ => "Trajectory",
+        };
+        let natom = traj.natom;
+        let n_frames = traj.len();
+        let range_tag = traj.range.filter(|r| r.is_sliced()).map_or_else(String::new, |r| {
+            format!(" [{}..={}, step {}]", r.start_frame, r.stop_frame, r.interval)
+        });
+        self.traj.trajectory = Some(traj);
+        self.traj.trajectory_path = None;
+        self.traj.stride_idx = 0;
+        self.traj.playing = false;
+        self.plot.dragging = false;
+        self.plot.hover = None;
+        self.select_step(0);
+        self.plot.want = true;
+        self.plot.win
+            .set_title(&format!("CMDView — {prog_name} Trajectory ({natom} atoms, {n_frames} frames{range_tag})"));
+        let _ = path;
+    }
+
+    pub(crate) fn attach_dcd(&mut self, path: &Path, start_frame: usize, stop_frame: usize, interval: usize) {
+        let symbols: Vec<String> = self.mol.atoms.iter().map(|a| a.s.clone()).collect();
+        let mut traj = match Trajectory::from_dcd_range(path, symbols, start_frame, stop_frame, interval) {
+            Ok(t) => t,
+            Err(e) => {
+                self.message = e;
+                self.plot.win.set_title(&format!("CMDView — DCD Trajectory | {}", self.message));
+                return;
+            }
+        };
+        let natom = traj.natom;
+        let n_frames = traj.len();
+        let range_tag = traj.range.filter(|r| r.is_sliced()).map_or_else(String::new, |r| {
+            format!(" [{}..={}, step {}]", r.start_frame, r.stop_frame, r.interval)
+        });
+        self.traj.frame_buf.resize(natom, [0.0; 3]);
+        let extras = match traj.load_frame(0, &mut self.traj.frame_buf) {
+            Ok(ex) => ex,
+            Err(e) => {
+                self.message = e;
+                return;
+            }
+        };
+        // Dừng dao động nếu đang chạy và căn tâm quay theo khung hình đầu tiên trong khoảng chọn
+        self.vib.playing = false;
+        self.vib.mode = None;
+        let nf = natom as f32;
+        let center = self.mol.atoms.iter().enumerate()
+            .find(|(_, a)| is_metal(&a.s))
+            .map(|(i, _)| self.traj.frame_buf[i])
+            .unwrap_or_else(|| {
+                self.traj.frame_buf.iter().fold([0.0; 3], |c, p| [c[0] + p[0] / nf, c[1] + p[1] / nf, c[2] + p[2] / nf])
+            });
+        self.mol.origin = center;
+        for (a, &p) in self.mol.atoms.iter_mut().zip(&self.traj.frame_buf) {
+            a.p = sub(p, center);
+        }
+        self.view.size = self.mol.atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
+        if extras.cell.is_some() {
+            self.mol.cell = extras.cell;
+        }
+        self.traj.trajectory = Some(traj);
+        self.traj.trajectory_path = Some(path.to_path_buf());
+        self.traj.step_label = extras.label;
+        self.traj.current_step = 0;
+        self.traj.stride_idx = 0;
+        self.traj.playing = false;
+        self.plot.dragging = false;
+        self.plot.hover = None;
+        self.plot.want = true;
+        self.input.pick.retain(|&i| i < self.mol.atoms.len());
+        self.rebuild_pairs();
+        self.perceive();
+        self.message = format!("DCD Trajectory 1/{n_frames}{range_tag} ({natom} atoms): {}", path.display());
+        self.plot.win
+            .set_title(&format!("CMDView — DCD Trajectory ({natom} atoms, {n_frames} frames{range_tag})"));
+    }
+}

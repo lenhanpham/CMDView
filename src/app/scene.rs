@@ -1,0 +1,379 @@
+//! Dựng cảnh 3D (nguyên tử, liên kết, vector dao động, ô mạng đơn vị, nhãn, trục, overlay) và chọn đối tượng.
+
+use super::{App, Style};
+use crate::chem::{dot, element, len};
+use crate::io::formats;
+use crate::render::Canvas;
+use crate::io::trajectory::Program;
+
+impl App {
+    pub(crate) fn rotate(&mut self, ax: f32, ay: f32) {
+        let (s, c) = ax.sin_cos();
+        let (t, d) = ay.sin_cos();
+        let m = [[d, t * s, t * c], [0.0, c, -s], [-t, d * s, d * c]];
+        let old = self.view.rot;
+        for i in 0..3 {
+            for j in 0..3 {
+                self.view.rot[i][j] = (0..3).map(|k| m[i][k] * old[k][j]).sum();
+            }
+        }
+    }
+
+    pub(crate) fn visible(&self, i: usize) -> bool { self.view.show_h || self.mol.atoms[i].s != "H" }
+
+
+    pub(crate) fn paint(&mut self, canvas: &mut Canvas) {
+        let scale = self.scale();
+        self.paint_scene(canvas, scale, 1.0, false);
+    }
+
+    pub(crate) fn paint_scene(&mut self, canvas: &mut Canvas, scale: i32, ratio: f32, for_export: bool) {
+        let (w, h) = (canvas.w as f32, canvas.h as f32);
+        let k = w.min(h) / 2.0 / self.view.size * self.view.zoom;
+        if !for_export {
+            self.view.last_k = k;
+            self.view.last_size = (canvas.w, canvas.h);
+        }
+        let (pan_x, pan_y) = (self.view.pan.0 * ratio, self.view.pan.1 * ratio);
+        self.view.projected = self.mol.atoms.iter().map(|a| {
+            let v = self.view.rot.map(|row| dot(row, a.p));
+            let (_, cov, vdw) = element(&a.s);
+            let r = match self.view.style {
+                Style::BallAndStick => k * cov * 0.4,
+                Style::Sphere => k * vdw,
+                Style::Stick => (k * 0.08).max(0.5 * ratio),
+            };
+            (w / 2.0 + pan_x + v[0] * k, h / 2.0 + pan_y - v[1] * k, v[2] * k, r)
+        }).collect();
+        // Vẽ tất cả nguyên tử trước (từ xa tới gần), sau đó vẽ các liên kết trụ 3D theo bộ đệm độ sâu
+        let mut atoms: Vec<usize> = (0..self.view.projected.len()).filter(|&i| self.visible(i)).collect();
+        atoms.sort_by(|&a, &b| self.view.projected[a].2.total_cmp(&self.view.projected[b].2));
+        let outlined = self.view.style != Style::Stick;
+        for &i in &atoms {
+            let (x, y, z, r) = self.view.projected[i];
+            let color = element(&self.mol.atoms[i].s).0;
+            let picked = !for_export && self.input.pick.contains(&i);
+            canvas.ball(x, y, z, r, color, picked, outlined, ratio);
+        }
+        if self.view.style != Style::Sphere {
+            let mut bond_order: Vec<usize> = (0..self.mol.bonds.len())
+                .filter(|&n| self.visible(self.mol.bonds[n].a) && self.visible(self.mol.bonds[n].b))
+                .collect();
+            bond_order.sort_by(|&m, &n| {
+                let zm = self.view.projected[self.mol.bonds[m].a].2 + self.view.projected[self.mol.bonds[m].b].2;
+                let zn = self.view.projected[self.mol.bonds[n].a].2 + self.view.projected[self.mol.bonds[n].b].2;
+                zm.total_cmp(&zn)
+            });
+            for n in bond_order {
+                let bond = &self.mol.bonds[n];
+                let (va, vb) = (self.view.projected[bond.a], self.view.projected[bond.b]);
+                let (ca, cb) = (element(&self.mol.atoms[bond.a].s).0, element(&self.mol.atoms[bond.b].s).0);
+                let (dx, dy, dz) = (vb.0 - va.0, vb.1 - va.1, vb.2 - va.2);
+                // Pháp tuyến trên màn hình vuông góc với trục liên kết, hướng về phía `side`
+                let side = self.view.rot.map(|row| dot(row, bond.side));
+                let l = dx.hypot(dy);
+                let (mut nx, mut ny) = if l > 1e-3 {
+                    (-dy / l, dx / l)
+                } else {
+                    let sl = side[0].hypot(side[1]);
+                    if sl > 1e-3 { (side[0] / sl, -side[1] / sl) } else { (1.0, 0.0) }
+                };
+                if nx * side[0] - ny * side[1] < 0.0 { (nx, ny) = (-nx, -ny); }
+                let mut stroke = |off: f32, width: f32, from: f32, to: f32, c0: u32, c1: u32| {
+                    let p = |t: f32| [va.0 + dx * t + nx * off * k, va.1 + dy * t + ny * off * k, va.2 + dz * t];
+                    canvas.cylinder(p(from), p(to), (k * width).max(1.0), c0, c1);
+                };
+                if bond.dative {
+                    // Liên kết cho-nhận / trạng thái chuyển tiếp: dạng nét đứt dọc trục 3D
+                    const DASHES: [(f32, f32); 7] = [
+                        (0.03, 0.11), (0.17, 0.25), (0.31, 0.39), (0.46, 0.54),
+                        (0.61, 0.69), (0.75, 0.83), (0.89, 0.97),
+                    ];
+                    for (from, to) in DASHES {
+                        let (c0, c1) = if to <= 0.5 { (ca, ca) } else if from >= 0.5 { (cb, cb) } else { (ca, cb) };
+                        stroke(0.0, 0.11, from, to, c0, c1);
+                    }
+                } else if bond.aromatic && !self.view.kekule {
+                    stroke(0.0, 0.13, 0.0, 1.0, ca, cb);
+                    stroke(0.2, 0.06, 0.125, 0.275, ca, ca);
+                    stroke(0.2, 0.06, 0.4, 0.6, ca, cb);
+                    stroke(0.2, 0.06, 0.725, 0.875, cb, cb);
+                } else {
+                    match bond.order {
+                        // Hai nét bằng nhau, đối xứng qua trục, luôn vuông góc với hướng nhìn
+                        2 => { for off in [-0.1, 0.1] { stroke(off, 0.085, 0.0, 1.0, ca, cb); } }
+                        3 => { for off in [-0.15, 0.0, 0.15] { stroke(off, 0.075, 0.0, 1.0, ca, cb); } }
+                        _ => stroke(0.0, 0.16, 0.0, 1.0, ca, cb),
+                    }
+                }
+            }
+        }
+        // Mũi tên 3D biểu diễn vector dịch chuyển của mode dao động (tùy chọn [Vec], hỗ trợ xuất PNG)
+        if self.vib.vectors {
+            if let (Some(vib), Some(idx)) = (&self.vib.vibrations, self.vib.mode) {
+                if let Some(mode) = vib.modes.get(idx) {
+                    let arrow_color = if mode.freq_cm1 < 0.0 { 0xdc2626 } else { 0x2563eb };
+                    let arrow_scale = 0.55 + self.vib.amp * 1.4;
+                    let shaft_w = (k * 0.075).max(1.8 * ratio);
+                    let head_w = (k * 0.065).max(1.5 * ratio);
+                    for (i, d) in mode.disp.iter().enumerate() {
+                        if i >= self.view.projected.len() || !self.visible(i) { continue; }
+                        let mag = len(*d);
+                        if mag < 0.08 { continue; }
+                        let va = self.view.projected[i];
+                        let rv = self.view.rot.map(|row| dot(row, *d));
+                        let len_px = arrow_scale * k;
+                        let (vx, vy, vz) = (rv[0] * len_px, -rv[1] * len_px, rv[2] * len_px);
+                        let start = [va.0, va.1, va.2];
+                        let tip = [va.0 + vx, va.1 + vy, va.2 + vz];
+                        canvas.cylinder(start, tip, shaft_w, arrow_color, arrow_color);
+                        // Đầu mũi tên 3D hai cánh vuông góc trục chiếu
+                        let l2 = vx.hypot(vy);
+                        if l2 > 1e-2 {
+                            let (ux, uy) = (vx / l2, vy / l2);
+                            let (px, py) = (-uy, ux);
+                            let back_len = (0.22 * k).min(l2 * 0.45);
+                            let side_len = back_len * 0.48;
+                            let back_z = vz * (back_len / l2.max(1e-3)).min(0.45);
+                            for sgn in [-1.0f32, 1.0] {
+                                let barb = [
+                                    tip[0] - ux * back_len + px * side_len * sgn,
+                                    tip[1] - uy * back_len + py * side_len * sgn,
+                                    tip[2] - back_z,
+                                ];
+                                canvas.cylinder(tip, barb, head_w, arrow_color, arrow_color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.view.symbols || self.view.numbers {
+            for &i in &atoms {
+                let a = &self.mol.atoms[i];
+                if a.s == "H" { continue; }
+                let (vx, vy, vz, vr) = self.view.projected[i];
+                let symbol = if self.view.symbols { a.s.as_str() } else { "" };
+                let number = if self.view.numbers { (i + 1).to_string() } else { String::new() };
+                let label = format!("{symbol}{number}");
+                let text_w = (label.chars().count() as f32 * 8.0 - 1.0).max(0.0) * scale as f32;
+                let text_h = 7.0 * scale as f32;
+                let tx = (vx - text_w * 0.5).round() as i32;
+                let ty = (vy - text_h * 0.5).round() as i32;
+                let c = element(&a.s).0;
+                let lum = 0.299 * (c >> 16 & 255) as f32 + 0.587 * (c >> 8 & 255) as f32 + 0.114 * (c & 255) as f32;
+                let text_color = if lum < 110.0 { 0xffffff } else { 0x101418 };
+                canvas.text_on_ball(tx, ty, &label, text_color, scale, vx, vy, vz, vr);
+            }
+        }
+        // Vẽ khung ô mạng đơn vị (12 cạnh, kiểm tra độ sâu theo bộ đệm z và hỗ trợ xuất PNG)
+        if self.view.show_cell {
+            if let Some([va, vb, vc]) = self.mol.cell.and_then(formats::cell_vectors) {
+                let mut corners = [[0.0f32; 3]; 8];
+                for idx in 0..8usize {
+                    let fa = (idx & 1) as f32;
+                    let fb = ((idx >> 1) & 1) as f32;
+                    let fc = ((idx >> 2) & 1) as f32;
+                    let world = [
+                        fa * va[0] + fb * vb[0] + fc * vc[0] - self.mol.origin[0],
+                        fa * va[1] + fb * vb[1] + fc * vc[1] - self.mol.origin[1],
+                        fa * va[2] + fb * vb[2] + fc * vc[2] - self.mol.origin[2],
+                    ];
+                    let v = self.view.rot.map(|row| dot(row, world));
+                    corners[idx] = [w / 2.0 + pan_x + v[0] * k, h / 2.0 + pan_y - v[1] * k, v[2] * k];
+                }
+                const EDGES: [(usize, usize); 12] = [
+                    (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3),
+                    (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7),
+                ];
+                let edge_w = (1.5 * ratio).max(1.2);
+                for (a, b) in EDGES {
+                    canvas.line_3d(corners[a], corners[b], edge_w, 0x64748b);
+                }
+            }
+        }
+        canvas.resolve();
+        // Trục tọa độ ở góc dưới trái, vẽ đè lên phân tử từ xa tới gần
+        let unit = scale as f32;
+        let origin = (60.0 * unit, h - 60.0 * unit);
+        let mut triad: Vec<(f32, f32, f32, &str, u32)> = [("X", 0xd62728), ("Y", 0x2ca02c), ("Z", 0x1f4fd6)]
+            .into_iter().enumerate()
+            .map(|(n, (name, color))| (self.view.rot[0][n], -self.view.rot[1][n], self.view.rot[2][n], name, color))
+            .collect();
+        triad.sort_by(|a, b| a.2.total_cmp(&b.2));
+        if self.view.axes {
+            for &(dx, dy, _, _, color) in &triad {
+                let tip = (origin.0 + dx * 40.0 * unit, origin.1 + dy * 40.0 * unit);
+                canvas.line_2d(origin, tip, 3.0 * unit, color);
+                for side in [-1.0, 1.0] {
+                    let back = (tip.0 - (dx * 9.0 + side * dy * 5.0) * unit, tip.1 - (dy * 9.0 - side * dx * 5.0) * unit);
+                    canvas.line_2d(tip, back, 2.5 * unit, color);
+                }
+            }
+        }
+        if !for_export {
+            // Biểu tượng 3 gạch ngang ở góc trên trái để ẩn/hiện toàn bộ tùy chọn (phím M)
+            let (tx, ty, tw, th) = self.menu_toggle_rect();
+            canvas.rect(tx, ty, tw, th, 0xf1f5f9, 0xcbd5e1, 0.88);
+            let bar_color = if self.view.show_menu { 0x1e293b } else { 0x475569 };
+            for k in 0..3 {
+                let by = ty + (3 + k * 4) * scale;
+                for dy in 0..(2 * scale) {
+                    for dx in (4 * scale)..(tw - 4 * scale) {
+                        canvas.set(tx + dx, by + dy, bar_color);
+                    }
+                }
+            }
+            if self.view.show_menu {
+                let top = self.menu_top();
+                for (row, (help, active)) in self.menu_items().iter().enumerate() {
+                    let color = match active {
+                        Some(true) => 0x1e293b,
+                        Some(false) => 0x86909c,
+                        None => 0x475569,
+                    };
+                    canvas.text(8, top + row as i32 * 12 * scale, help, color, scale);
+                }
+            }
+        }
+        if self.view.axes {
+            for &(dx, dy, _, name, color) in &triad {
+                let (x, y) = (origin.0 + dx * 51.0 * unit, origin.1 + dy * 51.0 * unit);
+                canvas.text(x as i32 - 4 * scale, y as i32 - 4 * scale, name, color, scale);
+            }
+        }
+        if !for_export && self.view.show_info {
+            let (bx, by, box_w, box_h, lines) = self.info_box();
+            let pad_x = 14 * scale;
+            let pad_y = 12 * scale;
+            let line_h = 14 * scale;
+            canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.94);
+            for (idx, line) in lines.iter().enumerate() {
+                let color = if idx == 0 { 0x0f172a } else if idx == lines.len() - 1 { 0x64748b } else { 0x334155 };
+                canvas.text(bx + pad_x, by + pad_y + idx as i32 * line_h, line, color, scale);
+            }
+        }
+        if !for_export {
+            if let Some(input) = &self.dialogs.export_prompt {
+                let lay = self.export_box();
+                let (bx, by, box_w, box_h) = lay.box_r;
+                let dpi = self.parsed_prompt_dpi();
+                let (pw, ph, _) = self.export_dims(dpi);
+                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.96);
+                canvas.text(bx + 14 * scale, by + 12 * scale, "Export Publication PNG", 0x0f172a, scale);
+                canvas.text(bx + 14 * scale, by + 34 * scale, "Resolution (DPI):", 0x334155, scale);
+                // Ô nhập giá trị DPI (hỗ trợ bôi đen, mũi tên trái/phải, Delete)
+                input.paint(canvas, lay.field_r, scale);
+                let size_text = format!("Output: {pw} x {ph} px ({dpi} DPI)");
+                canvas.text(bx + 14 * scale, by + 56 * scale, &size_text, 0x64748b, scale);
+                // Nút Export và Cancel
+                canvas.rect(lay.ok_r.0, lay.ok_r.1, lay.ok_r.2, lay.ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
+                canvas.text(lay.ok_r.0 + 20 * scale, lay.ok_r.1 + 8 * scale, "Export", 0xffffff, scale);
+                canvas.rect(lay.cancel_r.0, lay.cancel_r.1, lay.cancel_r.2, lay.cancel_r.3, 0xe2e8f0, 0x94a3b8, 1.0);
+                canvas.text(lay.cancel_r.0 + 20 * scale, lay.cancel_r.1 + 8 * scale, "Cancel", 0x334155, scale);
+            }
+            if let Some(prompt) = &self.dialogs.traj_prompt {
+                let lay = self.traj_box();
+                let (bx, by, box_w, box_h) = lay.box_r;
+                let (start, stop, interval, count) = self.parsed_traj_range();
+                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.96);
+                let heading = match prompt.program {
+                    Program::Dcd => "Load DCD Trajectory",
+                    Program::Xyz => "Load XYZ Trajectory",
+                    Program::Pdb => "Load PDB Trajectory",
+                    _ => "Load Trajectory",
+                };
+                canvas.text(bx + 14 * scale, by + 12 * scale, heading, 0x0f172a, scale);
+                let fname = prompt.path.file_name().and_then(|s| s.to_str()).unwrap_or("trajectory");
+                let subtitle = format!("{fname} ({} atoms, {} frames)", prompt.natom, prompt.total_frames);
+                let sub_trim: String = subtitle.chars().take(46).collect();
+                canvas.text(bx + 14 * scale, by + 30 * scale, &sub_trim, 0x64748b, scale);
+
+                let labels = ["Start frame:", "Stop frame:", "Interval (step):"];
+                for (i, label) in labels.iter().enumerate() {
+                    let fr = lay.field_r[i];
+                    canvas.text(bx + 14 * scale, fr.1 + (fr.3 - 8 * scale) / 2, label, 0x334155, scale);
+                    if i == prompt.focused {
+                        prompt.fields[i].paint(canvas, fr, scale);
+                    } else {
+                        canvas.rect(fr.0, fr.1, fr.2, fr.3, 0xffffff, 0x94a3b8, 1.0);
+                        canvas.text(fr.0 + 6 * scale, fr.1 + (fr.3 - 8 * scale) / 2, &prompt.fields[i].text, 0x0f172a, scale);
+                    }
+                }
+                let preview = if interval == 1 {
+                    format!("Will load: {count} frames ({start}..={stop}, all)")
+                } else {
+                    format!("Will load: {count} frames ({start}..={stop}, step {interval})")
+                };
+                canvas.text(bx + 14 * scale, by + 132 * scale, &preview, 0x2563eb, scale);
+
+                canvas.rect(lay.ok_r.0, lay.ok_r.1, lay.ok_r.2, lay.ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
+                canvas.text(lay.ok_r.0 + 28 * scale, lay.ok_r.1 + 8 * scale, "Load", 0xffffff, scale);
+                canvas.rect(lay.cancel_r.0, lay.cancel_r.1, lay.cancel_r.2, lay.cancel_r.3, 0xe2e8f0, 0x94a3b8, 1.0);
+                canvas.text(lay.cancel_r.0 + 20 * scale, lay.cancel_r.1 + 8 * scale, "Cancel", 0x334155, scale);
+            }
+            if let Some(lines) = &self.dialogs.error_prompt {
+                let (bx, by, box_w, box_h, ok_r) = self.error_box(lines);
+                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0xdc2626, 1.0);
+                canvas.text(bx + 14 * scale, by + 12 * scale, "Cannot Load DCD Trajectory", 0xb91c1c, scale);
+                for (i, line) in lines.iter().enumerate() {
+                    canvas.text(bx + 14 * scale, by + 34 * scale + i as i32 * 14 * scale, line, 0x1e293b, scale);
+                }
+                canvas.rect(ok_r.0, ok_r.1, ok_r.2, ok_r.3, 0x2563eb, 0x1d4ed8, 1.0);
+                canvas.text(ok_r.0 + 36 * scale, ok_r.1 + 8 * scale, "OK", 0xffffff, scale);
+            }
+        }
+    }
+
+    pub(crate) fn hit_atom(&self) -> Option<(usize, f32)> {
+        if self.view.projected.len() != self.mol.atoms.len() { return None; }
+        (0..self.view.projected.len())
+            .filter_map(|i| {
+                let v = self.view.projected[i];
+                if !self.visible(i) { return None; }
+                let d = (v.0 - self.input.mouse.0).hypot(v.1 - self.input.mouse.1);
+                if d < v.3.max(6.0) {
+                    let z = v.2 + (v.3 * v.3 - d * d).max(0.0).sqrt();
+                    Some((i, z))
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    pub(crate) fn hit_bond(&self) -> Option<(usize, f32)> {
+        if self.view.style == Style::Sphere || self.view.projected.len() != self.mol.atoms.len() { return None; }
+        let (mx, my) = self.input.mouse;
+        let k = self.view.last_k;
+        self.mol.bonds.iter().enumerate()
+            .filter_map(|(n, bond)| {
+                if !self.visible(bond.a) || !self.visible(bond.b) { return None; }
+                let (va, vb) = (self.view.projected[bond.a], self.view.projected[bond.b]);
+                let (dx, dy) = (vb.0 - va.0, vb.1 - va.1);
+                let len2 = dx * dx + dy * dy;
+                if len2 < 1e-4 { return None; }
+                let t = (((mx - va.0) * dx + (my - va.1) * dy) / len2).clamp(0.0, 1.0);
+                let dist = (mx - (va.0 + dx * t)).hypot(my - (va.1 + dy * t));
+                let tol = if bond.dative {
+                    (k * 0.08).max(6.0)
+                } else if bond.aromatic && !self.view.kekule {
+                    (k * 0.22).max(8.0)
+                } else {
+                    match bond.order {
+                        2 => (k * 0.16).max(7.0),
+                        3 => (k * 0.22).max(8.0),
+                        _ => (k * 0.08).max(6.0),
+                    }
+                };
+                if dist <= tol {
+                    let z = va.2 + (vb.2 - va.2) * t;
+                    Some((n, z))
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+}

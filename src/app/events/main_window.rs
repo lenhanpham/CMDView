@@ -1,0 +1,100 @@
+//! Xử lý sự kiện cho cửa sổ hiển thị 3D chính.
+
+use crate::app::{App, MAX_ZOOM};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+
+impl App {
+    pub(super) fn handle_main_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.plot.win.close();
+                self.vib_win.win.close();
+                self.ir.win.close();
+                return el.exit();
+            }
+            WindowEvent::RedrawRequested => return self.draw(),
+            WindowEvent::Resized(_) => {}
+            WindowEvent::DroppedFile(path) => self.open(&path),
+            WindowEvent::ModifiersChanged(m) => self.input.mods = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32, position.y as f32);
+                let (dx, dy) = (x - self.input.mouse.0, y - self.input.mouse.1);
+                self.input.mouse = (x, y);
+                if self.traj_mouse_move() || self.export_mouse_move() {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                let Some(button) = self.input.drag else { return };
+                self.input.moved += dx.abs() + dy.abs();
+                if button == MouseButton::Right || self.input.mods.shift_key() {
+                    self.view.pan.0 += dx;
+                    self.view.pan.1 += dy;
+                } else {
+                    self.rotate(dy * 0.01, dx * 0.01);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    if button == MouseButton::Left && (self.traj_mouse_down() || self.export_mouse_down()) {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                    if self.dialogs.traj_prompt.is_none() && self.dialogs.export_prompt.is_none() {
+                        self.input.drag = Some(button);
+                    }
+                    self.input.moved = 0.0;
+                } else {
+                    if button == MouseButton::Left && (self.traj_mouse_up() || self.export_mouse_up()) {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                    self.input.drag = None;
+                    if self.input.moved < 5.0 {
+                        if button == MouseButton::Left {
+                            self.click();
+                        } else if button == MouseButton::Right {
+                            self.right_click();
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
+                };
+                // Giới hạn mức thu phóng
+                self.view.zoom = (self.view.zoom * (steps * 0.1).exp()).clamp(0.2, MAX_ZOOM);
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if self.dismiss_error_on_key(&event.logical_key) {
+                    return;
+                }
+                if self.handle_traj_prompt_key(&event.logical_key) {
+                    self.sync_subwindows(el);
+                    self.request_redraw_all();
+                    return;
+                }
+                if self.handle_export_prompt_key(&event.logical_key) {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                if !self.handle_main_key(&event.logical_key) {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.sync_subwindows(el);
+        self.request_redraw_all();
+    }
+}

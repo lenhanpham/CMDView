@@ -1,0 +1,398 @@
+use super::{load_xyz, render};
+use crate::app::{App, Style};
+use crate::chem::{len, sub};
+use crate::io::dcd::{self, tests::build_synthetic_dcd};
+use crate::render::{Buffers, Canvas};
+use crate::io::trajectory::{CalcKind, EnergyUnit, Program, Trajectory};
+use crate::io::{export, formats};
+use std::path::Path;
+use winit::keyboard::{Key, NamedKey};
+
+#[test]
+fn clicking_plot_point_updates_3d_geometry_bonds_and_live_measurement() {
+    // Quét kéo giãn liên kết C-H từ 1.10 Å (có liên kết) tới 2.50 Å (đứt liên kết)
+    let o_scan = "\
+ * O   R   C   A *
+     *                RELAXED SURFACE SCAN STEP   1                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.100000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.05000000
+                *** THE OPTIMIZATION HAS CONVERGED ***
+     *                RELAXED SURFACE SCAN STEP   2                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     1.600000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -40.00000000
+                *** THE OPTIMIZATION HAS CONVERGED ***
+     *                RELAXED SURFACE SCAN STEP   3                *
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  C     0.000000    0.000000    0.000000
+  H     2.500000    0.000000    0.000000
+
+FINAL SINGLE POINT ENERGY       -39.95000000
+                *** THE OPTIMIZATION HAS CONVERGED ***
+";
+    let traj = Trajectory::from_bytes(o_scan.as_bytes()).unwrap();
+    let mut app = App::new();
+    app.traj.trajectory = Some(traj);
+    app.plot.win.size = (680, 420);
+    app.select_step(2);
+    // Ở bước 3 (2.50 Å): liên kết C-H đã đứt
+    assert_eq!(app.mol.bonds.len(), 0);
+    app.input.pick = vec![0, 1];
+    assert!(app.measure().contains("2.500"));
+
+    // Nhấp vào điểm đầu tiên (bước 1: 1.10 Å) trên biểu đồ năng lượng
+    let lay = app.plot_layout(680, 420, 1);
+    let (plot_r, unit_r, csv_r) = (lay.plot_r, lay.unit_r, lay.csv_r);
+    assert!(csv_r.0 > unit_r.0 && csv_r.2 > 0);
+    let coords = app.plot_point_coords(plot_r);
+    app.plot.win.mouse = coords[0];
+    assert!(app.click_plot());
+    assert_eq!(app.traj.current_step, 0);
+    // Ở bước 1 (1.10 Å): liên kết C-H hình thành lại và phép đo cập nhật trực tiếp
+    assert_eq!(app.mol.bonds.len(), 1);
+    assert!(app.measure().contains("1.100"));
+
+    // Đổi đơn vị năng lượng qua nút trên thanh công cụ biểu đồ
+    assert_eq!(app.traj.energy_unit, EnergyUnit::KcalMol);
+    app.plot.win.mouse = ((unit_r.0 + unit_r.2 / 2) as f32, (unit_r.1 + unit_r.3 / 2) as f32);
+    assert!(app.click_plot());
+    assert_eq!(app.traj.energy_unit, EnergyUnit::KjMol);
+
+    // Kiểm tra xuất CSV dữ liệu năng lượng
+    let csv = export::format_trajectory_csv(app.traj.trajectory.as_ref().unwrap());
+    let csv_lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(csv_lines.len(), 4); // 1 dòng tiêu đề + 3 điểm
+    assert_eq!(csv_lines[0], "Point,Step,X_Value,Energy_Hartree,Rel_Energy_kcal_mol,Rel_Energy_kJ_mol,Label");
+    assert!(csv_lines[1].contains("-40.05000000,0.000000,0.000000"));
+    assert!(csv_lines[3].contains("-39.95000000,62.750947,262.549964"));
+
+    // Vẽ thử cửa sổ biểu đồ năng lượng và kiểm tra có đủ nét vẽ + chấm cam đang chọn
+    let mut px = vec![0xffffffu32; 680 * 420];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 680, h: 420 };
+    app.paint_plot(&mut canvas, 1);
+    assert!(px.iter().any(|&c| (c & 255) > (c >> 16 & 255) + 80), "blue trajectory line should be rendered");
+    assert!(px.iter().any(|&c| c == 0xf59e0b));
+
+    if let Ok(path) = std::env::var("CMDVIEW_TEST_PLOT_PNG") {
+        export::save_png(Path::new(&path), 680, 420, &px, 96).unwrap();
+    }
+}
+
+#[test]
+fn xyz_and_pdb_trajectory_files_load_all_frames_with_straight_line() {
+    // 1. File quỹ đạo XYZ thực tế (tests/traj.xyz: 24 khung hình, 10 nguyên tử mỗi khung)
+    let mut xyz_traj = Trajectory::from_file(Path::new("tests/traj.xyz")).unwrap();
+    assert_eq!(xyz_traj.program, Program::Xyz);
+    assert_eq!(xyz_traj.kind, CalcKind::Trajectory);
+    assert!(!xyz_traj.has_energy);
+    assert_eq!(xyz_traj.len(), 24);
+    assert_eq!(xyz_traj.natom, 10);
+    assert_eq!(xyz_traj.index_bytes(), 24 * std::mem::size_of::<u64>());
+    let mut fbuf = vec![[0.0f32; 3]; 10];
+    let ex0 = xyz_traj.load_frame(0, &mut fbuf).unwrap();
+    assert_eq!(ex0.label.as_deref(), Some("Step 0"));
+    let ex23 = xyz_traj.load_frame(23, &mut fbuf).unwrap();
+    assert_eq!(ex23.label.as_deref(), Some("Step 23"));
+    // Đọc ngẫu nhiên lại khung 0 trả về kết quả giống hệt
+    let mut fbuf2 = vec![[0.0f32; 3]; 10];
+    let ex0_again = xyz_traj.load_frame(0, &mut fbuf2).unwrap();
+    assert_eq!(ex0_again.label.as_deref(), Some("Step 0"));
+    // Mọi điểm có năng lượng 0.0 -> đường thẳng ngang trong biểu đồ
+    assert!((0..xyz_traj.len()).all(|i| xyz_traj.energy(i) == 0.0));
+
+    // 2. File quỹ đạo PDB thực tế (tests/cp2k-traj.pdb: CP2K PDB tách khung bằng END)
+    let first_pdb = formats::open(Path::new("tests/cp2k-traj.pdb")).unwrap();
+    assert_eq!(first_pdb.atoms.len(), 83, "formats::open should load only the first PDB frame (83 atoms)");
+    assert!(first_pdb.cell.is_some(), "PDB CRYST1 cell should be parsed");
+
+    let mut pdb_traj = Trajectory::from_file(Path::new("tests/cp2k-traj.pdb")).unwrap();
+    assert_eq!(pdb_traj.program, Program::Pdb);
+    assert_eq!(pdb_traj.kind, CalcKind::Trajectory);
+    assert!(!pdb_traj.has_energy);
+    assert!(pdb_traj.len() > 50, "expected multi-frame PDB trajectory, got {}", pdb_traj.len());
+    assert_eq!(pdb_traj.natom, 83);
+    assert_eq!(pdb_traj.index_bytes(), pdb_traj.len() * std::mem::size_of::<u64>());
+    let mut pdb_buf = vec![[0.0f32; 3]; 83];
+    let pdb_ex = pdb_traj.load_frame(1, &mut pdb_buf).unwrap();
+    assert_eq!(pdb_ex.label.as_deref(), Some("Step 1"));
+    assert!(pdb_ex.cell.is_some());
+
+    // Kiểm tra tọa độ Y trên biểu đồ tạo thành một đường thẳng ngang chính xác
+    let mut app = App::new();
+    app.traj.trajectory = Some(xyz_traj);
+    app.plot.win.size = (680, 420);
+    app.select_step(0);
+    let plot_r = app.plot_layout(680, 420, 1).plot_r;
+    let coords = app.plot_point_coords(plot_r);
+    let y0 = coords[0].1;
+    assert!(coords.iter().all(|&(_, y)| (y - y0).abs() < 1e-3), "trajectory plot line should be flat");
+
+    // Kiểm tra nhấp vào điểm cuối chuyển sang khung hình 24 (Step 23)
+    app.plot.win.mouse = coords[23];
+    assert!(app.click_plot());
+    assert_eq!(app.traj.current_step, 23);
+    assert!(app.message.contains("24/24"));
+}
+
+#[test]
+fn uracil_cif_and_dcd_attach_step_cell_and_export() {
+    let mut app = App::new();
+    app.open(Path::new("tests/Uracil.cif"));
+    assert_eq!(app.mol.atoms.len(), 837);
+    assert_eq!(app.mol.atoms[0].s, "O");
+    assert_eq!(app.mol.atoms[836].s, "H");
+    let cif_cell = app.mol.cell.expect("Uracil.cif must provide unit cell");
+    assert!((cif_cell[0] - 19.532).abs() < 1e-3);
+    assert!((cif_cell[2] - 30.229).abs() < 1e-3);
+    let cif_atom0_world = [
+        app.mol.atoms[0].p[0] + app.mol.origin[0],
+        app.mol.atoms[0].p[1] + app.mol.origin[1],
+        app.mol.atoms[0].p[2] + app.mol.origin[2],
+    ];
+
+    app.open(Path::new("tests/Uracil.dcd"));
+    assert!(app.dialogs.traj_prompt.is_some(), "dropping a valid DCD should open the frame-range prompt");
+    assert_eq!(app.parsed_traj_range(), (1, 44, 1, 44));
+    app.confirm_traj_prompt();
+    assert!(app.dialogs.traj_prompt.is_none());
+    let traj = app.traj.trajectory.as_ref().expect("Uracil.dcd should attach cleanly");
+    assert_eq!(traj.program, Program::Dcd);
+    assert_eq!(traj.natom, 837);
+    assert_eq!(traj.len(), 44);
+    assert_eq!(traj.index_bytes(), 0);
+    assert!(app.plot.want);
+    let dcd0_world = [
+        app.mol.atoms[0].p[0] + app.mol.origin[0],
+        app.mol.atoms[0].p[1] + app.mol.origin[1],
+        app.mol.atoms[0].p[2] + app.mol.origin[2],
+    ];
+    assert!(len(sub(dcd0_world, cif_atom0_world)) < 1e-2);
+    let dcd_cell = app.mol.cell.expect("Uracil.dcd must provide unit cell");
+    assert!((dcd_cell[0] - 19.532).abs() < 1e-3);
+    assert!((dcd_cell[2] - 30.229).abs() < 1e-3);
+
+    let p0_frame0 = app.mol.atoms[0].p;
+    app.select_step(43);
+    assert_eq!(app.traj.current_step, 43);
+    assert!(len(sub(app.mol.atoms[0].p, p0_frame0)) > 1e-4);
+    let xyz_out = export::format_xyz(&app.mol.atoms, app.mol.origin);
+    assert!(xyz_out.starts_with("837\n"));
+    assert!(xyz_out.contains(&format!("{:.8}", app.mol.atoms[0].p[0] + app.mol.origin[0])));
+
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(info_lines.iter().any(|l| l.contains("Uracil.cif")));
+    assert!(info_lines.iter().any(|l| l.contains("Uracil.dcd")));
+    assert!(info_lines.iter().any(|l| l.contains("Unit Cell:")));
+}
+
+#[test]
+fn dcd_app_workflow_requires_preloaded_matching_topology() {
+    let mut app = App::new();
+    app.open(Path::new("tests/Uracil.dcd"));
+    assert!(app.mol.atoms.is_empty());
+    assert!(app.traj.trajectory.is_none());
+    assert!(app.message.contains("coordinate file"));
+    assert!(app.dialogs.error_prompt.is_some(), "error modal should appear when no coordinate file is loaded");
+    app.click();
+    assert!(app.dialogs.error_prompt.is_none(), "clicking should dismiss error modal");
+
+    app.open(Path::new("tests/C2H4.xyz"));
+    assert_eq!(app.mol.atoms.len(), 6);
+    let prev_p0 = app.mol.atoms[0].p;
+    app.open(Path::new("tests/Uracil.dcd"));
+    assert!(app.traj.trajectory.is_none());
+    assert_eq!(app.mol.atoms.len(), 6);
+    assert_eq!(app.mol.atoms[0].p, prev_p0);
+    assert!(app.message.contains("Atom count mismatch"));
+    assert!(app.dialogs.error_prompt.is_some(), "error modal should appear on atom count mismatch");
+    let err_px = render(&mut app, 600, 400);
+    assert!(err_px.iter().any(|&c| c == 0xdc2626), "error modal red border should be rendered");
+    app.click();
+    assert!(app.dialogs.error_prompt.is_none());
+
+    let f0: Vec<[f32; 3]> = app.mol.atoms.iter().map(|a| [a.p[0] + app.mol.origin[0], a.p[1] + app.mol.origin[1], a.p[2] + app.mol.origin[2]]).collect();
+    let f1: Vec<[f32; 3]> = f0.iter().map(|p| [p[0] + 0.25, p[1], p[2]]).collect();
+    let bytes = build_synthetic_dcd(&[f0, f1.clone()], None, false, false, false, None, &[]);
+    let tmp_path = std::env::temp_dir().join("cmdview_test_c2h4_match.dcd");
+    std::fs::write(&tmp_path, &bytes).unwrap();
+    app.open(&tmp_path);
+    assert!(app.dialogs.traj_prompt.is_some());
+    app.confirm_traj_prompt();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(app.traj.trajectory.as_ref().map(Trajectory::len), Some(2));
+    assert_eq!(app.mol.atoms[0].s, "C");
+    app.select_step(1);
+    let exported = export::format_xyz(&app.mol.atoms, app.mol.origin);
+    assert!(exported.contains(&format!("{:.6}", f1[0][0])));
+}
+
+#[test]
+fn plot_decimation_large_trajectory_and_unit_cell_occlusion() {
+    let mut app = App::new();
+    app.traj.trajectory = Some(Trajectory::synthetic_uniform(100_000));
+    app.plot.win.size = (680, 420);
+    app.traj.current_step = 50_000;
+    let mut px = vec![0xffffffu32; 680 * 420];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 680, h: 420 };
+    app.paint_plot(&mut canvas, 1);
+    assert!(px.iter().any(|&c| (c & 255) > (c >> 16 & 255) + 80), "blue trajectory line should be rendered");
+    assert!(px.iter().any(|&c| c == 0xf59e0b));
+
+    let plot_r = app.plot_layout(680, 420, 1).plot_r;
+    app.plot.win.mouse = ((plot_r.0 + plot_r.2 / 2) as f32, (plot_r.1 + plot_r.3 / 2) as f32);
+    let picked = app.nearest_plot_point(18.0, true).unwrap();
+    assert!((picked as i64 - 50_000).abs() <= 1, "expected ~50000, got {picked}");
+
+    let lay = app.plot_layout(680, 420, 1);
+    assert_eq!(app.stride(), 1);
+    app.plot.win.mouse = ((lay.stride_plus_r.0 + 4) as f32, (lay.stride_plus_r.1 + 4) as f32);
+    assert!(app.click_plot());
+    assert_eq!(app.stride(), 2);
+
+    let mut cell_app = load_xyz("1\nLattice=\"4.0 0.0 0.0 0.0 4.0 0.0 0.0 0.0 4.0\"\nO 2.0 2.0 4.0\n");
+    assert!(cell_app.mol.cell.is_some());
+    cell_app.view.size = 4.5;
+    cell_app.rotate(0.25, 0.2);
+    cell_app.view.axes = false;
+    cell_app.view.show_menu = false;
+    cell_app.view.show_cell = true;
+    cell_app.view.style = Style::Sphere;
+    let px_on = render(&mut cell_app, 300, 300);
+    assert!(px_on.iter().any(|&c| c == 0x64748b), "unit cell edges should be visible");
+    let center_px = px_on[(150 * 300 + 150) as usize];
+    assert!((center_px >> 16 & 255) > (center_px & 255) + 40, "front atom must occlude rear unit cell edges");
+
+    cell_app.view.show_cell = false;
+    let px_off = render(&mut cell_app, 300, 300);
+    assert!(!px_off.iter().any(|&c| c == 0x64748b), "unit cell edges should disappear when toggled off");
+}
+
+#[test]
+fn dcd_range_prompt_start_stop_interval_and_cancel() {
+    let mut app = App::new();
+    app.open(Path::new("tests/Uracil.cif"));
+    assert_eq!(app.mol.atoms.len(), 837);
+
+    // 1. Open DCD -> modal appears with defaults (1, 44, 1); Escape cancels without attaching
+    app.open(Path::new("tests/Uracil.dcd"));
+    assert!(app.dialogs.traj_prompt.is_some());
+    assert_eq!(app.parsed_traj_range(), (1, 44, 1, 44));
+    let modal_px = render(&mut app, 600, 420);
+    assert!(modal_px.iter().any(|&c| c == 0x2563eb), "Load button should be rendered");
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Escape)));
+    assert!(app.dialogs.traj_prompt.is_none());
+    assert!(app.traj.trajectory.is_none());
+
+    // 2. Re-open DCD, enter Start=5, Tab, Stop=40, Tab, Interval=5, Enter -> loads 8 frames (5,10,...,40)
+    app.open(Path::new("tests/Uracil.dcd"));
+    assert!(app.handle_traj_prompt_key(&Key::Character("5".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("4".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Character("0".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("5".into())));
+    assert_eq!(app.parsed_traj_range(), (5, 40, 5, 8));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.dialogs.traj_prompt.is_none());
+
+    let traj = app.traj.trajectory.as_ref().expect("sliced DCD should attach");
+    assert_eq!(traj.len(), 8);
+    assert_eq!(traj.step(0), 4);  // 0-based frame 4 (1-based #5) with istart=0, nsavc=1
+    assert_eq!(traj.step(7), 39); // 0-based frame 39 (1-based #40)
+    assert_eq!(app.traj.step_label.as_deref(), Some("DCD #5"));
+
+    // Verify coordinates of sliced frame 0 and 7 match direct DcdReader reads of frames 4 and 39
+    let f = std::fs::File::open("tests/Uracil.dcd").unwrap();
+    let flen = f.metadata().unwrap().len();
+    let mut raw_reader = dcd::DcdReader::open(f, flen).unwrap();
+    let mut ref_coords = vec![[0.0f32; 3]; 837];
+    raw_reader.read_frame(4, &mut ref_coords).unwrap();
+    let got0 = [app.mol.atoms[0].p[0] + app.mol.origin[0], app.mol.atoms[0].p[1] + app.mol.origin[1], app.mol.atoms[0].p[2] + app.mol.origin[2]];
+    assert!(len(sub(got0, ref_coords[0])) < 1e-4);
+
+    app.select_step(7);
+    assert_eq!(app.traj.step_label.as_deref(), Some("DCD #40"));
+    raw_reader.read_frame(39, &mut ref_coords).unwrap();
+    let got7 = [app.mol.atoms[0].p[0] + app.mol.origin[0], app.mol.atoms[0].p[1] + app.mol.origin[1], app.mol.atoms[0].p[2] + app.mol.origin[2]];
+    assert!(len(sub(got7, ref_coords[0])) < 1e-4);
+
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(info_lines.iter().any(|l| l.contains("8/44 frames, 5..=40 step 5")));
+}
+
+#[test]
+fn xyz_and_pdb_trajectories_prompt_for_range_while_single_frame_does_not() {
+    // 1. Single-frame XYZ (C2H4.xyz) must NOT trigger the trajectory range modal
+    let mut app = App::new();
+    app.open(Path::new("tests/C2H4.xyz"));
+    assert_eq!(app.mol.atoms.len(), 6);
+    assert!(app.dialogs.traj_prompt.is_none());
+    assert!(app.traj.trajectory.is_none());
+
+    // 2. Multi-frame XYZ (tests/traj.xyz: 24 frames) opens range modal; slice 3..=23 step 4 -> 6 frames
+    app.open(Path::new("tests/traj.xyz"));
+    assert_eq!(app.mol.atoms.len(), 10);
+    assert!(app.dialogs.traj_prompt.is_some());
+    assert_eq!(app.parsed_traj_range(), (1, 24, 1, 24));
+    assert!(app.handle_traj_prompt_key(&Key::Character("3".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Character("3".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("4".into())));
+    assert_eq!(app.parsed_traj_range(), (3, 23, 4, 6));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.dialogs.traj_prompt.is_none());
+    assert!(app.plot.want);
+    let traj = app.traj.trajectory.as_ref().expect("sliced XYZ trajectory should attach");
+    assert_eq!(traj.program, Program::Xyz);
+    assert_eq!(traj.len(), 6);
+    assert_eq!(traj.index_bytes(), 6 * std::mem::size_of::<u64>(), "index should shrink to selected frames");
+    assert_eq!(app.traj.step_label.as_deref(), Some("Step 2"));
+    app.select_step(5);
+    assert_eq!(app.traj.step_label.as_deref(), Some("Step 22"));
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(info_lines.iter().any(|l| l.contains("XYZ Trajectory: 6/24 frames, 3..=23 step 4")));
+
+    // 3. Multi-frame PDB (tests/cp2k-traj.pdb): cancel keeps frame 0, T reopens prompt
+    let mut pdb_app = App::new();
+    pdb_app.open(Path::new("tests/cp2k-traj.pdb"));
+    assert_eq!(pdb_app.mol.atoms.len(), 83);
+    assert!(pdb_app.dialogs.traj_prompt.is_some());
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Named(NamedKey::Escape)));
+    assert!(pdb_app.dialogs.traj_prompt.is_none());
+    assert!(pdb_app.traj.trajectory.is_none());
+
+    // Pressing T re-opens the PDB range prompt; load 2..=20 step 3 -> 7 frames (Step 1 .. Step 19)
+    pdb_app.toggle_energy_plot();
+    assert!(pdb_app.dialogs.traj_prompt.is_some());
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Character("0".into())));
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Character("3".into())));
+    assert_eq!(pdb_app.parsed_traj_range(), (2, 20, 3, 7));
+    assert!(pdb_app.handle_traj_prompt_key(&Key::Named(NamedKey::Enter)));
+    assert!(pdb_app.dialogs.traj_prompt.is_none());
+    let ptraj = pdb_app.traj.trajectory.as_ref().expect("sliced PDB trajectory should attach");
+    assert_eq!(ptraj.program, Program::Pdb);
+    assert_eq!(ptraj.len(), 7);
+    assert_eq!(ptraj.index_bytes(), 7 * std::mem::size_of::<u64>());
+    assert_eq!(pdb_app.traj.step_label.as_deref(), Some("Step 1"));
+    pdb_app.select_step(6);
+    assert_eq!(pdb_app.traj.step_label.as_deref(), Some("Step 19"));
+}
