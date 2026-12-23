@@ -384,6 +384,7 @@ struct VibLayout {
     vec_r: (i32, i32, i32, i32),
     ir_r: (i32, i32, i32, i32),
     csv_r: (i32, i32, i32, i32),
+    coords_r: (i32, i32, i32, i32),
     scale_lbl_x: i32,
     scale_r: (i32, i32, i32, i32),
     table_top: i32,
@@ -698,7 +699,7 @@ impl App {
             plot_window: None, plot_surface: None, plot_mouse: (0.0, 0.0), plot_size: (680, 420), plot_hover: None,
             want_plot_window: false, trajectory: None, current_step: 0, energy_unit: EnergyUnit::KcalMol,
             playing: false, next_frame: None,
-            vib_window: None, vib_surface: None, vib_mouse: (0.0, 0.0), vib_size: (480, 520), vib_hover: None,
+            vib_window: None, vib_surface: None, vib_mouse: (0.0, 0.0), vib_size: (540, 520), vib_hover: None,
             vib_scroll: 0, want_vib_window: false, vibrations: None, vib_mode: None, vib_playing: false,
             vib_amp: 0.45, vib_phase: 0.0, vib_last_tick: None, vib_vectors: false,
             vib_scale_factor: 1.0, vib_scale_input: None,
@@ -1320,7 +1321,7 @@ impl App {
             if self.vib_window.is_none() {
                 let attrs = Window::default_attributes()
                     .with_title("CMDView — Vibrational Frequencies")
-                    .with_inner_size(LogicalSize::new(480, 520))
+                    .with_inner_size(LogicalSize::new(540, 520))
                     .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).ok());
                 if let Ok(win) = el.create_window(attrs) {
                     let win = Rc::new(win);
@@ -1481,6 +1482,15 @@ impl App {
         self.apply_vib_frame();
     }
 
+    fn toggle_vib_play(&mut self) {
+        if self.vib_mode.is_none() {
+            self.select_vib_mode(0);
+        } else {
+            self.vib_playing = !self.vib_playing;
+            self.vib_last_tick = self.vib_playing.then(Instant::now);
+        }
+    }
+
     fn apply_vib_frame(&mut self) {
         let (Some(vib), Some(idx)) = (&self.vibrations, self.vib_mode) else { return };
         let Some(mode) = vib.modes.get(idx) else { return };
@@ -1517,7 +1527,8 @@ impl App {
         let vec_r = (plus_r.0 + plus_r.2 + gap * 2, by, 44 * scale, bh);
         let ir_r = (vec_r.0 + vec_r.2 + gap, by, 38 * scale, bh);
         let csv_r = (ir_r.0 + ir_r.2 + gap, by, 42 * scale, bh);
-        let scale_lbl_x = csv_r.0 + csv_r.2 + 12 * scale;
+        let coords_r = (csv_r.0 + csv_r.2 + gap, by, 54 * scale, bh);
+        let scale_lbl_x = coords_r.0 + coords_r.2 + 12 * scale;
         let scale_r = (scale_lbl_x + 50 * scale, by, 76 * scale, bh);
         VibLayout {
             play_r,
@@ -1526,6 +1537,7 @@ impl App {
             vec_r,
             ir_r,
             csv_r,
+            coords_r,
             scale_lbl_x,
             scale_r,
             table_top: 74 * scale,
@@ -1585,6 +1597,7 @@ impl App {
         draw_btn(canvas, lay.vec_r, "Vec", self.vib_vectors);
         draw_btn(canvas, lay.ir_r, "IR", self.want_ir_window);
         draw_btn(canvas, lay.csv_r, "CSV", false);
+        draw_btn(canvas, lay.coords_r, "Coords", false);
 
         // Ô nhập hệ số hiệu chỉnh tần số (Scale factor, mặc định 1.0000)
         canvas.text(lay.scale_lbl_x, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, "Scale:", 0x334155, scale);
@@ -1723,16 +1736,7 @@ impl App {
             changed = true;
         }
         if in_rect(lay.play_r) {
-            if self.vib_mode.is_none() {
-                self.select_vib_mode(0);
-            } else {
-                self.vib_playing = !self.vib_playing;
-                self.vib_last_tick = self.vib_playing.then(Instant::now);
-                if !self.vib_playing {
-                    self.vib_phase = 0.0;
-                    self.apply_vib_frame();
-                }
-            }
+            self.toggle_vib_play();
             return true;
         }
         if in_rect(lay.minus_r) {
@@ -1758,6 +1762,13 @@ impl App {
         }
         if in_rect(lay.csv_r) {
             self.export_vibrations_csv();
+            return true;
+        }
+        if in_rect(lay.coords_r) {
+            self.save_coordinates();
+            if let Some(w) = &self.vib_window {
+                w.set_title(&format!("CMDView — Vibrational Frequencies | {}", self.message));
+            }
             return true;
         }
         if my >= lay.table_top as f32 {
@@ -2830,18 +2841,7 @@ impl ApplicationHandler for App {
                                 self.select_vib_mode(next);
                             }
                         }
-                        Key::Named(NamedKey::Space) => {
-                            if self.vib_mode.is_none() {
-                                self.select_vib_mode(0);
-                            } else {
-                                self.vib_playing = !self.vib_playing;
-                                self.vib_last_tick = self.vib_playing.then(Instant::now);
-                                if !self.vib_playing {
-                                    self.vib_phase = 0.0;
-                                    self.apply_vib_frame();
-                                }
-                            }
-                        }
+                        Key::Named(NamedKey::Space) => self.toggle_vib_play(),
                         Key::Character("c" | "C") => self.export_vibrations_csv(),
                         Key::Character("v" | "V") | Key::Named(NamedKey::Escape) => {
                             self.want_vib_window = false;
@@ -2988,14 +2988,7 @@ impl ApplicationHandler for App {
                             self.select_step(last);
                         }
                     }
-                    Key::Named(NamedKey::Space) if self.vib_mode.is_some() => {
-                        self.vib_playing = !self.vib_playing;
-                        self.vib_last_tick = self.vib_playing.then(Instant::now);
-                        if !self.vib_playing {
-                            self.vib_phase = 0.0;
-                            self.apply_vib_frame();
-                        }
-                    }
+                    Key::Named(NamedKey::Space) if self.vib_mode.is_some() => self.toggle_vib_play(),
                     Key::Named(NamedKey::Space) if self.trajectory.is_some() => {
                         self.playing = !self.playing;
                         self.next_frame = self.playing.then(|| Instant::now() + Duration::from_millis(140));
@@ -4115,12 +4108,13 @@ IR SPECTRUM
         // 3. Kiểm tra animation, khôi phục cân bằng, vector 3D, bảng Vibrations, phổ IR và CSV
         let mut app = App::new();
         app.vibrations = Some(g_vib);
-        app.vib_size = (480, 520);
+        app.vib_size = (540, 520);
         app.ir_size = (680, 400);
         app.size = 2.0;
 
         // Nhấp vào dòng thứ 2 (mode #2: 1638.45 cm-1) trong bảng tần số
-        let lay = app.vib_layout(480, 520, 1);
+        let lay = app.vib_layout(540, 520, 1);
+        assert!(lay.scale_r.0 + lay.scale_r.2 < 540);
         app.vib_mouse = (120.0, (lay.table_top + lay.row_h + lay.row_h / 2) as f32);
         assert!(app.click_vib());
         assert_eq!(app.vib_mode, Some(1));
@@ -4130,7 +4124,17 @@ IR SPECTRUM
         let eq_h = app.atoms[1].p;
         app.vib_phase = std::f32::consts::FRAC_PI_2;
         app.apply_vib_frame();
-        assert!(len(sub(app.atoms[1].p, eq_h)) > 0.35);
+        let distorted_h = app.atoms[1].p;
+        assert!(len(sub(distorted_h, eq_h)) > 0.35);
+
+        // Nhấn Pause phải giữ nguyên pha và hình học biến dạng để xuất tọa độ
+        app.vib_mouse = ((lay.play_r.0 + lay.play_r.2 / 2) as f32, (lay.play_r.1 + lay.play_r.3 / 2) as f32);
+        assert!(app.click_vib());
+        assert!(!app.vib_playing);
+        assert!((app.vib_phase - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!(len(sub(app.atoms[1].p, distorted_h)) < 1e-6);
+        let paused_xyz = export::format_xyz(&app.atoms, app.origin);
+        assert!(paused_xyz.contains(&format!("{:.6}", distorted_h[0] + app.origin[0])));
 
         // Bật mũi tên vector 3D và kiểm tra dựng ảnh không lỗi
         app.vib_mouse = ((lay.vec_r.0 + lay.vec_r.2 / 2) as f32, (lay.vec_r.1 + lay.vec_r.3 / 2) as f32);
