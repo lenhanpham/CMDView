@@ -439,4 +439,58 @@ fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
     assert_eq!(hp_vib.modes.len(), 1);
     assert!((hp_vib.modes[0].ir_intensity.unwrap() - 25.0).abs() < 1e-2);
     assert!((hp_vib.modes[0].raman_activity.unwrap() - 42.5).abs() < 1e-2);
+
+    // 7. Đọc ngược theo khối 64 KB qua nhiều chunk (> 256 KB dữ liệu tối ưu hóa giả lập phía trước)
+    let mut big_g = String::from(" Entering Gaussian System\n");
+    // Chèn một khối tần số cũ ở đầu file để xác nhận trình đọc chọn khối cuối cùng
+    big_g.push_str(
+        " Standard orientation:\n ---------------------------------------------------------------------\n \
+         Center Atomic Atomic Coordinates (Angstroms)\n Number Number Type X Y Z\n \
+         ---------------------------------------------------------------------\n \
+         1 8 0 0.0 0.0 0.0\n 2 1 0 0.0 0.0 1.0\n \
+         ---------------------------------------------------------------------\n \
+         Harmonic frequencies (cm**-1)\n 1\n A\n Frequencies -- 1111.0\n IR Inten -- 1.0\n \
+         Atom AN X Y Z\n 1 8 0.0 0.0 0.1\n 2 1 0.0 0.0 -0.9\n - Thermochemistry -\n",
+    );
+    // Đệm > 256 KB (> 4 khối 64 KB)
+    for step in 0..4500 {
+        big_g.push_str(&format!(" SCF Done:  E(RB3LYP) =  -76.4{:05}     A.U. after 10 cycles\n", step));
+    }
+    big_g.push_str(
+        " Standard orientation:\n ---------------------------------------------------------------------\n \
+         Center Atomic Atomic Coordinates (Angstroms)\n Number Number Type X Y Z\n \
+         ---------------------------------------------------------------------\n \
+         1 8 0 0.0 0.0 0.0\n 2 1 0 0.0 0.0 0.96\n \
+         ---------------------------------------------------------------------\n \
+         Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering\n \
+         1\n SG\n Frequencies -- 3650.0000\n IR Inten -- 55.0000\n Raman Activ -- 88.0000\n \
+         Atom AN X Y Z\n 1 8 0.00 0.00 0.10\n 2 1 0.00 0.00 -0.90\n - Thermochemistry -\n",
+    );
+    assert!(big_g.len() > 256 * 1024);
+    let big_gv = Vibrations::from_bytes(big_g.as_bytes()).unwrap();
+    assert_eq!(big_gv.modes.len(), 1);
+    assert!((big_gv.modes[0].freq_cm1 - 3650.0).abs() < 1e-2);
+    assert!((big_gv.modes[0].raman_activity.unwrap() - 88.0).abs() < 1e-2);
+
+    // Tương tự cho ORCA (> 256 KB đệm phía trước)
+    let mut big_o = String::from(" * O   R   C   A *\n");
+    for step in 0..7000 {
+        big_o.push_str(&format!(" FINAL SINGLE POINT ENERGY     -76.4{:05}\n", step));
+    }
+    big_o.push_str(
+        "CARTESIAN COORDINATES (ANGSTROEM)\n---------------------------------\n\
+         O 0.0 0.0 0.0\n H 0.0 0.0 0.96\n\n\
+         VIBRATIONAL FREQUENCIES\n-----------------------\n\
+         0: 0.00 cm**-1\n 1: 3650.00 cm**-1\n\n\
+         NORMAL MODES\n------------\n 1\n \
+         0 0.0\n 1 0.0\n 2 0.1\n 3 0.0\n 4 0.0\n 5 -0.9\n\n\
+         IR SPECTRUM\n-----------\n Mode freq eps Int T**2\n ---------------\n 1: 3650.00 0.01 55.00 0.001\n\n\
+         RAMAN SPECTRUM\n--------------\n Mode freq (cm**-1) Activity Depolarization\n ---------------\n 1: 3650.00 88.00 0.25\n",
+    );
+    assert!(big_o.len() > 256 * 1024);
+    let big_ov = Vibrations::from_bytes(big_o.as_bytes()).unwrap();
+    assert_eq!(big_ov.modes.len(), 1);
+    assert!((big_ov.modes[0].freq_cm1 - 3650.0).abs() < 1e-2);
+    assert!((big_ov.modes[0].ir_intensity.unwrap() - 55.0).abs() < 1e-2);
+    assert!((big_ov.modes[0].raman_activity.unwrap() - 88.0).abs() < 1e-2);
 }

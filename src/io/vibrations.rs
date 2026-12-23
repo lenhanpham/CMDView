@@ -39,6 +39,9 @@ pub struct Vibrations {
     pub modes: Vec<VibMode>,
 }
 
+const VIB_CHUNK: usize = 64 * 1024;
+const VIB_OVERLAP: usize = 64;
+
 impl Vibrations {
     pub fn from_file(path: &Path) -> Option<Self> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
@@ -56,12 +59,14 @@ impl Vibrations {
     }
 
     pub fn from_reader<R: Read + Seek>(file: &mut R) -> Option<Self> {
+        let len = file.seek(SeekFrom::End(0)).ok()?;
+        if len == 0 {
+            return None;
+        }
         let program = detect_program(file)?;
-        file.seek(SeekFrom::Start(0)).ok()?;
-        let mut reader = BufReader::new(file);
         let mut vib = match program {
-            Program::Gaussian => parse_gaussian_vibrations(&mut reader)?,
-            Program::Orca => parse_orca_vibrations(&mut reader)?,
+            Program::Gaussian => parse_gaussian_vibrations(file, len)?,
+            Program::Orca => parse_orca_vibrations(file, len)?,
             _ => return None,
         };
         if vib.base_atoms.is_empty() || vib.modes.is_empty() {
@@ -160,6 +165,56 @@ fn detect_program<R: Read + Seek>(file: &mut R) -> Option<Program> {
     None
 }
 
+/// Đọc ngược từ `end_pos` theo từng khối `VIB_CHUNK` (64 KB) để tìm các tiêu đề phù hợp nhất ở cuối file.
+fn find_backward_hits<R: Read + Seek, T>(
+    file: &mut R,
+    end_pos: u64,
+    needles: &[&[u8]],
+    mut try_at: impl FnMut(&mut R, u64) -> Option<T>,
+) -> Option<(u64, T)> {
+    if end_pos == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; VIB_CHUNK + VIB_OVERLAP];
+    let mut pos = end_pos;
+    while pos > 0 {
+        let start = pos.saturating_sub(VIB_CHUNK as u64);
+        let read_end = pos.saturating_add(VIB_OVERLAP as u64).min(end_pos);
+        let buf_len = (read_end - start) as usize;
+        let fresh_len = (pos - start) as usize;
+
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut buf[..buf_len]).ok()?;
+
+        let mut hits: Vec<usize> = Vec::new();
+        for &needle in needles {
+            if buf_len < needle.len() {
+                continue;
+            }
+            let limit = fresh_len.min(buf_len - needle.len() + 1);
+            let first = needle[0];
+            let mut i = 0;
+            while i < limit {
+                if buf[i] == first && buf[i..i + needle.len()] == *needle {
+                    hits.push(i);
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        hits.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in hits {
+            let offset = start + idx as u64;
+            if let Some(val) = try_at(file, offset) {
+                return Some((offset, val));
+            }
+        }
+        pos = start;
+    }
+    None
+}
+
 // ============================================================================
 // Gaussian Vibrational Analysis (Standard 3-col & HPModes 5-col)
 // ============================================================================
@@ -199,10 +254,22 @@ fn parse_gaussian_orientation<R: BufRead>(reader: &mut R, raw: &mut Vec<u8>) -> 
     None
 }
 
-fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
+fn parse_gaussian_orientation_at<R: Read + Seek>(file: &mut R, offset: u64) -> Option<Vec<Atom>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
     let mut raw = Vec::new();
-    let mut latest_atoms: Vec<Atom> = vec![];
-    let mut base_atoms: Vec<Atom> = vec![];
+    let header = read_lossy_line(&mut reader, &mut raw)?;
+    if !matches!(
+        header.trim(),
+        "Standard orientation:" | "Input orientation:" | "Z-Matrix orientation:"
+    ) {
+        return None;
+    }
+    parse_gaussian_orientation(&mut reader, &mut raw)
+}
+
+fn parse_gaussian_freq_section<R: BufRead>(mut reader: &mut R, n_atoms: usize) -> Vec<VibMode> {
+    let mut raw = Vec::new();
     let mut in_freq_section = false;
     let mut modes_map: BTreeMap<usize, (VibMode, bool)> = BTreeMap::new(); // (mode, is_hp)
 
@@ -212,19 +279,14 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
     while let Some(line) = read_lossy_line(reader, &mut raw) {
         let trimmed = line.trim();
 
-        if matches!(trimmed, "Standard orientation:" | "Input orientation:" | "Z-Matrix orientation:") {
-            if let Some(atoms) = parse_gaussian_orientation(reader, &mut raw) {
-                latest_atoms = atoms;
-            }
-            in_freq_section = false;
-            prev_prev_line.clear();
-            prev_line.clear();
-            continue;
+        if in_freq_section
+            && matches!(trimmed, "Standard orientation:" | "Input orientation:" | "Z-Matrix orientation:")
+        {
+            break;
         }
 
         if line.contains("Harmonic frequencies (cm**-1)") {
             in_freq_section = true;
-            base_atoms = latest_atoms.clone();
             modes_map.clear();
             prev_prev_line.clear();
             prev_line.clear();
@@ -232,8 +294,7 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
         }
 
         if in_freq_section && (line.contains("Thermochemistry") || line.contains("- Thermochemistry -")) {
-            in_freq_section = false;
-            continue;
+            break;
         }
 
         if in_freq_section && (trimmed.starts_with("Frequencies ---") || trimmed.starts_with("Frequencies --")) {
@@ -276,7 +337,7 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
 
             let mut ir_intens: Vec<Option<f32>> = vec![None; k];
             let mut raman_activ: Vec<Option<f32>> = vec![None; k];
-            let mut disps: Vec<Vec<[f32; 3]>> = vec![vec![[0.0; 3]; base_atoms.len()]; k];
+            let mut disps: Vec<Vec<[f32; 3]>> = vec![vec![[0.0; 3]; n_atoms]; k];
             let mut table_kind = 0u8; // 1 = standard 3-col, 2 = HPModes 5-col
 
             while let Some(bl) = read_lossy_line(reader, &mut raw) {
@@ -319,7 +380,7 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             if table_kind == 1 {
                 // Bảng chuẩn: Atom AN X1 Y1 Z1 [X2 Y2 Z2] [X3 Y3 Z3]
                 let mut real_idx = 0usize;
-                while let Some(rl) = read_lossy_line(reader, &mut raw) {
+                while let Some(rl) = read_lossy_line(&mut reader, &mut raw) {
                     let w: Vec<&str> = rl.split_whitespace().collect();
                     if w.len() != 2 + 3 * k {
                         prev_prev_line.clear();
@@ -355,7 +416,7 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
                 }
             } else if table_kind == 2 {
                 // Bảng HPModes: Coord(1..3) Atom Element v1 v2 ... vk
-                while let Some(rl) = read_lossy_line(reader, &mut raw) {
+                while let Some(rl) = read_lossy_line(&mut reader, &mut raw) {
                     let w: Vec<&str> = rl.split_whitespace().collect();
                     if w.len() != 3 + k {
                         prev_prev_line.clear();
@@ -431,7 +492,26 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
         prev_prev_line = std::mem::replace(&mut prev_line, line);
     }
 
-    let modes: Vec<VibMode> = modes_map.into_values().map(|(m, _)| m).collect();
+    modes_map.into_values().map(|(m, _)| m).collect()
+}
+
+fn parse_gaussian_vibrations<R: Read + Seek>(file: &mut R, len: u64) -> Option<Vibrations> {
+    const ORIENT_HEADERS: [&[u8]; 3] = [
+        b"Standard orientation:",
+        b"Input orientation:",
+        b"Z-Matrix orientation:",
+    ];
+    let (freq_offset, _) = find_backward_hits(file, len, &[b"Harmonic frequencies (cm**-1)"], |f, off| {
+        f.seek(SeekFrom::Start(off)).ok()?;
+        let mut r = BufReader::new(f);
+        let mut raw = Vec::new();
+        let line = read_lossy_line(&mut r, &mut raw)?;
+        line.contains("Harmonic frequencies (cm**-1)").then_some(())
+    })?;
+    let (_, base_atoms) = find_backward_hits(file, freq_offset, &ORIENT_HEADERS, parse_gaussian_orientation_at)?;
+    file.seek(SeekFrom::Start(freq_offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let modes = parse_gaussian_freq_section(&mut reader, base_atoms.len());
     if base_atoms.is_empty() || modes.is_empty() {
         return None;
     }
@@ -466,10 +546,35 @@ fn parse_orca_coords<R: BufRead>(reader: &mut R, raw: &mut Vec<u8>) -> Option<Ve
     (!atoms.is_empty()).then_some(atoms)
 }
 
-fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
+fn parse_orca_coords_at<R: Read + Seek>(file: &mut R, offset: u64) -> Option<Vec<Atom>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
     let mut raw = Vec::new();
-    let mut latest_atoms: Vec<Atom> = vec![];
-    let mut base_atoms: Vec<Atom> = vec![];
+    let header = read_lossy_line(&mut reader, &mut raw)?;
+    if header.trim() != "CARTESIAN COORDINATES (ANGSTROEM)" {
+        return None;
+    }
+    parse_orca_coords(&mut reader, &mut raw)
+}
+
+fn parse_orca_vibrations<R: Read + Seek>(file: &mut R, len: u64) -> Option<Vibrations> {
+    let (freq_offset, _) = find_backward_hits(file, len, &[b"VIBRATIONAL FREQUENCIES"], |f, off| {
+        f.seek(SeekFrom::Start(off)).ok()?;
+        let mut r = BufReader::new(f);
+        let mut raw = Vec::new();
+        let line = read_lossy_line(&mut r, &mut raw)?;
+        (line.trim() == "VIBRATIONAL FREQUENCIES").then_some(())
+    })?;
+    let (_, base_atoms) = find_backward_hits(
+        file,
+        freq_offset,
+        &[b"CARTESIAN COORDINATES (ANGSTROEM)"],
+        parse_orca_coords_at,
+    )?;
+
+    file.seek(SeekFrom::Start(freq_offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
 
     // Map từ chỉ số mode gốc của ORCA (0..3N-1)
     let mut freqs: BTreeMap<usize, (f32, String)> = BTreeMap::new();
@@ -477,24 +582,20 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
     let mut ir_map: BTreeMap<usize, f32> = BTreeMap::new();
     let mut raman_map: BTreeMap<usize, f32> = BTreeMap::new();
 
-    while let Some(line) = read_lossy_line(reader, &mut raw) {
+    while let Some(line) = read_lossy_line(&mut reader, &mut raw) {
         let trimmed = line.trim();
 
         if trimmed == "CARTESIAN COORDINATES (ANGSTROEM)" {
-            if let Some(atoms) = parse_orca_coords(reader, &mut raw) {
-                latest_atoms = atoms;
-            }
-            continue;
+            break;
         }
 
         if trimmed == "VIBRATIONAL FREQUENCIES" {
-            base_atoms = latest_atoms.clone();
             freqs.clear();
             disps.clear();
             ir_map.clear();
             raman_map.clear();
             let mut started = false;
-            while let Some(fl) = read_lossy_line(reader, &mut raw) {
+            while let Some(fl) = read_lossy_line(&mut reader, &mut raw) {
                 let ft = fl.trim();
                 if let Some((idx_s, rest)) = ft.split_once(':') {
                     if let Ok(idx) = idx_s.trim().parse::<usize>() {
@@ -524,7 +625,7 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             let n_coords = n_atoms * 3;
             let mut cur_cols: Vec<usize> = vec![];
             let mut seen_any_block = false;
-            while let Some(nl) = read_lossy_line(reader, &mut raw) {
+            while let Some(nl) = read_lossy_line(&mut reader, &mut raw) {
                 let nt = nl.trim();
                 if nt.is_empty() {
                     if seen_any_block && cur_cols.is_empty() { break; }
@@ -578,7 +679,7 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             let mut seen_header = false;
             let mut seen_table = false;
             let mut seen_data = false;
-            while let Some(il) = read_lossy_line(reader, &mut raw) {
+            while let Some(il) = read_lossy_line(&mut reader, &mut raw) {
                 let it = il.trim();
                 if !seen_table {
                     if it.contains("Int") && it.contains("eps") {
@@ -619,7 +720,7 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             let mut seen_header = false;
             let mut seen_table = false;
             let mut seen_data = false;
-            while let Some(rl) = read_lossy_line(reader, &mut raw) {
+            while let Some(rl) = read_lossy_line(&mut reader, &mut raw) {
                 let rt = rl.trim();
                 if !seen_table {
                     if rt.contains("Activity") {
