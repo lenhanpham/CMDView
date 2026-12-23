@@ -1,9 +1,9 @@
 //! Định tuyến sự kiện `winit::ApplicationHandler` tới từng cửa sổ và vòng lặp hoạt ảnh `about_to_wait`.
 
-mod ir_window;
 mod keymap;
 mod main_window;
 mod plot_window;
+mod spectra_window;
 mod vib_window;
 
 use super::App;
@@ -63,8 +63,8 @@ impl ApplicationHandler for App {
             self.handle_vib_event(el, event);
             return;
         }
-        if self.ir.win.is(wid) {
-            self.handle_ir_event(el, event);
+        if self.spectra.win.is(wid) {
+            self.handle_spectra_event(el, event);
             return;
         }
         self.handle_main_event(el, event);
@@ -100,10 +100,10 @@ impl ApplicationHandler for App {
         if let Some(t) = self.vib_win.win.tooltip.next_wake(now) {
             schedule(t);
         }
-        if self.ir.win.tooltip.tick_at(now) {
-            self.ir.win.request_redraw();
+        if self.spectra.win.tooltip.tick_at(now) {
+            self.spectra.win.request_redraw();
         }
-        if let Some(t) = self.ir.win.tooltip.next_wake(now) {
+        if let Some(t) = self.spectra.win.tooltip.next_wake(now) {
             schedule(t);
         }
 

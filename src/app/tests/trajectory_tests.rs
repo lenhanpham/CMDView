@@ -262,6 +262,34 @@ fn plot_decimation_large_trajectory_and_unit_cell_occlusion() {
     assert!(app.click_plot());
     assert_eq!(app.stride(), 2);
 
+    // Chỉnh sửa trực tiếp giá trị bước nhảy khung hình (stride) bằng ô nhập số
+    app.plot.win.mouse = ((lay.stride_r.0 + lay.stride_r.2 / 2) as f32, (lay.stride_r.1 + lay.stride_r.3 / 2) as f32);
+    assert!(app.plot_mouse_down());
+    assert!(app.plot_mouse_up());
+    assert_eq!(app.traj.stride_input.as_ref().map(|i| i.text.as_str()), Some("2"));
+    assert_eq!(app.traj.stride_input.as_ref().map(|i| i.sel_range()), Some((0, 1)));
+    assert!(app.handle_plot_stride_key(&Key::Named(NamedKey::Delete)));
+    for ch in ["2", "5"] {
+        assert!(app.handle_plot_stride_key(&Key::Character(ch.into())));
+    }
+    assert!(app.handle_plot_stride_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.traj.stride_input.is_none());
+    assert_eq!(app.stride(), 25);
+
+    // Bấm Esc hủy chỉnh sửa giữ nguyên 25; bấm '+' nhảy lên mốc kế tiếp (50), bấm '-' lùi xuống 10
+    assert!(app.plot_mouse_down());
+    assert!(app.plot_mouse_up());
+    assert!(app.handle_plot_stride_key(&Key::Character("9".into())));
+    assert!(app.handle_plot_stride_key(&Key::Named(NamedKey::Escape)));
+    assert!(app.traj.stride_input.is_none());
+    assert_eq!(app.stride(), 25);
+    app.plot.win.mouse = ((lay.stride_plus_r.0 + 4) as f32, (lay.stride_plus_r.1 + 4) as f32);
+    assert!(app.click_plot());
+    assert_eq!(app.stride(), 50);
+    app.plot.win.mouse = ((lay.stride_minus_r.0 + 4) as f32, (lay.stride_minus_r.1 + 4) as f32);
+    assert!(app.click_plot());
+    assert_eq!(app.stride(), 10);
+
     let mut cell_app = load_xyz("1\nLattice=\"4.0 0.0 0.0 0.0 4.0 0.0 0.0 0.0 4.0\"\nO 2.0 2.0 4.0\n");
     assert!(cell_app.mol.cell.is_some());
     cell_app.view.size = 4.5;

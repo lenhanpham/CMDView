@@ -4,11 +4,11 @@ pub(crate) mod dialogs;
 mod events;
 mod export_actions;
 mod input;
-mod ir_view;
 mod loading;
 mod menu;
 mod molecule;
 mod scene;
+mod spectra_view;
 mod trajectory_view;
 mod vibration_view;
 mod windows;
@@ -22,7 +22,7 @@ use crate::chem::bonds::{Bond, Method};
 use crate::chem::{len, sub, Atom, PairGrid};
 use crate::io::formats;
 use crate::io::trajectory::{EnergyUnit, Trajectory};
-use crate::io::vibrations::Vibrations;
+use crate::io::vibrations::{SpectrumKind, Vibrations};
 use crate::render::Buffers;
 use crate::ui::TextInput;
 use std::path::PathBuf;
@@ -82,7 +82,8 @@ struct TrajState {
     frame_buf: Vec<[f32; 3]>,
     step_label: Option<String>,
     current_step: usize,
-    stride_idx: usize,
+    stride: usize,
+    stride_input: Option<TextInput>,
     energy_unit: EnergyUnit,
     playing: bool,
     next_frame: Option<Instant>,
@@ -102,8 +103,9 @@ struct VibWin {
     want: bool,
 }
 
-struct IrWin {
+struct SpectraWin {
     win: SubWindow,
+    kind: SpectrumKind,
     transmittance: bool,
     show_sticks: bool,
     show_grid: bool,
@@ -115,6 +117,7 @@ struct VibState {
     mode: Option<usize>,
     playing: bool,
     amp: f32,
+    amp_input: Option<TextInput>,
     phase: f32,
     last_tick: Option<Instant>,
     vectors: bool,
@@ -148,7 +151,7 @@ pub(crate) struct App {
     traj: TrajState,
     plot: PlotWin,
     vib_win: VibWin,
-    ir: IrWin,
+    spectra: SpectraWin,
     vib: VibState,
     dialogs: Dialogs,
     input: InputState,
@@ -202,7 +205,8 @@ impl App {
                 frame_buf: vec![],
                 step_label: None,
                 current_step: 0,
-                stride_idx: 0,
+                stride: 1,
+                stride_input: None,
                 energy_unit: EnergyUnit::KcalMol,
                 playing: false,
                 next_frame: None,
@@ -219,8 +223,9 @@ impl App {
                 scroll: 0,
                 want: false,
             },
-            ir: IrWin {
-                win: SubWindow::new((680, 400)),
+            spectra: SpectraWin {
+                win: SubWindow::new((700, 420)),
+                kind: SpectrumKind::Ir,
                 transmittance: false,
                 show_sticks: true,
                 show_grid: true,
@@ -231,6 +236,7 @@ impl App {
                 mode: None,
                 playing: false,
                 amp: 0.45,
+                amp_input: None,
                 phase: 0.0,
                 last_tick: None,
                 vectors: false,

@@ -26,6 +26,16 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.plot.win.mouse = (position.x as f32, position.y as f32);
                 let scale = self.plot_scale();
+                let lay = self.plot_layout(self.plot.win.size.0, self.plot.win.size.1, scale);
+                let mx = self.plot.win.mouse.0;
+                if let Some(inp) = self.traj.stride_input.as_mut() {
+                    if inp.dragging {
+                        if inp.mouse_move(mx, lay.stride_r.0, scale) {
+                            self.plot.win.request_redraw();
+                        }
+                        return;
+                    }
+                }
                 if self.plot.dragging {
                     if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
                         if i != self.traj.current_step {
@@ -61,9 +71,16 @@ impl App {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.plot_mouse_down() {
+                    self.plot.win.request_redraw();
+                    return;
+                }
                 let scale = self.plot_scale();
                 let plot_r = self.plot_layout(self.plot.win.size.0, self.plot.win.size.1, scale).plot_r;
                 if rect::contains(plot_r, self.plot.win.mouse) {
+                    if self.traj.stride_input.is_some() {
+                        self.commit_traj_stride();
+                    }
                     self.plot.dragging = true;
                     self.traj.playing = false;
                     if let Some(i) = self.nearest_plot_point(18.0 * scale as f32, true) {
@@ -82,12 +99,16 @@ impl App {
                     self.plot.dragging = false;
                     return;
                 }
-                if !self.click_plot() {
+                if !self.plot_mouse_up() {
                     return;
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.dismiss_error_on_key(&event.logical_key) {
+                    return;
+                }
+                if self.handle_plot_stride_key(&event.logical_key) {
+                    self.request_redraw_all();
                     return;
                 }
                 match event.logical_key.as_ref() {

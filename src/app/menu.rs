@@ -108,7 +108,7 @@ impl App {
                 label: "Vibrations".into(),
                 title: "Vibrations",
                 shortcut: "V",
-                desc: "Open or close vibrational modes and IR.",
+                desc: "Open or close vibrational modes and spectra.",
                 active: Some(self.vib_win.want),
             },
             MenuItem {

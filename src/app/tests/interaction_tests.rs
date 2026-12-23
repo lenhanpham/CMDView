@@ -423,10 +423,10 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
     assert!(tip_r.0 >= 4 && tip_r.0 + tip_r.2 <= w - 4);
     assert_eq!(px[((tip_r.1 + 4) * w + tip_r.0 + 4) as usize], 0x1f2937);
 
-    // 2. Cửa sổ IR: kiểm tra màu nút Active (#2563EB cho Grid), Hover (#DBEAFE cho PNG) và điều hướng Tab
-    let (iw, ih) = (680, 400);
-    app.ir.win.size = (iw, ih);
-    app.ir.show_grid = true;
+    // 2. Cửa sổ Spectra: kiểm tra màu nút Active (#2563EB cho IR & Grid), Disabled (#F8FAFC cho Raman khi thiếu dữ liệu), Hover (#DBEAFE cho PNG) và tooltip trên nút disabled
+    let (iw, ih) = (700, 420);
+    app.spectra.win.size = (iw, ih);
+    app.spectra.show_grid = true;
     app.vib.vibrations = Some(crate::io::vibrations::Vibrations {
         program: crate::io::trajectory::Program::Gaussian,
         base_atoms: app.mol.atoms.clone(),
@@ -435,20 +435,35 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
             freq_cm1: 1700.0,
             symmetry: "A1".into(),
             ir_intensity: Some(80.0),
+            raman_activity: None,
             disp: vec![[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]],
         }],
     });
-    let ir_lay = app.ir_layout(iw, ih, 1);
-    app.ir.win.mouse = ((ir_lay.png_r.0 + 6) as f32, (ir_lay.png_r.1 + 6) as f32);
-    assert!(app.update_ir_toolbar_hover_at(t0));
-    assert_eq!(app.ir.win.btn_hover, Some(3));
+    let sp_lay = app.spectra_layout(iw, ih, 1);
+    app.spectra.win.mouse = ((sp_lay.png_r.0 + 6) as f32, (sp_lay.png_r.1 + 6) as f32);
+    assert!(app.update_spectra_toolbar_hover_at(t0));
+    assert_eq!(app.spectra.win.btn_hover, Some(5));
     let mut ipx = vec![0xffffffu32; (iw * ih) as usize];
     let mut ibuf = Buffers::default();
     ibuf.reset(ipx.len());
     let mut icanvas = Canvas { px: &mut ipx, buf: &mut ibuf, w: iw, h: ih };
-    app.paint_ir(&mut icanvas, 1);
-    assert_eq!(ipx[((ir_lay.grid_r.1 + 4) * iw + ir_lay.grid_r.0 + 4) as usize], 0x2563eb);
-    assert_eq!(ipx[((ir_lay.png_r.1 + 4) * iw + ir_lay.png_r.0 + 4) as usize], 0xdbeafe);
+    app.paint_spectra(&mut icanvas, 1);
+    assert_eq!(ipx[((sp_lay.ir_r.1 + 4) * iw + sp_lay.ir_r.0 + 4) as usize], 0x2563eb);
+    assert_eq!(ipx[((sp_lay.raman_r.1 + 4) * iw + sp_lay.raman_r.0 + 4) as usize], 0xf8fafc);
+    assert_eq!(ipx[((sp_lay.grid_r.1 + 4) * iw + sp_lay.grid_r.0 + 4) as usize], 0x2563eb);
+    assert_eq!(ipx[((sp_lay.png_r.1 + 4) * iw + sp_lay.png_r.0 + 4) as usize], 0xdbeafe);
+
+    // Di chuột lên nút Raman bị vô hiệu hóa vẫn giữ nền disabled (#F8FAFC) nhưng vẫn kích hoạt tooltip giải thích
+    app.spectra.win.mouse = ((sp_lay.raman_r.0 + 6) as f32, (sp_lay.raman_r.1 + 6) as f32);
+    assert!(app.update_spectra_toolbar_hover_at(t0));
+    assert_eq!(app.spectra.win.btn_hover, Some(1));
+    assert!(app.spectra.win.tooltip.tick_at(t0 + Duration::from_millis(450)));
+    assert!(app.spectra.win.tooltip.tick_at(t0 + Duration::from_millis(570)));
+    assert_eq!(app.spectra.win.tooltip.render_state_at(t0 + Duration::from_secs(2)), Some((1, 1.0)));
+    let mask = app.spectra_enabled_mask();
+    app.spectra.win.btn_focus = Some(0); // IR
+    assert!(app.spectra.win.step_toolbar_focus_enabled(&mask, 1));
+    assert_eq!(app.spectra.win.btn_focus, Some(2)); // Bỏ qua Raman (disabled) sang Grid
 
     // 3. Cửa sổ Vibrations: kiểm tra Tab focus & tooltip tức thì + màu active cho Vec
     let (vw, vh) = (540, 520);

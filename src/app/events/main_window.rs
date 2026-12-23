@@ -10,7 +10,7 @@ impl App {
             WindowEvent::CloseRequested => {
                 self.plot.win.close();
                 self.vib_win.win.close();
-                self.ir.win.close();
+                self.spectra.win.close();
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),

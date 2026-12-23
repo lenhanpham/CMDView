@@ -5,7 +5,7 @@ use crate::io::trajectory::Program;
 use crate::render::{Buffers, Canvas};
 use crate::ui::{
     rect,
-    widgets::{draw_button_ex, draw_tooltip_box, layout_toolbar_tooltip, ToolbarButton},
+    widgets::{draw_button_state, draw_tooltip_box, layout_toolbar_tooltip, ToolbarButton},
     TooltipState,
 };
 use std::num::NonZeroU32;
@@ -15,7 +15,7 @@ use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Icon, Window, WindowId};
 
-/// Trạng thái và bề mặt vẽ dùng chung cho mọi cửa sổ phụ (Trajectory, Vibrations, IR).
+/// Trạng thái và bề mặt vẽ dùng chung cho mọi cửa sổ phụ (Trajectory, Vibrations, Spectra).
 pub(crate) struct SubWindow {
     pub(crate) window: Option<Rc<Window>>,
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -100,10 +100,34 @@ impl SubWindow {
         true
     }
 
+    pub(crate) fn step_toolbar_focus_enabled(&mut self, enabled: &[bool], delta: isize) -> bool {
+        let count = enabled.len();
+        if count == 0 || !enabled.iter().any(|&e| e) {
+            return false;
+        }
+        let n = count as isize;
+        let step = if delta >= 0 { 1isize } else { -1isize };
+        let mut cur = match self.btn_focus {
+            None => if step > 0 { -1isize } else { n },
+            Some(i) => i as isize,
+        };
+        for _ in 0..count {
+            cur = (cur + step).rem_euclid(n);
+            let idx = cur as usize;
+            if enabled[idx] {
+                self.btn_focus = Some(idx);
+                self.btn_hover = None;
+                self.tooltip.set_target_at(Some(idx), Instant::now(), true);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn paint_toolbar(&self, canvas: &mut Canvas, btns: &[ToolbarButton<'_>], scale: i32) {
         for (i, b) in btns.iter().enumerate() {
-            let hovered = self.btn_hover == Some(i) || self.btn_focus == Some(i);
-            draw_button_ex(canvas, b.rect, b.label, b.active, hovered, scale);
+            let hovered = b.enabled && (self.btn_hover == Some(i) || self.btn_focus == Some(i));
+            draw_button_state(canvas, b.rect, b.label, b.active, hovered, b.enabled, scale);
         }
     }
 
@@ -255,14 +279,14 @@ impl App {
                 .ensure_open(el, "CMDView — Vibrational Frequencies", (540, 520));
         } else if self.vib_win.win.close() {
             self.stop_vibration_and_restore();
-            self.ir.want = false;
+            self.spectra.want = false;
         }
 
-        if self.ir.want && self.vib.vibrations.is_some() {
-            self.ir.win
-                .ensure_open(el, "CMDView — IR Spectrum", (680, 400));
+        if self.spectra.want && self.vib.vibrations.is_some() {
+            let title = self.spectra_window_title();
+            self.spectra.win.ensure_open(el, title, (700, 420));
         } else {
-            self.ir.win.close();
+            self.spectra.win.close();
         }
     }
 
@@ -272,6 +296,6 @@ impl App {
         }
         self.plot.win.request_redraw();
         self.vib_win.win.request_redraw();
-        self.ir.win.request_redraw();
+        self.spectra.win.request_redraw();
     }
 }

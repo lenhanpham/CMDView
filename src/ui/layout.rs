@@ -8,6 +8,7 @@ pub(crate) struct PlotLayout {
     pub(crate) play_r: Rect,
     pub(crate) next_r: Rect,
     pub(crate) stride_minus_r: Rect,
+    pub(crate) stride_r: Rect,
     pub(crate) stride_plus_r: Rect,
     pub(crate) unit_r: Rect,
     pub(crate) csv_r: Rect,
@@ -16,9 +17,10 @@ pub(crate) struct PlotLayout {
 pub(crate) struct VibLayout {
     pub(crate) play_r: Rect,
     pub(crate) minus_r: Rect,
+    pub(crate) amp_r: Rect,
     pub(crate) plus_r: Rect,
     pub(crate) vec_r: Rect,
-    pub(crate) ir_r: Rect,
+    pub(crate) spectra_r: Rect,
     pub(crate) csv_r: Rect,
     pub(crate) coords_r: Rect,
     pub(crate) scale_lbl_x: i32,
@@ -27,8 +29,10 @@ pub(crate) struct VibLayout {
     pub(crate) row_h: i32,
 }
 
-pub(crate) struct IrLayout {
+pub(crate) struct SpectraLayout {
     pub(crate) plot_r: Rect,
+    pub(crate) ir_r: Rect,
+    pub(crate) raman_r: Rect,
     pub(crate) grid_r: Rect,
     pub(crate) sticks_r: Rect,
     pub(crate) mode_r: Rect,

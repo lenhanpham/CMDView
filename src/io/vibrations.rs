@@ -6,12 +6,29 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SpectrumKind {
+    #[default]
+    Ir,
+    Raman,
+}
+
+impl SpectrumKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SpectrumKind::Ir => "IR",
+            SpectrumKind::Raman => "Raman",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct VibMode {
     pub index: usize,
     pub freq_cm1: f32,
     pub symmetry: String,
     pub ir_intensity: Option<f32>,
+    pub raman_activity: Option<f32>,
     /// Vector dịch chuyển Descartes chuẩn hóa (độ dài lớn nhất giữa các nguyên tử = 1.0)
     pub disp: Vec<[f32; 3]>,
 }
@@ -64,20 +81,44 @@ impl Vibrations {
         self.modes.iter().any(|m| m.ir_intensity.is_some())
     }
 
-    /// Cường độ phổ IR mở rộng theo hàm Lorentzian tại số sóng `nu` (cm⁻¹) với độ rộng bán đỉnh `fwhm` và hệ số hiệu chỉnh `scale_factor`
-    pub fn ir_intensity_at(&self, nu: f32, fwhm: f32, scale_factor: f32) -> f32 {
+    pub fn has_raman_activities(&self) -> bool {
+        self.modes.iter().any(|m| m.raman_activity.is_some())
+    }
+
+    pub fn has_spectrum(&self, kind: SpectrumKind) -> bool {
+        match kind {
+            SpectrumKind::Ir => !self.modes.is_empty(),
+            SpectrumKind::Raman => self.has_raman_activities(),
+        }
+    }
+
+    pub fn mode_intensity(&self, m: &VibMode, kind: SpectrumKind) -> f32 {
+        match kind {
+            SpectrumKind::Ir => m.ir_intensity.unwrap_or(1.0).max(0.0),
+            SpectrumKind::Raman => m.raman_activity.unwrap_or(0.0).max(0.0),
+        }
+    }
+
+    /// Cường độ phổ (IR hoặc Raman) mở rộng theo hàm Lorentzian tại số sóng `nu` (cm⁻¹) với độ rộng bán đỉnh `fwhm` và hệ số hiệu chỉnh `scale_factor`
+    pub fn spectrum_intensity_at(&self, kind: SpectrumKind, nu: f32, fwhm: f32, scale_factor: f32) -> f32 {
         let gamma = (fwhm * 0.5).max(1.0);
         let g2 = gamma * gamma;
         let mut sum = 0.0f32;
         for m in &self.modes {
             let f = m.freq_cm1 * scale_factor;
             if f <= 0.0 { continue; }
-            let inten = m.ir_intensity.unwrap_or(1.0).max(0.0);
+            let inten = self.mode_intensity(m, kind);
             if inten <= 0.0 { continue; }
             let d = nu - f;
             sum += inten * g2 / (d * d + g2);
         }
         sum
+    }
+
+    /// Cường độ phổ IR mở rộng theo hàm Lorentzian tại số sóng `nu` (cm⁻¹) với độ rộng bán đỉnh `fwhm` và hệ số hiệu chỉnh `scale_factor`
+    #[cfg(test)]
+    pub fn ir_intensity_at(&self, nu: f32, fwhm: f32, scale_factor: f32) -> f32 {
+        self.spectrum_intensity_at(SpectrumKind::Ir, nu, fwhm, scale_factor)
     }
 }
 
@@ -234,6 +275,7 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             };
 
             let mut ir_intens: Vec<Option<f32>> = vec![None; k];
+            let mut raman_activ: Vec<Option<f32>> = vec![None; k];
             let mut disps: Vec<Vec<[f32; 3]>> = vec![vec![[0.0; 3]; base_atoms.len()]; k];
             let mut table_kind = 0u8; // 1 = standard 3-col, 2 = HPModes 5-col
 
@@ -247,6 +289,17 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
                         .collect();
                     if vals.len() == k {
                         for j in 0..k { ir_intens[j] = Some(vals[j]); }
+                    }
+                    continue;
+                }
+                if bt.starts_with("Raman Activ") {
+                    let after = bt.split("--").nth(1).unwrap_or("").trim_start_matches('-');
+                    let vals: Vec<f32> = after
+                        .split_whitespace()
+                        .filter_map(|s| s.parse::<f32>().ok())
+                        .collect();
+                    if vals.len() == k {
+                        for j in 0..k { raman_activ[j] = Some(vals[j]); }
                     }
                     continue;
                 }
@@ -333,24 +386,40 @@ fn parse_gaussian_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             if table_kind != 0 {
                 for j in 0..k {
                     let mode_idx = indices[j];
-                    let entry = VibMode {
+                    let mut entry = VibMode {
                         index: mode_idx,
                         freq_cm1: freqs[j],
                         symmetry: syms[j].clone(),
                         ir_intensity: ir_intens[j],
+                        raman_activity: raman_activ[j],
                         disp: std::mem::take(&mut disps[j]),
                     };
-                    // Ưu tiên HPModes nếu đã có, hoặc cập nhật IR intensity nếu bản chuẩn có thêm
+                    // Ưu tiên HPModes nếu đã có, đồng thời gộp IR intensity / Raman activity từ bản chuẩn
                     match modes_map.get_mut(&mode_idx) {
                         Some((existing, existing_hp)) if *existing_hp && !is_hp => {
                             if existing.ir_intensity.is_none() {
                                 existing.ir_intensity = entry.ir_intensity;
                             }
+                            if existing.raman_activity.is_none() {
+                                existing.raman_activity = entry.raman_activity;
+                            }
                             if existing.symmetry == "-" && entry.symmetry != "-" {
                                 existing.symmetry = entry.symmetry;
                             }
                         }
-                        _ => {
+                        Some((existing, _)) => {
+                            if entry.ir_intensity.is_none() {
+                                entry.ir_intensity = existing.ir_intensity;
+                            }
+                            if entry.raman_activity.is_none() {
+                                entry.raman_activity = existing.raman_activity;
+                            }
+                            if entry.symmetry == "-" && existing.symmetry != "-" {
+                                entry.symmetry = existing.symmetry.clone();
+                            }
+                            modes_map.insert(mode_idx, (entry, is_hp));
+                        }
+                        None => {
                             modes_map.insert(mode_idx, (entry, is_hp));
                         }
                     }
@@ -406,6 +475,7 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
     let mut freqs: BTreeMap<usize, (f32, String)> = BTreeMap::new();
     let mut disps: BTreeMap<usize, Vec<[f32; 3]>> = BTreeMap::new();
     let mut ir_map: BTreeMap<usize, f32> = BTreeMap::new();
+    let mut raman_map: BTreeMap<usize, f32> = BTreeMap::new();
 
     while let Some(line) = read_lossy_line(reader, &mut raw) {
         let trimmed = line.trim();
@@ -422,6 +492,7 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             freqs.clear();
             disps.clear();
             ir_map.clear();
+            raman_map.clear();
             let mut started = false;
             while let Some(fl) = read_lossy_line(reader, &mut raw) {
                 let ft = fl.trim();
@@ -504,21 +575,29 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
 
         if trimmed == "IR SPECTRUM" {
             let mut int_col: Option<usize> = None; // vị trí cột sau "mode:"
-            let mut seen_dashes = false;
+            let mut seen_header = false;
+            let mut seen_table = false;
+            let mut seen_data = false;
             while let Some(il) = read_lossy_line(reader, &mut raw) {
                 let it = il.trim();
-                if !seen_dashes {
+                if !seen_table {
                     if it.contains("Int") && it.contains("eps") {
                         // ORCA 5/6: Mode: freq(0) eps(1) Int(2) T**2(3) ...
                         int_col = Some(2);
+                        seen_header = true;
                     } else if it.contains("T**2") && int_col.is_none() {
                         // ORCA 4: Mode: freq(0) T**2(1) TX(2) TY(3) TZ(4)
                         int_col = Some(1);
+                        seen_header = true;
+                    } else if it.contains("Mode") && it.contains("freq") {
+                        seen_header = true;
                     }
-                    if is_dashes(it) { seen_dashes = true; }
+                    if seen_header && is_dashes(it) {
+                        seen_table = true;
+                    }
                     continue;
                 }
-                if it.is_empty() || it.starts_with("The first") {
+                if (it.is_empty() && seen_data) || it.starts_with("The first") || it.starts_with('*') {
                     break;
                 }
                 if let Some((idx_s, rest)) = it.split_once(':') {
@@ -527,6 +606,47 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
                         let col = int_col.unwrap_or(2);
                         if let Some(v) = w.get(col).and_then(|s| s.parse::<f32>().ok()) {
                             ir_map.insert(idx, v);
+                            seen_data = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if trimmed == "RAMAN SPECTRUM" {
+            let mut act_col: usize = 1; // ORCA: Mode: freq(0) Activity(1) Depolarization(2)
+            let mut seen_header = false;
+            let mut seen_table = false;
+            let mut seen_data = false;
+            while let Some(rl) = read_lossy_line(reader, &mut raw) {
+                let rt = rl.trim();
+                if !seen_table {
+                    if rt.contains("Activity") {
+                        // Xác định cột Activity sau "Mode" và "freq (cm**-1)"
+                        let header_cols: Vec<&str> = rt.split_whitespace().collect();
+                        if let Some(pos) = header_cols.iter().position(|&c| c.eq_ignore_ascii_case("Activity")) {
+                            let unit_tokens = header_cols[..pos].iter().filter(|s| s.starts_with('(')).count();
+                            act_col = pos.saturating_sub(1 + unit_tokens).max(1);
+                        }
+                        seen_header = true;
+                    } else if rt.contains("Mode") && rt.contains("freq") {
+                        seen_header = true;
+                    }
+                    if seen_header && is_dashes(rt) {
+                        seen_table = true;
+                    }
+                    continue;
+                }
+                if (rt.is_empty() && seen_data) || rt.starts_with("The first") || rt.starts_with('*') {
+                    break;
+                }
+                if let Some((idx_s, rest)) = rt.split_once(':') {
+                    if let Ok(idx) = idx_s.trim().parse::<usize>() {
+                        let w: Vec<&str> = rest.split_whitespace().collect();
+                        if let Some(v) = w.get(act_col).and_then(|s| s.parse::<f32>().ok()) {
+                            raman_map.insert(idx, v);
+                            seen_data = true;
                         }
                     }
                 }
@@ -551,6 +671,7 @@ fn parse_orca_vibrations<R: BufRead>(reader: &mut R) -> Option<Vibrations> {
             freq_cm1: freq,
             symmetry: sym,
             ir_intensity: ir_map.get(&raw_idx).copied(),
+            raman_activity: raman_map.get(&raw_idx).copied(),
             disp,
         });
     }

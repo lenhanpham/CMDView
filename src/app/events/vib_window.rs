@@ -10,7 +10,7 @@ impl App {
         match event {
             WindowEvent::CloseRequested => {
                 self.vib_win.want = false;
-                self.ir.want = false;
+                self.spectra.want = false;
                 self.stop_vibration_and_restore();
             }
             WindowEvent::RedrawRequested => return self.draw_vib(),
@@ -75,7 +75,9 @@ impl App {
                 if self.dismiss_error_on_key(&event.logical_key) {
                     return;
                 }
-                if self.handle_vib_scale_key(&event.logical_key) {
+                if self.handle_vib_amp_key(&event.logical_key)
+                    || self.handle_vib_scale_key(&event.logical_key)
+                {
                     self.request_redraw_all();
                     return;
                 }
@@ -105,7 +107,7 @@ impl App {
                     }
                     Key::Character("v" | "V") | Key::Named(NamedKey::Escape) => {
                         self.vib_win.want = false;
-                        self.ir.want = false;
+                        self.spectra.want = false;
                         self.stop_vibration_and_restore();
                     }
                     _ => return,

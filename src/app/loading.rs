@@ -5,6 +5,7 @@ use crate::chem::bonds::Method;
 use crate::chem::{len, sub};
 use crate::io::formats;
 use crate::io::trajectory::{Program, Trajectory};
+use crate::io::vibrations::SpectrumKind;
 use crate::ui::TextInput;
 use std::path::Path;
 
@@ -32,7 +33,8 @@ impl App {
         self.dialogs.error_prompt = None;
         self.traj.step_label = None;
         self.traj.current_step = 0;
-        self.traj.stride_idx = 0;
+        self.traj.stride = 1;
+        self.traj.stride_input = None;
         self.traj.playing = false;
         self.plot.dragging = false;
         self.plot.want = false;
@@ -44,8 +46,10 @@ impl App {
         self.vib_win.hover = None;
         self.vib.scale_factor = 1.0;
         self.vib.scale_input = None;
+        self.vib.amp_input = None;
         self.vib_win.want = false;
-        self.ir.want = false;
+        self.spectra.want = false;
+        self.spectra.kind = SpectrumKind::Ir;
         self.mol.cell = cell;
         self.view.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         self.message = format!("{}: {} atoms", path.display(), atoms.len());
@@ -145,7 +149,8 @@ impl App {
         });
         self.traj.trajectory = Some(traj);
         self.traj.trajectory_path = None;
-        self.traj.stride_idx = 0;
+        self.traj.stride = 1;
+        self.traj.stride_input = None;
         self.traj.playing = false;
         self.plot.dragging = false;
         self.plot.hover = None;
@@ -199,7 +204,8 @@ impl App {
         self.traj.trajectory_path = Some(path.to_path_buf());
         self.traj.step_label = extras.label;
         self.traj.current_step = 0;
-        self.traj.stride_idx = 0;
+        self.traj.stride = 1;
+        self.traj.stride_input = None;
         self.traj.playing = false;
         self.plot.dragging = false;
         self.plot.hover = None;

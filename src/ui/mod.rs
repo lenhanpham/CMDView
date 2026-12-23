@@ -6,6 +6,6 @@ pub(crate) mod text_input;
 pub(crate) mod tooltip;
 pub(crate) mod widgets;
 
-pub(crate) use layout::{ExportBoxLayout, IrLayout, PlotLayout, TrajBoxLayout, VibLayout};
+pub(crate) use layout::{ExportBoxLayout, PlotLayout, SpectraLayout, TrajBoxLayout, VibLayout};
 pub(crate) use text_input::TextInput;
 pub(crate) use tooltip::TooltipState;

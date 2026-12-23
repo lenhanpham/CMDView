@@ -1,5 +1,6 @@
 //! Hộp thoại lưu file gốc theo từng hệ điều hành (không cần thư viện ngoài).
 
+use crate::io::vibrations::SpectrumKind;
 use std::path::{Path, PathBuf};
 
 
@@ -8,7 +9,7 @@ pub enum SaveDialog {
     Structure,
     Csv,
     VibCsv,
-    IrPng,
+    SpectrumPng(SpectrumKind),
 }
 
 pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
@@ -27,7 +28,8 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
         SaveDialog::Structure => format!("{stem}_export.xyz"),
         SaveDialog::Csv => format!("{stem}_energy.csv"),
         SaveDialog::VibCsv => format!("{stem}_vibrations.csv"),
-        SaveDialog::IrPng => format!("{stem}_ir.png"),
+        SaveDialog::SpectrumPng(SpectrumKind::Ir) => format!("{stem}_ir.png"),
+        SaveDialog::SpectrumPng(SpectrumKind::Raman) => format!("{stem}_raman.png"),
     };
     pick_save_path_platform(kind, &dir, &default_name)
 }
@@ -96,9 +98,14 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
             "Export Vibrations CSV",
             "csv",
         ),
-        SaveDialog::IrPng => (
+        SaveDialog::SpectrumPng(SpectrumKind::Ir) => (
             &[("PNG Image (*.png)", "*.png")],
             "Export IR Spectrum PNG",
+            "png",
+        ),
+        SaveDialog::SpectrumPng(SpectrumKind::Raman) => (
+            &[("PNG Image (*.png)", "*.png")],
+            "Export Raman Spectrum PNG",
             "png",
         ),
     };
@@ -154,7 +161,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let mut path = PathBuf::from(String::from_utf16_lossy(&file_buf[..end]));
     if path.extension().is_none() {
         let ext = match kind {
-            SaveDialog::Png | SaveDialog::IrPng => "png",
+            SaveDialog::Png | SaveDialog::SpectrumPng(_) => "png",
             SaveDialog::Csv | SaveDialog::VibCsv => "csv",
             SaveDialog::Structure => match ofn.n_filter_index {
                 2 => "mol",
@@ -176,7 +183,8 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::Structure => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb)",
         SaveDialog::Csv => "Export Energy CSV (.csv)",
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
-        SaveDialog::IrPng => "Export IR Spectrum PNG (.png)",
+        SaveDialog::SpectrumPng(SpectrumKind::Ir) => "Export IR Spectrum PNG (.png)",
+        SaveDialog::SpectrumPng(SpectrumKind::Raman) => "Export Raman Spectrum PNG (.png)",
     };
     let script = format!(
         "POSIX path of (choose file name with prompt \"{prompt}\" default name \"{default_name}\" default location POSIX file \"{}\")",
@@ -201,7 +209,8 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::Structure => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb"),
         SaveDialog::Csv => ("Export Energy CSV", "CSV Data | *.csv"),
         SaveDialog::VibCsv => ("Export Vibrations CSV", "CSV Data | *.csv"),
-        SaveDialog::IrPng => ("Export IR Spectrum PNG", "PNG Image | *.png"),
+        SaveDialog::SpectrumPng(SpectrumKind::Ir) => ("Export IR Spectrum PNG", "PNG Image | *.png"),
+        SaveDialog::SpectrumPng(SpectrumKind::Raman) => ("Export Raman Spectrum PNG", "PNG Image | *.png"),
     };
     if let Ok(out) = std::process::Command::new("zenity")
         .args([

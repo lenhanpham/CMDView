@@ -52,13 +52,23 @@ pub fn save_trajectory_csv(path: &Path, traj: &Trajectory) -> Result<(), String>
     write_trajectory_csv(&mut writer, traj).map_err(|e| format!("Failed to write CSV: {e}"))
 }
 
-/// Xuất bảng tần số dao động (gốc & đã nhân hệ số scale) và cường độ IR ra file CSV
+/// Xuất bảng tần số dao động (gốc & đã nhân hệ số scale), cường độ IR và hoạt độ Raman (nếu có) ra file CSV
 pub fn format_vibrations_csv(vib: &Vibrations, scale_factor: f32) -> String {
-    let mut s = String::from("Mode,Frequency_cm-1,Scaled_Freq_cm-1,Symmetry,IR_Intensity_km_mol\n");
+    let has_raman = vib.has_raman_activities();
+    let mut s = if has_raman {
+        String::from("Mode,Frequency_cm-1,Scaled_Freq_cm-1,Symmetry,IR_Intensity_km_mol,Raman_Activity_A4_amu\n")
+    } else {
+        String::from("Mode,Frequency_cm-1,Scaled_Freq_cm-1,Symmetry,IR_Intensity_km_mol\n")
+    };
     for m in &vib.modes {
         let ir = m.ir_intensity.map(|v| format!("{v:.4}")).unwrap_or_default();
         let scaled = m.freq_cm1 * scale_factor;
-        let _ = writeln!(s, "{},{:.4},{:.4},{},{}", m.index, m.freq_cm1, scaled, csv_escape(&m.symmetry), ir);
+        if has_raman {
+            let raman = m.raman_activity.map(|v| format!("{v:.4}")).unwrap_or_default();
+            let _ = writeln!(s, "{},{:.4},{:.4},{},{},{}", m.index, m.freq_cm1, scaled, csv_escape(&m.symmetry), ir, raman);
+        } else {
+            let _ = writeln!(s, "{},{:.4},{:.4},{},{}", m.index, m.freq_cm1, scaled, csv_escape(&m.symmetry), ir);
+        }
     }
     s
 }

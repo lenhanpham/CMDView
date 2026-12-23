@@ -34,21 +34,24 @@ impl App {
     }
 
 
-    pub(crate) fn export_ir_png(&mut self) {
+    pub(crate) fn export_spectrum_png(&mut self) {
         if self.vib.vibrations.is_none() { return; }
-        let Some(path) = export::pick_save_path(export::SaveDialog::IrPng, self.mol.source_path.as_deref()) else {
+        let kind = self.spectra.kind;
+        let Some(path) = export::pick_save_path(export::SaveDialog::SpectrumPng(kind), self.mol.source_path.as_deref()) else {
             return;
         };
         let (w, h) = (1600i32, 960i32);
         let mut px = vec![0xffffffu32; (w * h) as usize];
         let mut buf = Buffers::default();
         let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
-        self.paint_ir(&mut canvas, 2);
+        self.paint_spectra(&mut canvas, 2);
+        let label = kind.label();
         let msg = match export::save_png(&path, w as u32, h as u32, &px, 300) {
-            Ok(()) => format!("Exported IR PNG: {}", path.display()),
+            Ok(()) => format!("Exported {label} PNG: {}", path.display()),
             Err(e) => e,
         };
-        self.ir.win.set_title(&format!("CMDView — IR Spectrum | {msg}"));
+        let base_title = self.spectra_window_title();
+        self.spectra.win.set_title(&format!("{base_title} | {msg}"));
         self.message = msg;
     }
 

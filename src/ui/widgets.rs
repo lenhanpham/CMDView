@@ -4,21 +4,26 @@ use super::layout::Rect;
 use crate::render::Canvas;
 
 /// Vẽ nút bo góc đồng nhất theo bảng màu chuẩn của CMDView
-/// (Active `#2563EB`, Hover `#DBEAFE`, Inactive `#F3F4F6`, Border `#CBD5E1`, góc bo 4 px).
-pub(crate) fn draw_ui_button(
+/// (Active `#2563EB`, Hover `#DBEAFE`, Inactive `#F3F4F6`, Disabled `#F8FAFC`, Border `#CBD5E1`, góc bo 4 px).
+pub(crate) fn draw_ui_button_state(
     canvas: &mut Canvas,
     r: Rect,
     label: &str,
     active: bool,
     hovered: bool,
+    enabled: bool,
     left_align: bool,
     scale: i32,
 ) {
-    let (bg, border, fg) = match (active, hovered) {
-        (true, true) => (0x1d4ed8, 0x1d4ed8, 0xffffff),
-        (true, false) => (0x2563eb, 0x2563eb, 0xffffff),
-        (false, true) => (0xdbeafe, 0x93c5fd, 0x1e40af),
-        (false, false) => (0xf3f4f6, 0xcbd5e1, 0x1f2937),
+    let (bg, border, fg) = if !enabled {
+        (0xf8fafc, 0xe2e8f0, 0x94a3b8)
+    } else {
+        match (active, hovered) {
+            (true, true) => (0x1d4ed8, 0x1d4ed8, 0xffffff),
+            (true, false) => (0x2563eb, 0x2563eb, 0xffffff),
+            (false, true) => (0xdbeafe, 0x93c5fd, 0x1e40af),
+            (false, false) => (0xf3f4f6, 0xcbd5e1, 0x1f2937),
+        }
     };
     let radius = 4.0 * scale as f32;
     canvas.rounded_rect(r.0, r.1, r.2, r.3, radius, bg, border, 1.0);
@@ -31,6 +36,18 @@ pub(crate) fn draw_ui_button(
     canvas.text_prop(tx, r.1 + (r.3 - 8 * scale) / 2, label, fg, scale);
 }
 
+pub(crate) fn draw_ui_button(
+    canvas: &mut Canvas,
+    r: Rect,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    left_align: bool,
+    scale: i32,
+) {
+    draw_ui_button_state(canvas, r, label, active, hovered, true, left_align, scale);
+}
+
 /// Vẽ nút thanh công cụ / hộp thoại căn giữa chữ theo phong cách đồng nhất.
 pub(crate) fn draw_button_ex(
     canvas: &mut Canvas,
@@ -40,7 +57,20 @@ pub(crate) fn draw_button_ex(
     hovered: bool,
     scale: i32,
 ) {
-    draw_ui_button(canvas, r, label, active, hovered, false, scale);
+    draw_ui_button_state(canvas, r, label, active, hovered, true, false, scale);
+}
+
+/// Vẽ nút thanh công cụ căn giữa chữ có hỗ trợ trạng thái vô hiệu hóa (`enabled = false`).
+pub(crate) fn draw_button_state(
+    canvas: &mut Canvas,
+    r: Rect,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    enabled: bool,
+    scale: i32,
+) {
+    draw_ui_button_state(canvas, r, label, active, hovered, enabled, false, scale);
 }
 
 /// Vẽ nút menu bên trái căn lề trái chữ theo bảng màu chuẩn.
@@ -55,11 +85,12 @@ pub(crate) fn draw_menu_button(
     draw_ui_button(canvas, r, label, active, hovered, true, scale);
 }
 
-/// Mô tả một nút bấm trên thanh công cụ cửa sổ phụ (gồm hình chữ nhật, nhãn, trạng thái bật và tooltip).
+/// Mô tả một nút bấm trên thanh công cụ cửa sổ phụ (gồm hình chữ nhật, nhãn, trạng thái bật/vô hiệu hóa và tooltip).
 pub(crate) struct ToolbarButton<'a> {
     pub(crate) rect: Rect,
     pub(crate) label: &'a str,
     pub(crate) active: bool,
+    pub(crate) enabled: bool,
     pub(crate) tooltip: TooltipSpec<'a>,
 }
 

@@ -3,7 +3,7 @@
 use super::{App, SubWindow};
 use crate::chem::{sub, Atom};
 use crate::io::trajectory::Program;
-use crate::io::vibrations::Vibrations;
+use crate::io::vibrations::{SpectrumKind, Vibrations};
 use crate::render::Canvas;
 use crate::ui::{
     rect,
@@ -29,7 +29,7 @@ impl App {
         self.vib_win.want = !self.vib_win.want;
         if !self.vib_win.want {
             self.stop_vibration_and_restore();
-            self.ir.want = false;
+            self.spectra.want = false;
         }
     }
 
@@ -48,6 +48,7 @@ impl App {
         self.vib.mode = None;
         self.vib.phase = 0.0;
         self.vib.last_tick = None;
+        self.vib.amp_input = None;
         self.vib.scale_input = None;
         if was_active {
             self.restore_vib_equilibrium();
@@ -59,13 +60,39 @@ impl App {
         let Some(m) = vib.modes.get(idx) else { return };
         let scaled = m.freq_cm1 * self.vib.scale_factor;
         let ir = m.ir_intensity.map(|v| format!(" | IR: {v:.1} km/mol")).unwrap_or_default();
+        let raman = m.raman_activity.map(|v| format!(" | Raman: {v:.1} A^4/amu")).unwrap_or_default();
         let imag = if scaled < 0.0 { " [imag]" } else { "" };
         let sf = if (self.vib.scale_factor - 1.0).abs() > 1e-4 {
             format!(" [x{:.4}]", self.vib.scale_factor)
         } else {
             String::new()
         };
-        self.message = format!("Mode #{}: {:.2} cm-1 ({}){}{}{}", m.index, scaled, m.symmetry, imag, sf, ir);
+        self.message = format!("Mode #{}: {:.2} cm-1 ({}){}{}{}{}", m.index, scaled, m.symmetry, imag, sf, ir, raman);
+    }
+
+    pub(crate) fn commit_vib_amp(&mut self) {
+        if let Some(inp) = self.vib.amp_input.take() {
+            if let Ok(val) = inp.text.trim().parse::<f32>() {
+                if val.is_finite() && val > 0.0 {
+                    self.vib.amp = val.clamp(0.05, 2.50);
+                    self.apply_vib_frame();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_vib_amp_key(&mut self, key: &Key) -> bool {
+        let Some(input) = self.vib.amp_input.as_mut() else { return false };
+        match key.as_ref() {
+            Key::Named(NamedKey::Enter) => self.commit_vib_amp(),
+            Key::Named(NamedKey::Escape) => {
+                self.vib.amp_input = None;
+            }
+            _ => {
+                input.handle_key(key, self.input.mods);
+            }
+        }
+        true
     }
 
     pub(crate) fn commit_vib_scale(&mut self) {
@@ -161,20 +188,22 @@ impl App {
         let gap = 6 * scale;
         let play_r = (10 * scale, by, 54 * scale, bh);
         let minus_r = (play_r.0 + play_r.2 + gap, by, 22 * scale, bh);
-        let amp_lbl_w = 52 * scale;
-        let plus_r = (minus_r.0 + minus_r.2 + amp_lbl_w, by, 22 * scale, bh);
+        let amp_w = 48 * scale;
+        let amp_r = (minus_r.0 + minus_r.2 + 2 * scale, by, amp_w, bh);
+        let plus_r = (amp_r.0 + amp_r.2 + 2 * scale, by, 22 * scale, bh);
         let vec_r = (plus_r.0 + plus_r.2 + gap * 2, by, 44 * scale, bh);
-        let ir_r = (vec_r.0 + vec_r.2 + gap, by, 38 * scale, bh);
-        let csv_r = (ir_r.0 + ir_r.2 + gap, by, 42 * scale, bh);
+        let spectra_r = (vec_r.0 + vec_r.2 + gap, by, 54 * scale, bh);
+        let csv_r = (spectra_r.0 + spectra_r.2 + gap, by, 42 * scale, bh);
         let coords_r = (csv_r.0 + csv_r.2 + gap, by, 54 * scale, bh);
-        let scale_lbl_x = coords_r.0 + coords_r.2 + 12 * scale;
+        let scale_lbl_x = coords_r.0 + coords_r.2 + 8 * scale;
         let scale_r = (scale_lbl_x + 50 * scale, by, 76 * scale, bh);
         VibLayout {
             play_r,
             minus_r,
+            amp_r,
             plus_r,
             vec_r,
-            ir_r,
+            spectra_r,
             csv_r,
             coords_r,
             scale_lbl_x,
@@ -205,9 +234,13 @@ impl App {
 
         let toolbar_btns = self.vib_toolbar_buttons(&lay);
         self.vib_win.win.paint_toolbar(canvas, &toolbar_btns, scale);
-        let amp_txt = format!("{:.2}A", self.vib.amp);
-        let amp_x = lay.minus_r.0 + lay.minus_r.2 + (52 * scale - amp_txt.len() as i32 * 8 * scale) / 2;
-        canvas.text(amp_x, lay.minus_r.1 + (lay.minus_r.3 - 8 * scale) / 2, &amp_txt, 0x334155, scale);
+        if let Some(inp) = &self.vib.amp_input {
+            inp.paint(canvas, lay.amp_r, scale);
+        } else {
+            canvas.rect(lay.amp_r.0, lay.amp_r.1, lay.amp_r.2, lay.amp_r.3, 0xffffff, 0x94a3b8, 1.0);
+            let amp_txt = format!("{:.2}", self.vib.amp);
+            canvas.text(lay.amp_r.0 + 6 * scale, lay.amp_r.1 + (lay.amp_r.3 - 8 * scale) / 2, &amp_txt, 0x0f172a, scale);
+        }
 
         // Ô nhập hệ số hiệu chỉnh tần số (Scale factor, mặc định 1.0000)
         canvas.text(lay.scale_lbl_x, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, "Scale:", 0x334155, scale);
@@ -219,14 +252,22 @@ impl App {
             canvas.text(lay.scale_r.0 + 6 * scale, lay.scale_r.1 + (lay.scale_r.3 - 8 * scale) / 2, &scale_txt, 0x0f172a, scale);
         }
 
-        // Thanh tiêu đề cột bảng tần số
+        // Thanh tiêu đề cột bảng tần số (tự động thêm cột Raman khi tệp có dữ liệu Raman)
+        let has_raman = vib.has_raman_activities();
         canvas.rect(0, 54 * scale, w, 20 * scale, 0xe2e8f0, 0xcbd5e1, 1.0);
-        let (c_idx, c_freq, c_sym, c_ir) = (12 * scale, 64 * scale, 210 * scale, 300 * scale);
+        let (c_idx, c_freq, c_sym, c_ir, c_raman) = if has_raman {
+            (10 * scale, 46 * scale, 152 * scale, 212 * scale, 326 * scale)
+        } else {
+            (12 * scale, 64 * scale, 210 * scale, 300 * scale, 0)
+        };
         let hdr_y = 60 * scale;
         canvas.text(c_idx, hdr_y, "#", 0x1e293b, scale);
         canvas.text(c_freq, hdr_y, "Freq (cm-1)", 0x1e293b, scale);
         canvas.text(c_sym, hdr_y, "Sym", 0x1e293b, scale);
         canvas.text(c_ir, hdr_y, "IR (km/mol)", 0x1e293b, scale);
+        if has_raman {
+            canvas.text(c_raman, hdr_y, "Raman (A^4/amu)", 0x1e293b, scale);
+        }
 
         let visible = ((h - lay.table_top).max(0) / lay.row_h) as usize;
         let max_scroll = vib.modes.len().saturating_sub(visible);
@@ -265,6 +306,10 @@ impl App {
             canvas.text(c_sym, ty, &m.symmetry, 0x334155, scale);
             let ir_s = m.ir_intensity.map(|v| format!("{v:8.2}")).unwrap_or_else(|| "     -".into());
             canvas.text(c_ir, ty, &ir_s, 0x475569, scale);
+            if has_raman {
+                let raman_s = m.raman_activity.map(|v| format!("{v:8.2}")).unwrap_or_else(|| "     -".into());
+                canvas.text(c_raman, ty, &raman_s, 0x475569, scale);
+            }
         }
 
         // Thanh cuộn dọc mảnh bên phải nếu danh sách dài hơn khung hiển thị
@@ -278,12 +323,18 @@ impl App {
         self.vib_win.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
     }
 
-    pub(crate) fn vib_toolbar_buttons(&self, lay: &VibLayout) -> [ToolbarButton<'_>; 7] {
+    fn build_vib_buttons<'a>(
+        lay: &VibLayout,
+        playing: bool,
+        vectors: bool,
+        spectra_open: bool,
+    ) -> [ToolbarButton<'a>; 7] {
         [
             ToolbarButton {
                 rect: lay.play_r,
-                label: if self.vib.playing { "Pause" } else { "Play" },
-                active: self.vib.playing,
+                label: if playing { "Pause" } else { "Play" },
+                active: playing,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Play / pause",
                     shortcut: "Space",
@@ -294,6 +345,7 @@ impl App {
                 rect: lay.minus_r,
                 label: "-",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Decrease amplitude",
                     shortcut: "",
@@ -304,6 +356,7 @@ impl App {
                 rect: lay.plus_r,
                 label: "+",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Increase amplitude",
                     shortcut: "",
@@ -313,7 +366,8 @@ impl App {
             ToolbarButton {
                 rect: lay.vec_r,
                 label: "Vec",
-                active: self.vib.vectors,
+                active: vectors,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "3D vectors",
                     shortcut: "",
@@ -321,29 +375,32 @@ impl App {
                 },
             },
             ToolbarButton {
-                rect: lay.ir_r,
-                label: "IR",
-                active: self.ir.want,
+                rect: lay.spectra_r,
+                label: "Spectra",
+                active: spectra_open,
+                enabled: true,
                 tooltip: TooltipSpec {
-                    title: "IR spectrum",
+                    title: "Spectra",
                     shortcut: "",
-                    desc: "Open or close the simulated IR spectrum window.",
+                    desc: "Open or close simulated IR / Raman spectra.",
                 },
             },
             ToolbarButton {
                 rect: lay.csv_r,
                 label: "CSV",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Export CSV",
                     shortcut: "C",
-                    desc: "Save frequencies and IR intensities to CSV.",
+                    desc: "Save frequencies and intensities to CSV.",
                 },
             },
             ToolbarButton {
                 rect: lay.coords_r,
                 label: "Coords",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Save coordinates",
                     shortcut: "",
@@ -353,6 +410,10 @@ impl App {
         ]
     }
 
+    pub(crate) fn vib_toolbar_buttons(&self, lay: &VibLayout) -> [ToolbarButton<'_>; 7] {
+        Self::build_vib_buttons(lay, self.vib.playing, self.vib.vectors, self.spectra.want)
+    }
+
     pub(crate) fn trigger_vib_button(&mut self, idx: usize) -> bool {
         match idx {
             0 => {
@@ -360,12 +421,14 @@ impl App {
                 true
             }
             1 => {
-                self.vib.amp = (self.vib.amp - 0.10).clamp(0.10, 1.20);
+                self.vib.amp_input = None;
+                self.vib.amp = (self.vib.amp - 0.10).clamp(0.05, 2.50);
                 self.apply_vib_frame();
                 true
             }
             2 => {
-                self.vib.amp = (self.vib.amp + 0.10).clamp(0.10, 1.20);
+                self.vib.amp_input = None;
+                self.vib.amp = (self.vib.amp + 0.10).clamp(0.05, 2.50);
                 self.apply_vib_frame();
                 true
             }
@@ -377,7 +440,14 @@ impl App {
                 true
             }
             4 => {
-                self.ir.want = !self.ir.want;
+                self.spectra.want = !self.spectra.want;
+                if self.spectra.want {
+                    let default_kind = match &self.vib.vibrations {
+                        Some(v) if !v.has_ir_intensities() && v.has_raman_activities() => SpectrumKind::Raman,
+                        _ => SpectrumKind::Ir,
+                    };
+                    self.spectra.kind = default_kind;
+                }
                 true
             }
             5 => {
@@ -397,7 +467,21 @@ impl App {
     pub(crate) fn vib_mouse_down(&mut self) -> bool {
         let scale = self.vib_scale();
         let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
+        if rect::contains(lay.amp_r, self.vib_win.win.mouse) {
+            if self.vib.scale_input.is_some() {
+                self.commit_vib_scale();
+            }
+            let just_opened = self.vib.amp_input.is_none();
+            let inp = self.vib.amp_input.get_or_insert_with(|| {
+                TextInput::new_selected(format!("{:.2}", self.vib.amp), true, 6)
+            });
+            inp.mouse_down(self.vib_win.win.mouse.0, lay.amp_r.0, scale, just_opened);
+            return true;
+        }
         if rect::contains(lay.scale_r, self.vib_win.win.mouse) {
+            if self.vib.amp_input.is_some() {
+                self.commit_vib_amp();
+            }
             let just_opened = self.vib.scale_input.is_none();
             let inp = self.vib.scale_input.get_or_insert_with(|| {
                 TextInput::new_selected(format!("{:.4}", self.vib.scale_factor), true, 7)
@@ -415,24 +499,17 @@ impl App {
     pub(crate) fn vib_mouse_move_at(&mut self, now: Instant) -> bool {
         let scale = self.vib_scale();
         let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
+        if let Some(inp) = self.vib.amp_input.as_mut() {
+            if inp.dragging {
+                return inp.mouse_move(self.vib_win.win.mouse.0, lay.amp_r.0, scale);
+            }
+        }
         if let Some(inp) = self.vib.scale_input.as_mut() {
             if inp.dragging {
                 return inp.mouse_move(self.vib_win.win.mouse.0, lay.scale_r.0, scale);
             }
         }
-        let play_lbl = if self.vib.playing { "Pause" } else { "Play" };
-        let playing = self.vib.playing;
-        let vectors = self.vib.vectors;
-        let ir_want = self.ir.want;
-        let btns = [
-            ToolbarButton { rect: lay.play_r, label: play_lbl, active: playing, tooltip: TooltipSpec { title: "Play / pause", shortcut: "Space", desc: "Animate or pause the selected normal mode." } },
-            ToolbarButton { rect: lay.minus_r, label: "-", active: false, tooltip: TooltipSpec { title: "Decrease amplitude", shortcut: "", desc: "Reduce vibrational displacement amplitude." } },
-            ToolbarButton { rect: lay.plus_r, label: "+", active: false, tooltip: TooltipSpec { title: "Increase amplitude", shortcut: "", desc: "Increase vibrational displacement amplitude." } },
-            ToolbarButton { rect: lay.vec_r, label: "Vec", active: vectors, tooltip: TooltipSpec { title: "3D vectors", shortcut: "", desc: "Show or hide 3D atomic displacement arrows." } },
-            ToolbarButton { rect: lay.ir_r, label: "IR", active: ir_want, tooltip: TooltipSpec { title: "IR spectrum", shortcut: "", desc: "Open or close the simulated IR spectrum window." } },
-            ToolbarButton { rect: lay.csv_r, label: "CSV", active: false, tooltip: TooltipSpec { title: "Export CSV", shortcut: "C", desc: "Save frequencies and IR intensities to CSV." } },
-            ToolbarButton { rect: lay.coords_r, label: "Coords", active: false, tooltip: TooltipSpec { title: "Save coordinates", shortcut: "", desc: "Export current displaced geometry to file." } },
-        ];
+        let btns = Self::build_vib_buttons(&lay, self.vib.playing, self.vib.vectors, self.spectra.want);
         let mut changed = self.vib_win.win.update_toolbar_hover_at(&btns, now);
         let hover = if self.vib_win.win.mouse.1 >= lay.table_top as f32 {
             let idx = self.vib_win.scroll + ((self.vib_win.win.mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
@@ -448,6 +525,12 @@ impl App {
     }
 
     pub(crate) fn vib_mouse_up(&mut self) -> bool {
+        if let Some(inp) = self.vib.amp_input.as_mut() {
+            if inp.dragging {
+                inp.mouse_up();
+                return true;
+            }
+        }
         if let Some(inp) = self.vib.scale_input.as_mut() {
             if inp.dragging {
                 inp.mouse_up();
@@ -461,19 +544,35 @@ impl App {
         let scale = self.vib_scale();
         let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
         let mouse = self.vib_win.win.mouse;
+        if rect::contains(lay.amp_r, mouse) {
+            if self.vib.scale_input.is_some() {
+                self.commit_vib_scale();
+            }
+            if self.vib.amp_input.is_none() {
+                self.vib.amp_input = Some(TextInput::new_selected(format!("{:.2}", self.vib.amp), true, 6));
+            }
+            return true;
+        }
         if rect::contains(lay.scale_r, mouse) {
+            if self.vib.amp_input.is_some() {
+                self.commit_vib_amp();
+            }
             if self.vib.scale_input.is_none() {
                 self.vib.scale_input = Some(TextInput::new_selected(format!("{:.4}", self.vib.scale_factor), true, 7));
             }
             return true;
         }
         let mut changed = false;
+        if self.vib.amp_input.is_some() {
+            self.commit_vib_amp();
+            changed = true;
+        }
         if self.vib.scale_input.is_some() {
             self.commit_vib_scale();
             changed = true;
         }
         let btn_rects = [
-            lay.play_r, lay.minus_r, lay.plus_r, lay.vec_r, lay.ir_r, lay.csv_r, lay.coords_r,
+            lay.play_r, lay.minus_r, lay.plus_r, lay.vec_r, lay.spectra_r, lay.csv_r, lay.coords_r,
         ];
         if let Some(idx) = btn_rects.iter().position(|&r| rect::contains(r, mouse)) {
             self.vib_win.win.btn_focus = None;

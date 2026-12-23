@@ -4,7 +4,7 @@ use crate::chem::{len, sub};
 use crate::io::export;
 use crate::render::{Buffers, Canvas};
 use crate::io::trajectory::Program;
-use crate::io::vibrations::Vibrations;
+use crate::io::vibrations::{SpectrumKind, Vibrations};
 use std::path::Path;
 use winit::keyboard::{Key, NamedKey};
 
@@ -102,7 +102,7 @@ IR SPECTRUM
     let mut app = App::new();
     app.vib.vibrations = Some(g_vib);
     app.vib_win.win.size = (540, 520);
-    app.ir.win.size = (680, 400);
+    app.spectra.win.size = (700, 420);
     app.view.size = 2.0;
 
     // Nhấp vào dòng thứ 2 (mode #2: 1638.45 cm-1) trong bảng tần số
@@ -171,41 +171,49 @@ IR SPECTRUM
     assert!(vib_ref.ir_intensity_at(1638.45 * 0.9614, 24.0, 0.9614) > 70.0);
     assert!(vib_ref.ir_intensity_at(1638.45, 24.0, 0.9614) < 5.0);
 
-    // Bật cửa sổ phổ IR bằng nút [IR], nhấp gần đỉnh 3802.12 * 0.9614 = 3655.36 cm-1 để nhảy sang mode #3
-    app.vib_win.win.mouse = ((lay.ir_r.0 + lay.ir_r.2 / 2) as f32, (lay.ir_r.1 + lay.ir_r.3 / 2) as f32);
+    // Bật cửa sổ phổ Spectra bằng nút [Spectra], mặc định IR; nút Raman phải vô hiệu hóa vì không có dữ liệu Raman
+    app.vib_win.win.mouse = ((lay.spectra_r.0 + lay.spectra_r.2 / 2) as f32, (lay.spectra_r.1 + lay.spectra_r.3 / 2) as f32);
     assert!(app.click_vib());
-    assert!(app.ir.want);
+    assert!(app.spectra.want);
+    assert_eq!(app.spectra.kind, SpectrumKind::Ir);
+    assert!(!app.has_raman());
 
-    let ir_lay = app.ir_layout(680, 400, 1);
-    let (nu_min, nu_max) = app.ir_wavenumber_range();
-    let x_3802_scaled = ir_lay.plot_r.0 as f32 + ((nu_max - 3802.12 * 0.9614) / (nu_max - nu_min)) * ir_lay.plot_r.2 as f32;
-    app.ir.win.mouse = (x_3802_scaled, (ir_lay.plot_r.1 + ir_lay.plot_r.3 / 2) as f32);
-    assert!(app.click_ir());
+    let sp_lay = app.spectra_layout(700, 420, 1);
+    // Nhấp vào nút Raman khi bị vô hiệu hóa không đổi sang Raman
+    app.spectra.win.mouse = ((sp_lay.raman_r.0 + sp_lay.raman_r.2 / 2) as f32, (sp_lay.raman_r.1 + sp_lay.raman_r.3 / 2) as f32);
+    assert!(!app.click_spectra());
+    assert_eq!(app.spectra.kind, SpectrumKind::Ir);
+
+    // Trục số sóng đồng nhất 0 -> 4000 cm⁻¹ (tăng dần từ trái sang phải, giống GaussView)
+    let (nu_min, nu_max) = app.spectra_wavenumber_range();
+    let x_3802_scaled = sp_lay.plot_r.0 as f32 + ((3802.12 * 0.9614 - nu_min) / (nu_max - nu_min)) * sp_lay.plot_r.2 as f32;
+    app.spectra.win.mouse = (x_3802_scaled, (sp_lay.plot_r.1 + sp_lay.plot_r.3 / 2) as f32);
+    assert!(app.click_spectra());
     assert_eq!(app.vib.mode, Some(2));
 
     // Chuyển đổi Absorb <-> Trans %, bật/tắt vạch phổ dọc (Sticks) và lưới nền (Grid)
-    assert!(!app.ir.transmittance);
-    app.ir.win.mouse = ((ir_lay.mode_r.0 + ir_lay.mode_r.2 / 2) as f32, (ir_lay.mode_r.1 + ir_lay.mode_r.3 / 2) as f32);
-    assert!(app.click_ir());
-    assert!(app.ir.transmittance);
+    assert!(!app.spectra.transmittance);
+    app.spectra.win.mouse = ((sp_lay.mode_r.0 + sp_lay.mode_r.2 / 2) as f32, (sp_lay.mode_r.1 + sp_lay.mode_r.3 / 2) as f32);
+    assert!(app.click_spectra());
+    assert!(app.spectra.transmittance);
 
-    assert!(app.ir.show_sticks && app.ir.show_grid);
-    app.ir.win.mouse = ((ir_lay.sticks_r.0 + ir_lay.sticks_r.2 / 2) as f32, (ir_lay.sticks_r.1 + ir_lay.sticks_r.3 / 2) as f32);
-    assert!(app.click_ir());
-    assert!(!app.ir.show_sticks);
-    app.ir.win.mouse = ((ir_lay.grid_r.0 + ir_lay.grid_r.2 / 2) as f32, (ir_lay.grid_r.1 + ir_lay.grid_r.3 / 2) as f32);
-    assert!(app.click_ir());
-    assert!(!app.ir.show_grid);
+    assert!(app.spectra.show_sticks && app.spectra.show_grid);
+    app.spectra.win.mouse = ((sp_lay.sticks_r.0 + sp_lay.sticks_r.2 / 2) as f32, (sp_lay.sticks_r.1 + sp_lay.sticks_r.3 / 2) as f32);
+    assert!(app.click_spectra());
+    assert!(!app.spectra.show_sticks);
+    app.spectra.win.mouse = ((sp_lay.grid_r.0 + sp_lay.grid_r.2 / 2) as f32, (sp_lay.grid_r.1 + sp_lay.grid_r.3 / 2) as f32);
+    assert!(app.click_spectra());
+    assert!(!app.spectra.show_grid);
 
     // Khi tắt Sticks & Grid, giữa đỉnh chọn không còn đường thẳng đứng màu cam kéo xuống đáy
-    app.ir.transmittance = false;
-    let mut clean_px = vec![0xffffffu32; 680 * 400];
+    app.spectra.transmittance = false;
+    let mut clean_px = vec![0xffffffu32; 700 * 420];
     let mut clean_buf = Buffers::default();
-    let mut clean_can = Canvas { px: &mut clean_px, buf: &mut clean_buf, w: 680, h: 400 };
-    app.paint_ir(&mut clean_can, 1);
-    let mid_y = (ir_lay.plot_r.1 + ir_lay.plot_r.3 * 3 / 4) as usize;
+    let mut clean_can = Canvas { px: &mut clean_px, buf: &mut clean_buf, w: 700, h: 420 };
+    app.paint_spectra(&mut clean_can, 1);
+    let mid_y = (sp_lay.plot_r.1 + sp_lay.plot_r.3 * 3 / 4) as usize;
     let peak_x = x_3802_scaled.round() as usize;
-    assert_eq!(clean_px[mid_y * 680 + peak_x], 0xffffff, "vertical stick line should be hidden");
+    assert_eq!(clean_px[mid_y * 700 + peak_x], 0xffffff, "vertical stick line should be hidden");
 
     // Kiểm tra xuất CSV tần số (cả gốc và đã scale) & IR
     let csv = export::format_vibrations_csv(app.vib.vibrations.as_ref().unwrap(), app.vib.scale_factor);
@@ -226,37 +234,209 @@ IR SPECTRUM
     assert!(app.vib.scale_input.is_none());
     assert!((app.vib.scale_factor - 0.9614).abs() < 1e-4);
 
+    // Kiểm tra chỉnh sửa trực tiếp biên độ (Amp) giống như ô Scale, rồi khôi phục bằng nút +/-
+    app.vib_win.win.mouse = ((lay.amp_r.0 + lay.amp_r.2 / 2) as f32, (lay.amp_r.1 + lay.amp_r.3 / 2) as f32);
+    assert!(app.vib_mouse_down());
+    assert!(app.vib_mouse_up());
+    assert_eq!(app.vib.amp_input.as_ref().map(|i| i.text.as_str()), Some("0.45"));
+    assert_eq!(app.vib.amp_input.as_ref().map(|i| i.sel_range()), Some((0, 4)));
+    assert!(app.handle_vib_amp_key(&Key::Named(NamedKey::Delete)));
+    for ch in ["0", ".", "8", "5"] {
+        assert!(app.handle_vib_amp_key(&Key::Character(ch.into())));
+    }
+    assert!(app.handle_vib_amp_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.vib.amp_input.is_none());
+    assert!((app.vib.amp - 0.85).abs() < 1e-4);
+
+    // Bấm Esc hủy chỉnh sửa Amp giữ nguyên 0.85; bấm nút '-' giảm xuống 0.75
+    assert!(app.vib_mouse_down());
+    assert!(app.vib_mouse_up());
+    assert!(app.handle_vib_amp_key(&Key::Character("1".into())));
+    assert!(app.handle_vib_amp_key(&Key::Named(NamedKey::Escape)));
+    assert!(app.vib.amp_input.is_none());
+    assert!((app.vib.amp - 0.85).abs() < 1e-4);
+
+    app.vib_win.win.mouse = ((lay.minus_r.0 + lay.minus_r.2 / 2) as f32, (lay.minus_r.1 + lay.minus_r.3 / 2) as f32);
+    assert!(app.click_vib());
+    assert!((app.vib.amp - 0.75).abs() < 1e-4);
+
     // Kiểm tra dừng dao động khôi phục đúng vị trí cân bằng
     app.stop_vibration_and_restore();
     assert!(len(sub(app.mol.atoms[1].p, eq_h)) < 1e-4);
 
-    // Vẽ thử cửa sổ Vibrations và cửa sổ IR Spectrum nếu có yêu cầu kiểm tra trực quan
+    // Vẽ thử cửa sổ Vibrations và cửa sổ Spectra nếu có yêu cầu kiểm tra trực quan
     if let Ok(dir) = std::env::var("CMDVIEW_TEST_VIB_DIR") {
         app.select_vib_mode(1);
         app.vib.vectors = true;
-        let mut vpx = vec![0xffffffu32; 480 * 520];
+        let mut vpx = vec![0xffffffu32; 540 * 520];
         let mut vbuf = Buffers::default();
-        let mut vcan = Canvas { px: &mut vpx, buf: &mut vbuf, w: 480, h: 520 };
+        let mut vcan = Canvas { px: &mut vpx, buf: &mut vbuf, w: 540, h: 520 };
         app.paint_vib(&mut vcan, 1);
-        export::save_png(Path::new(&format!("{dir}/vib_table.png")), 480, 520, &vpx, 96).unwrap();
+        export::save_png(Path::new(&format!("{dir}/vib_table.png")), 540, 520, &vpx, 96).unwrap();
 
-        app.ir.transmittance = false;
-        app.ir.show_sticks = false;
-        app.ir.show_grid = false;
-        let mut ipx = vec![0xffffffu32; 680 * 400];
+        app.spectra.transmittance = false;
+        app.spectra.show_sticks = false;
+        app.spectra.show_grid = false;
+        let mut ipx = vec![0xffffffu32; 700 * 420];
         let mut ibuf = Buffers::default();
-        let mut ican = Canvas { px: &mut ipx, buf: &mut ibuf, w: 680, h: 400 };
-        app.paint_ir(&mut ican, 1);
-        export::save_png(Path::new(&format!("{dir}/ir_spectrum_clean.png")), 680, 400, &ipx, 96).unwrap();
+        let mut ican = Canvas { px: &mut ipx, buf: &mut ibuf, w: 700, h: 420 };
+        app.paint_spectra(&mut ican, 1);
+        export::save_png(Path::new(&format!("{dir}/ir_spectrum_clean.png")), 700, 420, &ipx, 96).unwrap();
 
-        app.ir.show_sticks = true;
-        app.ir.show_grid = true;
+        app.spectra.show_sticks = true;
+        app.spectra.show_grid = true;
         ipx.fill(0xffffff);
-        let mut ican2 = Canvas { px: &mut ipx, buf: &mut ibuf, w: 680, h: 400 };
-        app.paint_ir(&mut ican2, 1);
-        export::save_png(Path::new(&format!("{dir}/ir_spectrum.png")), 680, 400, &ipx, 96).unwrap();
+        let mut ican2 = Canvas { px: &mut ipx, buf: &mut ibuf, w: 700, h: 420 };
+        app.paint_spectra(&mut ican2, 1);
+        export::save_png(Path::new(&format!("{dir}/ir_spectrum.png")), 700, 420, &ipx, 96).unwrap();
 
         let mpx = render(&mut app, 600, 480);
         export::save_png(Path::new(&format!("{dir}/vib_3d_vectors.png")), 600, 480, &mpx, 96).unwrap();
     }
+}
+
+#[test]
+fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
+    // 1. Gaussian 16 water-raman.log (3 modes với cả IR và Raman Activity)
+    let water = Vibrations::from_file(Path::new("tests/water-raman.log")).unwrap();
+    assert_eq!(water.program, Program::Gaussian);
+    assert_eq!(water.modes.len(), 3);
+    assert!(water.has_ir_intensities());
+    assert!(water.has_raman_activities());
+    assert!((water.modes[0].freq_cm1 - 1725.1382).abs() < 1e-2);
+    assert!((water.modes[0].raman_activity.unwrap() - 7.1713).abs() < 1e-2);
+    assert!((water.modes[1].raman_activity.unwrap() - 74.5615).abs() < 1e-2);
+    assert!((water.modes[2].raman_activity.unwrap() - 37.2721).abs() < 1e-2);
+
+    // 2. Gaussian 09 2-methyloxirane_Raman.out (.out extension) và Gaussian 16 raman.log (nhiều block)
+    let oxirane = Vibrations::from_file(Path::new("tests/2-methyloxirane_Raman.out")).unwrap();
+    assert_eq!(oxirane.program, Program::Gaussian);
+    assert!(oxirane.has_raman_activities());
+    assert_eq!(oxirane.modes.len(), 24);
+    assert!((oxirane.modes[0].raman_activity.unwrap() - 0.1552).abs() < 1e-2);
+
+    let cluster = Vibrations::from_file(Path::new("tests/raman.log")).unwrap();
+    assert_eq!(cluster.program, Program::Gaussian);
+    assert!(cluster.has_raman_activities());
+    assert!(cluster.modes.len() >= 48);
+    assert!((cluster.modes[0].raman_activity.unwrap() - 6.8374).abs() < 1e-2);
+
+    // 3. ORCA raman-orca.out (RAMAN SPECTRUM section)
+    let orca = Vibrations::from_file(Path::new("tests/raman-orca.out")).unwrap();
+    assert_eq!(orca.program, Program::Orca);
+    assert_eq!(orca.modes.len(), 3);
+    assert!(orca.has_ir_intensities());
+    assert!(orca.has_raman_activities());
+    assert!((orca.modes[0].ir_intensity.unwrap() - 170.81).abs() < 1e-2);
+    assert!((orca.modes[1].ir_intensity.unwrap() - 33.55).abs() < 1e-2);
+    assert!((orca.modes[2].ir_intensity.unwrap() - 270.58).abs() < 1e-2);
+    assert!((orca.modes[0].raman_activity.unwrap() - 13.311743).abs() < 1e-2);
+    assert!((orca.modes[1].raman_activity.unwrap() - 270.981350).abs() < 1e-2);
+    assert!((orca.modes[2].raman_activity.unwrap() - 78.449395).abs() < 1e-2);
+
+    // 4. Kiểm tra CSV tự động thêm cột Raman_Activity_A4_amu khi có dữ liệu Raman
+    let csv = export::format_vibrations_csv(&water, 1.0);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "Mode,Frequency_cm-1,Scaled_Freq_cm-1,Symmetry,IR_Intensity_km_mol,Raman_Activity_A4_amu"
+    );
+    let row2: Vec<&str> = lines[2].split(',').collect();
+    assert_eq!(row2.len(), 6);
+    assert!((row2[5].parse::<f32>().unwrap() - 74.5615).abs() < 1e-3);
+
+    // 5. Mở cửa sổ Spectra từ Vibrations: mặc định IR, nhấp nút Raman để chuyển sang Raman
+    let mut app = App::new();
+    app.vib.vibrations = Some(water);
+    app.vib_win.win.size = (540, 520);
+    app.spectra.win.size = (700, 420);
+
+    let vlay = app.vib_layout(540, 520, 1);
+    app.vib_win.win.mouse = ((vlay.spectra_r.0 + vlay.spectra_r.2 / 2) as f32, (vlay.spectra_r.1 + vlay.spectra_r.3 / 2) as f32);
+    assert!(app.click_vib());
+    assert!(app.spectra.want);
+    assert_eq!(app.spectra.kind, SpectrumKind::Ir);
+
+    // Nhấp nút Raman trong cửa sổ Spectra -> chuyển sang Raman, nút Absorb/Trans % bị vô hiệu hóa
+    let slay = app.spectra_layout(700, 420, 1);
+    app.spectra.win.mouse = ((slay.raman_r.0 + slay.raman_r.2 / 2) as f32, (slay.raman_r.1 + slay.raman_r.3 / 2) as f32);
+    assert!(app.click_spectra());
+    assert_eq!(app.spectra.kind, SpectrumKind::Raman);
+    assert_eq!(app.spectra_window_title(), "CMDView — Spectra (Raman)");
+    assert!(!app.spectra_enabled_mask()[4]);
+
+    // Nhấp nút Absorb/Trans % khi đang ở chế độ Raman không thay đổi transmittance
+    app.spectra.win.mouse = ((slay.mode_r.0 + slay.mode_r.2 / 2) as f32, (slay.mode_r.1 + slay.mode_r.3 / 2) as f32);
+    assert!(!app.click_spectra());
+    assert!(!app.spectra.transmittance);
+
+    // Kiểm tra cường độ Raman Lorentzian tại đỉnh 3826.03 cm-1 (> 70) và nhấp đỉnh chọn mode #2 (index 1)
+    let vib_ref = app.vib.vibrations.as_ref().unwrap();
+    assert!(vib_ref.spectrum_intensity_at(SpectrumKind::Raman, 3826.0263, 24.0, 1.0) > 70.0);
+    let (nu_min, nu_max) = app.spectra_wavenumber_range();
+    let x_peak = slay.plot_r.0 as f32 + ((3826.0263 - nu_min) / (nu_max - nu_min)) * slay.plot_r.2 as f32;
+    app.spectra.win.mouse = (x_peak, (slay.plot_r.1 + slay.plot_r.3 / 2) as f32);
+    assert!(app.click_spectra());
+    assert_eq!(app.vib.mode, Some(1));
+    assert!(app.message.contains("Raman: 74.6 A^4/amu"));
+
+    // Vẽ cửa sổ Spectra ở chế độ Raman: nút Raman màu Active (#2563EB), nút Absorb màu Disabled (#F8FAFC), đường phổ màu xanh dương (#2563EB)
+    let mut spx = vec![0xffffffu32; 700 * 420];
+    let mut sbuf = Buffers::default();
+    let mut scan = Canvas { px: &mut spx, buf: &mut sbuf, w: 700, h: 420 };
+    app.paint_spectra(&mut scan, 1);
+    assert_eq!(spx[((slay.raman_r.1 + 4) * 700 + slay.raman_r.0 + 4) as usize], 0x2563eb);
+    assert_eq!(spx[((slay.ir_r.1 + 4) * 700 + slay.ir_r.0 + 4) as usize], 0xf3f4f6);
+    assert_eq!(spx[((slay.mode_r.1 + 4) * 700 + slay.mode_r.0 + 4) as usize], 0xf8fafc);
+
+    // Vẽ bảng Vibrations có cột Raman không lỗi
+    let mut vpx = vec![0xffffffu32; 540 * 520];
+    let mut vbuf = Buffers::default();
+    let mut vcan = Canvas { px: &mut vpx, buf: &mut vbuf, w: 540, h: 520 };
+    app.paint_vib(&mut vcan, 1);
+    assert!(vpx.iter().any(|&c| c != 0xffffff));
+
+    // Kiểm tra điều hướng Tab trong cửa sổ Spectra bỏ qua nút Absorb khi đang xem Raman
+    let mask = app.spectra_enabled_mask();
+    app.spectra.win.btn_focus = Some(3); // Sticks
+    assert!(app.spectra.win.step_toolbar_focus_enabled(&mask, 1));
+    assert_eq!(app.spectra.win.btn_focus, Some(5)); // Nhảy qua 4 (mode_r disabled) sang 5 (PNG)
+
+    // 6. Gaussian HPModes + standard merge giữ nguyên Raman activity
+    let hp_merged = "\
+ Entering Gaussian System
+                     Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+  1          8           0        0.000000    0.000000    0.000000
+  2          1           0        0.000000    0.000000    1.000000
+ ---------------------------------------------------------------------
+ Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering
+                           1
+                          SG
+ Frequencies ---   3500.0000
+ Reduced masses ---   1.0000
+ Force constants ---  7.0000
+ IR Intensities ---  25.0000
+ Coord Atom Element:
+   3     1     8       0.10000
+   3     2     1      -0.90000
+                  1
+                 SG
+ Frequencies --  3500.0000
+ Red. masses --     1.0000
+ Frc consts  --     7.0000
+ IR Inten    --    25.0000
+ Raman Activ --    42.5000
+  Atom  AN      X      Y      Z
+ 1   8     0.00   0.00   0.10
+ 2   1     0.00   0.00  -0.90
+ - Thermochemistry -
+";
+    let hp_vib = Vibrations::from_bytes(hp_merged.as_bytes()).unwrap();
+    assert_eq!(hp_vib.modes.len(), 1);
+    assert!((hp_vib.modes[0].ir_intensity.unwrap() - 25.0).abs() < 1e-2);
+    assert!((hp_vib.modes[0].raman_activity.unwrap() - 42.5).abs() < 1e-2);
 }

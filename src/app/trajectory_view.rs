@@ -7,17 +7,59 @@ use crate::render::Canvas;
 use crate::ui::{
     rect,
     widgets::{ToolbarButton, TooltipSpec},
-    PlotLayout,
+    PlotLayout, TextInput,
 };
 use std::time::{Duration, Instant};
+use winit::keyboard::{Key, NamedKey};
 
 impl App {
     pub(crate) fn stride(&self) -> usize {
-        STRIDES[self.traj.stride_idx]
+        self.traj.stride.max(1)
     }
     pub(crate) fn change_stride(&mut self, delta: isize) {
-        let next = (self.traj.stride_idx as isize + delta).clamp(0, STRIDES.len() as isize - 1) as usize;
-        self.traj.stride_idx = next;
+        self.traj.stride_input = None;
+        let cur = self.stride();
+        self.traj.stride = if delta > 0 {
+            STRIDES
+                .iter()
+                .copied()
+                .find(|&s| s > cur)
+                .unwrap_or(STRIDES[STRIDES.len() - 1].max(cur))
+        } else if delta < 0 {
+            STRIDES.iter().rev().copied().find(|&s| s < cur).unwrap_or(1)
+        } else {
+            cur
+        };
+    }
+
+    pub(crate) fn commit_traj_stride(&mut self) {
+        if let Some(inp) = self.traj.stride_input.take() {
+            if let Ok(val) = inp.text.trim().parse::<usize>() {
+                if val > 0 {
+                    let max_s = self
+                        .traj
+                        .trajectory
+                        .as_ref()
+                        .map_or(100_000, |t| t.len().saturating_sub(1).max(1))
+                        .min(100_000);
+                    self.traj.stride = val.clamp(1, max_s);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_plot_stride_key(&mut self, key: &Key) -> bool {
+        let Some(input) = self.traj.stride_input.as_mut() else { return false };
+        match key.as_ref() {
+            Key::Named(NamedKey::Enter) => self.commit_traj_stride(),
+            Key::Named(NamedKey::Escape) => {
+                self.traj.stride_input = None;
+            }
+            _ => {
+                input.handle_key(key, self.input.mods);
+            }
+        }
+        true
     }
 
     pub(crate) fn toggle_energy_plot(&mut self) {
@@ -126,14 +168,15 @@ impl App {
         let csv_w = 40 * scale;
         let unit_w = 74 * scale;
         let stride_btn_w = 20 * scale;
-        let stride_lbl_w = 36 * scale;
+        let stride_box_w = 42 * scale;
         let play_w = 50 * scale;
         let step_w = 22 * scale;
         let gap = 4 * scale;
         let csv_r = (w - 10 * scale - csv_w, btn_y, csv_w, btn_h);
         let unit_r = (csv_r.0 - gap - unit_w, btn_y, unit_w, btn_h);
         let stride_plus_r = (unit_r.0 - gap - stride_btn_w, btn_y, stride_btn_w, btn_h);
-        let stride_minus_r = (stride_plus_r.0 - stride_lbl_w - stride_btn_w, btn_y, stride_btn_w, btn_h);
+        let stride_r = (stride_plus_r.0 - 2 * scale - stride_box_w, btn_y, stride_box_w, btn_h);
+        let stride_minus_r = (stride_r.0 - 2 * scale - stride_btn_w, btn_y, stride_btn_w, btn_h);
         let next_r = (stride_minus_r.0 - gap - step_w, btn_y, step_w, btn_h);
         let play_r = (next_r.0 - gap - play_w, btn_y, play_w, btn_h);
         let prev_r = (play_r.0 - gap - step_w, btn_y, step_w, btn_h);
@@ -143,7 +186,7 @@ impl App {
         let top = header_h + 24 * scale;
         let bottom = 42 * scale;
         let plot_r = (left, top, (w - left - right).max(60 * scale), (h - top - bottom).max(60 * scale));
-        PlotLayout { plot_r, prev_r, play_r, next_r, stride_minus_r, stride_plus_r, unit_r, csv_r }
+        PlotLayout { plot_r, prev_r, play_r, next_r, stride_minus_r, stride_r, stride_plus_r, unit_r, csv_r }
     }
 
     pub(crate) fn plot_toolbar_buttons(&self, lay: &PlotLayout) -> [ToolbarButton<'_>; 7] {
@@ -152,6 +195,7 @@ impl App {
                 rect: lay.prev_r,
                 label: "<",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Previous step",
                     shortcut: "Left",
@@ -162,6 +206,7 @@ impl App {
                 rect: lay.play_r,
                 label: if self.traj.playing { "Pause" } else { "Play" },
                 active: self.traj.playing,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Play / pause",
                     shortcut: "Space",
@@ -172,6 +217,7 @@ impl App {
                 rect: lay.next_r,
                 label: ">",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Next step",
                     shortcut: "Right",
@@ -182,6 +228,7 @@ impl App {
                 rect: lay.stride_minus_r,
                 label: "-",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Decrease stride",
                     shortcut: "[",
@@ -192,6 +239,7 @@ impl App {
                 rect: lay.stride_plus_r,
                 label: "+",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Increase stride",
                     shortcut: "]",
@@ -202,6 +250,7 @@ impl App {
                 rect: lay.unit_r,
                 label: self.traj.energy_unit.label(),
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Energy unit",
                     shortcut: "U",
@@ -212,6 +261,7 @@ impl App {
                 rect: lay.csv_r,
                 label: "CSV",
                 active: false,
+                enabled: true,
                 tooltip: TooltipSpec {
                     title: "Export CSV",
                     shortcut: "C",
@@ -232,13 +282,13 @@ impl App {
         let unit_label = self.traj.energy_unit.label();
         let playing = self.traj.playing;
         let btns = [
-            ToolbarButton { rect: lay.prev_r, label: "<", active: false, tooltip: TooltipSpec { title: "Previous step", shortcut: "Left", desc: "Step backward by the current stride." } },
-            ToolbarButton { rect: lay.play_r, label: play_label, active: playing, tooltip: TooltipSpec { title: "Play / pause", shortcut: "Space", desc: "Start or pause trajectory playback." } },
-            ToolbarButton { rect: lay.next_r, label: ">", active: false, tooltip: TooltipSpec { title: "Next step", shortcut: "Right", desc: "Step forward by the current stride." } },
-            ToolbarButton { rect: lay.stride_minus_r, label: "-", active: false, tooltip: TooltipSpec { title: "Decrease stride", shortcut: "[", desc: "Use a smaller frame step interval." } },
-            ToolbarButton { rect: lay.stride_plus_r, label: "+", active: false, tooltip: TooltipSpec { title: "Increase stride", shortcut: "]", desc: "Skip more frames per step for fast browsing." } },
-            ToolbarButton { rect: lay.unit_r, label: unit_label, active: false, tooltip: TooltipSpec { title: "Energy unit", shortcut: "U", desc: "Cycle kcal/mol, kJ/mol, eV, and Hartree." } },
-            ToolbarButton { rect: lay.csv_r, label: "CSV", active: false, tooltip: TooltipSpec { title: "Export CSV", shortcut: "C", desc: "Save trajectory energies to a CSV file." } },
+            ToolbarButton { rect: lay.prev_r, label: "<", active: false, enabled: true, tooltip: TooltipSpec { title: "Previous step", shortcut: "Left", desc: "Step backward by the current stride." } },
+            ToolbarButton { rect: lay.play_r, label: play_label, active: playing, enabled: true, tooltip: TooltipSpec { title: "Play / pause", shortcut: "Space", desc: "Start or pause trajectory playback." } },
+            ToolbarButton { rect: lay.next_r, label: ">", active: false, enabled: true, tooltip: TooltipSpec { title: "Next step", shortcut: "Right", desc: "Step forward by the current stride." } },
+            ToolbarButton { rect: lay.stride_minus_r, label: "-", active: false, enabled: true, tooltip: TooltipSpec { title: "Decrease stride", shortcut: "[", desc: "Use a smaller frame step interval." } },
+            ToolbarButton { rect: lay.stride_plus_r, label: "+", active: false, enabled: true, tooltip: TooltipSpec { title: "Increase stride", shortcut: "]", desc: "Skip more frames per step for fast browsing." } },
+            ToolbarButton { rect: lay.unit_r, label: unit_label, active: false, enabled: true, tooltip: TooltipSpec { title: "Energy unit", shortcut: "U", desc: "Cycle kcal/mol, kJ/mol, eV, and Hartree." } },
+            ToolbarButton { rect: lay.csv_r, label: "CSV", active: false, enabled: true, tooltip: TooltipSpec { title: "Export CSV", shortcut: "C", desc: "Save trajectory energies to a CSV file." } },
         ];
         self.plot.win.update_toolbar_hover_at(&btns, now)
     }
@@ -363,10 +413,13 @@ impl App {
         // Các nút điều khiển trên thanh tiêu đề (đồng bộ giao diện bo góc & tooltip với menu chính)
         let toolbar_btns = self.plot_toolbar_buttons(&lay);
         self.plot.win.paint_toolbar(canvas, &toolbar_btns, scale);
-        let stride_txt = format!("x{stride}");
-        let sx = lay.stride_minus_r.0 + lay.stride_minus_r.2
-            + (36 * scale - stride_txt.len() as i32 * 8 * scale) / 2;
-        canvas.text(sx, lay.stride_minus_r.1 + (lay.stride_minus_r.3 - 8 * scale) / 2, &stride_txt, 0x334155, scale);
+        if let Some(inp) = &self.traj.stride_input {
+            inp.paint(canvas, lay.stride_r, scale);
+        } else {
+            canvas.rect(lay.stride_r.0, lay.stride_r.1, lay.stride_r.2, lay.stride_r.3, 0xffffff, 0x94a3b8, 1.0);
+            let stride_txt = format!("{stride}");
+            canvas.text(lay.stride_r.0 + 6 * scale, lay.stride_r.1 + (lay.stride_r.3 - 8 * scale) / 2, &stride_txt, 0x0f172a, scale);
+        }
 
         // Khung vùng vẽ biểu đồ
         canvas.rect(plot_r.0, plot_r.1, plot_r.2, plot_r.3, 0xffffff, 0x94a3b8, 1.0);
@@ -570,10 +623,46 @@ impl App {
         }
     }
 
+    pub(crate) fn plot_mouse_down(&mut self) -> bool {
+        let scale = self.plot_scale();
+        let lay = self.plot_layout(self.plot.win.size.0, self.plot.win.size.1, scale);
+        if rect::contains(lay.stride_r, self.plot.win.mouse) {
+            let just_opened = self.traj.stride_input.is_none();
+            let cur = self.stride().to_string();
+            let inp = self.traj.stride_input.get_or_insert_with(|| {
+                TextInput::new_selected(cur, false, 6)
+            });
+            inp.mouse_down(self.plot.win.mouse.0, lay.stride_r.0, scale, just_opened);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn plot_mouse_up(&mut self) -> bool {
+        if let Some(inp) = self.traj.stride_input.as_mut() {
+            if inp.dragging {
+                inp.mouse_up();
+                return true;
+            }
+        }
+        self.click_plot()
+    }
+
     pub(crate) fn click_plot(&mut self) -> bool {
         let scale = self.plot_scale();
         let lay = self.plot_layout(self.plot.win.size.0, self.plot.win.size.1, scale);
         let mouse = self.plot.win.mouse;
+        if rect::contains(lay.stride_r, mouse) {
+            if self.traj.stride_input.is_none() {
+                self.traj.stride_input = Some(TextInput::new_selected(self.stride().to_string(), false, 6));
+            }
+            return true;
+        }
+        let mut changed = false;
+        if self.traj.stride_input.is_some() {
+            self.commit_traj_stride();
+            changed = true;
+        }
         let btn_rects = [
             lay.prev_r, lay.play_r, lay.next_r, lay.stride_minus_r, lay.stride_plus_r, lay.unit_r, lay.csv_r,
         ];
@@ -588,7 +677,7 @@ impl App {
                 return true;
             }
         }
-        false
+        changed
     }
 
     pub(crate) fn draw_plot(&mut self) {
