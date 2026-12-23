@@ -53,10 +53,12 @@ impl App {
     }
 
 
-    /// Kết xuất ảnh độ phân giải cao theo mật độ `dpi` (mặc định 300 DPI), không kèm thanh menu hay khung chọn
+    /// Kết xuất ảnh độ phân giải cao theo mật độ `dpi` (mặc định 300 DPI) chỉ cho vùng chứa đối tượng hiển thị
     pub(crate) fn render_publication(&mut self, dpi: u32) -> (u32, u32, Vec<u32>) {
+        let (cx_rel, cy_rel, _, _, k_screen) = self.export_bounds();
         let (out_w, out_h, ratio) = self.export_dims(dpi);
         let pub_scale = (self.scale() as f32 * ratio).round().max(1.0) as i32;
+        let export_cam = Some((k_screen * ratio, -cx_rel * ratio, -cy_rel * ratio));
 
         let mut px = vec![0xffffffu32; (out_w * out_h) as usize];
         let mut buf = Buffers::default();
@@ -64,7 +66,7 @@ impl App {
         let saved_view = std::mem::take(&mut self.view.projected);
         {
             let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: out_w, h: out_h };
-            self.paint_scene(&mut canvas, pub_scale, ratio, true);
+            self.paint_scene(&mut canvas, pub_scale, ratio, true, export_cam);
         }
         self.view.projected = saved_view;
         (out_w as u32, out_h as u32, px)

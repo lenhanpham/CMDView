@@ -24,17 +24,27 @@ impl App {
 
     pub(crate) fn paint(&mut self, canvas: &mut Canvas) {
         let scale = self.scale();
-        self.paint_scene(canvas, scale, 1.0, false);
+        self.paint_scene(canvas, scale, 1.0, false, None);
     }
 
-    pub(crate) fn paint_scene(&mut self, canvas: &mut Canvas, scale: i32, ratio: f32, for_export: bool) {
+    pub(crate) fn paint_scene(
+        &mut self,
+        canvas: &mut Canvas,
+        scale: i32,
+        ratio: f32,
+        for_export: bool,
+        export_cam: Option<(f32, f32, f32)>,
+    ) {
         let (w, h) = (canvas.w as f32, canvas.h as f32);
-        let k = w.min(h) / 2.0 / self.view.size * self.view.zoom;
+        let (k, pan_x, pan_y) = if let Some((ek, ex, ey)) = export_cam {
+            (ek, ex, ey)
+        } else {
+            (w.min(h) / 2.0 / self.view.size * self.view.zoom, self.view.pan.0 * ratio, self.view.pan.1 * ratio)
+        };
         if !for_export {
             self.view.last_k = k;
             self.view.last_size = (canvas.w, canvas.h);
         }
-        let (pan_x, pan_y) = (self.view.pan.0 * ratio, self.view.pan.1 * ratio);
         self.view.projected = self.mol.atoms.iter().map(|a| {
             let v = self.view.rot.map(|row| dot(row, a.p));
             let (_, cov, vdw) = element(&a.s);

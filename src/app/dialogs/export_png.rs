@@ -1,20 +1,105 @@
 //! Hộp thoại chọn độ phân giải DPI để xuất ảnh PNG.
 
-use crate::app::App;
+use crate::app::{cell_corners, App, Style};
+use crate::chem::{dot, element, len};
+use crate::io::formats;
 use crate::ui::{rect, ExportBoxLayout, TextInput};
 use winit::keyboard::{Key, NamedKey};
 
 impl App {
+    /// Tính vùng bao khít các đối tượng đang hiển thị (nguyên tử, vector, ô mạng) theo pixel logic 96 DPI:
+    /// trả về `(cx_rel, cy_rel, base_w, base_h, k_screen)`.
+    pub(crate) fn export_bounds(&self) -> (f32, f32, i32, i32, f32) {
+        let (lw, lh) = (self.view.last_size.0.max(300) as f32, self.view.last_size.1.max(200) as f32);
+        let k = lw.min(lh) / 2.0 / self.view.size * self.view.zoom;
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut include = |x: f32, y: f32, r: f32| {
+            min_x = min_x.min(x - r);
+            max_x = max_x.max(x + r);
+            min_y = min_y.min(y - r);
+            max_y = max_y.max(y + r);
+        };
+
+        let scale = self.scale() as f32;
+        for i in 0..self.mol.atoms.len() {
+            if !self.visible(i) {
+                continue;
+            }
+            let a = &self.mol.atoms[i];
+            let v = self.view.rot.map(|row| dot(row, a.p));
+            let (_, cov, vdw) = element(&a.s);
+            let r = match self.view.style {
+                Style::BallAndStick => k * cov * 0.4,
+                Style::Sphere => k * vdw,
+                Style::Stick => (k * 0.08).max(0.5),
+            };
+            let (px, py) = (v[0] * k, -v[1] * k);
+            include(px, py, r + 2.0);
+            if (self.view.symbols || self.view.numbers) && a.s != "H" {
+                let sym = if self.view.symbols { a.s.as_str() } else { "" };
+                let num = if self.view.numbers { (i + 1).to_string() } else { String::new() };
+                let lbl_chars = sym.chars().count() + num.chars().count();
+                let hw = (lbl_chars as f32 * 8.0 - 1.0).max(0.0) * scale * 0.5 + 2.0;
+                let hh = 7.0 * scale * 0.5 + 2.0;
+                include(px - hw, py - hh, 0.0);
+                include(px + hw, py + hh, 0.0);
+            }
+        }
+
+        if self.vib.vectors {
+            if let (Some(vib), Some(idx)) = (&self.vib.vibrations, self.vib.mode) {
+                if let Some(mode) = vib.modes.get(idx) {
+                    let arrow_len = (0.55 + self.vib.amp * 1.4) * k;
+                    for (i, d) in mode.disp.iter().enumerate() {
+                        if i >= self.mol.atoms.len() || !self.visible(i) || len(*d) < 0.08 {
+                            continue;
+                        }
+                        let vp = self.view.rot.map(|row| dot(row, self.mol.atoms[i].p));
+                        let rv = self.view.rot.map(|row| dot(row, *d));
+                        include(
+                            (vp[0] + rv[0] * (0.55 + self.vib.amp * 1.4)) * k,
+                            -(vp[1] + rv[1] * (0.55 + self.vib.amp * 1.4)) * k,
+                            (k * 0.12).max(4.0) + arrow_len * 0.0,
+                        );
+                    }
+                }
+            }
+        }
+
+        if self.view.show_cell {
+            if let Some(vecs) = self.mol.cell.and_then(formats::cell_vectors) {
+                for c in cell_corners(vecs, self.mol.origin) {
+                    let v = self.view.rot.map(|row| dot(row, c));
+                    include(v[0] * k, -v[1] * k, 3.0);
+                }
+            }
+        }
+
+        if !min_x.is_finite() {
+            return (0.0, 0.0, lw as i32, lh as i32, k);
+        }
+        let pad = 12.0;
+        min_x -= pad;
+        max_x += pad;
+        min_y -= pad;
+        max_y += pad;
+        let min_dim = if self.view.axes { 130.0 } else { 64.0 };
+        let base_w = (max_x - min_x).ceil().max(min_dim) as i32;
+        let base_h = (max_y - min_y).ceil().max(min_dim) as i32;
+        ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, base_w, base_h, k)
+    }
+
     pub(crate) fn export_dims(&self, dpi: u32) -> (i32, i32, f32) {
-        let (base_w, base_h) = (self.view.last_size.0.max(300), self.view.last_size.1.max(200));
+        let (_, _, base_w, base_h, _) = self.export_bounds();
         let dpi = dpi.clamp(36, 2400);
         let mut ratio = dpi as f32 / 96.0;
         let long = base_w.max(base_h) as f32;
         if long * ratio > 10_000.0 {
             ratio = 10_000.0 / long;
         }
-        let out_w = (base_w as f32 * ratio).round().max(100.0) as i32;
-        let out_h = (base_h as f32 * ratio).round().max(100.0) as i32;
+        let out_w = (base_w as f32 * ratio).round().max(64.0) as i32;
+        let out_h = (base_h as f32 * ratio).round().max(64.0) as i32;
         (out_w, out_h, ratio)
     }
 

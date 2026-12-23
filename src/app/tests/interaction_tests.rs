@@ -189,9 +189,22 @@ fn export_publication_png_has_high_resolution_and_valid_chunks() {
     app.rotate(0.5, 0.7);
     app.view.axes = false;
     let (w, h, px) = app.render_publication(300);
-    assert!(w >= 2400 && h >= 1800, "expected high-res publication image, got {w}x{h}");
+    // Xuất PNG tự động cắt gọn theo vùng chứa phân tử (nhỏ hơn kích thước toàn cửa sổ 900x700 phóng theo 300 DPI)
+    let full_w = (900.0 * 300.0 / 96.0) as u32;
+    let full_h = (700.0 * 300.0 / 96.0) as u32;
+    assert!(w >= 800 && h >= 800, "expected high-res cropped image, got {w}x{h}");
+    assert!(w < full_w && h < full_h, "expected cropped dimensions < full window {full_w}x{full_h}, got {w}x{h}");
     // Góc trên trái không có thanh menu (phải là nền trắng tinh)
     assert_eq!(px[(20 * w + 20) as usize], 0xffffff);
+    // Phân tử nằm sát vùng đệm xuất ảnh (không bị khoảng trắng lớn ở bốn cạnh)
+    let (mut min_y, mut max_y) = (h, 0u32);
+    for y in 0..h {
+        if px[(y * w) as usize..((y + 1) * w) as usize].iter().any(|&c| c != 0xffffff) {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    assert!(min_y <= 60 && h - 1 - max_y <= 60, "expected tight vertical crop, margins top={min_y}, bottom={}", h - 1 - max_y);
 
     let png = export::encode_png(w, h, &px, 300);
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
