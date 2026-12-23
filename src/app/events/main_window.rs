@@ -14,7 +14,7 @@ impl App {
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),
-            WindowEvent::Resized(_) => {}
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {}
             WindowEvent::DroppedFile(path) => self.open(&path),
             WindowEvent::ModifiersChanged(m) => self.input.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
@@ -27,7 +27,14 @@ impl App {
                     }
                     return;
                 }
-                let Some(button) = self.input.drag else { return };
+                let Some(button) = self.input.drag else {
+                    if self.update_menu_hover() {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    return;
+                };
                 self.input.moved += dx.abs() + dy.abs();
                 if button == MouseButton::Right || self.input.mods.shift_key() {
                     self.view.pan.0 += dx;
@@ -36,8 +43,22 @@ impl App {
                     self.rotate(dy * 0.01, dx * 0.01);
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                let mut redraw = self.view.menu_hover.take().is_some();
+                let target = self.view.menu_focus;
+                if self.view.tooltip.set_target_at(target, std::time::Instant::now(), false) {
+                    redraw = true;
+                }
+                if redraw {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                return;
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
+                    self.view.menu_focus = None;
                     if button == MouseButton::Left && (self.traj_mouse_down() || self.export_mouse_down()) {
                         if let Some(w) = &self.window {
                             w.request_redraw();

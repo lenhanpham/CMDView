@@ -12,9 +12,9 @@ fn left_click_on_menu_options_toggles_state() {
     app.view.axes = true;
     app.view.zoom = 2.0;
 
-    let click_row = |app: &mut App, row: i32| {
-        let top = app.menu_top();
-        app.input.mouse = (20.0, (top + row * 12 + 4) as f32);
+    let click_row = |app: &mut App, row: usize| {
+        let r = app.menu_item_rect(row);
+        app.input.mouse = ((r.0 + r.2 / 2) as f32, (r.1 + r.3 / 2) as f32);
         app.click();
     };
 
@@ -278,4 +278,92 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb() {
             assert!(bonds.iter().any(|b| b.2 == 2), "{ext}: C=C double bond should be preserved");
         }
     }
+}
+
+#[test]
+fn box_menu_uniform_size_hover_and_active_rendering() {
+    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+
+    // Tất cả 14 ô menu đều có cùng chiều rộng và chiều cao
+    let first = app.menu_item_rect(0);
+    for row in 1..14 {
+        let r = app.menu_item_rect(row);
+        assert_eq!(r.0, first.0, "row {row} x mismatch");
+        assert_eq!(r.2, first.2, "row {row} width mismatch");
+        assert_eq!(r.3, first.3, "row {row} height mismatch");
+    }
+
+    // Mục đang bật (Show H) dùng nền xanh dương đặc (#2563EB), mục tắt (Element) dùng nền xám nhạt (#F3F4F6)
+    let r0 = app.menu_item_rect(0);
+    let r1 = app.menu_item_rect(1);
+    let panel = app.menu_panel_rect();
+    let w = 500;
+    let px = render(&mut app, w, 460);
+    assert_eq!(px[((r0.1 + 4) * w + r0.0 + 4) as usize], 0x2563eb);
+    assert_eq!(px[((r1.1 + 4) * w + r1.0 + 4) as usize], 0xf3f4f6);
+
+    // Di chuột qua mục chưa kích hoạt (#DBEAFE) và mục đang kích hoạt (#1D4ED8) đều đổi màu hover
+    let t0 = std::time::Instant::now();
+    app.input.mouse = ((r1.0 + 4) as f32, (r1.1 + 4) as f32);
+    assert!(app.update_menu_hover_at(t0));
+    assert_eq!(app.view.menu_hover, Some(1));
+    // Trước 450 ms: tooltip chưa xuất hiện
+    assert!(app.view.tooltip.render_state_at(t0 + std::time::Duration::from_millis(200)).is_none());
+    // Sau 450 ms: bắt đầu fade-in (120 ms), sau 570 ms đạt opacity 1.0 và giữ nguyên vô hạn khi vẫn hover
+    let t_show = t0 + std::time::Duration::from_millis(450);
+    assert!(app.view.tooltip.tick_at(t_show));
+    let (_, a_mid) = app.view.tooltip.render_state_at(t_show + std::time::Duration::from_millis(60)).unwrap();
+    assert!(a_mid > 0.3 && a_mid < 0.7, "expected mid fade-in alpha, got {a_mid}");
+    assert!(app.view.tooltip.tick_at(t_show + std::time::Duration::from_millis(120)));
+    assert_eq!(app.view.tooltip.render_state_at(t_show + std::time::Duration::from_secs(10)), Some((1, 1.0)));
+
+    let px_hover_inactive = render(&mut app, w, 460);
+    assert_eq!(px_hover_inactive[((r1.1 + 4) * w + r1.0 + 4) as usize], 0xdbeafe);
+    let (tip_r, _) = app.menu_tooltip_layout(1, w, 460);
+    assert!(tip_r.2 >= 80 && tip_r.2 <= 260, "tooltip width out of [80, 260]: {}", tip_r.2);
+    assert_eq!(px_hover_inactive[((tip_r.1 + 4) * w + tip_r.0 + 4) as usize], 0x1f2937);
+
+    // Di chuyển chuột từ nút sang vùng tooltip không làm ẩn tooltip
+    app.input.mouse = ((tip_r.0 + 6) as f32, (tip_r.1 + 6) as f32);
+    app.update_menu_hover_at(t_show + std::time::Duration::from_millis(200));
+    assert_eq!(app.view.menu_hover, Some(1));
+
+    // Khi rời khỏi vùng menu + tooltip: chờ 150 ms hide delay rồi fade-out 100 ms
+    let t_leave = t_show + std::time::Duration::from_millis(300);
+    app.input.mouse = (480.0, 440.0);
+    app.update_menu_hover_at(t_leave);
+    assert_eq!(app.view.menu_hover, None);
+    assert_eq!(app.view.tooltip.render_state_at(t_leave + std::time::Duration::from_millis(100)), Some((1, 1.0)));
+    assert!(app.view.tooltip.tick_at(t_leave + std::time::Duration::from_millis(150)));
+    let (_, a_out) = app.view.tooltip.render_state_at(t_leave + std::time::Duration::from_millis(200)).unwrap();
+    assert!(a_out > 0.3 && a_out < 0.7, "expected mid fade-out alpha, got {a_out}");
+    assert!(app.view.tooltip.tick_at(t_leave + std::time::Duration::from_millis(250)));
+    assert!(app.view.tooltip.render_state_at(t_leave + std::time::Duration::from_millis(260)).is_none());
+
+    // Thiếu chỗ bên phải: tooltip tự động chuyển xuống dưới và căn trái, luôn nằm trong cửa sổ
+    let (narrow_r, _) = app.menu_tooltip_layout(1, 220, 460);
+    assert!(narrow_r.1 >= r1.1 + r1.3, "expected fallback below button on narrow window: {narrow_r:?}");
+    assert!(narrow_r.0 >= 4 && narrow_r.0 + narrow_r.2 <= 216, "tooltip must stay inside window: {narrow_r:?}");
+
+    // Hỗ trợ bàn phím Tab + Enter
+    assert!(app.step_menu_focus(1));
+    assert_eq!(app.view.menu_focus, Some(0));
+    assert!(app.view.tooltip.active_row() == Some(0));
+    app.input.mouse = ((r0.0 + 4) as f32, (r0.1 + 4) as f32);
+    app.update_menu_hover_at(t_leave + std::time::Duration::from_millis(300));
+    let px_hover_active = render(&mut app, w, 460);
+    assert_eq!(px_hover_active[((r0.1 + 4) * w + r0.0 + 4) as usize], 0x1d4ed8);
+
+    // Nhãn menu không chứa tiền tố phím tắt, còn tooltip có đủ tiêu đề, phím tắt và mô tả
+    for item in app.menu_items() {
+        assert!(!item.label.contains(": "), "hotkey prefix should be hidden in {}", item.label);
+        assert!(!item.title.is_empty() && !item.shortcut.is_empty() && !item.desc.is_empty());
+    }
+
+    // Rời khỏi menu xóa trạng thái hover
+    app.input.mouse = (480.0, 440.0);
+    app.update_menu_hover_at(t_leave + std::time::Duration::from_millis(400));
+    assert_eq!(app.view.menu_hover, None);
+    let _ = panel;
 }

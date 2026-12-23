@@ -71,8 +71,25 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut next_wake: Option<Instant> = None;
+        let mut schedule = |t: Instant| {
+            next_wake = Some(match next_wake {
+                Some(prev) => prev.min(t),
+                None => t,
+            });
+        };
+
+        if self.tick_tooltip() {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+        if let Some(t) = self.view.tooltip.next_wake(now) {
+            schedule(t);
+        }
+
         if self.vib.playing && self.vib.mode.is_some() && self.vib.vibrations.is_some() {
-            let now = Instant::now();
             let dt = self
                 .vib
                 .last_tick
@@ -86,14 +103,11 @@ impl ApplicationHandler for App {
                     w.request_redraw();
                 }
             }
-            el.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(33)));
-            return;
-        }
-        if self.traj.playing {
+            schedule(now + Duration::from_millis(33));
+        } else if self.traj.playing {
             if let Some(traj) = &self.traj.trajectory {
                 let n = traj.len();
                 if n >= 2 {
-                    let now = Instant::now();
                     let due = self.traj.next_frame.unwrap_or(now);
                     if now >= due {
                         let next = (self.traj.current_step + self.stride()) % n;
@@ -101,15 +115,22 @@ impl ApplicationHandler for App {
                         let target = now + Duration::from_millis(140);
                         self.traj.next_frame = Some(target);
                         self.request_redraw_all();
-                        el.set_control_flow(ControlFlow::WaitUntil(target));
+                        schedule(target);
                     } else {
-                        el.set_control_flow(ControlFlow::WaitUntil(due));
+                        schedule(due);
                     }
-                    return;
+                } else {
+                    self.traj.playing = false;
                 }
+            } else {
+                self.traj.playing = false;
             }
-            self.traj.playing = false;
         }
-        el.set_control_flow(ControlFlow::Wait);
+
+        if let Some(t) = next_wake {
+            el.set_control_flow(ControlFlow::WaitUntil(t));
+        } else {
+            el.set_control_flow(ControlFlow::Wait);
+        }
     }
 }

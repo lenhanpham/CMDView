@@ -107,6 +107,7 @@ fn multi_bonds_and_space_fill_render_cleanly() {
 #[test]
 fn labels_and_numbers_are_centered_on_atoms() {
     let mut app = load_xyz("1\n\nC 0.0 0.0 0.0\n");
+    app.view.show_menu = false;
     let (w, h) = (200, 200);
     for (symbols, numbers) in [(true, false), (false, true), (true, true)] {
         app.view.symbols = symbols;

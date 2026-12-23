@@ -212,27 +212,68 @@ impl App {
             }
         }
         if !for_export {
-            // Biểu tượng 3 gạch ngang ở góc trên trái để ẩn/hiện toàn bộ tùy chọn (phím M)
-            let (tx, ty, tw, th) = self.menu_toggle_rect();
-            canvas.rect(tx, ty, tw, th, 0xf1f5f9, 0xcbd5e1, 0.88);
-            let bar_color = if self.view.show_menu { 0x1e293b } else { 0x475569 };
+            // Bảng menu bo góc bên trái kèm tiêu đề `☰ CMDView` (nhấp tiêu đề hoặc phím M để ẩn/hiện)
+            let panel = self.menu_panel_rect();
+            let hdr = self.menu_toggle_rect();
+            canvas.rounded_rect(
+                panel.0,
+                panel.1,
+                panel.2,
+                panel.3,
+                8.0 * scale as f32,
+                0xffffff,
+                0xe2e8f0,
+                0.96,
+            );
+            let icon_x = hdr.0 + 8 * scale;
+            let icon_y = hdr.1 + (hdr.3 - 8 * scale) / 2;
+            let bar_color = 0x1f2937;
             for k in 0..3 {
-                let by = ty + (3 + k * 4) * scale;
-                for dy in 0..(2 * scale) {
-                    for dx in (4 * scale)..(tw - 4 * scale) {
-                        canvas.set(tx + dx, by + dy, bar_color);
+                let by = icon_y + k * 3 * scale;
+                for dy in 0..scale {
+                    for dx in 0..(11 * scale) {
+                        canvas.set(icon_x + dx, by + dy, bar_color);
                     }
                 }
             }
+            canvas.text_prop(icon_x + 16 * scale, icon_y, "CMDView", 0x1f2937, scale);
             if self.view.show_menu {
-                let top = self.menu_top();
-                for (row, (help, active)) in self.menu_items().iter().enumerate() {
-                    let color = match active {
-                        Some(true) => 0x1e293b,
-                        Some(false) => 0x86909c,
-                        None => 0x475569,
-                    };
-                    canvas.text(8, top + row as i32 * 12 * scale, help, color, scale);
+                // Ba chấm nhỏ ở góc phải tiêu đề menu, căn thẳng mép phải các nút
+                let dot_y = hdr.1 + hdr.3 / 2;
+                let dot_x0 = hdr.0 + hdr.2 - 18 * scale;
+                for k in 0..3 {
+                    let dx0 = dot_x0 + k * 4 * scale;
+                    for dy in 0..(2 * scale).max(1) {
+                        for dx in 0..(2 * scale).max(1) {
+                            canvas.set(dx0 + dx, dot_y - scale / 2 + dy, 0x64748b);
+                        }
+                    }
+                }
+                let items = self.menu_items();
+                for (row, item) in items.iter().enumerate() {
+                    let r = self.menu_item_rect(row);
+                    let is_active = item.active == Some(true);
+                    let is_hovered = self.view.menu_hover == Some(row) || self.view.menu_focus == Some(row);
+                    crate::ui::widgets::draw_menu_button(canvas, r, &item.label, is_active, is_hovered, scale);
+                }
+                if !self.view.show_info
+                    && self.dialogs.export_prompt.is_none()
+                    && self.dialogs.traj_prompt.is_none()
+                    && self.dialogs.error_prompt.is_none()
+                {
+                    if let Some((row, opacity)) = self.view.tooltip.render_state_at(std::time::Instant::now()) {
+                        if let Some(item) = items.get(row) {
+                            let (tip_r, lines) = self.menu_tooltip_layout(row, canvas.w, canvas.h);
+                            crate::ui::widgets::draw_tooltip_box(
+                                canvas,
+                                tip_r,
+                                &item.tooltip_spec(),
+                                &lines,
+                                opacity,
+                                scale,
+                            );
+                        }
+                    }
                 }
             }
         }

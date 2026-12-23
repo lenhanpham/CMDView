@@ -9,7 +9,12 @@ impl App {
     pub(super) fn handle_main_key(&mut self, key: &Key) -> bool {
         match key.as_ref() {
             Key::Character("h" | "H") => self.view.show_h = !self.view.show_h,
-            Key::Character("m" | "M") => self.view.show_menu = !self.view.show_menu,
+            Key::Character("m" | "M") => {
+                self.view.show_menu = !self.view.show_menu;
+                if !self.view.show_menu {
+                    self.clear_menu_tooltip();
+                }
+            }
             Key::Character("l" | "L") => self.view.symbols = !self.view.symbols,
             Key::Character("n" | "N") => self.view.numbers = !self.view.numbers,
             Key::Character("\u{0013}") => self.save_coordinates(),
@@ -54,9 +59,21 @@ impl App {
                 self.traj.playing = !self.traj.playing;
                 self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(140));
             }
+            Key::Named(NamedKey::Tab) => {
+                let delta = if self.input.mods.shift_key() { -1 } else { 1 };
+                return self.step_menu_focus(delta);
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(row) = self.view.menu_focus {
+                    self.trigger_menu(row);
+                } else {
+                    return false;
+                }
+            }
             Key::Named(NamedKey::Escape) => {
                 self.view.show_info = false;
                 self.input.pick.clear();
+                self.clear_menu_tooltip();
             }
             _ => return false,
         }

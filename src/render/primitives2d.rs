@@ -82,6 +82,46 @@ impl Canvas<'_> {
         }
     }
 
+    /// Vẽ hộp chữ nhật bo góc khử răng cưa với viền mảnh 1 px (đồng nhất độ mờ `alpha` cho cả nền và viền)
+    pub(crate) fn rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        fill: u32,
+        border: u32,
+        alpha: f32,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = radius.max(0.0).min(w as f32 * 0.5).min(h as f32 * 0.5);
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+        let hx = w as f32 * 0.5 - r;
+        let hy = h as f32 * 0.5 - r;
+        let (x0, y0) = ((x - 1).max(0), (y - 1).max(0));
+        let (x1, y1) = ((x + w + 1).min(self.w), (y + h + 1).min(self.h));
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - hy;
+            let qy = dy.max(0.0);
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                let sd = dx.max(0.0).hypot(qy) + dx.max(dy).min(0.0) - r;
+                let cover = (0.5 - sd).clamp(0.0, 1.0);
+                if cover <= 0.0 {
+                    continue;
+                }
+                let edge = (sd + 1.5).clamp(0.0, 1.0);
+                let c = if edge > 0.0 { lerp(fill, border, edge) } else { fill };
+                let i = (py * self.w + px) as usize;
+                self.px[i] = lerp(self.px[i], c, cover * alpha);
+            }
+        }
+    }
+
     pub(crate) fn text(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
         for (n, ch) in text.chars().enumerate() {
             let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else {
@@ -101,6 +141,102 @@ impl Canvas<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// Đo chiều rộng (pixel) của chuỗi khi vẽ bằng `text_prop` (căn khoảng cách tỷ lệ theo ký tự)
+    pub(crate) fn measure_text_prop(text: &str, scale: i32) -> i32 {
+        let mut cursor = 0i32;
+        for ch in text.chars() {
+            if ch == ' ' {
+                cursor += 4 * scale;
+                continue;
+            }
+            let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else {
+                continue;
+            };
+            let (mut min_c, mut max_c) = (8i32, -1i32);
+            for &bits in &glyph {
+                for col in 0..8 {
+                    if bits >> col & 1 != 0 {
+                        min_c = min_c.min(col);
+                        max_c = max_c.max(col);
+                    }
+                }
+            }
+            if max_c >= min_c {
+                cursor += (max_c - min_c + 2) * scale;
+            } else {
+                cursor += 4 * scale;
+            }
+        }
+        (cursor - scale).max(0)
+    }
+
+    /// Vẽ văn bản với khoảng cách ký tự tỷ lệ (gọn, tự nhiên hơn cho menu và tooltip)
+    pub(crate) fn text_prop(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
+        self.text_prop_alpha(x, y, text, color, 1.0, scale);
+    }
+
+    /// Vẽ văn bản tỷ lệ có độ mờ `alpha` (dùng cho hiệu ứng fade-in / fade-out của tooltip)
+    pub(crate) fn text_prop_alpha(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: u32,
+        alpha: f32,
+        scale: i32,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        let mut cursor = x;
+        for ch in text.chars() {
+            if ch == ' ' {
+                cursor += 4 * scale;
+                continue;
+            }
+            let Some(glyph) = font8x8::BASIC_FONTS.get(ch) else {
+                continue;
+            };
+            let (mut min_c, mut max_c) = (8i32, -1i32);
+            for &bits in &glyph {
+                for col in 0..8 {
+                    if bits >> col & 1 != 0 {
+                        min_c = min_c.min(col);
+                        max_c = max_c.max(col);
+                    }
+                }
+            }
+            if max_c < min_c {
+                cursor += 4 * scale;
+                continue;
+            }
+            for (row, &bits) in glyph.iter().enumerate() {
+                for col in min_c..=max_c {
+                    if bits >> col & 1 == 0 {
+                        continue;
+                    }
+                    let gx = cursor + (col - min_c) * scale;
+                    let gy = y + row as i32 * scale;
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let (px, py) = (gx + dx, gy + dy);
+                            if px >= 0 && py >= 0 && px < self.w && py < self.h {
+                                let i = (py * self.w + px) as usize;
+                                self.px[i] = if a >= 1.0 {
+                                    color
+                                } else {
+                                    lerp(self.px[i], color, a)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            cursor += (max_c - min_c + 2) * scale;
         }
     }
 }
