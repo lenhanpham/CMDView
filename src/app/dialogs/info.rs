@@ -94,6 +94,20 @@ impl App {
         if let Some([a, b, c, al, be, ga]) = self.mol.cell {
             lines.push(format!("Unit Cell: a={a:.3} b={b:.3} c={c:.3} A | {al:.1} {be:.1} {ga:.1} deg"));
         }
+        if self.fields.has_any() {
+            let wf_tag = self
+                .fields
+                .wavefunction
+                .as_ref()
+                .map_or_else(String::new, |wf| format!("{} BF / {} MOs, ", wf.nbf, wf.orbitals.len()));
+            lines.push(format!(
+                "Volumetric: {wf_tag}{} field{}, {} active surface{} (Press F)",
+                self.fields.grids.len(),
+                if self.fields.grids.len() == 1 { "" } else { "s" },
+                self.fields.surfaces.len(),
+                if self.fields.surfaces.len() == 1 { "" } else { "s" },
+            ));
+        }
         lines.push("(Click outside or press I / Esc to close)".to_string());
         let max_tw = lines.iter().map(|s| Canvas::measure_text(s, scale)).max().unwrap_or(0);
         let pad_x = px(14, scale);

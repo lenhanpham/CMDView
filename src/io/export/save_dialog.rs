@@ -14,6 +14,7 @@ pub enum SaveDialog {
     SpectrumPng(SpectrumKind),
     UvVisPng(OpticalKind),
     UvVisCsv(OpticalKind),
+    Cube,
 }
 
 pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
@@ -39,8 +40,20 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
         SaveDialog::UvVisPng(OpticalKind::Ecd) => format!("{stem}_ecd.png"),
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => format!("{stem}_uvvis.csv"),
         SaveDialog::UvVisCsv(OpticalKind::Ecd) => format!("{stem}_ecd.csv"),
+        SaveDialog::Cube => format!("{stem}_field.cube"),
     };
     pick_save_path_platform(kind, &dir, &default_name)
+}
+
+/// Native open-file dialog for loading volumetric cube / field files.
+pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {
+    let dir = source_path
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    pick_open_field_platform(&dir)
 }
 
 #[cfg(windows)]
@@ -139,6 +152,11 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
             "Export ECD CSV",
             "csv",
         ),
+        SaveDialog::Cube => (
+            &[("Volumetric Cube (*.cube;*.cub)", "*.cube;*.cub")],
+            "Export Volumetric Cube",
+            "cube",
+        ),
     };
     let mut filter = Vec::<u16>::new();
     for &(desc, pat) in filter_pairs {
@@ -194,6 +212,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         let ext = match kind {
             SaveDialog::Png | SaveDialog::SpectrumPng(_) | SaveDialog::UvVisPng(_) => "png",
             SaveDialog::Csv | SaveDialog::VibCsv | SaveDialog::UvVisCsv(_) => "csv",
+            SaveDialog::Cube => "cube",
             SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => match ofn.n_filter_index {
                 2 => "mol",
                 3 => "mol2",
@@ -209,6 +228,93 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     Some(path)
 }
 
+#[cfg(windows)]
+fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut filter = Vec::<u16>::new();
+    for &(desc, pat) in &[
+        ("Volumetric & Wavefunction (*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;CHGCAR*;LOCPOT*;ELFCAR*;PARCHG*)", "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*"),
+        ("All Files (*.*)", "*.*"),
+    ] {
+        filter.extend(desc.encode_utf16());
+        filter.push(0);
+        filter.extend(pat.encode_utf16());
+        filter.push(0);
+    }
+    filter.push(0);
+
+    let mut file_buf = vec![0u16; 32768];
+    let init_dir = wide(&dir.to_string_lossy());
+    let title = wide("Load Volumetric Field");
+    // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER
+    let flags = 0x0000_1000 | 0x0000_0800 | 0x0000_0008 | 0x0008_0000;
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: std::ptr::null_mut(),
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: init_dir.as_ptr(),
+        lpstr_title: title.as_ptr(),
+        flags,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+}
+
 #[cfg(target_os = "macos")]
 fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
     let prompt = match kind {
@@ -222,6 +328,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::UvVisPng(OpticalKind::Ecd) => "Export ECD Spectrum PNG (.png)",
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => "Export UV-Vis CSV (.csv)",
         SaveDialog::UvVisCsv(OpticalKind::Ecd) => "Export ECD CSV (.csv)",
+        SaveDialog::Cube => "Export Volumetric Cube (.cube)",
     };
     let script = format!(
         "POSIX path of (choose file name with prompt \"{prompt}\" default name \"{default_name}\" default location POSIX file \"{}\")",
@@ -234,6 +341,21 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         }
         Ok(_) => None, // Người dùng nhấn Cancel
         Err(_) => Some(dir.join(default_name)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
+    let script = format!(
+        "POSIX path of (choose file with prompt \"Load Volumetric / Wavefunction (.cube, .fchk, .molden)\" default location POSIX file \"{}\")",
+        dir.display().to_string().replace('"', "\\\"")
+    );
+    match std::process::Command::new("osascript").args(["-e", &script]).output() {
+        Ok(out) if out.status.success() => {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!p.is_empty()).then(|| PathBuf::from(p))
+        }
+        _ => None,
     }
 }
 
@@ -252,6 +374,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::UvVisPng(OpticalKind::Ecd) => ("Export ECD Spectrum PNG", "PNG Image | *.png"),
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => ("Export UV-Vis CSV", "CSV Data | *.csv"),
         SaveDialog::UvVisCsv(OpticalKind::Ecd) => ("Export ECD CSV", "CSV Data | *.csv"),
+        SaveDialog::Cube => ("Export Volumetric Cube", "Volumetric Cube | *.cube *.cub"),
     };
     if let Ok(out) = std::process::Command::new("zenity")
         .args([
@@ -284,4 +407,40 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         return None;
     }
     Some(default_full)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
+    let dir_str = format!("{}/", dir.to_string_lossy().trim_end_matches('/'));
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title",
+            "Load Volumetric Field",
+            "--filename",
+            &dir_str,
+            "--file-filter",
+            "Volumetric & Wavefunction | *.cube *.cub *.fchk *.fch *.molden *.molf *.mold CHGCAR* CHG LOCPOT* ELFCAR* PARCHG* AECCAR*",
+            "--file-filter",
+            "All files | *",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!p.is_empty()).then(|| PathBuf::from(p));
+        }
+        return None;
+    }
+    if let Ok(out) = std::process::Command::new("kdialog")
+        .args(["--getopenfilename", &dir_str, "*.cube *.cub *.fchk *.fch *.molden *.molf|Volumetric & Wavefunction"])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!p.is_empty()).then(|| PathBuf::from(p));
+        }
+        return None;
+    }
+    None
 }

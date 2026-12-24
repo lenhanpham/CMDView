@@ -3,12 +3,14 @@
 pub(crate) mod dialogs;
 mod events;
 mod export_actions;
+pub(crate) mod fields;
 mod input;
 mod loading;
 mod menu;
 mod molecule;
 mod scene;
 mod spectra_view;
+mod surface_view;
 mod trajectory_view;
 mod uvvis_view;
 mod vibration_view;
@@ -78,7 +80,7 @@ struct ViewState {
     props_hover: Option<usize>,
     props_focus: Option<usize>,
     props_tooltip: crate::ui::TooltipState,
-    props_avail: Option<(bool, bool)>,
+    props_avail: Option<(bool, bool, bool)>,
     show_info: bool,
     projected: Vec<(f32, f32, f32, f32)>, // x, y, độ sâu, bán kính
     last_k: f32,
@@ -140,6 +142,46 @@ struct UvVisWin {
     want: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SurfaceTab {
+    Orbitals,
+    Densities,
+    Fields,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SurfaceDrag {
+    Iso,
+    Opacity,
+    Gloss,
+    OutlineWidth,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SurfaceTextField {
+    Iso,
+    PosHex,
+    NegHex,
+    MapMin,
+    MapMax,
+}
+
+struct SurfaceWin {
+    win: SubWindow,
+    want: bool,
+    tab: SurfaceTab,
+    spin_filter: Option<crate::chem::basis::Spin>,
+    selected_mo: Option<usize>,
+    mo_scroll: usize,
+    hover_mo: Option<usize>,
+    dens_scroll: usize,
+    hover_dens: Option<usize>,
+    field_scroll: usize,
+    hover_field: Option<usize>,
+    drag: Option<SurfaceDrag>,
+    active_input: Option<(SurfaceTextField, TextInput)>,
+}
+
 struct VibState {
     vibrations: Option<Vibrations>,
     mode: Option<usize>,
@@ -181,6 +223,8 @@ pub(crate) struct App {
     vib_win: VibWin,
     spectra: SpectraWin,
     uvvis: UvVisWin,
+    surf_win: SurfaceWin,
+    fields: fields::FieldState,
     vib: VibState,
     dialogs: Dialogs,
     input: InputState,
@@ -283,6 +327,22 @@ impl App {
                 scroll: 0,
                 want: false,
             },
+            surf_win: SurfaceWin {
+                win: SubWindow::new((840, 620)),
+                want: false,
+                tab: SurfaceTab::Fields,
+                spin_filter: None,
+                selected_mo: None,
+                mo_scroll: 0,
+                hover_mo: None,
+                dens_scroll: 0,
+                hover_dens: None,
+                field_scroll: 0,
+                hover_field: None,
+                drag: None,
+                active_input: None,
+            },
+            fields: fields::FieldState::default(),
             vib: VibState {
                 vibrations: None,
                 mode: None,

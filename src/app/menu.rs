@@ -130,9 +130,14 @@ impl App {
             MenuItem {
                 label: "Properties".into(),
                 title: "Properties & analysis",
-                shortcut: "V / O",
-                desc: "Open Vibrations, UV-Vis / ECD, and molecular property analyses.",
-                active: Some(self.view.props_open || self.vib_win.want || self.uvvis.want),
+                shortcut: "V / O / F",
+                desc: "Open Vibrations, UV-Vis / ECD, and Orbitals / Surfaces.",
+                active: Some(
+                    self.view.props_open
+                        || self.vib_win.want
+                        || self.uvvis.want
+                        || self.surf_win.want,
+                ),
             },
             MenuItem {
                 label: "Export PNG".into(),
@@ -212,28 +217,32 @@ impl App {
         }
     }
 
-    pub(crate) fn ensure_props_availability(&mut self) -> (bool, bool) {
+    pub(crate) fn ensure_props_availability(&mut self) -> (bool, bool, bool) {
         if let Some(cached) = self.view.props_avail {
             let has_vib = cached.0 || self.vib.vibrations.is_some();
             let has_uv = cached.1 || self.uvvis.spectrum.is_some();
-            self.view.props_avail = Some((has_vib, has_uv));
-            return (has_vib, has_uv);
+            let has_surf = cached.2 || self.fields.has_any();
+            self.view.props_avail = Some((has_vib, has_uv, has_surf));
+            return (has_vib, has_uv, has_surf);
         }
         let has_vib = self.vib.vibrations.is_some()
             || self.mol.source_path.as_deref().and_then(Vibrations::from_file).is_some();
         let has_uv = self.uvvis.spectrum.is_some()
             || self.mol.source_path.as_deref().and_then(UvVisSpectrum::from_file).is_some();
-        self.view.props_avail = Some((has_vib, has_uv));
-        (has_vib, has_uv)
+        let has_surf = self.fields.has_any();
+        self.view.props_avail = Some((has_vib, has_uv, has_surf));
+        (has_vib, has_uv, has_surf)
     }
 
-    pub(crate) fn props_menu_items(&self) -> [PropertyMenuItem; 2] {
-        let (has_vib, has_uv) = self.view.props_avail.unwrap_or((
+    pub(crate) fn props_menu_items(&self) -> [PropertyMenuItem; 3] {
+        let (has_vib, has_uv, has_surf) = self.view.props_avail.unwrap_or((
             self.vib.vibrations.is_some(),
             self.uvvis.spectrum.is_some(),
+            self.fields.has_any(),
         ));
         let has_vib = has_vib || self.vib.vibrations.is_some();
         let has_uv = has_uv || self.uvvis.spectrum.is_some();
+        let has_surf = has_surf || self.fields.has_any();
         [
             PropertyMenuItem {
                 label: "Vibrations",
@@ -258,6 +267,18 @@ impl App {
                 },
                 active: self.uvvis.want,
                 enabled: has_uv,
+            },
+            PropertyMenuItem {
+                label: "Surfaces",
+                title: if has_surf { "Surfaces & Orbitals" } else { "Surfaces (unavailable)" },
+                shortcut: if has_surf { "F" } else { "" },
+                desc: if has_surf {
+                    "Orbitals, densities, and mapped potentials from cube / fchk / molden / VASP files."
+                } else {
+                    "Drop a .cube / .fchk / .molden / CHGCAR / LOCPOT file to plot surfaces."
+                },
+                active: self.surf_win.want,
+                enabled: has_surf,
             },
         ]
     }
@@ -291,6 +312,7 @@ impl App {
         match idx {
             0 => self.toggle_vibrations(),
             1 => self.toggle_uvvis(),
+            2 => self.toggle_surfaces(),
             _ => return false,
         }
         true

@@ -56,6 +56,25 @@ impl TextInput {
         }
     }
 
+    pub(crate) fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let (s0, s1) = self.sel_range();
+        let avail = self.max_len.saturating_sub(self.text.len() - (s1 - s0));
+        if avail == 0 {
+            return;
+        }
+        self.delete_selection();
+        for ch in s.chars().take(avail) {
+            if ch.is_ascii() {
+                self.text.insert(self.cursor, ch);
+                self.cursor += 1;
+            }
+        }
+        self.anchor = self.cursor;
+    }
+
     fn char_index_at(&self, mouse_x: f32, field_x: i32, scale: f32) -> usize {
         let tx = (field_x + crate::ui::px(6, scale)) as f32;
         let rel = mouse_x - tx;

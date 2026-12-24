@@ -2,6 +2,7 @@
 
 pub(crate) mod color;
 pub(crate) mod font;
+pub(crate) mod mesh_raster;
 mod primitives2d;
 mod primitives3d;
 
@@ -14,6 +15,12 @@ pub(crate) struct Buffers {
     fg_px: Vec<u32>,
     fg_cov: Vec<u8>,
     fg_z: Vec<f32>,
+    // Lazy volumetric surface buffers (allocated only when surfaces are drawn)
+    pub(crate) sf_z: Vec<f32>,
+    pub(crate) sf_px: Vec<u32>,
+    pub(crate) sf_a: Vec<u8>,
+    pub(crate) sf_id: Vec<u16>,
+    pub(crate) sf_active: bool,
 }
 
 impl Buffers {
@@ -26,6 +33,23 @@ impl Buffers {
         }
         self.z.fill(f32::NEG_INFINITY);
         self.fg_cov.fill(0);
+        self.sf_active = false;
+    }
+
+    pub(crate) fn reset_surface(&mut self) {
+        let len = self.z.len();
+        if self.sf_z.len() != len {
+            self.sf_z.resize(len, f32::NEG_INFINITY);
+            self.sf_px.resize(len, 0);
+            self.sf_a.resize(len, 0);
+            self.sf_id.resize(len, 0);
+        } else {
+            self.sf_z.fill(f32::NEG_INFINITY);
+            self.sf_px.fill(0);
+            self.sf_a.fill(0);
+            self.sf_id.fill(0);
+        }
+        self.sf_active = true;
     }
 }
 

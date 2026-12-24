@@ -12,6 +12,7 @@ impl App {
                 self.vib_win.win.close();
                 self.spectra.win.close();
                 self.uvvis.win.close();
+                self.surf_win.win.close();
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),

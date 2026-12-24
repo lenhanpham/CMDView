@@ -76,6 +76,20 @@ impl App {
             }
         }
 
+        if !self.surfaces_hidden_by_motion() {
+            for surf in &self.fields.surfaces {
+                if !surf.visible {
+                    continue;
+                }
+                for mesh in &surf.meshes {
+                    for p in &mesh.pos {
+                        let v = self.view.rot.map(|row| dot(row, *p));
+                        include(v[0] * k, -v[1] * k, 2.0);
+                    }
+                }
+            }
+        }
+
         if !min_x.is_finite() {
             return (0.0, 0.0, lw as i32, lh as i32, k);
         }

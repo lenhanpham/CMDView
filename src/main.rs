@@ -5,6 +5,7 @@ mod chem;
 mod io;
 mod platform;
 mod render;
+mod surface;
 mod ui;
 
 use app::App;

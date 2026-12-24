@@ -304,6 +304,13 @@ impl App {
         } else {
             self.uvvis.win.close();
         }
+
+        if self.surf_win.want && self.fields.has_any() {
+            let title = self.surface_window_title();
+            self.surf_win.win.ensure_open(el, &title, (840, 620));
+        } else {
+            self.surf_win.win.close();
+        }
     }
 
     pub(crate) fn request_redraw_all(&self) {
@@ -314,5 +321,6 @@ impl App {
         self.vib_win.win.request_redraw();
         self.spectra.win.request_redraw();
         self.uvvis.win.request_redraw();
+        self.surf_win.win.request_redraw();
     }
 }

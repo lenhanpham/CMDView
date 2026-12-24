@@ -26,6 +26,7 @@ impl App {
             Key::Character("t" | "T") => self.toggle_energy_plot(),
             Key::Character("v" | "V") => self.toggle_vibrations(),
             Key::Character("o" | "O") => self.toggle_uvvis(),
+            Key::Character("f" | "F") => self.toggle_surfaces(),
             Key::Character("r" | "R") => self.reset(),
             Key::Character("a" | "A") => self.view.axes = !self.view.axes,
             Key::Character("u" | "U") => self.view.show_cell = !self.view.show_cell,

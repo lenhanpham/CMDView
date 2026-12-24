@@ -4,6 +4,7 @@ mod keymap;
 mod main_window;
 mod plot_window;
 mod spectra_window;
+mod surface_window;
 mod uvvis_window;
 mod vib_window;
 
@@ -72,6 +73,10 @@ impl ApplicationHandler for App {
             self.handle_uvvis_event(el, event);
             return;
         }
+        if self.surf_win.win.is(wid) {
+            self.handle_surface_event(el, event);
+            return;
+        }
         self.handle_main_event(el, event);
     }
 
@@ -119,6 +124,21 @@ impl ApplicationHandler for App {
         }
         if let Some(t) = self.uvvis.win.tooltip.next_wake(now) {
             schedule(t);
+        }
+        if self.surf_win.win.tooltip.tick_at(now) {
+            self.surf_win.win.request_redraw();
+        }
+        if let Some(t) = self.surf_win.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
+        if self.fields.active_job.is_some() {
+            if let Some(msg) = self.fields.poll_job(self.mol.origin) {
+                self.message = msg;
+                self.request_redraw_all();
+            } else {
+                self.surf_win.win.request_redraw();
+                schedule(now + Duration::from_millis(50));
+            }
         }
 
         if self.vib.playing && self.vib.mode.is_some() && self.vib.vibrations.is_some() {

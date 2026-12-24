@@ -12,6 +12,7 @@ pub(crate) mod xyz;
 pub(crate) use crate::io::cell::cell_vectors;
 use crate::chem::{symbol, Atom};
 use crate::io::trajectory::Trajectory;
+use crate::io::volumetric::{self, FieldSource};
 use std::io::BufReader;
 #[cfg(test)]
 use std::io::Cursor;
@@ -34,6 +35,8 @@ pub(crate) struct Loader {
     pub(crate) load: fn(&Path) -> Option<Structure>,
     /// Nếu định dạng hỗ trợ quỹ đạo nhiều khung hình (như XYZ, PDB), trả về bộ lập chỉ mục để mở hộp thoại Start/Stop/Interval
     pub(crate) range_trajectory: Option<fn(&Path) -> Option<Trajectory>>,
+    /// Volumetric scalar fields / wavefunctions loader for orbital & surface plotting
+    pub(crate) field_source: Option<fn(&Path) -> Option<FieldSource>>,
 }
 
 fn load_xyz_path(path: &Path) -> Option<Structure> {
@@ -93,6 +96,22 @@ fn load_vasprun_path(path: &Path) -> Option<Structure> {
     vasp::vasprun_structure(&mut reader)
 }
 
+fn load_cube_path(path: &Path) -> Option<Structure> {
+    validate_structure(volumetric::cube::load_cube_structure(path)?)
+}
+
+fn load_fchk_path(path: &Path) -> Option<Structure> {
+    validate_structure(volumetric::fchk::load_fchk_structure(path)?)
+}
+
+fn load_molden_path(path: &Path) -> Option<Structure> {
+    validate_structure(volumetric::molden::load_molden_structure(path)?)
+}
+
+fn load_vasp_grid_path(path: &Path) -> Option<Structure> {
+    validate_structure(volumetric::vasp_grid::load_vasp_grid_structure(path)?)
+}
+
 fn validate_structure(s: Structure) -> Option<Structure> {
     let n = s.atoms.len();
     (n > 0 && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1)).then_some(s)
@@ -106,60 +125,98 @@ pub(crate) const LOADERS: &[Loader] = &[
         matches: |id| id == "xyz",
         load: load_xyz_path,
         range_trajectory: Some(Trajectory::from_file),
+        field_source: None,
     },
     Loader {
         label: "pdb",
         matches: |id| matches!(id, "pdb" | "ent"),
         load: load_pdb_path,
         range_trajectory: Some(Trajectory::from_file),
+        field_source: None,
     },
     Loader {
         label: "gro",
         matches: |id| id == "gro",
         load: load_gro_path,
         range_trajectory: Some(Trajectory::from_file),
+        field_source: None,
     },
     Loader {
         label: "mol, sdf",
         matches: |id| matches!(id, "mol" | "sdf"),
         load: load_mol_path,
         range_trajectory: None,
+        field_source: None,
     },
     Loader {
         label: "mol2",
         matches: |id| id == "mol2",
         load: load_mol2_path,
         range_trajectory: None,
+        field_source: None,
     },
     Loader {
         label: "cif",
         matches: |id| matches!(id, "cif" | "mmcif"),
         load: load_cif_path,
         range_trajectory: None,
+        field_source: None,
     },
     Loader {
         label: "log, out",
         matches: |id| matches!(id, "log" | "out"),
         load: load_qm_output_path,
         range_trajectory: None,
+        field_source: None,
     },
     Loader {
         label: "POSCAR, CONTCAR, vasp",
         matches: |id| matches!(id, "poscar" | "contcar" | "vasp"),
         load: load_poscar_path,
         range_trajectory: None,
+        field_source: None,
     },
     Loader {
         label: "XDATCAR",
         matches: |id| id == "xdatcar",
         load: load_xdatcar_path,
         range_trajectory: Some(Trajectory::from_file),
+        field_source: None,
     },
     Loader {
         label: "vasprun.xml",
         matches: |id| id == "xml",
         load: load_vasprun_path,
         range_trajectory: None,
+        field_source: None,
+    },
+    Loader {
+        label: "cube, cub",
+        matches: |id| matches!(id, "cube" | "cub"),
+        load: load_cube_path,
+        range_trajectory: None,
+        field_source: Some(volumetric::cube::load_cube_fields),
+    },
+    Loader {
+        label: "fchk, fch",
+        matches: |id| matches!(id, "fchk" | "fch"),
+        load: load_fchk_path,
+        range_trajectory: None,
+        field_source: Some(volumetric::fchk::load_fchk_fields),
+    },
+    Loader {
+        label: "molden",
+        matches: |id| matches!(id, "molden" | "molf" | "mold"),
+        load: load_molden_path,
+        range_trajectory: None,
+        field_source: Some(volumetric::molden::load_molden_fields),
+    },
+    Loader {
+        label: "CHGCAR, LOCPOT, ELFCAR, PARCHG",
+        matches: volumetric::vasp_grid::is_vasp_grid_segment,
+        load: load_vasp_grid_path,
+        range_trajectory: None,
+        field_source: Some(volumetric::vasp_grid::load_vasp_grid_fields),
     },
 ];
 
@@ -178,7 +235,28 @@ pub fn format_id(path: &Path) -> String {
     if let Some(ref e) = ext {
         if matches!(
             e.as_str(),
-            "xyz" | "pdb" | "ent" | "gro" | "mol" | "sdf" | "mol2" | "cif" | "mmcif" | "log" | "out" | "vasp" | "xml" | "dcd" | "xtc"
+            "xyz"
+                | "pdb"
+                | "ent"
+                | "gro"
+                | "mol"
+                | "sdf"
+                | "mol2"
+                | "cif"
+                | "mmcif"
+                | "log"
+                | "out"
+                | "vasp"
+                | "xml"
+                | "dcd"
+                | "xtc"
+                | "cube"
+                | "cub"
+                | "fchk"
+                | "fch"
+                | "molden"
+                | "molf"
+                | "mold"
         ) {
             return e.clone();
         }
@@ -189,7 +267,9 @@ pub fn format_id(path: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase();
     for seg in name.split(['.', '_', '-']) {
-        if matches!(seg, "poscar" | "contcar" | "xdatcar") {
+        if matches!(seg, "poscar" | "contcar" | "xdatcar")
+            || volumetric::vasp_grid::is_vasp_grid_segment(seg)
+        {
             return seg.to_string();
         }
     }

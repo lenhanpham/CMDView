@@ -1,0 +1,213 @@
+//! Event handler for the Surfaces & Orbitals subwindow.
+
+use crate::app::{App, SurfaceTab};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, NamedKey};
+
+impl App {
+    pub(super) fn handle_surface_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.surf_win.want = false;
+            }
+            WindowEvent::RedrawRequested => return self.draw_surfaces(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.surf_win.win.request_redraw();
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.input.mods = m.state();
+                return;
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.open(&path);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.surf_win.win.mouse = (position.x as f32, position.y as f32);
+                let dragging = self.surf_win.drag.is_some();
+                if self.surface_mouse_move() {
+                    if dragging {
+                        self.request_redraw_all();
+                    } else {
+                        self.surf_win.win.request_redraw();
+                    }
+                }
+                return;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let mut redraw = self.surf_win.win.clear_toolbar_hover_at(std::time::Instant::now());
+                if self.surf_win.hover_field.take().is_some()
+                    || self.surf_win.hover_mo.take().is_some()
+                    || self.surf_win.hover_dens.take().is_some()
+                {
+                    redraw = true;
+                }
+                if redraw {
+                    self.surf_win.win.request_redraw();
+                }
+                return;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y.round() as isize,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y / 24.0).round() as isize,
+                };
+                let visible = self.surface_visible_list_rows();
+                match self.surf_win.tab {
+                    SurfaceTab::Orbitals => {
+                        let n = self.fields.filtered_mo_indices(self.surf_win.spin_filter).len();
+                        let max_scroll = n.saturating_sub(visible);
+                        self.surf_win.mo_scroll =
+                            (self.surf_win.mo_scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
+                    }
+                    SurfaceTab::Densities => {
+                        let n = self.fields.density_options().len();
+                        let max_scroll = n.saturating_sub(visible);
+                        self.surf_win.dens_scroll =
+                            (self.surf_win.dens_scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
+                    }
+                    SurfaceTab::Fields => {
+                        let n = self.fields.grids.len();
+                        let max_scroll = n.saturating_sub(visible);
+                        self.surf_win.field_scroll =
+                            (self.surf_win.field_scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
+                    }
+                }
+                self.surf_win.win.request_redraw();
+                return;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if !self.surface_mouse_down() {
+                    return;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if !self.surface_mouse_up() {
+                    return;
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if self.dismiss_error_on_key(&event.logical_key) {
+                    return;
+                }
+                if self.handle_surface_input_key(&event.logical_key) {
+                    self.request_redraw_all();
+                    return;
+                }
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::ArrowUp) => {
+                        self.step_surface_list(-1);
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        self.step_surface_list(1);
+                    }
+                    Key::Named(NamedKey::Tab) => {
+                        let delta = if self.input.mods.shift_key() { -1 } else { 1 };
+                        let mask = self.surface_toolbar_enabled_mask();
+                        self.surf_win.win.step_toolbar_focus_enabled(&mask, delta);
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let Some(idx) = self.surf_win.win.btn_focus else {
+                            return;
+                        };
+                        if !self.trigger_surface_toolbar(idx) {
+                            return;
+                        }
+                    }
+                    Key::Character("1") => {
+                        if !self.trigger_surface_toolbar(0) {
+                            return;
+                        }
+                    }
+                    Key::Character("2") => {
+                        if !self.trigger_surface_toolbar(1) {
+                            return;
+                        }
+                    }
+                    Key::Character("3") => {
+                        self.trigger_surface_toolbar(2);
+                    }
+                    Key::Character("l" | "L") => {
+                        self.trigger_surface_toolbar(3);
+                    }
+                    Key::Character("+") => {
+                        if !self.trigger_surface_toolbar(4) {
+                            return;
+                        }
+                    }
+                    Key::Character("e" | "E") => {
+                        if !self.trigger_surface_toolbar(5) {
+                            return;
+                        }
+                    }
+                    Key::Character("f" | "F") | Key::Named(NamedKey::Escape) => {
+                        if self.surf_win.win.btn_focus.take().is_some() {
+                            self.surf_win.win.tooltip.clear();
+                        } else {
+                            self.surf_win.want = false;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        self.sync_subwindows(el);
+        self.request_redraw_all();
+    }
+
+    fn step_surface_list(&mut self, delta: isize) {
+        let vis = self.surface_visible_list_rows();
+        match self.surf_win.tab {
+            SurfaceTab::Orbitals => {
+                let filtered = self.fields.filtered_mo_indices(self.surf_win.spin_filter);
+                if filtered.is_empty() {
+                    return;
+                }
+                let cur_pos = self
+                    .surf_win
+                    .selected_mo
+                    .and_then(|m| filtered.iter().position(|&i| i == m))
+                    .unwrap_or(0);
+                let next_pos = (cur_pos as isize + delta).clamp(0, (filtered.len() - 1) as isize) as usize;
+                let mo_idx = filtered[next_pos];
+                self.surf_win.selected_mo = Some(mo_idx);
+                if next_pos < self.surf_win.mo_scroll {
+                    self.surf_win.mo_scroll = next_pos;
+                } else if next_pos >= self.surf_win.mo_scroll + vis {
+                    self.surf_win.mo_scroll = next_pos + 1 - vis;
+                }
+                self.fields.request_orbital(mo_idx, false, self.mol.origin);
+            }
+            SurfaceTab::Densities => {}
+            SurfaceTab::Fields => {
+                if self.fields.grids.is_empty() {
+                    return;
+                }
+                let cur = self.fields.selected_field.unwrap_or(0);
+                let next = (cur as isize + delta).clamp(0, (self.fields.grids.len() - 1) as isize) as usize;
+                self.fields.selected_field = Some(next);
+                if next < self.surf_win.field_scroll {
+                    self.surf_win.field_scroll = next;
+                } else if next >= self.surf_win.field_scroll + vis {
+                    self.surf_win.field_scroll = next + 1 - vis;
+                }
+                if let Some(si) = self.fields.selected_surface {
+                    if let Some(s) = self.fields.surfaces.get_mut(si) {
+                        s.field_idx = next;
+                    }
+                    self.fields.rebuild_surface(si, self.mol.origin);
+                }
+            }
+        }
+    }
+}

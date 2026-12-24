@@ -87,6 +87,93 @@ pub(crate) fn draw_menu_button(
     draw_ui_button(canvas, r, label, active, hovered, true, scale);
 }
 
+/// Horizontal slider with rounded track (`#CBD5E1`), active fill (`#2563EB`), and circular knob.
+pub(crate) fn draw_slider(
+    canvas: &mut Canvas,
+    r: Rect,
+    t: f32,
+    hovered: bool,
+    enabled: bool,
+    scale: f32,
+) {
+    let frac = t.clamp(0.0, 1.0);
+    let track_h = px(4, scale).max(2);
+    let track_y = r.1 + (r.3 - track_h) / 2;
+    let pad = px(6, scale);
+    let tx0 = r.0 + pad;
+    let tw = (r.2 - 2 * pad).max(4);
+    let track_bg = if enabled { 0xcbd5e1 } else { 0xe2e8f0 };
+    let fill_bg = if enabled { 0x2563eb } else { 0x94a3b8 };
+    canvas.rounded_rect(tx0, track_y, tw, track_h, track_h as f32 * 0.5, track_bg, track_bg, 1.0);
+    let fw = ((tw as f32 * frac).round() as i32).clamp(0, tw);
+    if fw > 0 {
+        canvas.rounded_rect(tx0, track_y, fw, track_h, track_h as f32 * 0.5, fill_bg, fill_bg, 1.0);
+    }
+    let kx = tx0 as f32 + tw as f32 * frac;
+    let ky = (r.1 + r.3 / 2) as f32;
+    let kr = 5.5 * scale;
+    let knob_border = if !enabled {
+        0xcbd5e1
+    } else if hovered {
+        0x1d4ed8
+    } else {
+        0x93c5fd
+    };
+    let knob_fill = if enabled { 0xffffff } else { 0xf8fafc };
+    canvas.circle_2d(kx, ky, kr + 1.0 * scale, knob_border, knob_border);
+    canvas.circle_2d(kx, ky, kr, knob_fill, knob_fill);
+}
+
+/// Rounded square color swatch (`16 * scale` px typical) with active blue selection ring.
+pub(crate) fn draw_swatch(
+    canvas: &mut Canvas,
+    r: Rect,
+    color: u32,
+    selected: bool,
+    hovered: bool,
+    scale: f32,
+) {
+    let radius = 4.0 * scale;
+    if selected {
+        let b = px(2, scale).max(1);
+        canvas.rounded_rect(
+            r.0 - b,
+            r.1 - b,
+            r.2 + 2 * b,
+            r.3 + 2 * b,
+            radius + 1.5 * scale,
+            0x2563eb,
+            0x2563eb,
+            1.0,
+        );
+    } else if hovered {
+        let b = px(1, scale).max(1);
+        canvas.rounded_rect(
+            r.0 - b,
+            r.1 - b,
+            r.2 + 2 * b,
+            r.3 + 2 * b,
+            radius + 1.0 * scale,
+            0x93c5fd,
+            0x93c5fd,
+            1.0,
+        );
+    }
+    canvas.rounded_rect(r.0, r.1, r.2, r.3, radius, color, 0x64748b, 1.0);
+}
+
+/// Compact rounded progress bar (`frac` in `0.0..=1.0`).
+#[allow(dead_code)]
+pub(crate) fn draw_progress(canvas: &mut Canvas, r: Rect, frac: f32, scale: f32) {
+    let f = frac.clamp(0.0, 1.0);
+    let rad = (r.3 as f32 * 0.5).min(4.0 * scale);
+    canvas.rounded_rect(r.0, r.1, r.2, r.3, rad, 0xe2e8f0, 0xcbd5e1, 1.0);
+    let fw = ((r.2 as f32 * f).round() as i32).clamp(0, r.2);
+    if fw > 0 {
+        canvas.rounded_rect(r.0, r.1, fw, r.3, rad, 0x2563eb, 0x2563eb, 1.0);
+    }
+}
+
 /// Mô tả một nút bấm trên thanh công cụ cửa sổ phụ (gồm hình chữ nhật, nhãn, trạng thái bật/vô hiệu hóa và tooltip).
 pub(crate) struct ToolbarButton<'a> {
     pub(crate) rect: Rect,

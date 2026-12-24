@@ -6,6 +6,7 @@ use crate::chem::{len, sub};
 use crate::io::formats;
 use crate::io::trajectory::{Program, Trajectory};
 use crate::io::vibrations::SpectrumKind;
+use crate::io::volumetric::FieldSource;
 use crate::io::xtc::XtcReader;
 use crate::ui::TextInput;
 use std::fs::File;
@@ -28,6 +29,53 @@ impl App {
             self.message = format!("Failed to read file: {}", path.display());
             return;
         };
+
+        // Attach rule: if a volumetric field or wavefunction file matches the already-loaded
+        // molecule, attach it without resetting the scene.
+        let field_loader = formats::find_loader(path).and_then(|l| l.field_source);
+        if let Some(load_fields) = field_loader {
+            if super::fields::molecules_match(&self.mol.atoms, self.mol.origin, &atoms) {
+                if let Some(src) = load_fields(path) {
+                    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("field");
+                    match src {
+                        FieldSource::Grids(grids) => {
+                            let count = grids.len();
+                            let range = self.fields.add_grids(grids);
+                            self.view.props_avail = None;
+                            let added_first = range.start;
+                            if self.fields.surfaces.is_empty() && !range.is_empty() {
+                                let _ = self.fields.create_surface_for_field(added_first, self.mol.origin);
+                            } else if !range.is_empty() {
+                                self.fields.selected_field = Some(added_first);
+                                if self.fields.diff_b.is_none() || self.fields.diff_b == self.fields.diff_a {
+                                    self.fields.diff_b = Some(added_first);
+                                }
+                            }
+                            self.surf_win.want = true;
+                            self.message = format!(
+                                "Attached {count} field{} from {fname} ({} total)",
+                                if count == 1 { "" } else { "s" },
+                                self.fields.grids.len()
+                            );
+                            return;
+                        }
+                        FieldSource::Wavefunction(wf) => {
+                            let nmo = wf.orbitals.len();
+                            let nbf = wf.nbf;
+                            let homo = wf.alpha_homo_index();
+                            self.fields.wavefunction = Some(std::sync::Arc::new(wf));
+                            self.view.props_avail = None;
+                            self.surf_win.tab = super::SurfaceTab::Orbitals;
+                            self.surf_win.selected_mo = homo;
+                            self.surf_win.mo_scroll = homo.map_or(0, |h| h.saturating_sub(4));
+                            self.surf_win.want = true;
+                            self.message = format!("Attached wavefunction from {fname} ({nbf} BF, {nmo} MOs)");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         // Ưu tiên căn tâm theo ô mạng đơn vị nếu có; ngược lại dùng tâm hộp bao hệ phân tử
         let center = cell
             .and_then(formats::cell_vectors)
@@ -65,6 +113,19 @@ impl App {
         self.uvvis.hover_row = None;
         self.uvvis.scroll = 0;
         self.uvvis.fwhm_input = None;
+        self.fields.clear();
+        self.surf_win.want = false;
+        self.surf_win.tab = super::SurfaceTab::Fields;
+        self.surf_win.spin_filter = None;
+        self.surf_win.selected_mo = None;
+        self.surf_win.mo_scroll = 0;
+        self.surf_win.hover_mo = None;
+        self.surf_win.dens_scroll = 0;
+        self.surf_win.hover_dens = None;
+        self.surf_win.field_scroll = 0;
+        self.surf_win.hover_field = None;
+        self.surf_win.drag = None;
+        self.surf_win.active_input = None;
         self.view.props_open = false;
         self.view.props_hover = None;
         self.view.props_focus = None;
@@ -87,6 +148,47 @@ impl App {
         if let Some(load_traj) = formats::find_loader(path).and_then(|l| l.range_trajectory) {
             if let Some(traj) = load_traj(path) {
                 self.open_traj_prompt_indexed(path, traj);
+            }
+        }
+
+        // Load volumetric fields (cube/cub) or wavefunctions (fchk/fch/molden)
+        if let Some(load_fields) = field_loader {
+            if let Some(src) = load_fields(path) {
+                match src {
+                    FieldSource::Grids(grids) => {
+                        let count = grids.len();
+                        let range = self.fields.add_grids(grids);
+                        if !range.is_empty() {
+                            let _ = self.fields.create_surface_for_field(range.start, self.mol.origin);
+                        }
+                        self.surf_win.tab = super::SurfaceTab::Fields;
+                        self.surf_win.want = true;
+                        self.message = format!(
+                            "{}: {} atoms, {} field{}",
+                            path.display(),
+                            self.mol.atoms.len(),
+                            count,
+                            if count == 1 { "" } else { "s" }
+                        );
+                    }
+                    FieldSource::Wavefunction(wf) => {
+                        let nmo = wf.orbitals.len();
+                        let nbf = wf.nbf;
+                        let homo = wf.alpha_homo_index();
+                        self.fields.wavefunction = Some(std::sync::Arc::new(wf));
+                        self.surf_win.tab = super::SurfaceTab::Orbitals;
+                        self.surf_win.selected_mo = homo;
+                        self.surf_win.mo_scroll = homo.map_or(0, |h| h.saturating_sub(4));
+                        self.surf_win.want = true;
+                        self.message = format!(
+                            "{}: {} atoms, {} BF, {} MOs",
+                            path.display(),
+                            self.mol.atoms.len(),
+                            nbf,
+                            nmo
+                        );
+                    }
+                }
             }
         }
     }

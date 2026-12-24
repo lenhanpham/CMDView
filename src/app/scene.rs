@@ -4,7 +4,9 @@ use super::{App, Style};
 use crate::chem::{dot, element, len, sub};
 use crate::io::formats;
 use crate::io::trajectory::Program;
+use crate::render::mesh_raster::{MeshMaterial, OutlineSpec};
 use crate::render::Canvas;
+use crate::surface::TransparencyMode;
 use crate::ui::px;
 
 impl App {
@@ -219,7 +221,13 @@ impl App {
                 }
             }
         }
-        canvas.resolve();
+        let show_surfaces = self.fields.surfaces.iter().any(|s| s.visible && !s.meshes.is_empty())
+            && !self.surfaces_hidden_by_motion();
+        if show_surfaces {
+            self.paint_surfaces_3d(canvas, w, h, k, pan_x, pan_y, ratio);
+        } else {
+            canvas.resolve();
+        }
         // Trục tọa độ ở góc dưới trái, vẽ trước lớp menu để không đè lên nút menu
         let unit = scale;
         let origin = (60.0 * unit, h - 60.0 * unit);
@@ -243,6 +251,9 @@ impl App {
                 let tw = Canvas::measure_text_ui(name, axis_px, true);
                 canvas.text_ui(x.round() as i32 - tw / 2, y.round() as i32, name, color, axis_px, true, 1.0);
             }
+        }
+        if show_surfaces {
+            self.paint_surface_legend(canvas, scale);
         }
         if !for_export {
             // Bảng menu bo góc bên trái kèm tiêu đề `☰ CMDView` (nhấp tiêu đề hoặc phím M để ẩn/hiện)
@@ -460,6 +471,263 @@ impl App {
         }
     }
 
+    pub(crate) fn surfaces_hidden_by_motion(&self) -> bool {
+        self.vib.playing
+            || (self.vib.mode.is_some() && self.vib.phase.sin().abs() > 1e-4)
+            || self.traj.playing
+            || (self.traj.trajectory.is_some() && self.traj.current_step > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_surfaces_3d(
+        &self,
+        canvas: &mut Canvas,
+        w: f32,
+        h: f32,
+        k: f32,
+        pan_x: f32,
+        pan_y: f32,
+        ratio: f32,
+    ) {
+        struct PreparedMesh {
+            pos_screen: Vec<[f32; 3]>,
+            nrm_view: Vec<[f32; 3]>,
+            vert_colors: Vec<u32>,
+            surf_idx: usize,
+            mesh_idx: usize,
+        }
+
+        let mut prepared = Vec::new();
+        let mut has_opaque_tri = false;
+        let mut has_trans_tri = false;
+
+        for (si, surf) in self.fields.surfaces.iter().enumerate() {
+            if !surf.visible {
+                continue;
+            }
+            let app = &surf.appearance;
+            let is_opaque = !app.wireframe && !app.dots && app.opacity >= 0.995;
+            let is_trans = !app.wireframe && !app.dots && app.opacity < 0.995;
+            for (mi, mesh) in surf.meshes.iter().enumerate() {
+                if mesh.is_empty() {
+                    continue;
+                }
+                if is_opaque {
+                    has_opaque_tri = true;
+                } else if is_trans {
+                    has_trans_tri = true;
+                }
+                let mut pos_screen = Vec::with_capacity(mesh.pos.len());
+                for p in &mesh.pos {
+                    let v = self.view.rot.map(|row| dot(row, *p));
+                    pos_screen.push([
+                        w * 0.5 + pan_x + v[0] * k,
+                        h * 0.5 + pan_y - v[1] * k,
+                        v[2] * k,
+                    ]);
+                }
+                let mut nrm_view = Vec::with_capacity(mesh.nrm.len());
+                for n in &mesh.nrm {
+                    let rv = self.view.rot.map(|row| dot(row, *n));
+                    nrm_view.push(rv);
+                }
+                let vert_colors = if surf.is_mapped() && mesh.val.len() == mesh.pos.len() {
+                    mesh.val
+                        .iter()
+                        .map(|&val| {
+                            app.colormap.sample_value(
+                                val,
+                                app.map_min,
+                                app.map_max,
+                                app.colormap_reverse,
+                            )
+                        })
+                        .collect()
+                } else {
+                    vec![if mesh.sign >= 0 {
+                        app.pos_color
+                    } else {
+                        app.neg_color
+                    }]
+                };
+                prepared.push(PreparedMesh {
+                    pos_screen,
+                    nrm_view,
+                    vert_colors,
+                    surf_idx: si,
+                    mesh_idx: mi,
+                });
+            }
+        }
+
+        let make_mat = |app: &crate::surface::Appearance, surface_id: u16| MeshMaterial {
+            opacity: app.opacity,
+            ambient: app.ambient,
+            diffuse: app.diffuse,
+            specular: app.specular,
+            shininess: app.shininess,
+            rim_strength: app.rim_strength,
+            cel_bands: app.cel_bands,
+            mesh_overlay: app.mesh_overlay,
+            flat_shading: app.flat_shading,
+            all_layers: app.layer_mode == TransparencyMode::AllLayers,
+            surface_id,
+        };
+
+        // Pass 1: opaque surfaces, wireframes, and dots (depth-tested with atoms & bonds)
+        if has_opaque_tri {
+            canvas.buf.reset_surface();
+        }
+        let mut opaque_outlines: Vec<OutlineSpec> = Vec::new();
+        for pm in &prepared {
+            let surf = &self.fields.surfaces[pm.surf_idx];
+            let mesh = &surf.meshes[pm.mesh_idx];
+            let app = &surf.appearance;
+            if app.wireframe {
+                canvas.draw_surface_wireframe(
+                    &pm.pos_screen,
+                    &pm.vert_colors,
+                    &mesh.tri,
+                    (1.1 * ratio).max(0.9),
+                );
+            } else if app.dots {
+                let mat = make_mat(app, 0);
+                canvas.draw_surface_dots(
+                    &pm.pos_screen,
+                    &pm.nrm_view,
+                    &pm.vert_colors,
+                    (1.4 * ratio).max(1.0),
+                    &mat,
+                );
+            } else if app.opacity >= 0.995 {
+                opaque_outlines.push(OutlineSpec {
+                    enabled: app.outline,
+                    width_px: app.outline_width * ratio,
+                    color: app.outline_color,
+                });
+                let sid = opaque_outlines.len() as u16;
+                let mat = make_mat(app, sid);
+                canvas.draw_surface_mesh(
+                    &pm.pos_screen,
+                    &pm.nrm_view,
+                    &pm.vert_colors,
+                    &mesh.tri,
+                    &mat,
+                );
+            }
+        }
+
+        // Resolve anti-aliased atom/bond edges before outlines & transparent overlay
+        canvas.resolve();
+
+        if has_opaque_tri {
+            canvas.apply_surface_outlines(&opaque_outlines, (0.28 * k).max(6.0), false);
+        }
+
+        // Pass 2: transparent surfaces -> dedicated surface layer + outlines + composite
+        if has_trans_tri {
+            canvas.buf.reset_surface();
+            let mut trans_outlines: Vec<OutlineSpec> = Vec::new();
+            for pm in &prepared {
+                let surf = &self.fields.surfaces[pm.surf_idx];
+                let mesh = &surf.meshes[pm.mesh_idx];
+                let app = &surf.appearance;
+                if app.wireframe || app.dots || app.opacity >= 0.995 {
+                    continue;
+                }
+                trans_outlines.push(OutlineSpec {
+                    enabled: app.outline,
+                    width_px: app.outline_width * ratio,
+                    color: app.outline_color,
+                });
+                let sid = trans_outlines.len() as u16;
+                let mat = make_mat(app, sid);
+                canvas.draw_surface_mesh(
+                    &pm.pos_screen,
+                    &pm.nrm_view,
+                    &pm.vert_colors,
+                    &mesh.tri,
+                    &mat,
+                );
+            }
+            canvas.apply_surface_outlines(&trans_outlines, (0.28 * k).max(6.0), true);
+            canvas.composite_surface_layer();
+        }
+    }
+
+    /// Draw a clean colormap legend bar at the bottom-right when any visible surface is scalar-mapped.
+    fn paint_surface_legend(&self, canvas: &mut Canvas, scale: f32) {
+        let Some(surf) = self
+            .fields
+            .surfaces
+            .iter()
+            .find(|s| s.visible && s.is_mapped())
+        else {
+            return;
+        };
+        let (m_label, native_ev) = if surf.mapped_computed_esp {
+            ("ESP", false)
+        } else {
+            surf.mapped_field
+                .and_then(|m_idx| self.fields.grids.get(m_idx))
+                .map_or(("Mapped", false), |g| (g.kind.label(), g.native_ev))
+        };
+        let app = &surf.appearance;
+        let factor = app.map_units.factor_from_native(native_ev);
+        let vmin = app.map_min * factor;
+        let vmax = app.map_max * factor;
+        let vmid = 0.5 * (vmin + vmax);
+
+        let bar_w = px(180, scale).min((canvas.w - px(40, scale)).max(px(90, scale)));
+        let bar_h = px(12, scale).max(6);
+        let pad_x = px(10, scale);
+        let pad_y = px(8, scale);
+        let card_w = bar_w + 2 * pad_x;
+        let card_h = px(52, scale);
+        let margin = px(14, scale);
+        let x0 = (canvas.w - card_w - margin).max(margin);
+        let y0 = (canvas.h - card_h - margin).max(margin);
+
+        canvas.rounded_rect(x0, y0, card_w, card_h, 6.0 * scale, 0xffffff, 0xcbd5e1, 0.94);
+
+        let title = format!("{m_label} ({})", app.map_units.label());
+        canvas.text_ui(
+            x0 + pad_x,
+            y0 + pad_y + px(5, scale),
+            &title,
+            0x1f2937,
+            11.0 * scale,
+            true,
+            1.0,
+        );
+
+        let bx = x0 + pad_x;
+        let by = y0 + pad_y + px(15, scale);
+        for dx in 0..bar_w {
+            let t = if bar_w > 1 {
+                dx as f32 / (bar_w - 1) as f32
+            } else {
+                0.5
+            };
+            let col = app.colormap.sample(t, app.colormap_reverse);
+            for dy in 0..bar_h {
+                canvas.set(bx + dx, by + dy, col);
+            }
+        }
+        canvas.rect(bx, by, bar_w, bar_h, 0x000000, 0x64748b, 0.0);
+
+        let tick_y = by + bar_h + px(9, scale);
+        let tick_px = 10.0 * scale;
+        let s_min = fmt_legend_val(vmin);
+        let s_mid = fmt_legend_val(vmid);
+        let s_max = fmt_legend_val(vmax);
+        canvas.text_ui(bx, tick_y, &s_min, 0x334155, tick_px, false, 1.0);
+        let mw = Canvas::measure_text_ui(&s_mid, tick_px, false);
+        canvas.text_ui(bx + (bar_w - mw) / 2, tick_y, &s_mid, 0x334155, tick_px, false, 1.0);
+        let rw = Canvas::measure_text_ui(&s_max, tick_px, false);
+        canvas.text_ui(bx + bar_w - rw, tick_y, &s_max, 0x334155, tick_px, false, 1.0);
+    }
+
     pub(crate) fn hit_atom(&self) -> Option<(usize, f32)> {
         if self.view.projected.len() != self.mol.atoms.len() { return None; }
         (0..self.view.projected.len())
@@ -511,4 +779,19 @@ impl App {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+}
+
+fn fmt_legend_val(v: f32) -> String {
+    let av = v.abs();
+    if av == 0.0 || av < 1e-6 {
+        "0".to_string()
+    } else if av >= 100.0 {
+        format!("{v:.0}")
+    } else if av >= 10.0 {
+        format!("{v:.1}")
+    } else if av >= 1.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
+    }
 }

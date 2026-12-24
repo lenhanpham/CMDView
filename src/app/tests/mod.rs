@@ -2,6 +2,7 @@
 
 mod interaction_tests;
 mod render_tests;
+mod surface_tests;
 mod trajectory_tests;
 mod uvvis_tests;
 mod vibration_tests;

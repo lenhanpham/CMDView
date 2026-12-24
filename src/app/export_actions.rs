@@ -172,4 +172,26 @@ impl App {
         };
     }
 
+    pub(crate) fn export_active_cube(&mut self) {
+        let Some(field_idx) = self.fields.selected_field.or_else(|| {
+            self.fields.active_surface().map(|s| s.field_idx)
+        }) else {
+            self.message = "No volumetric field selected to export".into();
+            return;
+        };
+        let Some(grid) = self.fields.grids.get(field_idx) else {
+            return;
+        };
+        let Some(path) = export::pick_save_path(export::SaveDialog::Cube, self.mol.source_path.as_deref()) else {
+            return;
+        };
+        let msg = match export::save_cube(&path, &self.mol.atoms, self.mol.origin, grid) {
+            Ok(()) => format!("Exported Cube: {}", path.display()),
+            Err(e) => e,
+        };
+        let title = self.surface_window_title();
+        self.surf_win.win.set_title(&format!("{title} | {msg}"));
+        self.message = msg;
+    }
+
 }

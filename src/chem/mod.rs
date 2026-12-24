@@ -1,14 +1,20 @@
 //! Mô hình hóa học cốt lõi: nguyên tử, bảng nguyên tố, nhận diện liên kết và toán vector 3D.
 
+pub(crate) mod basis;
 pub(crate) mod bonds;
 pub(crate) mod elements;
+pub(crate) mod esp;
+pub(crate) mod grid;
 pub(crate) mod math;
 pub(crate) mod neighbors;
+pub(crate) mod orbital_eval;
 
+pub(crate) use basis::Wavefunction;
+pub(crate) use grid::ScalarGrid;
 pub(crate) use math::{cross, dot, len, sub};
 pub(crate) use neighbors::PairGrid;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Atom {
     pub(crate) s: String,
     pub(crate) p: [f32; 3],

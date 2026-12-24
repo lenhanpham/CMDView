@@ -1,0 +1,975 @@
+//! Unit and integration tests for Milestone A: cube parsing, Surface Nets geometry,
+//! trilinear scalar mapping (including skewed grids), grid arithmetic, cube export,
+//! CPU triangle rasterizer, ESP workflow, attach rule, and Surfaces subwindow UI.
+
+use super::{load_xyz, render};
+use crate::app::App;
+use crate::chem::grid::{FieldKind, ScalarGrid, BOHR_TO_ANG};
+use crate::io::export::format_cube;
+use crate::io::volumetric::cube::parse_cube_bytes;
+use crate::render::{Buffers, Canvas};
+use crate::surface::{
+    extract_surface_meshes, sample_mapped_field, ColormapKind, LobeMode, SurfacePreset,
+    TransparencyMode,
+};
+use std::collections::HashMap;
+use std::path::Path;
+
+#[test]
+fn parse_all_sample_cubes_in_tests_orbitals() {
+    let cases: &[(&str, usize, [usize; 3], FieldKind)] = &[
+        ("tests/orbitals/test_homo.cube", 3, [40, 40, 40], FieldKind::Orbital),
+        ("tests/orbitals/orca.cube", 3, [40, 40, 40], FieldKind::Orbital),
+        (
+            "tests/orbitals/218-NTO-complex_9b-ext-td-singlets-S2.cube",
+            113,
+            [84, 84, 73],
+            FieldKind::Orbital,
+        ),
+        (
+            "tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube",
+            55,
+            [106, 72, 67],
+            FieldKind::Density,
+        ),
+        (
+            "tests/orbitals/Re2LClCO6-2minus-potential.cube",
+            55,
+            [106, 72, 67],
+            FieldKind::Potential,
+        ),
+        (
+            "tests/orbitals/Re2LClCO6-2minus-spin.cube",
+            55,
+            [106, 72, 67],
+            FieldKind::SpinDensity,
+        ),
+        ("tests/orbitals/homo-.cub", 4, [46, 53, 67], FieldKind::Orbital),
+        ("tests/orbitals/h2o-elf.cube", 3, [40, 40, 40], FieldKind::Elf),
+    ];
+
+    for &(path, exp_atoms, exp_dims, exp_kind) in cases {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("failed reading {path}: {e}"));
+        let fname = Path::new(path).file_name().unwrap().to_str().unwrap();
+        let parsed = parse_cube_bytes(&bytes, fname)
+            .unwrap_or_else(|| panic!("failed parsing cube {path}"));
+        assert_eq!(parsed.structure.atoms.len(), exp_atoms, "{path} atom count");
+        assert_eq!(parsed.grids.len(), 1, "{path} grid count");
+        let g = &parsed.grids[0];
+        assert_eq!(g.dims, exp_dims, "{path} dims");
+        assert_eq!(
+            g.data.len(),
+            exp_dims[0] * exp_dims[1] * exp_dims[2],
+            "{path} payload length"
+        );
+        assert_eq!(g.kind, exp_kind, "{path} detected kind");
+        assert!(g.min_val.is_finite() && g.max_val.is_finite(), "{path} finite min/max");
+        assert!(g.max_val > g.min_val, "{path} non-constant field");
+    }
+}
+
+#[test]
+fn parse_multi_mo_and_angstrom_cubes() {
+    // Multi-MO cube with negative NAtoms and 2 MOs on a 2x2x2 grid
+    let multi = "\
+Comment 1
+Comment 2
+   -2  0.0 0.0 0.0
+    2  1.0 0.0 0.0
+    2  0.0 1.0 0.0
+    2  0.0 0.0 1.0
+    1  1.0 0.0 0.0 0.0
+    1  1.0 1.4 0.0 0.0
+    2  10  11
+ 1.0 -1.0  2.0 -2.0  3.0 -3.0  4.0 -4.0
+ 5.0 -5.0  6.0 -6.0  7.0 -7.0  8.0 -8.0
+";
+    let parsed = parse_cube_bytes(multi.as_bytes(), "multi.cube").expect("parse multi-MO");
+    assert_eq!(parsed.structure.atoms.len(), 2);
+    assert_eq!(parsed.grids.len(), 2);
+    assert_eq!(parsed.grids[0].label, "MO 10");
+    assert_eq!(parsed.grids[1].label, "MO 11");
+    assert_eq!(parsed.grids[0].data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(parsed.grids[1].data, vec![-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0]);
+
+    // Angstrom cube (Ni < 0): atom coords remain Angstroms, grid origin/axes converted to Bohr
+    let ang_cube = "\
+Angstrom grid
+Density
+    1  0.0 0.0 0.0
+   -2  0.5 0.0 0.0
+   -2  0.0 0.5 0.0
+   -2  0.0 0.0 0.5
+    8  8.0 1.0 2.0 3.0
+ 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8
+";
+    let parsed = parse_cube_bytes(ang_cube.as_bytes(), "ang.cube").expect("parse angstrom cube");
+    assert!((parsed.structure.atoms[0].p[0] - 1.0).abs() < 1e-4);
+    assert!((parsed.structure.atoms[0].p[1] - 2.0).abs() < 1e-4);
+    assert!((parsed.structure.atoms[0].p[2] - 3.0).abs() < 1e-4);
+    let step_ang = parsed.grids[0].axes[0][0] * BOHR_TO_ANG;
+    assert!((step_ang - 0.5).abs() < 1e-5, "step_ang={step_ang}");
+}
+
+#[test]
+fn surface_nets_analytic_sphere_watertight_radius_and_outward_normals() {
+    let n = 32usize;
+    let step = 0.25_f64; // Bohr
+    let half = (n as f64 - 1.0) * 0.5 * step;
+    let r_bohr = 2.4_f64;
+    let mut data = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        let x = -half + i as f64 * step;
+        for j in 0..n {
+            let y = -half + j as f64 * step;
+            for k in 0..n {
+                let z = -half + k as f64 * step;
+                let r2 = x * x + y * y + z * z;
+                data.push((r_bohr * r_bohr - r2) as f32);
+            }
+        }
+    }
+    let grid = ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        data,
+        FieldKind::Density,
+        "sphere".into(),
+        false,
+    );
+
+    let meshes = extract_surface_meshes(&grid, 0.01, LobeMode::PositiveOnly, [0.0; 3]);
+    assert_eq!(meshes.len(), 1);
+    let m = &meshes[0];
+    assert!(m.pos.len() > 200 && m.tri.len() > 400);
+
+    let expected_r_ang = ((r_bohr * r_bohr - 0.01).sqrt() * BOHR_TO_ANG) as f32;
+    let max_err_allowed = 0.5 * (step * BOHR_TO_ANG) as f32;
+
+    // 1. Radius accuracy & outward unit normals
+    for (p, nrm) in m.pos.iter().zip(&m.nrm) {
+        let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        assert!(
+            (r - expected_r_ang).abs() < max_err_allowed,
+            "vertex radius {r} differs from {expected_r_ang} by more than half a voxel ({max_err_allowed})"
+        );
+        let nlen = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
+        assert!((nlen - 1.0).abs() < 1e-3, "normal not unit length: {nlen}");
+        let dot_out = (p[0] * nrm[0] + p[1] * nrm[1] + p[2] * nrm[2]) / r;
+        assert!(dot_out > 0.96, "normal not outward: dot={dot_out}");
+    }
+
+    // 2. Watertight manifold check: every directed edge (u, v) appears once and has matching (v, u)
+    let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
+    for &[a, b, c] in &m.tri {
+        for &(u, v) in &[(a, b), (b, c), (c, a)] {
+            *directed.entry((u, v)).or_insert(0) += 1;
+        }
+    }
+    for (&(u, v), &cnt) in &directed {
+        assert_eq!(cnt, 1, "duplicate directed edge ({u}, {v})");
+        assert_eq!(
+            directed.get(&(v, u)).copied().unwrap_or(0),
+            1,
+            "missing twin edge ({v}, {u}) -> mesh is not watertight"
+        );
+    }
+}
+
+#[test]
+fn trilinear_mapping_is_exact_for_linear_field_on_skewed_grid() {
+    // Non-orthogonal skewed grid
+    let origin = [-3.0, -3.0, -3.0];
+    let axes = [[0.6, 0.15, 0.0], [0.1, 0.55, 0.08], [0.0, 0.12, 0.62]];
+    let dims = [16, 16, 16];
+    let mut data = Vec::with_capacity(16 * 16 * 16);
+    let eval_lin = |p: [f64; 3]| (1.25 * p[0] - 0.8 * p[1] + 0.45 * p[2] + 0.3) as f32;
+    for i in 0..dims[0] {
+        for j in 0..dims[1] {
+            for k in 0..dims[2] {
+                let p = [
+                    origin[0] + i as f64 * axes[0][0] + j as f64 * axes[1][0] + k as f64 * axes[2][0],
+                    origin[1] + i as f64 * axes[0][1] + j as f64 * axes[1][1] + k as f64 * axes[2][1],
+                    origin[2] + i as f64 * axes[0][2] + j as f64 * axes[1][2] + k as f64 * axes[2][2],
+                ];
+                data.push(eval_lin(p));
+            }
+        }
+    }
+    let skewed = ScalarGrid::new(
+        origin,
+        axes,
+        dims,
+        data,
+        FieldKind::Potential,
+        "skewed".into(),
+        false,
+    );
+
+    // Build a small test mesh inside the skewed grid volume
+    let mut meshes = vec![crate::surface::SurfaceMesh {
+        pos: vec![[0.0, 0.0, 0.0], [0.4, -0.3, 0.2], [-0.25, 0.5, -0.35]],
+        nrm: vec![[0.0, 0.0, 1.0]; 3],
+        val: Vec::new(),
+        tri: vec![[0, 1, 2]],
+        sign: 1,
+    }];
+    let mol_origin = [0.2f32, -0.1, 0.3];
+    sample_mapped_field(&mut meshes, &skewed, mol_origin);
+    assert_eq!(meshes[0].val.len(), 3);
+    for (p, &v) in meshes[0].pos.iter().zip(&meshes[0].val) {
+        let bohr = [
+            (p[0] as f64 + mol_origin[0] as f64) / BOHR_TO_ANG,
+            (p[1] as f64 + mol_origin[1] as f64) / BOHR_TO_ANG,
+            (p[2] as f64 + mol_origin[2] as f64) / BOHR_TO_ANG,
+        ];
+        let expected = eval_lin(bohr);
+        assert!(
+            (v - expected).abs() < 1e-4,
+            "skewed trilinear mismatch: got {v}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn grid_arithmetic_and_cube_export_round_trip() {
+    let bytes = std::fs::read("tests/orbitals/test_homo.cube").unwrap();
+    let parsed = parse_cube_bytes(&bytes, "test_homo.cube").unwrap();
+    let g1 = &parsed.grids[0];
+    let g2 = g1.scale(0.5, "half".into());
+    let diff = g1
+        .combine(&g2, 1.0, -1.0, "g1 - 0.5*g1".into(), FieldKind::DensityDiff)
+        .unwrap();
+    assert_eq!(diff.dims, g1.dims);
+    for (a, b) in diff.data.iter().zip(&g2.data) {
+        assert!((a - b).abs() < 1e-6);
+    }
+
+    // Export cube and parse back
+    let cube_txt = format_cube(&parsed.structure.atoms, [0.0; 3], &diff);
+    let reparsed = parse_cube_bytes(cube_txt.as_bytes(), "roundtrip.cube").unwrap();
+    assert_eq!(reparsed.structure.atoms.len(), parsed.structure.atoms.len());
+    assert_eq!(reparsed.grids[0].dims, diff.dims);
+    for (a, b) in reparsed.grids[0].data.iter().zip(&diff.data) {
+        assert!((a - b).abs() < 1e-4 + b.abs() * 1e-3);
+    }
+}
+
+#[test]
+fn esp_workflow_attach_rule_and_properties_menu() {
+    let mut app = App::new();
+    // Before loading a cube, Surfaces in Properties is disabled
+    let pitems0 = app.props_menu_items();
+    assert_eq!(pitems0.len(), 3);
+    assert!(!pitems0[2].enabled);
+
+    // Load SCF density cube
+    app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube"));
+    assert_eq!(app.mol.atoms.len(), 55);
+    assert_eq!(app.fields.grids.len(), 1);
+    assert_eq!(app.fields.surfaces.len(), 1);
+    assert!(app.surf_win.want);
+    let orig_origin = app.mol.origin;
+
+    // Properties -> Surfaces is now enabled
+    let pitems1 = app.props_menu_items();
+    assert!(pitems1[2].enabled);
+
+    // Drop matching potential cube -> attaches as second field WITHOUT resetting molecule
+    app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-potential.cube"));
+    assert_eq!(app.mol.atoms.len(), 55);
+    assert_eq!(app.mol.origin, orig_origin);
+    assert_eq!(app.fields.grids.len(), 2);
+    assert!(app.fields.grids[0].same_grid(&app.fields.grids[1]));
+
+    // Map potential onto density surface
+    app.fields.set_surface_mapping(0, Some(1), app.mol.origin);
+    let surf = &app.fields.surfaces[0];
+    assert_eq!(surf.mapped_field, Some(1));
+    let (mn, mx) = surf.mapped_value_range().expect("mapped ESP range");
+    assert!(mn < mx && mn.is_finite() && mx.is_finite());
+
+    // Render main window with mapped ESP surface & legend bar
+    app.view.show_menu = false;
+    let px = render(&mut app, 320, 240);
+    assert!(px.iter().any(|&c| c != 0xffffff), "ESP scene should not be blank");
+
+    // Render Surfaces subwindow
+    let mut spx = vec![0xffffffu32; 840 * 620];
+    let mut sbuf = Buffers::default();
+    let mut scanvas = Canvas {
+        px: &mut spx,
+        buf: &mut sbuf,
+        w: 840,
+        h: 620,
+    };
+    app.paint_surfaces(&mut scanvas, 1.0);
+    assert!(spx.iter().any(|&c| c != 0xffffff));
+
+    // Toggle surfaces via `toggle_surfaces`
+    app.toggle_surfaces();
+    assert!(!app.surf_win.want);
+    app.toggle_surfaces();
+    assert!(app.surf_win.want);
+}
+
+#[test]
+fn render_opaque_hides_atom_and_transparent_blends_with_background() {
+    let mut app = load_xyz("1\n\nC 0.0 0.0 0.0\n");
+    app.view.show_menu = false;
+    app.view.axes = false;
+
+    // Create a sphere field centered at origin with radius ~1.6 Angstroms (larger than C ball)
+    let n = 24usize;
+    let step = 0.4_f64;
+    let half = (n as f64 - 1.0) * 0.5 * step;
+    let r_bohr = 3.0_f64;
+    let mut data = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        let x = -half + i as f64 * step;
+        for j in 0..n {
+            let y = -half + j as f64 * step;
+            for k in 0..n {
+                let z = -half + k as f64 * step;
+                data.push((r_bohr * r_bohr - (x * x + y * y + z * z)) as f32);
+            }
+        }
+    }
+    let grid = ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        data,
+        FieldKind::Density,
+        "test_sphere".into(),
+        false,
+    );
+    app.fields.add_grids(vec![grid]);
+    let si = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+
+    // 1. Opaque blue surface covers the central gray carbon atom
+    {
+        let s = &mut app.fields.surfaces[si];
+        s.appearance.apply_preset(SurfacePreset::Classic);
+        s.appearance.pos_color = 0x2563eb;
+        s.appearance.opacity = 1.0;
+    }
+    let px_opaque = render(&mut app, 200, 200);
+    let center_px = px_opaque[100 * 200 + 100];
+    let r = (center_px >> 16) & 255;
+    let b = center_px & 255;
+    assert!(b > r + 40, "center pixel should be shaded blue (opaque hides gray C): {center_px:#08x}");
+
+    // 2. Transparent glass surface blends over white background & atom inside
+    {
+        let s = &mut app.fields.surfaces[si];
+        s.appearance.apply_preset(SurfacePreset::Glass);
+        s.appearance.opacity = 0.35;
+        s.appearance.layer_mode = TransparencyMode::FrontLayer;
+    }
+    let px_trans = render(&mut app, 200, 200);
+    let center_trans = px_trans[100 * 200 + 100];
+    assert_ne!(center_trans, center_px, "transparent surface should differ from opaque");
+    assert_ne!(center_trans, 0xffffff, "transparent surface should tint pixel");
+
+    // 3. Exercise every remaining preset & colormap cleanly without panics
+    for preset in SurfacePreset::ALL {
+        app.fields.surfaces[si].appearance.apply_preset(preset);
+        let px = render(&mut app, 120, 120);
+        assert!(px.iter().any(|&c| c != 0xffffff), "preset {:?} rendered blank", preset);
+    }
+    for cm in ColormapKind::ALL {
+        let c0 = cm.sample(0.0, false);
+        let c1 = cm.sample(1.0, false);
+        assert_ne!(c0, c1, "colormap {:?} should vary", cm);
+    }
+}
+
+#[test]
+fn fchk_and_molden_parsers_and_orthonormality() {
+    use crate::chem::basis::{max_orthonormality_error, Spin};
+    use crate::io::volumetric::{fchk::parse_fchk_str, molden::parse_molden_str};
+
+    // 1. 4.fch (water, def2-TZVP with pure 5d and pure 7f)
+    let txt_4 = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let wf_4 = parse_fchk_str(&txt_4).expect("parse 4.fch");
+    assert_eq!(wf_4.atoms.len(), 3);
+    assert_eq!(wf_4.nbf, 43);
+    assert_eq!(wf_4.orbitals.len(), 43);
+    assert_eq!(wf_4.n_alpha, 5);
+    assert!(!wf_4.densities.is_empty());
+    let err_4 = max_orthonormality_error(&wf_4.shells, &wf_4.orbitals, Spin::Alpha, 43);
+    assert!(err_4 < 1e-4, "4.fch C^T S C error too large: {err_4}");
+
+    // 2. ethene.fchk (6 atoms, 48 BF)
+    let txt_eth = std::fs::read_to_string("tests/orbitals/ethene.fchk").unwrap();
+    let wf_eth = parse_fchk_str(&txt_eth).expect("parse ethene.fchk");
+    assert_eq!(wf_eth.atoms.len(), 6);
+    assert_eq!(wf_eth.nbf, 48);
+    assert_eq!(wf_eth.orbitals.len(), 48);
+    assert_eq!(wf_eth.n_alpha, 8);
+    let err_eth = max_orthonormality_error(&wf_eth.shells, &wf_eth.orbitals, Spin::Alpha, 48);
+    assert!(err_eth < 1e-4, "ethene.fchk C^T S C error too large: {err_eth}");
+
+    // 3. 1a1.rasscf.molden (4 atoms NbSi3, 75 MOs, [5D])
+    let txt_m = std::fs::read_to_string("tests/orbitals/1a1.rasscf.molden").unwrap();
+    let wf_m = parse_molden_str(&txt_m).expect("parse 1a1.rasscf.molden");
+    assert_eq!(wf_m.atoms.len(), 4);
+    assert_eq!(wf_m.orbitals.len(), 75);
+    let occ_sum: f64 = wf_m.orbitals.iter().map(|o| o.occ).sum();
+    assert!((occ_sum - 83.0).abs() < 1.5 || occ_sum > 40.0, "unexpected total occ {occ_sum}");
+    let err_m = max_orthonormality_error(&wf_m.shells, &wf_m.orbitals, Spin::Alpha, 25);
+    assert!(err_m < 1e-3, "molden C^T S C error too large: {err_m}");
+}
+
+#[test]
+fn wavefunction_orbital_and_density_integrals_and_equivalence() {
+    use crate::chem::orbital_eval::{
+        auto_grid_spec, eval_density_from_orbitals_on_grid, eval_density_matrix_at_point,
+        eval_density_matrix_on_grid, eval_orbital_at_point, eval_orbital_on_grid, GridQuality,
+    };
+    use crate::io::volumetric::fchk::parse_fchk_str;
+
+    for (path, exp_ne, mo_checks) in [
+        ("tests/orbitals/4.fch", 10.0_f64, &[3usize, 4, 5][..]),
+        ("tests/orbitals/ethene.fchk", 16.0_f64, &[6usize, 7, 8][..]),
+    ] {
+        let txt = std::fs::read_to_string(path).unwrap();
+        let wf = parse_fchk_str(&txt).unwrap();
+        // Use medium grid (0.20 Bohr) for accurate numerical integration
+        let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Medium);
+
+        // 1. Check ∫|ψ|² dV ≈ 1 for several MOs
+        for &mo_idx in mo_checks {
+            let g = eval_orbital_on_grid(&wf, mo_idx, spec, "mo".into(), None).unwrap();
+            let norm: f64 = g.data.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+                * g.voxel_volume();
+            assert!(
+                (norm - 1.0).abs() < 0.015,
+                "{path} MO {mo_idx} integral |psi|^2 = {norm} (expected ~1.0)"
+            );
+        }
+
+        // 2. Check ∫ρ dV ≈ N_electrons using orbital sum AND density matrix
+        let g_orb = eval_density_from_orbitals_on_grid(&wf, false, spec, "rho_orb".into(), None)
+            .unwrap();
+        let ne_orb = g_orb.integrate();
+        assert!(
+            (ne_orb - exp_ne).abs() / exp_ne < 0.02,
+            "{path} orbital density integral = {ne_orb}, expected {exp_ne}"
+        );
+
+        let dm = wf.total_density_lower_tri();
+        let g_dm = eval_density_matrix_on_grid(
+            &wf,
+            &dm,
+            FieldKind::Density,
+            spec,
+            "rho_dm".into(),
+            None,
+        )
+        .unwrap();
+        let ne_dm = g_dm.integrate();
+        assert!(
+            (ne_dm - exp_ne).abs() / exp_ne < 0.02,
+            "{path} matrix density integral = {ne_dm}, expected {exp_ne}"
+        );
+
+        // 3. Pointwise equivalence: sum n_i psi_i^2 == phi^T P phi
+        let center = wf.coords_bohr[0];
+        for offset in [[0.5, 0.3, -0.4], [-0.7, 0.8, 0.2], [0.1, -0.6, 0.9]] {
+            let p = [center[0] + offset[0], center[1] + offset[1], center[2] + offset[2]];
+            let rho_dm = eval_density_matrix_at_point(&wf, &dm, p);
+            let rho_mo: f64 = wf
+                .orbitals
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.occ > 1e-10)
+                .map(|(i, o)| {
+                    let psi = eval_orbital_at_point(&wf, i, p);
+                    o.occ * psi * psi
+                })
+                .sum();
+            assert!(
+                (rho_dm - rho_mo).abs() < 1e-6,
+                "{path} pointwise rho mismatch: dm={rho_dm}, mo={rho_mo}"
+            );
+        }
+    }
+}
+
+#[test]
+fn molden_homo_crosschecks_against_reference_cube() {
+    use crate::chem::orbital_eval::{eval_orbital_on_grid, GridSpec};
+    use crate::io::volumetric::molden::parse_molden_str;
+
+    let cube_bytes = std::fs::read("tests/orbitals/homo-.cub").unwrap();
+    let ref_cube = parse_cube_bytes(&cube_bytes, "homo-.cub").unwrap();
+    let ref_grid = &ref_cube.grids[0];
+
+    let txt = std::fs::read_to_string("tests/orbitals/1a1.rasscf.molden").unwrap();
+    let wf = parse_molden_str(&txt).unwrap();
+
+    // Check active / frontier orbitals (1a1.rasscf.molden is grouped by C2v symmetry irrep)
+    let spec = GridSpec {
+        origin: ref_grid.origin,
+        axes: ref_grid.axes,
+        dims: ref_grid.dims,
+    };
+    let mut best_r = 0.0_f64;
+    let candidates: Vec<usize> = wf
+        .orbitals
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| (o.occ > 0.01 && o.occ < 1.99) || (o.energy_eh > -0.6 && o.energy_eh < 0.4))
+        .map(|(i, _)| i)
+        .collect();
+    for mo_idx in candidates {
+        let eval_grid = eval_orbital_on_grid(&wf, mo_idx, spec, "check".into(), None).unwrap();
+        let mut dot = 0.0_f64;
+        let mut n1 = 0.0_f64;
+        let mut n2 = 0.0_f64;
+        for (&a, &b) in ref_grid.data.iter().zip(&eval_grid.data) {
+            let fa = a as f64;
+            let fb = b as f64;
+            dot += fa * fb;
+            n1 += fa * fa;
+            n2 += fb * fb;
+        }
+        let r = (dot / (n1 * n2).sqrt()).abs();
+        if r > best_r {
+            best_r = r;
+        }
+        if best_r > 0.999 {
+            break;
+        }
+    }
+    assert!(
+        best_r > 0.999,
+        "1a1.rasscf.molden frontier MO correlation vs homo-.cub = {best_r} (expected > 0.999)"
+    );
+}
+
+#[test]
+fn computed_esp_point_charge_water_dipole_and_symmetry() {
+    use crate::chem::basis::{Shell, ShellConvention};
+    use crate::chem::esp::{eval_single_shell_esp, EspEvaluator};
+    use crate::io::volumetric::fchk::parse_fchk_str;
+
+    // 1. Point-charge limit: single tight s-Gaussian at origin -> V(r) = -1/r far away
+    let tight_s = Shell::new(
+        [0.0, 0.0, 0.0],
+        0,
+        false,
+        ShellConvention::Fchk,
+        vec![50.0],
+        &[1.0],
+        true,
+        true,
+    );
+    let v_far = eval_single_shell_esp(&tight_s, [3.0, 4.0, 0.0]);
+    assert!(
+        (v_far - (-0.2)).abs() < 1e-6,
+        "point-charge ESP mismatch: got {v_far}, expected -0.2"
+    );
+
+    // 2. Neutral water (4.fch): far-field dipole decay & mirror symmetry across H-O-H plane
+    let txt = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let wf = parse_fchk_str(&txt).unwrap();
+    let dm = wf.total_density_lower_tri();
+    let esp = EspEvaluator::new(&wf, &dm);
+
+    // Center of nuclear charge (origin for far-field expansion)
+    let mut com = [0.0f64; 3];
+    let q_tot: f64 = wf.nuclear_charges.iter().sum();
+    for (r, &q) in wf.coords_bohr.iter().zip(&wf.nuclear_charges) {
+        for c in 0..3 {
+            com[c] += r[c] * q / q_tot;
+        }
+    }
+    // Dipole moment from 4.fch (in a.u.): (-0.494694339, -0.415963312, 0.490993666)
+    // Using antisymmetric combination 0.5*(V(+R) - V(-R)) cancels even quadrupole O(1/R^3) terms!
+    let mu = [-0.494_694_339_f64, -0.415_963_312, 0.490_993_666];
+    let dist = 40.0_f64;
+    for dir in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+        let p_pos = [com[0] + dir[0] * dist, com[1] + dir[1] * dist, com[2] + dir[2] * dist];
+        let p_neg = [com[0] - dir[0] * dist, com[1] - dir[1] * dist, com[2] - dir[2] * dist];
+        let v_odd = 0.5 * (esp.eval_point(p_pos) - esp.eval_point(p_neg));
+        let mu_dot_hat = mu[0] * dir[0] + mu[1] * dir[1] + mu[2] * dir[2];
+        let v_dip = mu_dot_hat / (dist * dist);
+        assert!(
+            (v_odd - v_dip).abs() / v_dip.abs() < 0.005,
+            "far-field dipole ESP mismatch along {dir:?}: calc={v_odd}, dipole={v_dip}"
+        );
+    }
+
+    // Mirror symmetry across molecular plane (O, H1, H2)
+    let o = wf.coords_bohr[0];
+    let h1 = wf.coords_bohr[1];
+    let h2 = wf.coords_bohr[2];
+    let e1 = [h1[0] - o[0], h1[1] - o[1], h1[2] - o[2]];
+    let e2 = [h2[0] - o[0], h2[1] - o[1], h2[2] - o[2]];
+    let n_raw = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let nlen = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt();
+    let n = [n_raw[0] / nlen, n_raw[1] / nlen, n_raw[2] / nlen];
+    let p_plus = [o[0] + 1.5 * n[0] + 0.4 * e1[0], o[1] + 1.5 * n[1] + 0.4 * e1[1], o[2] + 1.5 * n[2] + 0.4 * e1[2]];
+    let p_minus = [o[0] - 1.5 * n[0] + 0.4 * e1[0], o[1] - 1.5 * n[1] + 0.4 * e1[1], o[2] - 1.5 * n[2] + 0.4 * e1[2]];
+    let vp = esp.eval_point(p_plus);
+    let vm = esp.eval_point(p_minus);
+    assert!(
+        (vp - vm).abs() < 1e-6,
+        "mirror symmetry violated: V(+)={vp}, V(-)={vm}"
+    );
+}
+
+#[test]
+fn wavefunction_ui_background_jobs_and_computed_esp_mapping() {
+    use crate::app::fields::DensityOption;
+    use crate::app::SurfaceTab;
+    use crate::chem::orbital_eval::GridQuality;
+
+    let mut app = App::new();
+    app.open(Path::new("tests/orbitals/4.fch"));
+    assert_eq!(app.mol.atoms.len(), 3);
+    assert!(app.fields.wavefunction.is_some());
+    assert_eq!(app.surf_win.tab, SurfaceTab::Orbitals);
+    assert!(app.surf_win.want);
+    app.fields.grid_quality = GridQuality::Coarse;
+
+    // 1. Compute HOMO via background job
+    let homo = app.fields.wavefunction.as_ref().unwrap().alpha_homo_index().unwrap();
+    assert!(app.fields.request_orbital(homo, false, app.mol.origin));
+    for _ in 0..200 {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.fields.active_job.is_none(), "HOMO job should finish quickly");
+    assert_eq!(app.fields.surfaces.len(), 1);
+    assert!(app.fields.surfaces[0].total_triangles() > 50);
+
+    // 2. Requesting same orbital again hits LRU cache synchronously (no background job spawned)
+    assert!(app.fields.request_orbital(homo, false, app.mol.origin));
+    assert!(app.fields.active_job.is_none(), "cached orbital should not spawn background job");
+
+    // 3. Compute Total SCF Density, then map Computed ESP onto its vertices
+    assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+    for _ in 0..200 {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.request_computed_esp(0, false, app.mol.origin));
+    for _ in 0..300 {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.fields.active_job.is_none());
+    let surf = &app.fields.surfaces[0];
+    assert!(surf.mapped_computed_esp && surf.is_mapped());
+    let (mn, mx) = surf.mapped_value_range().expect("computed ESP vertex values");
+    assert!(mn < 0.0 && mx > 0.0, "water density surface ESP should span negative to positive: [{mn}, {mx}]");
+
+    // 4. Render main scene (with computed ESP legend) and all 3 Surfaces tabs
+    app.view.show_menu = false;
+    let px = render(&mut app, 320, 240);
+    assert!(px.iter().any(|&c| c != 0xffffff));
+
+    for tab in [SurfaceTab::Orbitals, SurfaceTab::Densities, SurfaceTab::Fields] {
+        app.surf_win.tab = tab;
+        let mut spx = vec![0xffffffu32; 840 * 620];
+        let mut sbuf = Buffers::default();
+        let mut scanvas = Canvas {
+            px: &mut spx,
+            buf: &mut sbuf,
+            w: 840,
+            h: 620,
+        };
+        app.paint_surfaces(&mut scanvas, 1.0);
+        assert!(spx.iter().any(|&c| c != 0xffffff));
+    }
+}
+
+fn synthetic_vasp_header() -> &'static str {
+    "\
+Hexagonal test cell
+   1.0
+     4.000000    0.000000    0.000000
+     2.000000    3.464102    0.000000
+     0.000000    0.000000    5.000000
+   Si   O
+    1   1
+Direct
+  0.000000  0.000000  0.000000
+  0.500000  0.500000  0.500000
+"
+}
+
+#[test]
+fn vasp_chgcar_locpot_elfcar_parsing_transpose_volume_and_spin() {
+    use crate::io::formats::format_id;
+    use crate::io::volumetric::vasp_grid::{is_vasp_grid_segment, parse_vasp_grid_reader};
+    use std::io::Cursor;
+
+    // 1. format_id special VASP volumetric file-name recognition
+    for name in [
+        "CHGCAR",
+        "CHGCAR_spin",
+        "CHG",
+        "PARCHG",
+        "PARCHG.0012.ALLK",
+        "LOCPOT",
+        "ELFCAR",
+        "AECCAR0",
+        "AECCAR1",
+        "AECCAR2",
+    ] {
+        let id = format_id(Path::new(name));
+        assert!(is_vasp_grid_segment(&id), "{name} -> id={id} not recognized");
+    }
+
+    // 2. Non-orthogonal spin-polarized CHGCAR with augmentation occupancies
+    let (nx, ny, nz) = (6usize, 5usize, 4usize);
+    let mut chg_txt = String::from(synthetic_vasp_header());
+    chg_txt.push('\n');
+    chg_txt.push_str(&format!("  {nx}  {ny}  {nz}\n"));
+    // Write x-fastest values averaging to 8.0 (so integral over cell = 8.0 electrons),
+    // with asymmetric linear variation in i, j, k to verify exact transpose.
+    let mut vals1 = Vec::new();
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let v = 8.0 + 0.5 * (i as f64 - 2.5) + 0.2 * (j as f64 - 2.0) - 0.1 * (k as f64 - 1.5);
+                vals1.push(v);
+            }
+        }
+    }
+    for (idx, v) in vals1.iter().enumerate() {
+        chg_txt.push_str(&format!(" {v:15.8E}"));
+        if idx % 5 == 4 || idx + 1 == vals1.len() {
+            chg_txt.push('\n');
+        }
+    }
+    // Realistic augmentation occupancies between charge and spin blocks
+    chg_txt.push_str("augmentation occupancies   1  15\n");
+    chg_txt.push_str("  1.23456E-01  -2.34567E-02   3.45678E-03\n");
+    chg_txt.push_str("augmentation occupancies   2  15\n");
+    chg_txt.push_str("  0.00000E+00   0.00000E+00\n");
+    // Spin magnetization block (average = 2.0 -> integral = 2.0 Bohr magnetons)
+    chg_txt.push_str(&format!("  {nx}  {ny}  {nz}\n"));
+    for idx in 0..(nx * ny * nz) {
+        chg_txt.push_str("  2.00000000E+00");
+        if idx % 5 == 4 || idx + 1 == nx * ny * nz {
+            chg_txt.push('\n');
+        }
+    }
+
+    let mut cur = Cursor::new(chg_txt.as_bytes());
+    let parsed = parse_vasp_grid_reader(&mut cur, "CHGCAR_spin").expect("parse CHGCAR");
+    assert_eq!(parsed.structure.atoms.len(), 2);
+    assert!(parsed.structure.cell.is_some());
+    assert_eq!(parsed.grids.len(), 2);
+
+    let g_rho = &parsed.grids[0];
+    let g_spin = &parsed.grids[1];
+    assert_eq!(g_rho.kind, FieldKind::Density);
+    assert_eq!(g_spin.kind, FieldKind::SpinDensity);
+    assert!(g_rho.periodic && !g_rho.native_ev);
+    assert_eq!(g_rho.dims, [nx, ny, nz]);
+
+    // Check electron & spin integrals
+    let ne = g_rho.integrate();
+    let mag = g_spin.integrate();
+    assert!((ne - 8.0).abs() < 1e-4, "CHGCAR integral = {ne}, expected 8.0");
+    assert!((mag - 2.0).abs() < 1e-4, "CHGCAR spin integral = {mag}, expected 2.0");
+
+    // Check exact x-fastest -> x-outer/z-inner transpose at an asymmetric point (i=5, j=0, k=3)
+    let cell_vol = g_rho.voxel_volume() * (nx * ny * nz) as f64;
+    let exp_v = (8.0 + 0.5 * (5.0 - 2.5) + 0.2 * (0.0 - 2.0) - 0.1 * (3.0 - 1.5)) / cell_vol;
+    assert!(
+        (g_rho.value(5, 0, 3) as f64 - exp_v).abs() < 1e-5,
+        "transpose mismatch at (5,0,3): got {}, expected {}",
+        g_rho.value(5, 0, 3),
+        exp_v
+    );
+
+    // 3. LOCPOT (native eV, no volume scaling) & ELFCAR (dimensionless [0, 1])
+    let mut loc_txt = String::from(synthetic_vasp_header());
+    loc_txt.push_str(&format!("\n  {nx}  {ny}  {nz}\n"));
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let v = -2.5 + 0.5 * i as f64 + 0.1 * j as f64 - 0.2 * k as f64;
+                loc_txt.push_str(&format!(" {v:13.6E}\n"));
+            }
+        }
+    }
+    let mut cur_loc = Cursor::new(loc_txt.as_bytes());
+    let parsed_loc = parse_vasp_grid_reader(&mut cur_loc, "LOCPOT").expect("parse LOCPOT");
+    assert_eq!(parsed_loc.grids.len(), 1);
+    assert_eq!(parsed_loc.grids[0].kind, FieldKind::Potential);
+    assert!(parsed_loc.grids[0].native_ev);
+    assert!((parsed_loc.grids[0].value(0, 0, 0) - (-2.5)).abs() < 1e-5);
+    assert!((parsed_loc.grids[0].value(5, 0, 0) - 0.0).abs() < 1e-5);
+
+    let mut elf_txt = String::from(synthetic_vasp_header());
+    elf_txt.push_str(&format!("\n  {nx}  {ny}  {nz}\n"));
+    for _ in 0..(nx * ny * nz) {
+        elf_txt.push_str(" 0.85\n");
+    }
+    let mut cur_elf = Cursor::new(elf_txt.as_bytes());
+    let parsed_elf = parse_vasp_grid_reader(&mut cur_elf, "ELFCAR").expect("parse ELFCAR");
+    assert_eq!(parsed_elf.grids[0].kind, FieldKind::Elf);
+    assert!((parsed_elf.grids[0].value(1, 1, 1) - 0.85).abs() < 1e-5);
+}
+
+#[test]
+fn periodic_surface_nets_seamless_across_unit_cell_boundaries() {
+    let n = 16usize;
+    let step = 0.5_f64; // Bohr, cell length L = n * step = 8.0 Bohr
+    let l_bohr = n as f64 * step;
+    let l_ang = l_bohr * BOHR_TO_ANG;
+    let r_bohr = 2.1_f64;
+
+    // Periodic sphere centered right on the (0, 0, 0) cell corner -> crosses ALL 3 periodic faces!
+    let mut data = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        let mut dx = i as f64 * step;
+        if dx > 0.5 * l_bohr {
+            dx -= l_bohr;
+        }
+        for j in 0..n {
+            let mut dy = j as f64 * step;
+            if dy > 0.5 * l_bohr {
+                dy -= l_bohr;
+            }
+            for k in 0..n {
+                let mut dz = k as f64 * step;
+                if dz > 0.5 * l_bohr {
+                    dz -= l_bohr;
+                }
+                data.push((r_bohr * r_bohr - (dx * dx + dy * dy + dz * dz)) as f32);
+            }
+        }
+    }
+    let grid = ScalarGrid::new(
+        [0.0; 3],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        data,
+        FieldKind::Density,
+        "periodic_corner_sphere".into(),
+        true,
+    );
+
+    let meshes = extract_surface_meshes(&grid, 0.05, LobeMode::PositiveOnly, [0.0; 3]);
+    assert_eq!(meshes.len(), 1);
+    let m = &meshes[0];
+    assert!(m.tri.len() > 200);
+
+    // 1. No triangle stretches across the periodic cell
+    let max_edge_len = (2.2 * step * BOHR_TO_ANG) as f32;
+    for &[a, b, c] in &m.tri {
+        for &(u, v) in &[(a, b), (b, c), (c, a)] {
+            let pu = m.pos[u as usize];
+            let pv = m.pos[v as usize];
+            let d = ((pu[0] - pv[0]).powi(2) + (pu[1] - pv[1]).powi(2) + (pu[2] - pv[2]).powi(2)).sqrt();
+            assert!(d < max_edge_len, "stretched triangle edge {d} > {max_edge_len}");
+        }
+    }
+
+    // 2. Watertight on the 3-torus T^3: weld vertices modulo cell length L_ang and check every edge has twin
+    let canon_key = |p: [f32; 3]| -> (i32, i32, i32) {
+        let q = |v: f32| {
+            let wrapped = (v as f64).rem_euclid(l_ang);
+            let k = (wrapped * 1000.0).round() as i32;
+            let period = (l_ang * 1000.0).round() as i32;
+            k % period
+        };
+        (q(p[0]), q(p[1]), q(p[2]))
+    };
+    let keys: Vec<(i32, i32, i32)> = m.pos.iter().map(|&p| canon_key(p)).collect();
+    let mut directed: HashMap<((i32, i32, i32), (i32, i32, i32)), usize> = HashMap::new();
+    for &[a, b, c] in &m.tri {
+        for &(u, v) in &[(a, b), (b, c), (c, a)] {
+            *directed.entry((keys[u as usize], keys[v as usize])).or_insert(0) += 1;
+        }
+    }
+    for (&(ku, kv), &cnt) in &directed {
+        assert_eq!(cnt, 1, "duplicate periodic edge");
+        assert_eq!(
+            directed.get(&(kv, ku)).copied().unwrap_or(0),
+            1,
+            "missing periodic twin edge -> seam across unit cell face!"
+        );
+    }
+}
+
+#[test]
+fn vasp_chgcar_plus_locpot_attach_and_ev_mapping_workflow() {
+    use crate::surface::DisplayUnits;
+
+    let tmp_dir = std::env::temp_dir().join("cmdview_vasp_grid_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let chg_path = tmp_dir.join("CHGCAR");
+    let loc_path = tmp_dir.join("LOCPOT");
+
+    let n = 10usize;
+    let mut chg_txt = String::from(synthetic_vasp_header());
+    chg_txt.push_str(&format!("\n  {n}  {n}  {n}\n"));
+    let mut loc_txt = String::from(synthetic_vasp_header());
+    loc_txt.push_str(&format!("\n  {n}  {n}  {n}\n"));
+    for k in 0..n {
+        let fz = k as f64 / n as f64 - 0.5;
+        for j in 0..n {
+            let fy = j as f64 / n as f64 - 0.5;
+            for i in 0..n {
+                let fx = i as f64 / n as f64 - 0.5;
+                let r2 = fx * fx + fy * fy + fz * fz;
+                let rho_v = 20.0 * (-12.0 * r2).exp();
+                let pot_ev = -4.0 + 8.0 * (k as f64 / n as f64);
+                chg_txt.push_str(&format!(" {rho_v:13.6E}\n"));
+                loc_txt.push_str(&format!(" {pot_ev:13.6E}\n"));
+            }
+        }
+    }
+    std::fs::write(&chg_path, &chg_txt).unwrap();
+    std::fs::write(&loc_path, &loc_txt).unwrap();
+
+    let mut app = App::new();
+    app.open(&chg_path);
+    assert_eq!(app.mol.atoms.len(), 2);
+    assert!(app.mol.cell.is_some());
+    assert_eq!(app.fields.grids.len(), 1);
+    assert_eq!(app.fields.surfaces.len(), 1);
+    let orig_origin = app.mol.origin;
+
+    // Attach LOCPOT onto the same crystal without resetting the scene
+    app.open(&loc_path);
+    assert_eq!(app.mol.atoms.len(), 2);
+    assert_eq!(app.mol.origin, orig_origin);
+    assert_eq!(app.fields.grids.len(), 2);
+    assert!(app.fields.grids[1].native_ev);
+
+    // Map LOCPOT onto CHGCAR density surface -> automatically uses eV units
+    app.fields.set_surface_mapping(0, Some(1), app.mol.origin);
+    assert_eq!(app.fields.surfaces[0].appearance.map_units, DisplayUnits::Ev);
+    assert!(app.fields.surfaces[0].is_mapped());
+
+    // Render crystal + periodic surface + unit cell + eV legend bar
+    app.view.show_menu = false;
+    let px = render(&mut app, 320, 240);
+    assert!(px.iter().any(|&c| c != 0xffffff));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
