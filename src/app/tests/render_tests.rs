@@ -168,10 +168,13 @@ fn labels_scale_proportionally_with_atom_sphere_in_ball_stick_and_sphere_modes()
         ((max_x - min_x + 1) as f32, (max_y - min_y + 1) as f32, vr)
     };
 
-    for style in [Style::BallAndStick, Style::Sphere] {
-        let (w_small, h_small, r_small) = measure_label(&mut app, style, 0.35);
-        let (w_mid, h_mid, r_mid) = measure_label(&mut app, style, 0.70);
-        let (w_big, h_big, r_big) = measure_label(&mut app, style, 1.40);
+    for (style, zooms) in [
+        (Style::BallAndStick, [0.50f32, 1.00, 2.00]),
+        (Style::Sphere, [0.15f32, 0.30, 0.60]),
+    ] {
+        let (w_small, h_small, r_small) = measure_label(&mut app, style, zooms[0]);
+        let (w_mid, h_mid, r_mid) = measure_label(&mut app, style, zooms[1]);
+        let (w_big, h_big, r_big) = measure_label(&mut app, style, zooms[2]);
 
         let ratio_r1 = r_mid / r_small;
         let ratio_w1 = w_mid / w_small;
