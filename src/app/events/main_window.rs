@@ -50,7 +50,7 @@ impl App {
             }
             WindowEvent::CursorLeft { .. } => {
                 let mut redraw = self.view.menu_hover.take().is_some();
-                if self.view.props_hover.take().is_some() {
+                if self.view.sub_hover.take().is_some() {
                     redraw = true;
                 }
                 let now = std::time::Instant::now();
@@ -58,7 +58,7 @@ impl App {
                 if self.view.tooltip.set_target_at(target, now, false) {
                     redraw = true;
                 }
-                if self.view.props_tooltip.set_target_at(self.view.props_focus, now, false) {
+                if self.view.sub_tooltip.set_target_at(self.view.sub_focus, now, false) {
                     redraw = true;
                 }
                 if redraw {

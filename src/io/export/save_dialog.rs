@@ -45,6 +45,17 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
     pick_save_path_platform(kind, &dir, &default_name)
 }
 
+/// Native open-file dialog for opening structures, trajectories, QM outputs, or volumetric files.
+pub fn pick_open_file_path(source_path: Option<&Path>) -> Option<PathBuf> {
+    let dir = source_path
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    pick_open_file_platform(&dir, false)
+}
+
 /// Native open-file dialog for loading volumetric cube / field files.
 pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {
     let dir = source_path
@@ -53,7 +64,7 @@ pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    pick_open_field_platform(&dir)
+    pick_open_file_platform(&dir, true)
 }
 
 #[cfg(windows)]
@@ -229,7 +240,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 }
 
 #[cfg(windows)]
-fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
+fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -265,11 +276,41 @@ fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
     }
 
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (filter_pairs, title_str): (&[(&str, &str)], &str) = if fields_only {
+        (
+            &[
+                (
+                    "Volumetric & Wavefunction (*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;CHGCAR*;LOCPOT*;ELFCAR*;PARCHG*)",
+                    "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*",
+                ),
+                ("All Files (*.*)", "*.*"),
+            ],
+            "Load Volumetric Field",
+        )
+    } else {
+        (
+            &[
+                (
+                    "All Supported Files (*.xyz;*.pdb;*.gro;*.mol;*.mol2;*.cif;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.fchk;*.molden)",
+                    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;POSCAR*;CONTCAR*;XDATCAR*;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*",
+                ),
+                (
+                    "Structures (*.xyz;*.pdb;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.vasp;POSCAR*;CONTCAR*)",
+                    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.vasp;POSCAR*;CONTCAR*",
+                ),
+                ("QM Outputs (*.log;*.out;*.xml)", "*.log;*.out;*.xml"),
+                ("Trajectories (*.dcd;*.xtc;*.xyz;*.pdb;*.gro;XDATCAR*)", "*.dcd;*.xtc;*.xyz;*.pdb;*.gro;XDATCAR*"),
+                (
+                    "Volumetric & Wavefunction (*.cube;*.cub;*.fchk;*.fch;*.molden;CHGCAR*;LOCPOT*)",
+                    "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*",
+                ),
+                ("All Files (*.*)", "*.*"),
+            ],
+            "Open File",
+        )
+    };
     let mut filter = Vec::<u16>::new();
-    for &(desc, pat) in &[
-        ("Volumetric & Wavefunction (*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;CHGCAR*;LOCPOT*;ELFCAR*;PARCHG*)", "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*"),
-        ("All Files (*.*)", "*.*"),
-    ] {
+    for &(desc, pat) in filter_pairs {
         filter.extend(desc.encode_utf16());
         filter.push(0);
         filter.extend(pat.encode_utf16());
@@ -279,7 +320,7 @@ fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
 
     let mut file_buf = vec![0u16; 32768];
     let init_dir = wide(&dir.to_string_lossy());
-    let title = wide("Load Volumetric Field");
+    let title = wide(title_str);
     // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER
     let flags = 0x0000_1000 | 0x0000_0800 | 0x0000_0008 | 0x0008_0000;
     let mut ofn = OpenFileNameW {
@@ -345,9 +386,14 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 }
 
 #[cfg(target_os = "macos")]
-fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
+fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
+    let prompt = if fields_only {
+        "Load Volumetric / Wavefunction (.cube, .fchk, .molden)"
+    } else {
+        "Open File"
+    };
     let script = format!(
-        "POSIX path of (choose file with prompt \"Load Volumetric / Wavefunction (.cube, .fchk, .molden)\" default location POSIX file \"{}\")",
+        "POSIX path of (choose file with prompt \"{prompt}\" default location POSIX file \"{}\")",
         dir.display().to_string().replace('"', "\\\"")
     );
     match std::process::Command::new("osascript").args(["-e", &script]).output() {
@@ -410,17 +456,30 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
+fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
     let dir_str = format!("{}/", dir.to_string_lossy().trim_end_matches('/'));
+    let (title, zenity_filter, kdialog_filter) = if fields_only {
+        (
+            "Load Volumetric Field",
+            "Volumetric & Wavefunction | *.cube *.cub *.fchk *.fch *.molden *.molf *.mold CHGCAR* CHG LOCPOT* ELFCAR* PARCHG* AECCAR*",
+            "*.cube *.cub *.fchk *.fch *.molden *.molf|Volumetric & Wavefunction",
+        )
+    } else {
+        (
+            "Open File",
+            "Supported Files | *.xyz *.pdb *.ent *.gro *.mol *.sdf *.mol2 *.cif *.mmcif *.log *.out *.vasp *.xml *.dcd *.xtc *.cube *.cub *.fchk *.fch *.molden *.molf *.mold POSCAR* CONTCAR* XDATCAR* CHGCAR* CHG LOCPOT* ELFCAR* PARCHG* AECCAR*",
+            "*.xyz *.pdb *.gro *.mol *.mol2 *.cif *.log *.out *.vasp *.xml *.dcd *.xtc *.cube *.fchk *.molden|Supported Files",
+        )
+    };
     if let Ok(out) = std::process::Command::new("zenity")
         .args([
             "--file-selection",
             "--title",
-            "Load Volumetric Field",
+            title,
             "--filename",
             &dir_str,
             "--file-filter",
-            "Volumetric & Wavefunction | *.cube *.cub *.fchk *.fch *.molden *.molf *.mold CHGCAR* CHG LOCPOT* ELFCAR* PARCHG* AECCAR*",
+            zenity_filter,
             "--file-filter",
             "All files | *",
         ])
@@ -433,7 +492,7 @@ fn pick_open_field_platform(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     if let Ok(out) = std::process::Command::new("kdialog")
-        .args(["--getopenfilename", &dir_str, "*.cube *.cub *.fchk *.fch *.molden *.molf|Volumetric & Wavefunction"])
+        .args(["--getopenfilename", &dir_str, kdialog_filter])
         .output()
     {
         if out.status.success() {

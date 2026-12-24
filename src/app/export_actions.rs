@@ -5,6 +5,13 @@ use crate::io::export;
 use crate::render::{Buffers, Canvas};
 
 impl App {
+    pub(crate) fn open_file_dialog(&mut self) {
+        let Some(path) = export::pick_open_file_path(self.mol.source_path.as_deref()) else {
+            return;
+        };
+        self.open(&path);
+    }
+
     pub(crate) fn export_trajectory_csv(&mut self) {
         let Some(traj) = &self.traj.trajectory else { return };
         let path_hint = self.traj.trajectory_path.as_deref().or(self.mol.source_path.as_deref());

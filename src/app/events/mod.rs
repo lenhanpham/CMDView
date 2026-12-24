@@ -98,7 +98,7 @@ impl ApplicationHandler for App {
         if let Some(t) = self.view.tooltip.next_wake(now) {
             schedule(t);
         }
-        if let Some(t) = self.view.props_tooltip.next_wake(now) {
+        if let Some(t) = self.view.sub_tooltip.next_wake(now) {
             schedule(t);
         }
         if self.plot.win.tooltip.tick_at(now) {

@@ -299,8 +299,8 @@ impl App {
                     let is_active = item.active == Some(true);
                     let is_hovered = self.view.menu_hover == Some(row) || self.view.menu_focus == Some(row);
                     crate::ui::widgets::draw_menu_button(canvas, r, &item.label, is_active, is_hovered, scale);
-                    // Right-pointing chevron indicator on Properties submenu row
-                    if row == super::menu::PROPS_MENU_ROW {
+                    // Right-pointing chevron indicator on flyout submenu rows (View, Properties)
+                    if super::menu::OpenSubmenu::from_menu_row(row).is_some() {
                         let chev_color = if is_active {
                             0xffffff
                         } else if is_hovered {
@@ -324,54 +324,55 @@ impl App {
                     && self.dialogs.export_prompt.is_none()
                     && self.dialogs.traj_prompt.is_none()
                     && self.dialogs.error_prompt.is_none();
-                if modal_clear && self.view.props_open {
-                    let sub = self.props_submenu_layout_at(canvas.w, canvas.h, scale);
-                    let sp = sub.panel_r;
-                    // Subtle drop shadow + rounded flyout card matching main menu style
-                    canvas.rounded_rect(
-                        sp.0 + px(2, scale),
-                        sp.1 + px(2, scale),
-                        sp.2,
-                        sp.3,
-                        8.0 * scale,
-                        0x0f172a,
-                        0x0f172a,
-                        0.12,
-                    );
-                    canvas.rounded_rect(sp.0, sp.1, sp.2, sp.3, 8.0 * scale, 0xffffff, 0xe2e8f0, 0.98);
-                    let prop_items = self.props_menu_items();
-                    for (idx, pitem) in prop_items.iter().enumerate() {
-                        let r = sub.items[idx];
-                        let is_hovered = self.view.props_hover == Some(idx) || self.view.props_focus == Some(idx);
-                        crate::ui::widgets::draw_ui_button_state(
-                            canvas,
-                            r,
-                            pitem.label,
-                            pitem.active,
-                            is_hovered,
-                            pitem.enabled,
-                            true,
-                            scale,
+                if modal_clear {
+                    if let Some(kind) = self.view.open_submenu {
+                        let sub = self.submenu_layout_at(kind, canvas.w, canvas.h, scale);
+                        let sp = sub.panel_r;
+                        // Subtle drop shadow + rounded flyout card matching main menu style
+                        canvas.rounded_rect(
+                            sp.0 + px(2, scale),
+                            sp.1 + px(2, scale),
+                            sp.2,
+                            sp.3,
+                            8.0 * scale,
+                            0x0f172a,
+                            0x0f172a,
+                            0.12,
                         );
-                    }
-                    if let Some((row, opacity)) = self.view.props_tooltip.render_state_at(std::time::Instant::now()) {
-                        if let Some(pitem) = prop_items.get(row) {
-                            let (tip_r, lines) =
-                                self.props_submenu_tooltip_layout_at(row, canvas.w, canvas.h, scale);
-                            crate::ui::widgets::draw_tooltip_box(
+                        canvas.rounded_rect(sp.0, sp.1, sp.2, sp.3, 8.0 * scale, 0xffffff, 0xe2e8f0, 0.98);
+                        let sub_items = self.submenu_items(kind);
+                        for (idx, sitem) in sub_items.iter().enumerate() {
+                            let r = sub.items[idx];
+                            let is_hovered = self.view.sub_hover == Some(idx) || self.view.sub_focus == Some(idx);
+                            crate::ui::widgets::draw_ui_button_state(
                                 canvas,
-                                tip_r,
-                                &pitem.tooltip_spec(),
-                                &lines,
-                                opacity,
+                                r,
+                                &sitem.label,
+                                sitem.active,
+                                is_hovered,
+                                sitem.enabled,
+                                true,
                                 scale,
                             );
                         }
+                        if let Some((row, opacity)) = self.view.sub_tooltip.render_state_at(std::time::Instant::now()) {
+                            if let Some(sitem) = sub_items.get(row) {
+                                let (tip_r, lines) =
+                                    self.submenu_tooltip_layout_at(kind, row, canvas.w, canvas.h, scale);
+                                crate::ui::widgets::draw_tooltip_box(
+                                    canvas,
+                                    tip_r,
+                                    &sitem.tooltip_spec(),
+                                    &lines,
+                                    opacity,
+                                    scale,
+                                );
+                            }
+                        }
                     }
-                }
-                if modal_clear {
                     if let Some((row, opacity)) = self.view.tooltip.render_state_at(std::time::Instant::now()) {
-                        if !(self.view.props_open && row == super::menu::PROPS_MENU_ROW) {
+                        let open_row = self.view.open_submenu.map(super::menu::OpenSubmenu::menu_row);
+                        if open_row != Some(row) {
                             if let Some(item) = items.get(row) {
                                 let (tip_r, lines) = self.menu_tooltip_layout_at(row, canvas.w, canvas.h, scale);
                                 crate::ui::widgets::draw_tooltip_box(

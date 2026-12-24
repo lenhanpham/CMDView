@@ -7,8 +7,11 @@ use winit::keyboard::{Key, NamedKey};
 
 #[test]
 fn left_click_on_menu_options_toggles_state() {
+    use crate::app::menu::{OpenSubmenu, VIEW_MENU_ROW};
+
     let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
+    app.view.last_size = (900, 700);
     app.view.axes = true;
     app.view.zoom = 2.0;
 
@@ -17,63 +20,71 @@ fn left_click_on_menu_options_toggles_state() {
         app.input.mouse = ((r.0 + r.2 / 2) as f32, (r.1 + r.3 / 2) as f32);
         app.click();
     };
+    let click_view_item = |app: &mut App, idx: usize| {
+        click_row(app, VIEW_MENU_ROW);
+        assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
+        let sub = app.submenu_layout_at(OpenSubmenu::View, 900, 700, 1.0);
+        let r = sub.items[idx];
+        app.input.mouse = ((r.0 + r.2 / 2) as f32, (r.1 + r.3 / 2) as f32);
+        app.click();
+        assert_eq!(app.view.open_submenu, None);
+    };
 
     // Nhấp biểu tượng 3 gạch ở góc trên trái để ẩn/hiện toàn bộ menu
     assert!(app.view.show_menu);
     app.input.mouse = (14.0, 12.0);
     app.click();
     assert!(!app.view.show_menu);
-    // Khi menu đang ẩn, nhấp vào vị trí dòng cũ không kích hoạt tùy chọn
-    let prev_h = app.view.show_h;
-    click_row(&mut app, 0);
-    assert_eq!(app.view.show_h, prev_h);
+    // Khi menu đang ẩn, nhấp vào vị trí dòng cũ không mở View submenu
+    click_row(&mut app, VIEW_MENU_ROW);
+    assert_eq!(app.view.open_submenu, None);
     // Nhấp lại biểu tượng 3 gạch để hiện menu
     app.input.mouse = (14.0, 12.0);
     app.click();
     assert!(app.view.show_menu);
 
     assert!(app.view.show_h);
-    click_row(&mut app, 0);
+    click_view_item(&mut app, 0); // Show H
     assert!(!app.view.show_h);
 
     assert!(!app.view.symbols);
-    click_row(&mut app, 1);
+    click_view_item(&mut app, 1); // Element
     assert!(app.view.symbols);
 
     assert!(!app.view.numbers);
-    click_row(&mut app, 2);
+    click_view_item(&mut app, 2); // Number
     assert!(app.view.numbers);
 
     assert_eq!(app.view.style, Style::BallAndStick);
-    click_row(&mut app, 3);
+    click_view_item(&mut app, 3); // Display style
     assert_eq!(app.view.style, Style::Sphere);
-    click_row(&mut app, 3);
+    click_view_item(&mut app, 3);
     assert_eq!(app.view.style, Style::Stick);
-    click_row(&mut app, 3);
+    click_view_item(&mut app, 3);
     assert_eq!(app.view.style, Style::BallAndStick);
 
     assert!(app.view.axes);
-    click_row(&mut app, 4);
+    click_view_item(&mut app, 4); // Axes
     assert!(!app.view.axes);
 
     assert_eq!(app.view.zoom, 2.0);
-    click_row(&mut app, 5); // R: Reset
+    click_view_item(&mut app, 5); // Reset
     assert_eq!(app.view.zoom, 1.0);
 
     assert!(app.mol.method == Method::Valence);
-    click_row(&mut app, 6); // B: Bond order
+    click_view_item(&mut app, 6); // Bond perception
     assert!(app.mol.method == Method::Length);
 
     assert!(!app.view.kekule);
-    click_row(&mut app, 7); // K: Kekule
+    click_view_item(&mut app, 7); // Kekule
     assert!(app.view.kekule);
 
     assert!(app.view.show_cell);
-    click_row(&mut app, 12); // U: Unit Cell
+    click_view_item(&mut app, 8); // Unit Cell
     assert!(!app.view.show_cell);
 
     assert!(!app.view.show_info);
-    click_row(&mut app, 13); // I: Info
+    click_row(&mut app, 4); // I: Info
     assert!(app.view.show_info);
     let px = render(&mut app, 500, 300);
     assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
@@ -322,32 +333,43 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
 
 #[test]
 fn box_menu_uniform_size_hover_and_active_rendering() {
+    use crate::app::menu::{FILE_MENU_ROW, MENU_COUNT, OpenSubmenu, PROPS_MENU_ROW, VIEW_MENU_ROW};
+
+    // Khi chưa nạp cấu trúc: File -> Open bật, còn Save/Export bị vô hiệu hóa
+    let empty_app = App::new();
+    let fitems_empty = empty_app.file_menu_items();
+    assert_eq!(fitems_empty.len(), 3);
+    assert!(fitems_empty[0].enabled, "File -> Open must always be enabled");
+    assert!(!fitems_empty[1].enabled, "File -> Save should be disabled when no atoms loaded");
+    assert!(!fitems_empty[2].enabled, "File -> Export should be disabled when no atoms loaded");
+
     let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
+    app.plot.want = true; // Trajectory row (2) active (#2563EB) while File row (0) inactive (#F3F4F6)
 
-    // Tất cả 14 ô menu đều có cùng chiều rộng và chiều cao
+    // Tất cả các ô menu chính đều có cùng chiều rộng và chiều cao
     let first = app.menu_item_rect(0);
-    for row in 1..14 {
+    for row in 1..MENU_COUNT {
         let r = app.menu_item_rect(row);
         assert_eq!(r.0, first.0, "row {row} x mismatch");
         assert_eq!(r.2, first.2, "row {row} width mismatch");
         assert_eq!(r.3, first.3, "row {row} height mismatch");
     }
 
-    // Mục đang bật (Show H) dùng nền xanh dương đặc (#2563EB), mục tắt (Element) dùng nền xám nhạt (#F3F4F6)
+    // Mục đang bật (Trajectory, row 2) dùng nền xanh dương đặc (#2563EB), mục tắt (File, row 0) dùng nền xám nhạt (#F3F4F6)
     let r0 = app.menu_item_rect(0);
-    let r1 = app.menu_item_rect(1);
+    let r2 = app.menu_item_rect(2);
     let panel = app.menu_panel_rect();
     let w = 500;
     let px = render(&mut app, w, 460);
-    assert_eq!(px[((r0.1 + 4) * w + r0.0 + 4) as usize], 0x2563eb);
-    assert_eq!(px[((r1.1 + 4) * w + r1.0 + 4) as usize], 0xf3f4f6);
+    assert_eq!(px[((r2.1 + 4) * w + r2.0 + 4) as usize], 0x2563eb);
+    assert_eq!(px[((r0.1 + 4) * w + r0.0 + 4) as usize], 0xf3f4f6);
 
     // Di chuột qua mục chưa kích hoạt (#DBEAFE) và mục đang kích hoạt (#1D4ED8) đều đổi màu hover
     let t0 = std::time::Instant::now();
-    app.input.mouse = ((r1.0 + 4) as f32, (r1.1 + 4) as f32);
+    app.input.mouse = ((r0.0 + 4) as f32, (r0.1 + 4) as f32);
     assert!(app.update_menu_hover_at(t0));
-    assert_eq!(app.view.menu_hover, Some(1));
+    assert_eq!(app.view.menu_hover, Some(0));
     // Trước 450 ms: tooltip chưa xuất hiện
     assert!(app.view.tooltip.render_state_at(t0 + std::time::Duration::from_millis(200)).is_none());
     // Sau 450 ms: bắt đầu fade-in (120 ms), sau 570 ms đạt opacity 1.0 và giữ nguyên vô hạn khi vẫn hover
@@ -356,25 +378,25 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     let (_, a_mid) = app.view.tooltip.render_state_at(t_show + std::time::Duration::from_millis(60)).unwrap();
     assert!(a_mid > 0.3 && a_mid < 0.7, "expected mid fade-in alpha, got {a_mid}");
     assert!(app.view.tooltip.tick_at(t_show + std::time::Duration::from_millis(120)));
-    assert_eq!(app.view.tooltip.render_state_at(t_show + std::time::Duration::from_secs(10)), Some((1, 1.0)));
+    assert_eq!(app.view.tooltip.render_state_at(t_show + std::time::Duration::from_secs(10)), Some((0, 1.0)));
 
     let px_hover_inactive = render(&mut app, w, 460);
-    assert_eq!(px_hover_inactive[((r1.1 + 4) * w + r1.0 + 4) as usize], 0xdbeafe);
-    let (tip_r, _) = app.menu_tooltip_layout(1, w, 460);
+    assert_eq!(px_hover_inactive[((r0.1 + 4) * w + r0.0 + 4) as usize], 0xdbeafe);
+    let (tip_r, _) = app.menu_tooltip_layout(0, w, 460);
     assert!(tip_r.2 >= 80 && tip_r.2 <= 260, "tooltip width out of [80, 260]: {}", tip_r.2);
     assert_eq!(px_hover_inactive[((tip_r.1 + 4) * w + tip_r.0 + 4) as usize], 0x1f2937);
 
     // Di chuyển chuột từ nút sang vùng tooltip không làm ẩn tooltip
     app.input.mouse = ((tip_r.0 + 6) as f32, (tip_r.1 + 6) as f32);
     app.update_menu_hover_at(t_show + std::time::Duration::from_millis(200));
-    assert_eq!(app.view.menu_hover, Some(1));
+    assert_eq!(app.view.menu_hover, Some(0));
 
     // Khi rời khỏi vùng menu + tooltip: chờ 150 ms hide delay rồi fade-out 100 ms
     let t_leave = t_show + std::time::Duration::from_millis(300);
     app.input.mouse = (480.0, 440.0);
     app.update_menu_hover_at(t_leave);
     assert_eq!(app.view.menu_hover, None);
-    assert_eq!(app.view.tooltip.render_state_at(t_leave + std::time::Duration::from_millis(100)), Some((1, 1.0)));
+    assert_eq!(app.view.tooltip.render_state_at(t_leave + std::time::Duration::from_millis(100)), Some((0, 1.0)));
     assert!(app.view.tooltip.tick_at(t_leave + std::time::Duration::from_millis(150)));
     let (_, a_out) = app.view.tooltip.render_state_at(t_leave + std::time::Duration::from_millis(200)).unwrap();
     assert!(a_out > 0.3 && a_out < 0.7, "expected mid fade-out alpha, got {a_out}");
@@ -382,21 +404,76 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     assert!(app.view.tooltip.render_state_at(t_leave + std::time::Duration::from_millis(260)).is_none());
 
     // Thiếu chỗ bên phải: tooltip tự động chuyển xuống dưới và căn trái, luôn nằm trong cửa sổ
-    let (narrow_r, _) = app.menu_tooltip_layout(1, 220, 460);
-    assert!(narrow_r.1 >= r1.1 + r1.3, "expected fallback below button on narrow window: {narrow_r:?}");
+    let (narrow_r, _) = app.menu_tooltip_layout(0, 220, 460);
+    assert!(narrow_r.1 >= r0.1 + r0.3, "expected fallback below button on narrow window: {narrow_r:?}");
     assert!(narrow_r.0 >= 4 && narrow_r.0 + narrow_r.2 <= 216, "tooltip must stay inside window: {narrow_r:?}");
 
-    // Hỗ trợ bàn phím Tab + Enter
+    // Hỗ trợ bàn phím Tab + Enter & hover trên mục đang bật (#1D4ED8)
     assert!(app.step_menu_focus(1));
     assert_eq!(app.view.menu_focus, Some(0));
     assert!(app.view.tooltip.active_row() == Some(0));
-    app.input.mouse = ((r0.0 + 4) as f32, (r0.1 + 4) as f32);
+    app.input.mouse = ((r2.0 + 4) as f32, (r2.1 + 4) as f32);
     app.update_menu_hover_at(t_leave + std::time::Duration::from_millis(300));
     let px_hover_active = render(&mut app, w, 460);
-    assert_eq!(px_hover_active[((r0.1 + 4) * w + r0.0 + 4) as usize], 0x1d4ed8);
+    assert_eq!(px_hover_active[((r2.1 + 4) * w + r2.0 + 4) as usize], 0x1d4ed8);
 
-    // Nhãn menu không chứa tiền tố phím tắt, còn tooltip có đủ tiêu đề, phím tắt và mô tả
+    // File submenu: mở bằng nhấp chuột, đủ 3 mục Open/Save/Export, nhấp Export mở hộp thoại xuất PNG
+    let file_r = app.menu_item_rect(FILE_MENU_ROW);
+    app.input.mouse = ((file_r.0 + 12) as f32, (file_r.1 + 12) as f32);
+    assert!(app.click_menu());
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::File));
+    let fsub = app.submenu_layout_at(OpenSubmenu::File, w, 460, 1.0);
+    assert_eq!(fsub.items.len(), 3);
+    assert!(fsub.panel_r.0 > panel.0 + panel.2);
+    for item in app.file_menu_items() {
+        assert!(item.enabled);
+        assert!(!item.label.contains(": "));
+        assert!(!item.title.is_empty() && !item.shortcut.is_empty() && !item.desc.is_empty());
+    }
+    // Nhấp File -> Export mở hộp thoại Export PNG và đóng submenu
+    app.input.mouse = ((fsub.items[2].0 + 8) as f32, (fsub.items[2].1 + 8) as f32);
+    assert!(app.click_menu());
+    assert_eq!(app.view.open_submenu, None);
+    assert!(app.dialogs.export_prompt.is_some());
+    app.dialogs.export_prompt = None;
+
+    // View submenu: mở bằng nhấp chuột, kiểm tra active/inactive, chuyển sang Properties và điều hướng bàn phím
+    let view_r = app.menu_item_rect(VIEW_MENU_ROW);
+    app.input.mouse = ((view_r.0 + 12) as f32, (view_r.1 + 12) as f32);
+    assert!(app.click_menu());
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
+    let vsub = app.submenu_layout_at(OpenSubmenu::View, w, 460, 1.0);
+    assert_eq!(vsub.items.len(), 9);
+    assert!(vsub.panel_r.0 > panel.0 + panel.2);
+    let px_view = render(&mut app, w, 460);
+    // Show H (idx 0) bật (#2563EB), Element (idx 1) tắt (#F3F4F6)
+    assert_eq!(px_view[((vsub.items[0].1 + 4) * w + vsub.items[0].0 + 4) as usize], 0x2563eb);
+    assert_eq!(px_view[((vsub.items[1].1 + 4) * w + vsub.items[1].0 + 4) as usize], 0xf3f4f6);
+    // Chuyển trực tiếp từ View submenu sang Properties submenu
+    let prop_r = app.menu_item_rect(PROPS_MENU_ROW);
+    app.input.mouse = ((prop_r.0 + 12) as f32, (prop_r.1 + 12) as f32);
+    assert!(app.click_menu());
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Properties));
+    // Đóng submenu khi nhấn ArrowLeft và mở lại View bằng ArrowRight
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowLeft)));
+    assert_eq!(app.view.open_submenu, None);
+    assert_eq!(app.view.menu_focus, Some(PROPS_MENU_ROW));
+    app.view.menu_focus = Some(VIEW_MENU_ROW);
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowRight)));
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
+    assert_eq!(app.view.sub_focus, Some(0));
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowDown)));
+    assert_eq!(app.view.sub_focus, Some(1));
+    assert!(app.handle_main_key(&Key::Named(NamedKey::Enter)));
+    assert_eq!(app.view.open_submenu, None);
+    assert!(app.view.symbols, "Enter on View -> Element should toggle symbols");
+
+    // Nhãn menu chính và menu con không chứa tiền tố phím tắt, còn tooltip có đủ tiêu đề, phím tắt và mô tả
     for item in app.menu_items() {
+        assert!(!item.label.contains(": "), "hotkey prefix should be hidden in {}", item.label);
+        assert!(!item.title.is_empty() && !item.shortcut.is_empty() && !item.desc.is_empty());
+    }
+    for item in app.view_menu_items() {
         assert!(!item.label.contains(": "), "hotkey prefix should be hidden in {}", item.label);
         assert!(!item.title.is_empty() && !item.shortcut.is_empty() && !item.desc.is_empty());
     }
@@ -405,7 +482,6 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     app.input.mouse = (480.0, 440.0);
     app.update_menu_hover_at(t_leave + std::time::Duration::from_millis(400));
     assert_eq!(app.view.menu_hover, None);
-    let _ = panel;
 }
 
 #[test]

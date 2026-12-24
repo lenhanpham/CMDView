@@ -198,28 +198,30 @@ fn uvvis_and_ecd_window_ui_states_switching_rendering_and_csv() {
 
 #[test]
 fn properties_submenu_smart_positioning_availability_and_tooltips() {
+    use super::super::menu::{OpenSubmenu, PROPS_MENU_ROW};
+
     let mut app = App::new();
     app.open(Path::new("tests/gaussian-tddft/gaussian-tda-tddft-singlets.log"));
     app.view.last_size = (900, 700);
 
-    // Clicking row 9 (Properties) opens the flyout submenu to the right of the main menu
-    let prop_r = app.menu_item_rect(super::super::menu::PROPS_MENU_ROW);
+    // Clicking Properties opens the flyout submenu to the right of the main menu
+    let prop_r = app.menu_item_rect(PROPS_MENU_ROW);
     app.input.mouse = ((prop_r.0 + 12) as f32, (prop_r.1 + 12) as f32);
     assert!(app.click_menu());
-    assert!(app.view.props_open);
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Properties));
 
     // Tall window (900x700): opens downward, top-aligned with Properties row
-    let sub_tall = app.props_submenu_layout_at(900, 700, 1.0);
+    let sub_tall = app.submenu_layout_at(OpenSubmenu::Properties, 900, 700, 1.0);
     let main_panel = app.menu_panel_rect_at(1.0);
     assert!(sub_tall.panel_r.0 > main_panel.0 + main_panel.2);
     assert_eq!(sub_tall.panel_r.1, prop_r.1 - 8);
     assert!(sub_tall.panel_r.1 + sub_tall.panel_r.3 <= 700 - 4);
 
-    // Short window (900x330): downward would clip bottom -> automatically flips upward inside bounds
-    let sub_short = app.props_submenu_layout_at(900, 330, 1.0);
+    // Short window (900x160): downward would clip bottom -> automatically flips upward inside bounds
+    let sub_short = app.submenu_layout_at(OpenSubmenu::Properties, 900, 160, 1.0);
     assert!(sub_short.panel_r.1 < prop_r.1 - 8, "submenu should flip upward on short window");
     assert!(sub_short.panel_r.1 >= 4);
-    assert!(sub_short.panel_r.1 + sub_short.panel_r.3 <= 330 - 4);
+    assert!(sub_short.panel_r.1 + sub_short.panel_r.3 <= 160 - 4);
 
     // Availability: Vibrations disabled (#F8FAFC), UV-Vis / ECD enabled (#F3F4F6)
     let pitems = app.props_menu_items();
@@ -230,10 +232,10 @@ fn properties_submenu_smart_positioning_availability_and_tooltips() {
     let t0 = Instant::now();
     app.input.mouse = ((sub_tall.items[0].0 + 8) as f32, (sub_tall.items[0].1 + 8) as f32);
     assert!(app.update_menu_hover_at(t0));
-    assert_eq!(app.view.props_hover, Some(0));
-    assert!(app.view.props_tooltip.tick_at(t0 + Duration::from_millis(450)));
-    assert!(app.view.props_tooltip.tick_at(t0 + Duration::from_millis(570)));
-    assert_eq!(app.view.props_tooltip.render_state_at(t0 + Duration::from_secs(2)), Some((0, 1.0)));
+    assert_eq!(app.view.sub_hover, Some(0));
+    assert!(app.view.sub_tooltip.tick_at(t0 + Duration::from_millis(450)));
+    assert!(app.view.sub_tooltip.tick_at(t0 + Duration::from_millis(570)));
+    assert_eq!(app.view.sub_tooltip.render_state_at(t0 + Duration::from_secs(2)), Some((0, 1.0)));
 
     // Render main window with submenu open: disabled Vibrations=#F8FAFC, enabled UV-Vis=#F3F4F6
     let px = render(&mut app, 900, 700);
@@ -242,12 +244,12 @@ fn properties_submenu_smart_positioning_availability_and_tooltips() {
 
     // Clicking disabled Vibrations does not close submenu or open vibrations
     assert!(app.click_menu());
-    assert!(app.view.props_open);
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Properties));
     assert!(!app.vib_win.want);
 
     // Clicking enabled UV-Vis / ECD opens UV-Vis window and closes submenu
     app.input.mouse = ((sub_tall.items[1].0 + 8) as f32, (sub_tall.items[1].1 + 8) as f32);
     assert!(app.click_menu());
-    assert!(!app.view.props_open);
+    assert_eq!(app.view.open_submenu, None);
     assert!(app.uvvis.want);
 }

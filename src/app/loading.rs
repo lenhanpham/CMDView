@@ -126,10 +126,10 @@ impl App {
         self.surf_win.hover_field = None;
         self.surf_win.drag = None;
         self.surf_win.active_input = None;
-        self.view.props_open = false;
-        self.view.props_hover = None;
-        self.view.props_focus = None;
-        self.view.props_tooltip.clear();
+        self.view.open_submenu = None;
+        self.view.sub_hover = None;
+        self.view.sub_focus = None;
+        self.view.sub_tooltip.clear();
         self.view.props_avail = None;
         self.mol.cell = cell;
         self.view.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;

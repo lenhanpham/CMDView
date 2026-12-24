@@ -18,4 +18,4 @@ pub(crate) use cube::save_cube;
 #[cfg(test)]
 pub(crate) use png::encode_png;
 pub(crate) use png::save_png;
-pub(crate) use save_dialog::{pick_open_field_path, pick_save_path, SaveDialog};
+pub(crate) use save_dialog::{pick_open_field_path, pick_open_file_path, pick_save_path, SaveDialog};
