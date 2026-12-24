@@ -1,17 +1,17 @@
-//! Hộp thoại báo lỗi modal (ví dụ nạp DCD thiếu/sai cấu trúc nền).
+//! Hộp thoại báo lỗi modal (ví dụ nạp DCD/XTC thiếu hoặc sai cấu trúc nền).
 
 use crate::app::App;
 use crate::render::Canvas;
 use crate::ui::{px, widgets::wrap_text};
 
 impl App {
-    pub(crate) fn show_dcd_error(&mut self, msg: &str) {
+    pub(crate) fn show_traj_error(&mut self, kind: &str, msg: &str) {
         self.message = msg.to_string();
         self.view.show_info = false;
         self.dialogs.export_prompt = None;
         self.dialogs.traj_prompt = None;
         self.dialogs.error_prompt = Some(wrap_text(msg, 52));
-        self.plot.win.set_title(&format!("CMDView — DCD Trajectory | {msg}"));
+        self.plot.win.set_title(&format!("CMDView — {kind} Trajectory | {msg}"));
     }
 
     pub(crate) fn error_box(&self, lines: &[String]) -> (i32, i32, i32, i32, (i32, i32, i32, i32)) {

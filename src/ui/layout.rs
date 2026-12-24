@@ -18,6 +18,7 @@ pub(crate) struct PlotLayout {
     pub(crate) stride_plus_r: Rect,
     pub(crate) unit_r: Rect,
     pub(crate) csv_r: Rect,
+    pub(crate) coords_r: Rect,
 }
 
 pub(crate) struct VibLayout {

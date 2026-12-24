@@ -263,7 +263,7 @@ fn export_publication_png_has_high_resolution_and_valid_chunks() {
 }
 
 #[test]
-fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb() {
+fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
     let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.mol.origin = [-2.0, -0.4, 0.4];
@@ -275,10 +275,11 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb() {
         ("mol2", export::format_mol2(&app.mol.atoms, &app.mol.bonds, app.mol.origin)),
         ("cif", export::format_cif(&app.mol.atoms, app.mol.origin)),
         ("pdb", export::format_pdb(&app.mol.atoms, &app.mol.bonds, app.mol.origin)),
+        ("gro", export::format_gro(&app.mol.atoms, app.mol.origin, None)),
     ];
 
     for (ext, text) in outputs {
-        let formats::Structure { atoms, bonds, .. } = formats::parse(ext, &text)
+        let formats::Structure { atoms, bonds, cell } = formats::parse(ext, &text)
             .unwrap_or_else(|| panic!("failed to re-parse exported {ext}:\n{text}"));
         assert_eq!(atoms.len(), app.mol.atoms.len(), "{ext}: atom count mismatch");
         for (orig, parsed) in app.mol.atoms.iter().zip(&atoms) {
@@ -290,6 +291,20 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb() {
             assert_eq!(bonds.len(), app.mol.bonds.len(), "{ext}: bond count mismatch");
             assert!(bonds.iter().any(|b| b.2 == 2), "{ext}: C=C double bond should be preserved");
         }
+        if ext == "gro" {
+            assert!(cell.is_none(), "non-periodic GRO export should preserve cell=None");
+        }
+    }
+
+    // Periodic GRO export preserves triclinic unit cell on round-trip
+    let tri_cell = [12.0, 14.0, 16.0, 85.0, 80.0, 75.0];
+    let gro_cell_text = export::format_gro(&app.mol.atoms, app.mol.origin, Some(tri_cell));
+    let parsed_cell = formats::parse("gro", &gro_cell_text)
+        .expect("triclinic GRO export must re-parse")
+        .cell
+        .expect("triclinic GRO export must preserve unit cell");
+    for k in 0..6 {
+        assert!((parsed_cell[k] - tri_cell[k]).abs() < 1e-2, "cell[{k}] mismatch");
     }
 }
 
@@ -419,9 +434,19 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
     assert_eq!(px[((lay.csv_r.1 + 4) * w + lay.csv_r.0 + 4) as usize], 0xdbeafe);
     // Tooltip nền than đậm #1F2937 hiện ngay phía dưới nút CSV và nằm gọn trong cửa sổ
     let btns = app.plot_toolbar_buttons(&lay);
+    assert_eq!(btns.len(), 8);
+    assert_eq!(btns[7].label, "Coords");
     let (tip_r, _) = crate::ui::widgets::layout_toolbar_tooltip(lay.csv_r, &btns[6].tooltip, w, h, 1.0);
     assert!(tip_r.0 >= 4 && tip_r.0 + tip_r.2 <= w - 4);
     assert_eq!(px[((tip_r.1 + 4) * w + tip_r.0 + 4) as usize], 0x1f2937);
+
+    // Di chuột lên nút Coords (index 7) kích hoạt hover #DBEAFE và Tab focus duyệt đủ 8 nút
+    app.plot.win.mouse = ((lay.coords_r.0 + 6) as f32, (lay.coords_r.1 + 6) as f32);
+    assert!(app.update_plot_toolbar_hover_at(t0));
+    assert_eq!(app.plot.win.btn_hover, Some(7));
+    app.plot.win.btn_focus = Some(6);
+    assert!(app.plot.win.step_toolbar_focus(8, 1));
+    assert_eq!(app.plot.win.btn_focus, Some(7));
 
     // 2. Cửa sổ Spectra: kiểm tra màu nút Active (#2563EB cho IR & Grid), Disabled (#F8FAFC cho Raman khi thiếu dữ liệu), Hover (#DBEAFE cho PNG) và tooltip trên nút disabled
     let (iw, ih) = (700, 420);

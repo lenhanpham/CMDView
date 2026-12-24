@@ -161,12 +161,18 @@ fn by_valence(atoms: &[Atom], adj: &Adj, bonds: &mut [Bond]) {
 
 /// Gán thêm bậc cho các liên kết sao cho đáp ứng nhiều nhất `need` của từng nguyên tử
 fn solve(adj: &Adj, mut need: Vec<u8>, bonds: &mut [Bond]) {
-    let mut order = vec![0u8; bonds.len()];
-    // Giải riêng từng nhóm nguyên tử chưa bão hòa liền nhau
+    // Giải riêng từng nhóm nguyên tử chưa bão hòa liền nhau trên lát cắt liên kết cục bộ (O(N + B))
     let mut seen = vec![false; need.len()];
+    let mut bond_slot = vec![usize::MAX; bonds.len()];
+    let mut group = Vec::new();
+    let mut group_bonds = Vec::new();
+    let mut local_order = Vec::new();
+    let mut best_order = Vec::new();
+
     for s in 0..need.len() {
         if need[s] == 0 || seen[s] { continue; }
-        let mut group = vec![s];
+        group.clear();
+        group.push(s);
         seen[s] = true;
         let mut k = 0;
         while k < group.len() {
@@ -175,32 +181,75 @@ fn solve(adj: &Adj, mut need: Vec<u8>, bonds: &mut [Bond]) {
             }
             k += 1;
         }
-        let mut best = (0u32, order.clone());
-        let mut steps = 0;
-        search(adj, &group, &mut need.clone(), &mut order, 0, &mut best, &mut steps);
-        order = best.1.clone();
+        group_bonds.clear();
+        for &u in &group {
+            for &(v, bi) in &adj[u] {
+                if u < v && need[v] > 0 && bond_slot[bi] == usize::MAX {
+                    bond_slot[bi] = group_bonds.len();
+                    group_bonds.push(bi);
+                }
+            }
+        }
+        if !group_bonds.is_empty() {
+            local_order.clear();
+            local_order.resize(group_bonds.len(), 0);
+            best_order.clear();
+            best_order.resize(group_bonds.len(), 0);
+            let mut best_score = 0u32;
+            let mut steps = 0u32;
+            search(
+                adj,
+                &bond_slot,
+                &group,
+                &mut need,
+                &mut local_order,
+                0,
+                &mut best_score,
+                &mut best_order,
+                &mut steps,
+            );
+            for (li, &bi) in group_bonds.iter().enumerate() {
+                bonds[bi].order += best_order[li];
+                bond_slot[bi] = usize::MAX;
+            }
+        }
         for &i in &group { need[i] = 0; }
     }
-    for (b, extra) in bonds.iter_mut().zip(order) { b.order += extra; }
 }
 
-fn search(adj: &Adj, group: &[usize], need: &mut [u8], order: &mut [u8], score: u32, best: &mut (u32, Vec<u8>), steps: &mut u32) {
+#[allow(clippy::too_many_arguments)]
+fn search(
+    adj: &Adj,
+    bond_slot: &[usize],
+    group: &[usize],
+    need: &mut [u8],
+    order: &mut [u8],
+    score: u32,
+    best_score: &mut u32,
+    best_order: &mut [u8],
+    steps: &mut u32,
+) {
     *steps += 1;
-    if score > best.0 { *best = (score, order.to_vec()); }
+    if score > *best_score {
+        *best_score = score;
+        best_order.copy_from_slice(order);
+    }
     let left: u32 = group.iter().map(|&i| need[i] as u32).sum();
-    if *steps > 200_000 || score + left / 2 <= best.0 { return; }
+    if *steps > 200_000 || score + left / 2 <= *best_score { return; }
     // Chọn nguyên tử ít lựa chọn nhất trước
     let options = |i: usize, need: &[u8]| adj[i].iter().filter(|x| need[x.0] > 0).count();
     let Some(i) = group.iter().copied().filter(|&i| need[i] > 0 && options(i, need) > 0).min_by_key(|&i| options(i, need)) else { return };
     for &(j, n) in &adj[i] {
+        let li = bond_slot[n];
+        if li == usize::MAX { continue; }
         let m = need[i].min(need[j]).min(2);
         if m == 0 { continue; }
-        need[i] -= m; need[j] -= m; order[n] += m;
-        search(adj, group, need, order, score + m as u32, best, steps);
-        need[i] += m; need[j] += m; order[n] -= m;
+        need[i] -= m; need[j] -= m; order[li] += m;
+        search(adj, bond_slot, group, need, order, score + m as u32, best_score, best_order, steps);
+        need[i] += m; need[j] += m; order[li] -= m;
     }
     let keep = need[i];
     need[i] = 0;
-    search(adj, group, need, order, score, best, steps);
+    search(adj, bond_slot, group, need, order, score, best_score, best_order, steps);
     need[i] = keep;
 }

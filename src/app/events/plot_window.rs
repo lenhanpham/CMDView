@@ -135,7 +135,7 @@ impl App {
                     }
                     Key::Named(NamedKey::Space) => {
                         self.traj.playing = !self.traj.playing;
-                        self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(140));
+                        self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(65));
                     }
                     Key::Character("u" | "U") => {
                         self.traj.energy_unit = self.traj.energy_unit.next();
@@ -143,9 +143,10 @@ impl App {
                         self.select_step(idx);
                     }
                     Key::Character("c" | "C") => self.export_trajectory_csv(),
+                    Key::Character("s" | "S") => self.export_trajectory_coordinates(),
                     Key::Named(NamedKey::Tab) => {
                         let delta = if self.input.mods.shift_key() { -1 } else { 1 };
-                        self.plot.win.step_toolbar_focus(7, delta);
+                        self.plot.win.step_toolbar_focus(8, delta);
                     }
                     Key::Named(NamedKey::Enter) => {
                         let Some(idx) = self.plot.win.btn_focus else { return };

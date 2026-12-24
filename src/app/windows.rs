@@ -243,6 +243,13 @@ impl App {
             buffer.present().expect("failed to present buffer");
         }
         self.surface = Some(surface);
+        // Ensure playback always yields after rendering so OS input/window events are never starved
+        if self.traj.playing {
+            let min_next = Instant::now() + std::time::Duration::from_millis(16);
+            if self.traj.next_frame.is_none_or(|t| t < min_next) {
+                self.traj.next_frame = Some(min_next);
+            }
+        }
         let info = if self.input.pick.is_empty() { self.message.clone() } else { self.measure() };
         window.set_title(&format!("CMDView | {info}"));
     }
@@ -254,11 +261,13 @@ impl App {
     pub(crate) fn sync_subwindows(&mut self, el: &ActiveEventLoop) {
         if self.plot.want && self.traj.trajectory.is_some() {
             let title = match &self.traj.trajectory {
-                Some(t) if matches!(t.program, Program::Dcd | Program::Xyz | Program::Pdb) => {
+                Some(t) if matches!(t.program, Program::Dcd | Program::Xtc | Program::Xyz | Program::Pdb | Program::Gro) => {
                     let kind = match t.program {
                         Program::Dcd => "DCD",
+                        Program::Xtc => "XTC",
                         Program::Xyz => "XYZ",
                         Program::Pdb => "PDB",
+                        Program::Gro => "GRO",
                         _ => "Trajectory",
                     };
                     let rtag = t.range.filter(|r| r.is_sliced()).map_or_else(String::new, |r| {
@@ -268,7 +277,7 @@ impl App {
                 }
                 _ => "CMDView — Energy Evolution".to_string(),
             };
-            self.plot.win.ensure_open(el, &title, (680, 420));
+            self.plot.win.ensure_open(el, &title, (720, 420));
         } else if self.plot.win.close() {
             self.traj.playing = false;
         }

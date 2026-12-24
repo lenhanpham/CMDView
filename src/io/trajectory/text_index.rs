@@ -1,8 +1,9 @@
-//! Lập chỉ mục vị trí byte (8 B/khung hình) và đọc lười theo yêu cầu cho quỹ đạo XYZ và PDB.
+//! Lập chỉ mục vị trí byte (8 B/khung hình) và đọc lười theo yêu cầu cho quỹ đạo XYZ, PDB và GRO.
 
 use super::{CalcKind, FrameExtras, FrameMeta, FrameSource, Program, RangeSummary, Trajectory};
 use crate::chem::symbol;
-use crate::io::cell::{parse_cryst1, parse_extxyz_lattice};
+use crate::io::cell::{parse_cryst1, parse_extxyz_lattice, parse_gro_box};
+use crate::io::formats::gro::{parse_gro_atom_names, parse_gro_coords, parse_gro_symbol};
 use crate::io::formats::pdb::{parse_pdb_symbol, pdb_line_is_atom};
 use crate::io::text::read_lossy_line;
 use std::fs::File;
@@ -12,6 +13,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 pub(super) enum TextKind {
     Xyz,
     Pdb,
+    Gro,
 }
 
 pub(super) struct TextFrameIndex {
@@ -131,6 +133,7 @@ pub(super) fn index_xyz_file(mut file: File) -> Option<Trajectory> {
         natom,
         symbols,
         dcd_info: None,
+        xtc_info: None,
         range: Some(RangeSummary { total_frames: n_frames, start_frame: 1, stop_frame: n_frames, interval: 1 }),
         truncated_note,
         meta: FrameMeta::Uniform { n: n_frames, start: 1, stride: 1 },
@@ -242,12 +245,157 @@ pub(super) fn index_pdb_file(mut file: File) -> Option<Trajectory> {
         natom,
         symbols,
         dcd_info: None,
+        xtc_info: None,
         range: Some(RangeSummary { total_frames: n_frames, start_frame: 1, stop_frame: n_frames, interval: 1 }),
         truncated_note,
         meta: FrameMeta::Uniform { n: n_frames, start: 1, stride: 1 },
         frames: FrameSource::Indexed(TextFrameIndex {
             file,
             kind: TextKind::Pdb,
+            offsets,
+            start_idx: 0,
+            interval: 1,
+            line_buf: Vec::with_capacity(256),
+        }),
+        min_energy: 0.0,
+        max_energy: 0.0,
+        x_min: 1.0,
+        x_max: n_frames as f64,
+    })
+}
+
+fn is_gro_box_line(line: &str) -> bool {
+    let mut count = 0usize;
+    for tok in line.split_whitespace() {
+        let Ok(v) = tok.parse::<f64>() else {
+            return false;
+        };
+        if !v.is_finite() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 3 || count == 9
+}
+
+pub(super) fn index_gro_file(mut file: File) -> Option<Trajectory> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut reader = BufReader::with_capacity(INDEX_BUF_CAP, file);
+    let mut raw = Vec::with_capacity(256);
+    let mut pos = 0u64;
+    let mut offsets: Vec<u64> = Vec::new();
+    let mut symbols: Vec<String> = Vec::new();
+    let mut natom = 0usize;
+    let mut truncated_note = None;
+
+    loop {
+        let Some(mut frame_start) = read_line_with_pos(&mut reader, &mut raw, &mut pos) else {
+            break;
+        };
+        let mut first_blank = raw.iter().all(|b| b.is_ascii_whitespace());
+
+        // Read atom-count line; tolerate extra blank lines between frames and at EOF
+        let n = loop {
+            let Some(next_start) = read_line_with_pos(&mut reader, &mut raw, &mut pos) else {
+                break None;
+            };
+            let line_s = String::from_utf8_lossy(&raw);
+            if let Ok(cnt) = line_s.trim().parse::<usize>() {
+                break (cnt > 0).then_some(cnt);
+            }
+            if first_blank {
+                frame_start = next_start;
+                first_blank = raw.iter().all(|b| b.is_ascii_whitespace());
+                continue;
+            }
+            break None;
+        };
+        let Some(n) = n else {
+            break;
+        };
+
+        if offsets.is_empty() {
+            let mut syms = Vec::with_capacity(n.min(65_536));
+            let mut ok = true;
+            for _ in 0..n {
+                if read_line_with_pos(&mut reader, &mut raw, &mut pos).is_none() {
+                    ok = false;
+                    break;
+                }
+                let al = String::from_utf8_lossy(&raw);
+                let Some((res, name)) = parse_gro_atom_names(&al) else {
+                    ok = false;
+                    break;
+                };
+                if parse_gro_coords(&al).is_none() {
+                    ok = false;
+                    break;
+                }
+                syms.push(parse_gro_symbol(&res, &name));
+            }
+            if !ok || syms.len() != n {
+                break;
+            }
+            // Box line must follow frame 0 for multi-frame GRO
+            if read_line_with_pos(&mut reader, &mut raw, &mut pos).is_none() {
+                break;
+            }
+            let box_s = String::from_utf8_lossy(&raw);
+            if !is_gro_box_line(&box_s) {
+                break;
+            }
+            natom = n;
+            symbols = syms;
+            offsets.push(frame_start);
+        } else {
+            if n != natom {
+                truncated_note = Some(format!(
+                    "Stopped GRO indexing at frame {} (atom count {n} != {natom})",
+                    offsets.len() + 1
+                ));
+                break;
+            }
+            let mut complete = true;
+            for _ in 0..n {
+                if read_line_with_pos(&mut reader, &mut raw, &mut pos).is_none() {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                break;
+            }
+            if read_line_with_pos(&mut reader, &mut raw, &mut pos).is_none() {
+                break;
+            }
+            let box_s = String::from_utf8_lossy(&raw);
+            if !is_gro_box_line(&box_s) {
+                break;
+            }
+            offsets.push(frame_start);
+        }
+    }
+
+    if offsets.len() < 2 || natom == 0 {
+        return None;
+    }
+    let file = reader.into_inner();
+    let n_frames = offsets.len();
+    Some(Trajectory {
+        program: Program::Gro,
+        kind: CalcKind::Trajectory,
+        x_label: "Frame".into(),
+        has_energy: false,
+        natom,
+        symbols,
+        dcd_info: None,
+        xtc_info: None,
+        range: Some(RangeSummary { total_frames: n_frames, start_frame: 1, stop_frame: n_frames, interval: 1 }),
+        truncated_note,
+        meta: FrameMeta::Uniform { n: n_frames, start: 1, stride: 1 },
+        frames: FrameSource::Indexed(TextFrameIndex {
+            file,
+            kind: TextKind::Gro,
             offsets,
             start_idx: 0,
             interval: 1,
@@ -355,6 +503,32 @@ impl TextFrameIndex {
                 if count != natom {
                     return Err(format!("PDB frame {idx} atom count {count} != {natom}"));
                 }
+                Ok(FrameExtras { cell, label })
+            }
+            TextKind::Gro => {
+                let title = read_lossy_line(&mut reader, &mut self.line_buf)
+                    .ok_or_else(|| format!("Unexpected EOF reading GRO title at frame {idx}"))?;
+                let label = {
+                    let t = title.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                };
+                let count_line = read_lossy_line(&mut reader, &mut self.line_buf)
+                    .ok_or_else(|| format!("Unexpected EOF reading GRO atom count at frame {idx}"))?;
+                let n: usize = count_line
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Malformed GRO atom count at frame {idx}"))?;
+                if n != natom {
+                    return Err(format!("GRO frame {idx} atom count {n} != {natom}"));
+                }
+                for (k, slot) in out.iter_mut().enumerate() {
+                    let line = read_lossy_line(&mut reader, &mut self.line_buf)
+                        .ok_or_else(|| format!("Truncated GRO frame {idx} at atom {k}"))?;
+                    *slot = parse_gro_coords(&line)
+                        .ok_or_else(|| format!("Malformed GRO coordinates at frame {idx}, atom {k}"))?;
+                }
+                let cell = read_lossy_line(&mut reader, &mut self.line_buf)
+                    .and_then(|box_line| parse_gro_box(&box_line));
                 Ok(FrameExtras { cell, label })
             }
         }

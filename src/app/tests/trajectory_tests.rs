@@ -424,3 +424,224 @@ fn xyz_and_pdb_trajectories_prompt_for_range_while_single_frame_does_not() {
     pdb_app.select_step(6);
     assert_eq!(pdb_app.traj.step_label.as_deref(), Some("Step 19"));
 }
+
+#[test]
+fn gro_single_and_multi_frame_trajectory_workflow() {
+    // 1. Single-frame GRO opens directly without trajectory range modal
+    let mut app = App::new();
+    app.open(Path::new("tests/AlphaHelixR.gro"));
+    assert_eq!(app.mol.atoms.len(), 212);
+    assert!(app.mol.cell.is_some());
+    assert!(app.dialogs.traj_prompt.is_none());
+    assert!(app.traj.trajectory.is_none());
+
+    // 2. Multi-frame GRO with dynamic NPT box and a truncated trailing frame
+    let mut text = String::new();
+    for f in 0..6 {
+        let z = 0.150 + f as f32 * 0.050;
+        let box_l = 1.500 + f as f32 * 0.100;
+        text.push_str(&format!(
+            "Water t= {:.1}\n3\n\
+             {:>5}{:<5}{:>5}{:>5}{:8.3}{:8.3}{:8.3}\n\
+             {:>5}{:<5}{:>5}{:>5}{:8.3}{:8.3}{:8.3}\n\
+             {:>5}{:<5}{:>5}{:>5}{:8.3}{:8.3}{:8.3}\n\
+             {:10.5}{:10.5}{:10.5}\n",
+            f as f32 * 2.0,
+            1, "SOL", "OW", 1, 0.100, 0.200, z,
+            1, "SOL", "HW1", 2, 0.196, 0.200, z,
+            1, "SOL", "HW2", 3, 0.068, 0.290, z,
+            box_l, box_l, box_l
+        ));
+    }
+    text.push_str("Truncated tail\n3\n    1SOL     OW    1   0.100   0.200   0.500\n");
+
+    let tmp_gro = std::env::temp_dir().join("cmdview_test_multiframe.gro");
+    std::fs::write(&tmp_gro, &text).unwrap();
+
+    app.open(&tmp_gro);
+    assert_eq!(app.mol.atoms.len(), 3);
+    assert!(app.dialogs.traj_prompt.is_some());
+    assert_eq!(app.parsed_traj_range(), (1, 6, 1, 6));
+    // Slice 2..=6 step 2 -> 3 frames (indices 1, 3, 5 -> t=2.0, 6.0, 10.0)
+    assert!(app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("6".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert_eq!(app.parsed_traj_range(), (2, 6, 2, 3));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Enter)));
+
+    let traj = app.traj.trajectory.as_ref().expect("GRO trajectory should attach");
+    assert_eq!(traj.program, Program::Gro);
+    assert_eq!(traj.len(), 3);
+    assert_eq!(traj.index_bytes(), 3 * std::mem::size_of::<u64>());
+    assert_eq!(app.traj.step_label.as_deref(), Some("Water t= 2.0"));
+    assert!((app.mol.cell.unwrap()[0] - 16.0).abs() < 1e-2);
+
+    app.select_step(2);
+    assert_eq!(app.traj.step_label.as_deref(), Some("Water t= 10.0"));
+    assert!((app.mol.cell.unwrap()[0] - 20.0).abs() < 1e-2);
+
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(info_lines.iter().any(|l| l.contains("GRO Trajectory: 3/6 frames, 2..=6 step 2")));
+    let _ = std::fs::remove_file(&tmp_gro);
+}
+
+#[test]
+fn xtc_workflow_matches_dcd_topology_mismatch_range_and_dynamic_cell() {
+    // Build a 12-atom synthetic XTC trajectory (5 frames, compressed)
+    let mut frames = Vec::new();
+    let mut boxes = Vec::new();
+    for f in 0..5 {
+        let shift = f as f32 * 0.4;
+        let mut coords = Vec::new();
+        for m in 0..4 {
+            let x = m as f32 * 3.0 + shift;
+            coords.push([x, 0.0, 0.0]);
+            coords.push([x + 0.3, 0.1, 0.0]);
+            coords.push([x - 0.2, 0.25, 0.0]);
+        }
+        frames.push(coords);
+        let l = 15.0 + f as f32;
+        boxes.push([[l, 0.0, 0.0], [0.0, l, 0.0], [0.0, 0.0, l]]);
+    }
+    let xtc_bytes = crate::io::xtc::tests::build_synthetic_xtc(&frames, &boxes, 1000.0, false, true);
+    let tmp_xtc = std::env::temp_dir().join("cmdview_test_traj.xtc");
+    std::fs::write(&tmp_xtc, &xtc_bytes).unwrap();
+
+    // Build a matching 12-atom GRO topology
+    let mut gro_text = String::from("4 waters\n12\n");
+    for m in 0..4 {
+        let base = m * 3;
+        gro_text.push_str(&format!(
+            "{:>5}{:<5}{:>5}{:>5}{:8.3}{:8.3}{:8.3}\n",
+            m + 1, "SOL", "OW", base + 1, m as f32 * 0.3, 0.0, 0.0
+        ));
+        gro_text.push_str(&format!(
+            "{:>5}{:<5}{:>5}{:>5}{:8.3}{:8.3}{:8.3}\n",
+            m + 1, "SOL", "HW1", base + 2, m as f32 * 0.3 + 0.03, 0.01, 0.0
+        ));
+        gro_text.push_str(&format!(
+            "{:>5}{:<5}{:>5}{:>5}{:8.3}{:8.3}{:8.3}\n",
+            m + 1, "SOL", "HW2", base + 3, m as f32 * 0.3 - 0.02, 0.025, 0.0
+        ));
+    }
+    gro_text.push_str("   1.50000   1.50000   1.50000\n");
+    let tmp_gro = std::env::temp_dir().join("cmdview_test_topol.gro");
+    std::fs::write(&tmp_gro, &gro_text).unwrap();
+
+    // 1. Dropping XTC with no structure loaded shows modal error mentioning supported formats (including gro)
+    let mut app = App::new();
+    app.open(&tmp_xtc);
+    assert!(app.mol.atoms.is_empty());
+    assert!(app.traj.trajectory.is_none());
+    assert!(app.dialogs.error_prompt.is_some());
+    assert!(app.message.contains("XTC files contain coordinates only"));
+    assert!(app.message.contains("gro"));
+
+    // 2. Dropping XTC with mismatched atom count shows modal error and preserves loaded scene
+    app.open(Path::new("tests/C2H4.xyz"));
+    assert_eq!(app.mol.atoms.len(), 6);
+    app.open(&tmp_xtc);
+    assert_eq!(app.mol.atoms.len(), 6);
+    assert!(app.traj.trajectory.is_none());
+    assert!(app.dialogs.error_prompt.is_some());
+    assert!(app.message.contains("Atom count mismatch: XTC has 12 atoms, loaded structure has 6"));
+
+    // 3. Load matching 12-atom GRO, then drop XTC -> range modal -> slice 2..=5 step 2 -> 2 frames
+    app.open(&tmp_gro);
+    assert_eq!(app.mol.atoms.len(), 12);
+    app.open(&tmp_xtc);
+    assert!(app.dialogs.error_prompt.is_none());
+    assert!(app.dialogs.traj_prompt.is_some());
+    assert_eq!(app.parsed_traj_range(), (1, 5, 1, 5));
+
+    assert!(app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("5".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert_eq!(app.parsed_traj_range(), (2, 5, 2, 2));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Enter)));
+
+    assert!(app.dialogs.traj_prompt.is_none());
+    assert!(app.plot.want);
+    let traj = app.traj.trajectory.as_ref().expect("sliced XTC trajectory should attach");
+    assert_eq!(traj.program, Program::Xtc);
+    assert_eq!(traj.len(), 2);
+    assert_eq!(traj.index_bytes(), 2 * std::mem::size_of::<u64>());
+    assert!((app.mol.cell.unwrap()[0] - 16.0).abs() < 1e-2);
+    assert!(app.traj.step_label.as_deref().unwrap_or("").contains("XTC #2"));
+
+    // Scrub to frame 1 (original XTC frame #4 -> box 18.0 A)
+    app.select_step(1);
+    assert!((app.mol.cell.unwrap()[0] - 18.0).abs() < 1e-2);
+    assert!(app.traj.step_label.as_deref().unwrap_or("").contains("XTC #4"));
+
+    // Info dialog reports XTC metadata
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(info_lines.iter().any(|l| l.contains("XTC: cmdview_test_traj.xtc (2/5 frames, 2..=5 step 2")));
+    assert!(info_lines.iter().any(|l| l.contains("XTC time:")));
+
+    let _ = std::fs::remove_file(&tmp_xtc);
+    let _ = std::fs::remove_file(&tmp_gro);
+}
+
+#[test]
+fn real_gro_and_xtc_fixtures_decode_accurately_and_step_cleanly() {
+    // 1. tests/run.gro (6,183 atoms) + tests/run.xtc (11 frames, prec=100000)
+    let gro_run = formats::open(Path::new("tests/run.gro")).expect("tests/run.gro must parse");
+    assert_eq!(gro_run.atoms.len(), 6183);
+
+    let mut app = App::new();
+    app.open(Path::new("tests/run.gro"));
+    app.open(Path::new("tests/run.xtc"));
+    assert!(app.dialogs.traj_prompt.is_some());
+    assert_eq!(app.parsed_traj_range(), (1, 11, 1, 11));
+    app.confirm_traj_prompt();
+    let traj = app.traj.trajectory.as_ref().expect("tests/run.xtc must attach");
+    assert_eq!(traj.program, Program::Xtc);
+    assert_eq!(traj.len(), 11);
+    let bonds_frame0 = app.mol.bonds.len();
+    assert!(bonds_frame0 > 3500);
+
+    // Final frame (index 10) decodes valid molecular geometry (C-H ~1.09 A, C-C ~1.39 A) and preserves topology bonds
+    app.select_step(10);
+    assert_eq!(app.mol.bonds.len(), bonds_frame0, "fixed-topology XTC should keep bonds");
+    let ch = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
+    let cc = len(sub(app.mol.atoms[1].p, app.mol.atoms[2].p));
+    assert!((0.8..=1.35).contains(&ch), "run.xtc frame 10 H22-C14 bond length out of range: {ch:.4} A");
+    assert!((1.2..=1.65).contains(&cc), "run.xtc frame 10 C14-C10 bond length out of range: {cc:.4} A");
+
+    // 2. tests/stripped-api137COO-sol-2ns.gro (344 atoms) + tests/stripped-api137COO-sol-2ns.xtc (2,001 frames)
+    let gro_strip = formats::open(Path::new("tests/stripped-api137COO-sol-2ns.gro")).unwrap();
+    assert_eq!(gro_strip.atoms.len(), 344);
+    app.open(Path::new("tests/stripped-api137COO-sol-2ns.gro"));
+    app.open(Path::new("tests/stripped-api137COO-sol-2ns.xtc"));
+    assert!(app.dialogs.traj_prompt.is_some());
+    assert_eq!(app.parsed_traj_range(), (1, 2001, 1, 2001));
+    app.confirm_traj_prompt();
+    assert_eq!(app.traj.trajectory.as_ref().map(Trajectory::len), Some(2001));
+
+    // Verify frame 0 and frame 2000 decode with intact covalent bond distances (NE1-C2 ~1.35-1.50 A)
+    let cn0 = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
+    assert!((1.15..=1.65).contains(&cn0), "stripped XTC frame 0 NE1-C2 bond out of range: {cn0:.4} A");
+    app.select_step(2000);
+    let cn_last = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
+    assert!((1.15..=1.65).contains(&cn_last), "stripped XTC frame 2000 NE1-C2 bond out of range: {cn_last:.4} A");
+    let c2n3_last = len(sub(app.mol.atoms[1].p, app.mol.atoms[2].p));
+    assert!((1.15..=1.65).contains(&c2n3_last), "stripped XTC frame 2000 C2-N3 bond out of range: {c2n3_last:.4} A");
+
+    // 3. tests/10ns-QD-ace.gro: mixed-case PbQD -> Pb, SQD -> S
+    let qd = formats::open(Path::new("tests/10ns-QD-ace.gro")).unwrap();
+    assert_eq!(qd.atoms.len(), 1660);
+    assert_eq!(qd.atoms[0].s, "Pb");
+    assert_eq!(qd.atoms[1].s, "S");
+
+    // 4. tests/traj.gro: multi-frame GRO trajectory indexes cleanly
+    app.open(Path::new("tests/traj.gro"));
+    assert_eq!(app.mol.atoms.len(), 1851);
+    assert!(app.dialogs.traj_prompt.is_some());
+    let (_, stop, _, _) = app.parsed_traj_range();
+    assert!(stop >= 20, "expected >= 20 frames in tests/traj.gro, got {stop}");
+}

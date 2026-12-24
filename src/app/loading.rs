@@ -1,4 +1,4 @@
-//! Nạp file cấu trúc và gắn quỹ đạo DCD/XYZ/PDB vào `App`.
+//! Nạp file cấu trúc và gắn quỹ đạo DCD/XTC/XYZ/PDB/GRO vào `App`.
 
 use super::{App, PendingTraj, TrajPrompt};
 use crate::chem::bonds::Method;
@@ -6,14 +6,23 @@ use crate::chem::{len, sub};
 use crate::io::formats;
 use crate::io::trajectory::{Program, Trajectory};
 use crate::io::vibrations::SpectrumKind;
+use crate::io::xtc::XtcReader;
 use crate::ui::TextInput;
+use std::fs::File;
 use std::path::Path;
 
 impl App {
     pub(crate) fn open(&mut self, path: &Path) {
-        if formats::format_id(path) == "dcd" {
-            self.open_dcd(path);
-            return;
+        match formats::format_id(path).as_str() {
+            "dcd" => {
+                self.open_dcd(path);
+                return;
+            }
+            "xtc" => {
+                self.open_xtc(path);
+                return;
+            }
+            _ => {}
         }
         let Some(formats::Structure { mut atoms, bonds: file_bonds, cell }) = formats::open(path) else {
             self.message = format!("Failed to read file: {}", path.display());
@@ -77,6 +86,7 @@ impl App {
         let kind_name = match program {
             Program::Xyz => "XYZ",
             Program::Pdb => "PDB",
+            Program::Gro => "GRO",
             _ => "Trajectory",
         };
         self.view.show_info = false;
@@ -102,15 +112,18 @@ impl App {
     pub(crate) fn open_dcd(&mut self, path: &Path) {
         if self.mol.atoms.is_empty() {
             let fmts = formats::supported_formats_label();
-            self.show_dcd_error(&format!(
-                "DCD files contain coordinates only. Please drag and drop a supported coordinate file ({fmts}) first, then drop the DCD."
-            ));
+            self.show_traj_error(
+                "DCD",
+                &format!(
+                    "DCD files contain coordinates only. Please drag and drop a supported coordinate file ({fmts}) first, then drop the DCD."
+                ),
+            );
             return;
         }
         let hdr = match Trajectory::probe_dcd(path, self.mol.atoms.len()) {
             Ok(h) => h,
             Err(e) => {
-                self.show_dcd_error(&e);
+                self.show_traj_error("DCD", &e);
                 return;
             }
         };
@@ -135,11 +148,52 @@ impl App {
         );
     }
 
+    pub(crate) fn open_xtc(&mut self, path: &Path) {
+        if self.mol.atoms.is_empty() {
+            let fmts = formats::supported_formats_label();
+            self.show_traj_error(
+                "XTC",
+                &format!(
+                    "XTC files contain coordinates only. Please drag and drop a supported coordinate file ({fmts}) first, then drop the XTC."
+                ),
+            );
+            return;
+        }
+        let reader = match Trajectory::probe_xtc(path, self.mol.atoms.len()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.show_traj_error("XTC", &e);
+                return;
+            }
+        };
+        let natom = reader.hdr.natom;
+        let total_frames = reader.hdr.n_frames;
+        self.view.show_info = false;
+        self.dialogs.export_prompt = None;
+        self.dialogs.traj_prompt = Some(TrajPrompt {
+            program: Program::Xtc,
+            path: path.to_path_buf(),
+            natom,
+            total_frames,
+            pending: PendingTraj::Xtc(reader, path.to_path_buf()),
+            fields: [
+                TextInput::new_selected("1".into(), false, 9),
+                TextInput::new_selected(total_frames.to_string(), false, 9),
+                TextInput::new_selected("1".into(), false, 9),
+            ],
+            focused: 0,
+        });
+        self.message = format!(
+            "XTC ready ({natom} atoms, {total_frames} frames): set Start, Stop, Interval and press Enter or click Load"
+        );
+    }
+
     pub(crate) fn attach_indexed_traj(&mut self, path: &Path, mut traj: Trajectory, start_frame: usize, stop_frame: usize, interval: usize) {
         traj.apply_range(start_frame, stop_frame, interval);
         let prog_name = match traj.program {
             Program::Xyz => "XYZ",
             Program::Pdb => "PDB",
+            Program::Gro => "GRO",
             _ => "Trajectory",
         };
         let natom = traj.natom;
@@ -216,5 +270,68 @@ impl App {
         self.message = format!("DCD Trajectory 1/{n_frames}{range_tag} ({natom} atoms): {}", path.display());
         self.plot.win
             .set_title(&format!("CMDView — DCD Trajectory ({natom} atoms, {n_frames} frames{range_tag})"));
+    }
+
+    pub(crate) fn attach_xtc(
+        &mut self,
+        path: &Path,
+        reader: XtcReader<File>,
+        start_frame: usize,
+        stop_frame: usize,
+        interval: usize,
+    ) {
+        let symbols: Vec<String> = self.mol.atoms.iter().map(|a| a.s.clone()).collect();
+        let mut traj = match Trajectory::from_xtc_range(reader, symbols, start_frame, stop_frame, interval) {
+            Ok(t) => t,
+            Err(e) => {
+                self.message = e;
+                self.plot.win.set_title(&format!("CMDView — XTC Trajectory | {}", self.message));
+                return;
+            }
+        };
+        let natom = traj.natom;
+        let n_frames = traj.len();
+        let range_tag = traj.range.filter(|r| r.is_sliced()).map_or_else(String::new, |r| {
+            format!(" [{}..={}, step {}]", r.start_frame, r.stop_frame, r.interval)
+        });
+        self.traj.frame_buf.resize(natom, [0.0; 3]);
+        let extras = match traj.load_frame(0, &mut self.traj.frame_buf) {
+            Ok(ex) => ex,
+            Err(e) => {
+                self.message = e;
+                return;
+            }
+        };
+        self.vib.playing = false;
+        self.vib.mode = None;
+        let active_cell = extras.cell.or(self.mol.cell);
+        let center = active_cell
+            .and_then(formats::cell_vectors)
+            .map(super::cell_center)
+            .unwrap_or_else(|| super::bounding_center(self.traj.frame_buf.iter().copied()));
+        self.mol.origin = center;
+        for (a, &p) in self.mol.atoms.iter_mut().zip(&self.traj.frame_buf) {
+            a.p = sub(p, center);
+        }
+        self.view.size = self.mol.atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
+        if extras.cell.is_some() {
+            self.mol.cell = extras.cell;
+        }
+        self.traj.trajectory = Some(traj);
+        self.traj.trajectory_path = Some(path.to_path_buf());
+        self.traj.step_label = extras.label;
+        self.traj.current_step = 0;
+        self.traj.stride = 1;
+        self.traj.stride_input = None;
+        self.traj.playing = false;
+        self.plot.dragging = false;
+        self.plot.hover = None;
+        self.plot.want = true;
+        self.input.pick.retain(|&i| i < self.mol.atoms.len());
+        self.rebuild_pairs();
+        self.perceive();
+        self.message = format!("XTC Trajectory 1/{n_frames}{range_tag} ({natom} atoms): {}", path.display());
+        self.plot.win
+            .set_title(&format!("CMDView — XTC Trajectory ({natom} atoms, {n_frames} frames{range_tag})"));
     }
 }

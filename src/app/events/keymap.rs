@@ -57,7 +57,7 @@ impl App {
             Key::Named(NamedKey::Space) if self.vib.mode.is_some() => self.toggle_vib_play(),
             Key::Named(NamedKey::Space) if self.traj.trajectory.is_some() => {
                 self.traj.playing = !self.traj.playing;
-                self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(140));
+                self.traj.next_frame = self.traj.playing.then(|| Instant::now() + Duration::from_millis(65));
             }
             Key::Named(NamedKey::Tab) => {
                 let delta = if self.input.mods.shift_key() { -1 } else { 1 };

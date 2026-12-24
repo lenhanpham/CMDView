@@ -7,13 +7,15 @@ mod dcd_source;
 mod gaussian;
 mod orca;
 mod text_index;
+mod xtc_source;
 
 use crate::io::dcd::DcdReader;
 use crate::io::text::read_lossy_line;
+use crate::io::xtc::XtcReader;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use text_index::{index_pdb_file, index_xyz_file, TextFrameIndex};
+use text_index::{index_gro_file, index_pdb_file, index_xyz_file, TextFrameIndex};
 
 pub const HARTREE_TO_KCAL: f64 = 627.5094740631;
 pub const HARTREE_TO_KJ: f64 = 2625.4996394799;
@@ -24,7 +26,9 @@ pub enum Program {
     Orca,
     Xyz,
     Pdb,
+    Gro,
     Dcd,
+    Xtc,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -85,6 +89,13 @@ pub struct DcdSummary {
     pub nset_mismatch: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct XtcSummary {
+    pub time_start_ps: f32,
+    pub time_end_ps: f32,
+    pub precision: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RangeSummary {
     pub total_frames: usize,
@@ -128,6 +139,12 @@ enum FrameSource {
         start_idx: usize,
         interval: usize,
     },
+    /// Quỹ đạo nhị phân XTC lập chỉ mục byte (8 B/khung hình) và giải nén lười theo yêu cầu
+    Xtc {
+        reader: XtcReader<File>,
+        start_idx: usize,
+        interval: usize,
+    },
 }
 
 pub struct Trajectory {
@@ -138,6 +155,7 @@ pub struct Trajectory {
     pub natom: usize,
     pub symbols: Vec<String>,
     pub dcd_info: Option<DcdSummary>,
+    pub xtc_info: Option<XtcSummary>,
     pub range: Option<RangeSummary>,
     pub truncated_note: Option<String>,
     meta: FrameMeta,
@@ -196,12 +214,13 @@ impl Trajectory {
         (self.x_min, self.x_max)
     }
 
-    /// Kích thước chỉ mục khung hình trong RAM (byte): 0 cho DCD, 8*n cho XYZ/PDB lập chỉ mục
+    /// Kích thước chỉ mục khung hình trong RAM (byte): 0 cho DCD, 8*n cho XYZ/PDB/GRO/XTC lập chỉ mục
     #[cfg(test)]
     pub fn index_bytes(&self) -> usize {
         match &self.frames {
             FrameSource::Dcd { .. } => 0,
             FrameSource::Indexed(idx) => idx.offsets.len() * std::mem::size_of::<u64>(),
+            FrameSource::Xtc { reader, .. } => reader.index_bytes(),
             FrameSource::Memory(coords) => coords.len() * std::mem::size_of::<[f32; 3]>(),
         }
     }
@@ -242,6 +261,26 @@ impl Trajectory {
                 let label = (*start_idx > 0 || *interval > 1).then(|| format!("DCD #{}", actual + 1));
                 Ok(FrameExtras { cell, label })
             }
+            FrameSource::Xtc { reader, start_idx, interval } => {
+                let actual = *start_idx + i * *interval;
+                let meta = reader.read_frame(i, out)?;
+                let time_tag = meta.time_ps.is_finite().then(|| {
+                    if meta.step != 0 {
+                        format!("Step {}, t = {:.2} ps", meta.step, meta.time_ps)
+                    } else {
+                        format!("t = {:.2} ps", meta.time_ps)
+                    }
+                });
+                let label = if *start_idx > 0 || *interval > 1 {
+                    match time_tag {
+                        Some(t) => Some(format!("XTC #{} | {t}", actual + 1)),
+                        None => Some(format!("XTC #{}", actual + 1)),
+                    }
+                } else {
+                    time_tag
+                };
+                Ok(FrameExtras { cell: meta.cell, label })
+            }
         }
     }
 
@@ -252,6 +291,7 @@ impl Trajectory {
             "log" | "out" => Self::from_reader(&mut file),
             "xyz" => index_xyz_file(file),
             "pdb" | "ent" => index_pdb_file(file),
+            "gro" => index_gro_file(file),
             _ => None,
         }
     }
@@ -301,6 +341,26 @@ impl Trajectory {
                 self.x_max = (step_start + (n.saturating_sub(1) as i64) * step_stride) as f64;
                 self.range = Some(RangeSummary { total_frames: total, start_frame: start_1, stop_frame: stop_1, interval });
             }
+            FrameSource::Xtc { reader, start_idx, interval: xtc_int } => {
+                let total = reader.hdr.n_frames;
+                if total == 0 { return; }
+                let start_1 = start_frame.clamp(1, total);
+                let stop_1 = stop_frame.clamp(start_1, total);
+                let s0 = start_1 - 1;
+                let e0 = stop_1 - 1;
+                if start_1 != 1 || stop_1 != total || interval != 1 {
+                    reader.slice_offsets(s0, e0, interval);
+                }
+                *start_idx = s0;
+                *xtc_int = interval;
+                let n = reader.offsets.len();
+                let step_start = start_1 as i64;
+                let step_stride = interval as i64;
+                self.meta = FrameMeta::Uniform { n, start: step_start, stride: step_stride };
+                self.x_min = step_start as f64;
+                self.x_max = (step_start + (n.saturating_sub(1) as i64) * step_stride) as f64;
+                self.range = Some(RangeSummary { total_frames: total, start_frame: start_1, stop_frame: stop_1, interval });
+            }
             FrameSource::Memory(_) => {}
         }
     }
@@ -321,6 +381,7 @@ impl Trajectory {
             natom: 1,
             symbols: vec!["C".into()],
             dcd_info: None,
+            xtc_info: None,
             range: None,
             truncated_note: None,
             meta: FrameMeta::Uniform { n, start: 0, stride: 1 },
@@ -375,6 +436,7 @@ impl Trajectory {
             natom,
             symbols,
             dcd_info: None,
+            xtc_info: None,
             range: None,
             truncated_note: None,
             meta: FrameMeta::Explicit(meta),

@@ -1,13 +1,16 @@
-//! Hộp thoại chọn khoảng khung hình (Start, Stop, Interval) cho quỹ đạo DCD/XYZ/PDB.
+//! Hộp thoại chọn khoảng khung hình (Start, Stop, Interval) cho quỹ đạo DCD/XTC/XYZ/PDB/GRO.
 
 use crate::app::App;
 use crate::io::trajectory::{Program, Trajectory};
+use crate::io::xtc::XtcReader;
 use crate::ui::{px, rect, TextInput, TrajBoxLayout};
+use std::fs::File;
 use std::path::PathBuf;
 use winit::keyboard::{Key, NamedKey};
 
 pub(crate) enum PendingTraj {
     Dcd(PathBuf),
+    Xtc(XtcReader<File>, PathBuf),
     Indexed(Trajectory),
 }
 
@@ -59,6 +62,7 @@ impl App {
         let Some(prompt) = self.dialogs.traj_prompt.take() else { return };
         match prompt.pending {
             PendingTraj::Dcd(path) => self.attach_dcd(&path, start, stop, interval),
+            PendingTraj::Xtc(reader, path) => self.attach_xtc(&path, reader, start, stop, interval),
             PendingTraj::Indexed(traj) => self.attach_indexed_traj(&prompt.path, traj, start, stop, interval),
         }
     }

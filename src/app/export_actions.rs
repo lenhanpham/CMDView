@@ -19,6 +19,31 @@ impl App {
         self.message = msg;
     }
 
+    pub(crate) fn export_trajectory_coordinates(&mut self) {
+        if self.mol.atoms.is_empty() || self.traj.trajectory.is_none() {
+            self.message = "No trajectory frame loaded to save".into();
+            return;
+        }
+        self.traj.playing = false;
+        let frame_1based = self.traj.current_step + 1;
+        let path_hint = self.traj.trajectory_path.as_deref().or(self.mol.source_path.as_deref());
+        let Some(path) = export::pick_save_path(export::SaveDialog::TrajectoryFrame(frame_1based), path_hint) else {
+            return;
+        };
+        let msg = match export::save_structure(
+            &path,
+            &self.mol.atoms,
+            &self.mol.bonds,
+            self.mol.origin,
+            self.mol.cell,
+        ) {
+            Ok(()) => format!("Saved frame {frame_1based} coordinates: {}", path.display()),
+            Err(e) => e,
+        };
+        self.plot.win.set_title(&format!("CMDView — Trajectory | {msg}"));
+        self.message = msg;
+    }
+
 
     pub(crate) fn export_vibrations_csv(&mut self) {
         let Some(vib) = &self.vib.vibrations else { return };
@@ -99,7 +124,13 @@ impl App {
         let Some(path) = export::pick_save_path(export::SaveDialog::Structure, self.mol.source_path.as_deref()) else {
             return;
         };
-        self.message = match export::save_structure(&path, &self.mol.atoms, &self.mol.bonds, self.mol.origin) {
+        self.message = match export::save_structure(
+            &path,
+            &self.mol.atoms,
+            &self.mol.bonds,
+            self.mol.origin,
+            self.mol.cell,
+        ) {
             Ok(()) => format!("Saved coordinates: {}", path.display()),
             Err(e) => e,
         };

@@ -62,6 +62,7 @@ impl Trajectory {
             natom,
             symbols,
             dcd_info: Some(dcd_info),
+            xtc_info: None,
             range: None,
             truncated_note: None,
             meta: FrameMeta::Uniform { n, start: 0, stride: 1 },

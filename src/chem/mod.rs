@@ -15,11 +15,39 @@ pub(crate) struct Atom {
 }
 
 /// (màu, bán kính cộng hóa trị, bán kính van der Waals)
+#[inline]
 pub(crate) fn element(s: &str) -> (u32, f32, f32) {
-    elements::TABLE
-        .iter()
-        .find(|e| e.0 == s)
-        .map_or(elements::UNKNOWN, |e| (e.1, e.2, e.3))
+    let idx = match s {
+        "H" => 0,
+        "B" => 4,
+        "C" => 5,
+        "N" => 6,
+        "O" => 7,
+        "F" => 8,
+        "Na" => 10,
+        "Mg" => 11,
+        "Al" => 12,
+        "Si" => 13,
+        "P" => 14,
+        "S" => 15,
+        "Cl" => 16,
+        "K" => 18,
+        "Ca" => 19,
+        "Fe" => 25,
+        "Cu" => 28,
+        "Zn" => 29,
+        "Br" => 34,
+        "I" => 52,
+        "Pb" => 81,
+        _ => {
+            return elements::TABLE
+                .iter()
+                .find(|e| e.0 == s)
+                .map_or(elements::UNKNOWN, |e| (e.1, e.2, e.3));
+        }
+    };
+    let e = elements::TABLE[idx];
+    (e.1, e.2, e.3)
 }
 
 pub(crate) fn is_metal(s: &str) -> bool {

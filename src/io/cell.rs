@@ -58,6 +58,24 @@ pub fn parse_cryst1(line: &str) -> Option<[f64; 6]> {
     cell_vectors(vals).map(|_| vals)
 }
 
+/// Chuyển 3 vector cơ sở `[va, vb, vc]` (Å) thành `[a, b, c, alpha, beta, gamma]`
+pub fn cell_from_vectors(va: [f64; 3], vb: [f64; 3], vc: [f64; 3]) -> Option<[f64; 6]> {
+    if !va.iter().chain(&vb).chain(&vc).all(|v| v.is_finite()) {
+        return None;
+    }
+    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot64 = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let (a, b, c) = (norm(va), norm(vb), norm(vc));
+    if a <= 0.0 || b <= 0.0 || c <= 0.0 {
+        return None;
+    }
+    let angle = |u: [f64; 3], v: [f64; 3], lu: f64, lv: f64| {
+        (dot64(u, v) / (lu * lv)).clamp(-1.0, 1.0).acos().to_degrees()
+    };
+    let vals = [a, b, c, angle(vb, vc, b, c), angle(va, vc, a, c), angle(va, vb, a, b)];
+    cell_vectors(vals).map(|_| vals)
+}
+
 /// Phân tích chuỗi `Lattice="ax ay az bx by bz cx cy cz"` trong dòng chú thích extended-XYZ
 pub fn parse_extxyz_lattice(comment: &str) -> Option<[f64; 6]> {
     let lower = comment.to_ascii_lowercase();
@@ -75,21 +93,34 @@ pub fn parse_extxyz_lattice(comment: &str) -> Option<[f64; 6]> {
         .take(9)
         .map(|s| s.parse::<f64>().ok())
         .collect::<Option<Vec<_>>>()?;
-    if nums.len() != 9 || !nums.iter().all(|v| v.is_finite()) {
+    if nums.len() != 9 {
         return None;
     }
-    let va = [nums[0], nums[1], nums[2]];
-    let vb = [nums[3], nums[4], nums[5]];
-    let vc = [nums[6], nums[7], nums[8]];
-    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    let dot64 = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-    let (a, b, c) = (norm(va), norm(vb), norm(vc));
-    if a <= 0.0 || b <= 0.0 || c <= 0.0 {
-        return None;
-    }
-    let angle = |u: [f64; 3], v: [f64; 3], lu: f64, lv: f64| {
-        (dot64(u, v) / (lu * lv)).clamp(-1.0, 1.0).acos().to_degrees()
+    cell_from_vectors(
+        [nums[0], nums[1], nums[2]],
+        [nums[3], nums[4], nums[5]],
+        [nums[6], nums[7], nums[8]],
+    )
+}
+
+/// Phân tích dòng vector ô mạng cuối khung hình GRO (3 số trực giao hoặc 9 số tam tà, đơn vị nm -> Å)
+pub fn parse_gro_box(line: &str) -> Option<[f64; 6]> {
+    let nums: Vec<f64> = line
+        .split_whitespace()
+        .map(|s| s.parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let (va, vb, vc) = match nums.as_slice() {
+        [v1x, v2y, v3z] => (
+            [*v1x * 10.0, 0.0, 0.0],
+            [0.0, *v2y * 10.0, 0.0],
+            [0.0, 0.0, *v3z * 10.0],
+        ),
+        [v1x, v2y, v3z, v1y, v1z, v2x, v2z, v3x, v3y, ..] => (
+            [*v1x * 10.0, *v1y * 10.0, *v1z * 10.0],
+            [*v2x * 10.0, *v2y * 10.0, *v2z * 10.0],
+            [*v3x * 10.0, *v3y * 10.0, *v3z * 10.0],
+        ),
+        _ => return None,
     };
-    let vals = [a, b, c, angle(vb, vc, b, c), angle(va, vc, a, c), angle(va, vb, a, b)];
-    cell_vectors(vals).map(|_| vals)
+    cell_from_vectors(va, vb, vc)
 }

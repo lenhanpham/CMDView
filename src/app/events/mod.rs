@@ -130,7 +130,7 @@ impl ApplicationHandler for App {
                     if now >= due {
                         let next = (self.traj.current_step + self.stride()) % n;
                         self.select_step(next);
-                        let target = now + Duration::from_millis(140);
+                        let target = Instant::now() + Duration::from_millis(65);
                         self.traj.next_frame = Some(target);
                         self.request_redraw_all();
                         schedule(target);

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub enum SaveDialog {
     Png,
     Structure,
+    TrajectoryFrame(usize),
     Csv,
     VibCsv,
     SpectrumPng(SpectrumKind),
@@ -26,6 +27,7 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
     let default_name = match kind {
         SaveDialog::Png => format!("{stem}.png"),
         SaveDialog::Structure => format!("{stem}_export.xyz"),
+        SaveDialog::TrajectoryFrame(frame_1based) => format!("{stem}_frame{frame_1based}.xyz"),
         SaveDialog::Csv => format!("{stem}_energy.csv"),
         SaveDialog::VibCsv => format!("{stem}_vibrations.csv"),
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => format!("{stem}_ir.png"),
@@ -77,13 +79,14 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
             "Export Publication PNG",
             "png",
         ),
-        SaveDialog::Structure => (
+        SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => (
             &[
                 ("XYZ (*.xyz)", "*.xyz"),
                 ("MDL Molfile (*.mol)", "*.mol"),
                 ("Tripos MOL2 (*.mol2)", "*.mol2"),
                 ("CIF (*.cif)", "*.cif"),
                 ("PDB (*.pdb)", "*.pdb"),
+                ("GRO (*.gro)", "*.gro"),
             ],
             "Save Coordinates",
             "xyz",
@@ -163,11 +166,12 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         let ext = match kind {
             SaveDialog::Png | SaveDialog::SpectrumPng(_) => "png",
             SaveDialog::Csv | SaveDialog::VibCsv => "csv",
-            SaveDialog::Structure => match ofn.n_filter_index {
+            SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => match ofn.n_filter_index {
                 2 => "mol",
                 3 => "mol2",
                 4 => "cif",
                 5 => "pdb",
+                6 => "gro",
                 _ => "xyz",
             },
         };
@@ -180,7 +184,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
     let prompt = match kind {
         SaveDialog::Png => "Export Publication PNG",
-        SaveDialog::Structure => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb)",
+        SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb, .gro)",
         SaveDialog::Csv => "Export Energy CSV (.csv)",
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => "Export IR Spectrum PNG (.png)",
@@ -206,7 +210,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let default_str = default_full.to_string_lossy().into_owned();
     let (title, filter) = match kind {
         SaveDialog::Png => ("Export Publication PNG", "PNG Image | *.png"),
-        SaveDialog::Structure => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb"),
+        SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb *.gro"),
         SaveDialog::Csv => ("Export Energy CSV", "CSV Data | *.csv"),
         SaveDialog::VibCsv => ("Export Vibrations CSV", "CSV Data | *.csv"),
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => ("Export IR Spectrum PNG", "PNG Image | *.png"),

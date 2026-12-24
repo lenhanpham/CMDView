@@ -1,7 +1,8 @@
-//! Xuất tọa độ cấu trúc sang XYZ, MOL, MOL2, CIF và PDB.
+//! Xuất tọa độ cấu trúc sang XYZ, MOL, MOL2, CIF, PDB và GRO.
 
 use crate::chem::bonds::Bond;
 use crate::chem::Atom;
+use crate::io::cell::cell_vectors;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -155,13 +156,68 @@ pub fn format_pdb(atoms: &[Atom], bonds: &[Bond], origin: [f32; 3]) -> String {
     s
 }
 
-pub fn save_structure(path: &Path, atoms: &[Atom], bonds: &[Bond], origin: [f32; 3]) -> Result<(), String> {
+pub fn format_gro(atoms: &[Atom], origin: [f32; 3], cell: Option<[f64; 6]>) -> String {
+    let mut s = format!("Exported by CMDView\n{:>5}\n", atoms.len());
+    for (i, a) in atoms.iter().enumerate() {
+        let p = world_pos(a, origin);
+        let serial = (i + 1) % 100_000;
+        let _ = writeln!(
+            s,
+            "{:>5}{:<5}{:>5}{:>5}{:8.3}{:8.3}{:8.3}",
+            1,
+            "MOL",
+            &a.s[..a.s.len().min(5)],
+            serial,
+            p[0] * 0.1,
+            p[1] * 0.1,
+            p[2] * 0.1
+        );
+    }
+    if let Some([va, vb, vc]) = cell.and_then(cell_vectors) {
+        let ortho = vb[0].abs() < 1e-5 && vc[0].abs() < 1e-5 && vc[1].abs() < 1e-5;
+        if ortho {
+            let _ = writeln!(
+                s,
+                "{:10.5}{:10.5}{:10.5}",
+                va[0] * 0.1,
+                vb[1] * 0.1,
+                vc[2] * 0.1
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "{:10.5}{:10.5}{:10.5}{:10.5}{:10.5}{:10.5}{:10.5}{:10.5}{:10.5}",
+                va[0] * 0.1,
+                vb[1] * 0.1,
+                vc[2] * 0.1,
+                va[1] * 0.1,
+                va[2] * 0.1,
+                vb[0] * 0.1,
+                vb[2] * 0.1,
+                vc[0] * 0.1,
+                vc[1] * 0.1
+            );
+        }
+    } else {
+        s.push_str("   0.00000   0.00000   0.00000\n");
+    }
+    s
+}
+
+pub fn save_structure(
+    path: &Path,
+    atoms: &[Atom],
+    bonds: &[Bond],
+    origin: [f32; 3],
+    cell: Option<[f64; 6]>,
+) -> Result<(), String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("xyz").to_lowercase();
     let content = match ext.as_str() {
         "mol" | "sdf" => format_mol(atoms, bonds, origin),
         "mol2" => format_mol2(atoms, bonds, origin),
         "cif" | "mmcif" => format_cif(atoms, origin),
         "pdb" | "ent" => format_pdb(atoms, bonds, origin),
+        "gro" => format_gro(atoms, origin, cell),
         _ => format_xyz(atoms, origin),
     };
     std::fs::write(path, content).map_err(|e| format!("Failed to write file: {e}"))

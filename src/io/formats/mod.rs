@@ -1,6 +1,7 @@
 //! Đọc file cấu trúc đơn qua bảng đăng ký `LOADERS` (dễ mở rộng sang GRO, POSCAR/CONTCAR, ...).
 
 pub(crate) mod cif;
+pub(crate) mod gro;
 pub(crate) mod mol;
 pub(crate) mod mol2;
 pub(crate) mod pdb;
@@ -46,6 +47,12 @@ fn load_pdb_path(path: &Path) -> Option<Structure> {
     pdb::pdb_first_frame(&mut reader)
 }
 
+fn load_gro_path(path: &Path) -> Option<Structure> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    gro::gro_first_frame(&mut reader)
+}
+
 fn load_mol_path(path: &Path) -> Option<Structure> {
     let bytes = std::fs::read(path).ok()?;
     validate_structure(mol::mol(&String::from_utf8_lossy(&bytes))?)
@@ -85,6 +92,12 @@ pub(crate) const LOADERS: &[Loader] = &[
         label: "pdb",
         matches: |id| matches!(id, "pdb" | "ent"),
         load: load_pdb_path,
+        range_trajectory: Some(Trajectory::from_file),
+    },
+    Loader {
+        label: "gro",
+        matches: |id| id == "gro",
+        load: load_gro_path,
         range_trajectory: Some(Trajectory::from_file),
     },
     Loader {
@@ -148,6 +161,7 @@ pub fn open(path: &Path) -> Option<Structure> {
 pub fn parse(ext: &str, text: &str) -> Option<Structure> {
     let s = match ext {
         "pdb" | "ent" => pdb::pdb(text),
+        "gro" => gro::gro(text),
         "mol" | "sdf" => mol::mol(text),
         "mol2" => mol2::mol2(text),
         "cif" | "mmcif" => cif::cif(text),

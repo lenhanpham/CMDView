@@ -1,7 +1,7 @@
 //! Dựng cảnh 3D (nguyên tử, liên kết, vector dao động, ô mạng đơn vị, nhãn, trục, overlay) và chọn đối tượng.
 
 use super::{App, Style};
-use crate::chem::{dot, element, len};
+use crate::chem::{dot, element, len, sub};
 use crate::io::formats;
 use crate::io::trajectory::Program;
 use crate::render::Canvas;
@@ -46,9 +46,13 @@ impl App {
             self.view.last_k = k;
             self.view.last_size = (canvas.w, canvas.h);
         }
+        let mut atom_colors = Vec::with_capacity(self.mol.atoms.len());
+        let mut atom_cov = Vec::with_capacity(self.mol.atoms.len());
         self.view.projected = self.mol.atoms.iter().map(|a| {
             let v = self.view.rot.map(|row| dot(row, a.p));
-            let (_, cov, vdw) = element(&a.s);
+            let (color, cov, vdw) = element(&a.s);
+            atom_colors.push(color);
+            atom_cov.push(cov);
             let r = match self.view.style {
                 Style::BallAndStick => k * cov * 0.4,
                 Style::Sphere => k * vdw,
@@ -62,13 +66,29 @@ impl App {
         let outlined = self.view.style != Style::Stick;
         for &i in &atoms {
             let (x, y, z, r) = self.view.projected[i];
-            let color = element(&self.mol.atoms[i].s).0;
+            let color = atom_colors[i];
             let picked = !for_export && self.input.pick.contains(&i);
             canvas.ball(x, y, z, r, color, picked, outlined, ratio);
         }
         if self.view.style != Style::Sphere {
+            let clip_pbc = self.mol.cell.is_some()
+                && self.traj.trajectory.as_ref().is_some_and(|t| {
+                    matches!(t.program, Program::Dcd | Program::Xtc | Program::Gro)
+                });
             let mut bond_order: Vec<usize> = (0..self.mol.bonds.len())
-                .filter(|&n| self.visible(self.mol.bonds[n].a) && self.visible(self.mol.bonds[n].b))
+                .filter(|&n| {
+                    let b = &self.mol.bonds[n];
+                    if !(self.visible(b.a) && self.visible(b.b)) {
+                        return false;
+                    }
+                    if clip_pbc {
+                        let max_d = (atom_cov[b.a] + atom_cov[b.b] + 1.0).max(3.5);
+                        if len(sub(self.mol.atoms[b.a].p, self.mol.atoms[b.b].p)) > max_d {
+                            return false;
+                        }
+                    }
+                    true
+                })
                 .collect();
             bond_order.sort_by(|&m, &n| {
                 let zm = self.view.projected[self.mol.bonds[m].a].2 + self.view.projected[self.mol.bonds[m].b].2;
@@ -78,7 +98,7 @@ impl App {
             for n in bond_order {
                 let bond = &self.mol.bonds[n];
                 let (va, vb) = (self.view.projected[bond.a], self.view.projected[bond.b]);
-                let (ca, cb) = (element(&self.mol.atoms[bond.a].s).0, element(&self.mol.atoms[bond.b].s).0);
+                let (ca, cb) = (atom_colors[bond.a], atom_colors[bond.b]);
                 let (dx, dy, dz) = (vb.0 - va.0, vb.1 - va.1, vb.2 - va.2);
                 // Pháp tuyến trên màn hình vuông góc với trục liên kết, hướng về phía `side`
                 let side = self.view.rot.map(|row| dot(row, bond.side));
@@ -326,8 +346,10 @@ impl App {
                 canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.96);
                 let heading = match prompt.program {
                     Program::Dcd => "Load DCD Trajectory",
+                    Program::Xtc => "Load XTC Trajectory",
                     Program::Xyz => "Load XYZ Trajectory",
                     Program::Pdb => "Load PDB Trajectory",
+                    Program::Gro => "Load GRO Trajectory",
                     _ => "Load Trajectory",
                 };
                 canvas.text(bx + px(14, scale), by + px(12, scale), heading, 0x0f172a, scale);

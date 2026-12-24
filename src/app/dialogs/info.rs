@@ -23,6 +23,10 @@ impl App {
         if let Some(p) = &self.traj.trajectory_path {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !name.is_empty() {
+                let kind = match self.traj.trajectory.as_ref().map(|t| t.program) {
+                    Some(Program::Xtc) => "XTC",
+                    _ => "DCD",
+                };
                 let n = self.traj.trajectory.as_ref().map_or(0, Trajectory::len);
                 let range_str = self
                     .traj
@@ -32,13 +36,14 @@ impl App {
                     .filter(|r| r.is_sliced())
                     .map(|r| format!("/{} frames, {}..={} step {}", r.total_frames, r.start_frame, r.stop_frame, r.interval))
                     .unwrap_or_else(|| " frames".to_string());
-                lines.push(format!("DCD: {name} ({n}{range_str}, matched by atom order)"));
+                lines.push(format!("{kind}: {name} ({n}{range_str}, matched by atom order)"));
             }
         } else if let Some(traj) = &self.traj.trajectory {
             if let Some(r) = traj.range {
                 let kind = match traj.program {
                     Program::Xyz => "XYZ",
                     Program::Pdb => "PDB",
+                    Program::Gro => "GRO",
                     _ => "Trajectory",
                 };
                 if r.is_sliced() {
@@ -65,6 +70,19 @@ impl App {
                         "Note: DCD header NSET={} differs from actual frames={}",
                         info.nset_header,
                         traj.len()
+                    ));
+                }
+            }
+            if let Some(info) = &traj.xtc_info {
+                if info.precision > 0.0 {
+                    lines.push(format!(
+                        "XTC time: {:.2} .. {:.2} ps (precision {:.0})",
+                        info.time_start_ps, info.time_end_ps, info.precision
+                    ));
+                } else {
+                    lines.push(format!(
+                        "XTC time: {:.2} .. {:.2} ps",
+                        info.time_start_ps, info.time_end_ps
                     ));
                 }
             }
