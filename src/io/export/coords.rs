@@ -1,8 +1,9 @@
-//! Xuất tọa độ cấu trúc sang XYZ, MOL, MOL2, CIF, PDB và GRO.
+//! Xuất tọa độ cấu trúc sang XYZ, MOL, MOL2, CIF, PDB, GRO và VASP POSCAR.
 
 use crate::chem::bonds::Bond;
 use crate::chem::Atom;
-use crate::io::cell::cell_vectors;
+use crate::io::cell::{cart_to_frac, cell_vectors};
+use crate::io::formats::format_id;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -204,6 +205,72 @@ pub fn format_gro(atoms: &[Atom], origin: [f32; 3], cell: Option<[f64; 6]>) -> S
     s
 }
 
+pub fn format_poscar(atoms: &[Atom], origin: [f32; 3], cell: Option<[f64; 6]>) -> String {
+    let mut species: Vec<&str> = Vec::new();
+    for a in atoms {
+        if !species.contains(&a.s.as_str()) {
+            species.push(a.s.as_str());
+        }
+    }
+    let mut grouped: Vec<Vec<[f32; 3]>> = vec![Vec::new(); species.len()];
+    for a in atoms {
+        if let Some(si) = species.iter().position(|&sp| sp == a.s.as_str()) {
+            grouped[si].push(world_pos(a, origin));
+        }
+    }
+
+    let (va, vb, vc, shift) = if let Some([a, b, c]) = cell.and_then(cell_vectors) {
+        (
+            [a[0] as f64, a[1] as f64, a[2] as f64],
+            [b[0] as f64, b[1] as f64, b[2] as f64],
+            [c[0] as f64, c[1] as f64, c[2] as f64],
+            [0.0f64; 3],
+        )
+    } else {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for a in atoms {
+            let p = world_pos(a, origin);
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+        if atoms.is_empty() {
+            min = [0.0; 3];
+            max = [0.0; 3];
+        }
+        let box_l = [0, 1, 2].map(|k| ((max[k] - min[k]) + 10.0).max(10.0) as f64);
+        (
+            [box_l[0], 0.0, 0.0],
+            [0.0, box_l[1], 0.0],
+            [0.0, 0.0, box_l[2]],
+            [5.0 - min[0] as f64, 5.0 - min[1] as f64, 5.0 - min[2] as f64],
+        )
+    };
+
+    let mut s = String::from("Exported by CMDView\n   1.00000000000000\n");
+    for v in [va, vb, vc] {
+        let _ = writeln!(s, "  {:20.16}  {:20.16}  {:20.16}", v[0], v[1], v[2]);
+    }
+    for sp in &species {
+        let _ = write!(s, "  {sp:>4}");
+    }
+    s.push('\n');
+    for grp in &grouped {
+        let _ = write!(s, "  {:>4}", grp.len());
+    }
+    s.push_str("\nDirect\n");
+    for grp in &grouped {
+        for p in grp {
+            let cart = [p[0] as f64 + shift[0], p[1] as f64 + shift[1], p[2] as f64 + shift[2]];
+            let f = cart_to_frac(va, vb, vc, cart).unwrap_or([0.0; 3]);
+            let _ = writeln!(s, "  {:18.14}  {:18.14}  {:18.14}", f[0], f[1], f[2]);
+        }
+    }
+    s
+}
+
 pub fn save_structure(
     path: &Path,
     atoms: &[Atom],
@@ -211,13 +278,14 @@ pub fn save_structure(
     origin: [f32; 3],
     cell: Option<[f64; 6]>,
 ) -> Result<(), String> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("xyz").to_lowercase();
-    let content = match ext.as_str() {
+    let id = format_id(path);
+    let content = match id.as_str() {
         "mol" | "sdf" => format_mol(atoms, bonds, origin),
         "mol2" => format_mol2(atoms, bonds, origin),
         "cif" | "mmcif" => format_cif(atoms, origin),
         "pdb" | "ent" => format_pdb(atoms, bonds, origin),
         "gro" => format_gro(atoms, origin, cell),
+        "poscar" | "contcar" | "vasp" => format_poscar(atoms, origin, cell),
         _ => format_xyz(atoms, origin),
     };
     std::fs::write(path, content).map_err(|e| format!("Failed to write file: {e}"))

@@ -72,13 +72,20 @@ impl App {
                 self.message = "No multi-step trajectory found in this file".into();
                 return;
             };
-            // Với quỹ đạo XYZ/PDB/GRO nhiều khung hình, mở hộp thoại chọn khoảng khung hình (Start/Stop/Interval)
-            if matches!(traj.program, Program::Xyz | Program::Pdb | Program::Gro) {
+            // Với quỹ đạo XYZ/PDB/GRO/XDATCAR nhiều khung hình, mở hộp thoại chọn khoảng khung hình (Start/Stop/Interval)
+            if matches!(traj.program, Program::Xyz | Program::Pdb | Program::Gro | Program::Xdatcar) {
                 self.open_traj_prompt_indexed(&src_path, traj);
                 return;
             }
-            // Gaussian/ORCA mở sẵn bước cuối trong cửa sổ Energy Evolution
-            let start_idx = if traj.has_energy { traj.len() - 1 } else { 0 };
+            if traj.program == Program::Vasp {
+                self.traj.energy_unit = EnergyUnit::Ev;
+            }
+            // Gaussian/ORCA/VASP mở sẵn bước cuối (hoặc bước 0 với AIMD) trong cửa sổ Energy Evolution
+            let start_idx = if traj.has_energy && traj.kind != CalcKind::Trajectory {
+                traj.len() - 1
+            } else {
+                0
+            };
             self.traj.trajectory = Some(traj);
             self.select_step(start_idx);
             self.plot.want = true;
@@ -136,6 +143,10 @@ impl App {
                 EnergyUnit::Hartree => format!(
                     "{} {}/{}{} | E = {:.6} Eh",
                     kind_title, idx + 1, total, tag, energy_eh
+                ),
+                EnergyUnit::Ev => format!(
+                    "{} {}/{}{} | E = {:.6} Eh | dE = {:+.4} {}",
+                    kind_title, idx + 1, total, tag, energy_eh, rel, self.traj.energy_unit.label()
                 ),
                 _ => format!(
                     "{} {}/{}{} | E = {:.6} Eh | dE = {:+.2} {}",
@@ -267,7 +278,7 @@ impl App {
                 tooltip: TooltipSpec {
                     title: "Energy unit",
                     shortcut: "U",
-                    desc: "Cycle kcal/mol, kJ/mol, and Hartree.",
+                    desc: "Cycle kcal/mol, kJ/mol, eV, and Hartree.",
                 },
             },
             ToolbarButton {
@@ -406,9 +417,11 @@ impl App {
         let prog = match traj.program {
             Program::Gaussian => "Gaussian",
             Program::Orca => "ORCA",
+            Program::Vasp => "VASP",
             Program::Xyz => "XYZ",
             Program::Pdb => "PDB",
             Program::Gro => "GRO",
+            Program::Xdatcar => "XDATCAR",
             Program::Dcd => "DCD",
             Program::Xtc => "XTC",
         };
@@ -428,6 +441,7 @@ impl App {
         } else {
             match self.traj.energy_unit {
                 EnergyUnit::Hartree => format!("Pt {}/{}{} | E={:.6} Eh", idx + 1, n, tag, energy_eh),
+                EnergyUnit::Ev => format!("Pt {}/{}{} | dE={:+.4} {}", idx + 1, n, tag, rel, self.traj.energy_unit.label()),
                 _ => format!("Pt {}/{}{} | dE={:+.2} {}", idx + 1, n, tag, rel, self.traj.energy_unit.label()),
             }
         };
@@ -465,6 +479,7 @@ impl App {
                 let val = y0 + frac * (y1 - y0);
                 let lbl = match self.traj.energy_unit {
                     EnergyUnit::Hartree => format!("{val:.4}"),
+                    EnergyUnit::Ev => format!("{val:.3}"),
                     _ => format!("{val:.2}"),
                 };
                 let tw = Canvas::measure_text(&lbl, scale);
@@ -513,6 +528,7 @@ impl App {
         } else {
             match self.traj.energy_unit {
                 EnergyUnit::Hartree => "E (Eh)",
+                EnergyUnit::Ev => "dE (eV)",
                 EnergyUnit::KcalMol => "dE (kcal/mol)",
                 EnergyUnit::KjMol => "dE (kJ/mol)",
             }

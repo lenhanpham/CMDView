@@ -6,6 +6,7 @@ pub(crate) mod mol;
 pub(crate) mod mol2;
 pub(crate) mod pdb;
 pub(crate) mod qm_output;
+pub(crate) mod vasp;
 pub(crate) mod xyz;
 
 pub(crate) use crate::io::cell::cell_vectors;
@@ -74,6 +75,24 @@ fn load_qm_output_path(path: &Path) -> Option<Structure> {
     qm_output::parse_output_reader(&mut file, len, qm_output::OUTPUT_CHUNK)
 }
 
+fn load_poscar_path(path: &Path) -> Option<Structure> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    vasp::poscar_first_frame(&mut reader)
+}
+
+fn load_xdatcar_path(path: &Path) -> Option<Structure> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    vasp::xdatcar_first_frame(&mut reader)
+}
+
+fn load_vasprun_path(path: &Path) -> Option<Structure> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    vasp::vasprun_structure(&mut reader)
+}
+
 fn validate_structure(s: Structure) -> Option<Structure> {
     let n = s.atoms.len();
     (n > 0 && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1)).then_some(s)
@@ -124,6 +143,24 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_qm_output_path,
         range_trajectory: None,
     },
+    Loader {
+        label: "POSCAR, CONTCAR, vasp",
+        matches: |id| matches!(id, "poscar" | "contcar" | "vasp"),
+        load: load_poscar_path,
+        range_trajectory: None,
+    },
+    Loader {
+        label: "XDATCAR",
+        matches: |id| id == "xdatcar",
+        load: load_xdatcar_path,
+        range_trajectory: Some(Trajectory::from_file),
+    },
+    Loader {
+        label: "vasprun.xml",
+        matches: |id| id == "xml",
+        load: load_vasprun_path,
+        range_trajectory: None,
+    },
 ];
 
 /// Chuỗi liệt kê định dạng được hỗ trợ (dùng thống nhất cho thanh trạng thái và hộp thoại lỗi DCD)
@@ -131,17 +168,32 @@ pub(crate) fn supported_formats_label() -> String {
     LOADERS.iter().map(|l| l.label).collect::<Vec<_>>().join(", ")
 }
 
-/// Nhận diện định dạng từ đường dẫn (hỗ trợ cả đuôi mở rộng lẫn tên file đặc biệt như POSCAR/CONTCAR)
+/// Nhận diện định dạng từ đường dẫn (hỗ trợ cả đuôi mở rộng lẫn tên file đặc biệt như POSCAR/CONTCAR/XDATCAR)
 pub fn format_id(path: &Path) -> String {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if !ext.is_empty() {
-            return ext.to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .map(|e| e.to_ascii_lowercase());
+    if let Some(ref e) = ext {
+        if matches!(
+            e.as_str(),
+            "xyz" | "pdb" | "ent" | "gro" | "mol" | "sdf" | "mol2" | "cif" | "mmcif" | "log" | "out" | "vasp" | "xml" | "dcd" | "xtc"
+        ) {
+            return e.clone();
         }
     }
-    path.file_name()
+    let name = path
+        .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    for seg in name.split(['.', '_', '-']) {
+        if matches!(seg, "poscar" | "contcar" | "xdatcar") {
+            return seg.to_string();
+        }
+    }
+    ext.unwrap_or(name)
 }
 
 pub(crate) fn find_loader(path: &Path) -> Option<&'static Loader> {
@@ -162,6 +214,9 @@ pub fn parse(ext: &str, text: &str) -> Option<Structure> {
     let s = match ext {
         "pdb" | "ent" => pdb::pdb(text),
         "gro" => gro::gro(text),
+        "poscar" | "contcar" | "vasp" => vasp::poscar(text),
+        "xdatcar" => vasp::xdatcar(text),
+        "xml" => vasp::vasprun(text),
         "mol" | "sdf" => mol::mol(text),
         "mol2" => mol2::mol2(text),
         "cif" | "mmcif" => cif::cif(text),

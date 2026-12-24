@@ -87,6 +87,7 @@ impl App {
             Program::Xyz => "XYZ",
             Program::Pdb => "PDB",
             Program::Gro => "GRO",
+            Program::Xdatcar => "XDATCAR",
             _ => "Trajectory",
         };
         self.view.show_info = false;
@@ -194,6 +195,7 @@ impl App {
             Program::Xyz => "XYZ",
             Program::Pdb => "PDB",
             Program::Gro => "GRO",
+            Program::Xdatcar => "XDATCAR",
             _ => "Trajectory",
         };
         let natom = traj.natom;

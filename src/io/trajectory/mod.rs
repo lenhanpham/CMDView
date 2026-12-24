@@ -7,26 +7,31 @@ mod dcd_source;
 mod gaussian;
 mod orca;
 mod text_index;
+mod vasp;
 mod xtc_source;
 
 use crate::io::dcd::DcdReader;
+use crate::io::formats::format_id;
 use crate::io::text::read_lossy_line;
 use crate::io::xtc::XtcReader;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use text_index::{index_gro_file, index_pdb_file, index_xyz_file, TextFrameIndex};
+use text_index::{index_gro_file, index_pdb_file, index_xdatcar_file, index_xyz_file, TextFrameIndex};
 
 pub const HARTREE_TO_KCAL: f64 = 627.5094740631;
 pub const HARTREE_TO_KJ: f64 = 2625.4996394799;
+pub const HARTREE_TO_EV: f64 = 27.211386245988;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Program {
     Gaussian,
     Orca,
+    Vasp,
     Xyz,
     Pdb,
     Gro,
+    Xdatcar,
     Dcd,
     Xtc,
 }
@@ -54,6 +59,7 @@ impl CalcKind {
 pub enum EnergyUnit {
     KcalMol,
     KjMol,
+    Ev,
     Hartree,
 }
 
@@ -61,7 +67,8 @@ impl EnergyUnit {
     pub fn next(self) -> Self {
         match self {
             EnergyUnit::KcalMol => EnergyUnit::KjMol,
-            EnergyUnit::KjMol => EnergyUnit::Hartree,
+            EnergyUnit::KjMol => EnergyUnit::Ev,
+            EnergyUnit::Ev => EnergyUnit::Hartree,
             EnergyUnit::Hartree => EnergyUnit::KcalMol,
         }
     }
@@ -69,6 +76,7 @@ impl EnergyUnit {
         match self {
             EnergyUnit::KcalMol => "kcal/mol",
             EnergyUnit::KjMol => "kJ/mol",
+            EnergyUnit::Ev => "eV",
             EnergyUnit::Hartree => "Hartree",
         }
     }
@@ -76,6 +84,7 @@ impl EnergyUnit {
         match self {
             EnergyUnit::KcalMol => (energy_eh - ref_eh) * HARTREE_TO_KCAL,
             EnergyUnit::KjMol => (energy_eh - ref_eh) * HARTREE_TO_KJ,
+            EnergyUnit::Ev => (energy_eh - ref_eh) * HARTREE_TO_EV,
             EnergyUnit::Hartree => energy_eh,
         }
     }
@@ -129,8 +138,11 @@ enum FrameMeta {
 }
 
 enum FrameSource {
-    /// Tọa độ phẳng cho mọi bước (n_frames * natom phần tử)
-    Memory(Vec<[f32; 3]>),
+    /// Tọa độ phẳng cho mọi bước (n_frames * natom phần tử), kèm ô mạng từng bước nếu biến đổi
+    Memory {
+        coords: Vec<[f32; 3]>,
+        cells: Vec<Option<[f64; 6]>>,
+    },
     /// Quỹ đạo XYZ/PDB nhiều khung hình đọc lười qua chỉ mục byte (8 B/khung hình)
     Indexed(TextFrameIndex),
     /// Quỹ đạo nhị phân DCD tìm khung hình O(1) theo lát cắt (start, stop, interval) (0 B/khung hình)
@@ -221,7 +233,7 @@ impl Trajectory {
             FrameSource::Dcd { .. } => 0,
             FrameSource::Indexed(idx) => idx.offsets.len() * std::mem::size_of::<u64>(),
             FrameSource::Xtc { reader, .. } => reader.index_bytes(),
-            FrameSource::Memory(coords) => coords.len() * std::mem::size_of::<[f32; 3]>(),
+            FrameSource::Memory { coords, .. } => coords.len() * std::mem::size_of::<[f32; 3]>(),
         }
     }
 
@@ -238,7 +250,7 @@ impl Trajectory {
             ));
         }
         match &mut self.frames {
-            FrameSource::Memory(coords) => {
+            FrameSource::Memory { coords, cells } => {
                 let start = i * self.natom;
                 let end = start + self.natom;
                 out.copy_from_slice(&coords[start..end]);
@@ -246,7 +258,8 @@ impl Trajectory {
                     FrameMeta::Explicit(v) => v[i].label.as_deref().map(String::from),
                     FrameMeta::Uniform { .. } => None,
                 };
-                Ok(FrameExtras { cell: None, label })
+                let cell = cells.get(i).copied().flatten();
+                Ok(FrameExtras { cell, label })
             }
             FrameSource::Indexed(index) => {
                 let mut ex = index.load_frame(i, self.natom, out)?;
@@ -285,13 +298,18 @@ impl Trajectory {
     }
 
     pub fn from_file(path: &Path) -> Option<Self> {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let id = format_id(path);
         let mut file = File::open(path).ok()?;
-        match ext.as_str() {
+        match id.as_str() {
             "log" | "out" => Self::from_reader(&mut file),
+            "xml" => {
+                let mut reader = BufReader::with_capacity(256 * 1024, file);
+                vasp::parse_vasprun(&mut reader)
+            }
             "xyz" => index_xyz_file(file),
             "pdb" | "ent" => index_pdb_file(file),
             "gro" => index_gro_file(file),
+            "xdatcar" => index_xdatcar_file(file),
             _ => None,
         }
     }
@@ -361,7 +379,7 @@ impl Trajectory {
                 self.x_max = (step_start + (n.saturating_sub(1) as i64) * step_stride) as f64;
                 self.range = Some(RangeSummary { total_frames: total, start_frame: start_1, stop_frame: stop_1, interval });
             }
-            FrameSource::Memory(_) => {}
+            FrameSource::Memory { .. } => {}
         }
     }
 
@@ -385,7 +403,7 @@ impl Trajectory {
             range: None,
             truncated_note: None,
             meta: FrameMeta::Uniform { n, start: 0, stride: 1 },
-            frames: FrameSource::Memory(vec![[0.0; 3]; 1]),
+            frames: FrameSource::Memory { coords: vec![[0.0; 3]; 1], cells: Vec::new() },
             min_energy: 0.0,
             max_energy: 0.0,
             x_min: 0.0,
@@ -400,6 +418,7 @@ impl Trajectory {
         let traj = match program {
             Program::Gaussian => gaussian::parse_gaussian(&mut reader)?,
             Program::Orca => orca::parse_orca(&mut reader)?,
+            Program::Vasp => vasp::parse_vasprun(&mut reader)?,
             _ => return None,
         };
         (traj.len() >= 2).then_some(traj)
@@ -413,6 +432,19 @@ impl Trajectory {
         symbols: Vec<String>,
         meta: Vec<StepMeta>,
         coords: Vec<[f32; 3]>,
+    ) -> Option<Self> {
+        Self::from_memory_with_cells(program, kind, x_label, has_energy, symbols, meta, coords, Vec::new())
+    }
+
+    fn from_memory_with_cells(
+        program: Program,
+        kind: CalcKind,
+        x_label: String,
+        has_energy: bool,
+        symbols: Vec<String>,
+        meta: Vec<StepMeta>,
+        coords: Vec<[f32; 3]>,
+        cells: Vec<Option<[f64; 6]>>,
     ) -> Option<Self> {
         let natom = symbols.len();
         if natom == 0 || meta.len() < 2 || coords.len() != meta.len() * natom {
@@ -440,7 +472,7 @@ impl Trajectory {
             range: None,
             truncated_note: None,
             meta: FrameMeta::Explicit(meta),
-            frames: FrameSource::Memory(coords),
+            frames: FrameSource::Memory { coords, cells },
             min_energy: min_e,
             max_energy: max_e,
             x_min,
@@ -455,6 +487,9 @@ fn detect_program<R: Read + Seek>(file: &mut R) -> Option<Program> {
     let mut buf = Vec::new();
     for _ in 0..2000 {
         let Some(line) = read_lossy_line(&mut reader, &mut buf) else { break };
+        if line.contains("<modeling>") {
+            return Some(Program::Vasp);
+        }
         if line.contains("Entering Gaussian System")
             || line.contains("Gaussian 16")
             || line.contains("Gaussian 09")

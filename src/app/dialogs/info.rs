@@ -44,6 +44,7 @@ impl App {
                     Program::Xyz => "XYZ",
                     Program::Pdb => "PDB",
                     Program::Gro => "GRO",
+                    Program::Xdatcar => "XDATCAR",
                     _ => "Trajectory",
                 };
                 if r.is_sliced() {

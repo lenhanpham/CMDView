@@ -276,7 +276,12 @@ impl App {
         let is_ir = kind == SpectrumKind::Ir;
         let use_trans = is_ir && self.spectra.transmittance;
         let sf = self.vib.scale_factor;
-        let prog = match vib.program { Program::Gaussian => "Gaussian", Program::Orca => "ORCA", _ => "" };
+        let prog = match vib.program {
+            Program::Gaussian => "Gaussian",
+            Program::Orca => "ORCA",
+            Program::Vasp => "VASP",
+            _ => "",
+        };
         let spec_name = kind.label();
         let title = if (sf - 1.0).abs() > 1e-4 {
             format!("{prog} {spec_name} Spectrum (x{sf:.4}, FWHM 24 cm-1)")

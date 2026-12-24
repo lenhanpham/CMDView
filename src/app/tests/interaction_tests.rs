@@ -276,6 +276,7 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
         ("cif", export::format_cif(&app.mol.atoms, app.mol.origin)),
         ("pdb", export::format_pdb(&app.mol.atoms, &app.mol.bonds, app.mol.origin)),
         ("gro", export::format_gro(&app.mol.atoms, app.mol.origin, None)),
+        ("vasp", export::format_poscar(&app.mol.atoms, app.mol.origin, None)),
     ];
 
     for (ext, text) in outputs {
@@ -294,9 +295,12 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
         if ext == "gro" {
             assert!(cell.is_none(), "non-periodic GRO export should preserve cell=None");
         }
+        if ext == "vasp" {
+            assert!(cell.is_some(), "VASP POSCAR export must provide a periodic cell");
+        }
     }
 
-    // Periodic GRO export preserves triclinic unit cell on round-trip
+    // Periodic GRO and VASP POSCAR export preserve triclinic unit cell on round-trip
     let tri_cell = [12.0, 14.0, 16.0, 85.0, 80.0, 75.0];
     let gro_cell_text = export::format_gro(&app.mol.atoms, app.mol.origin, Some(tri_cell));
     let parsed_cell = formats::parse("gro", &gro_cell_text)
@@ -304,7 +308,15 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
         .cell
         .expect("triclinic GRO export must preserve unit cell");
     for k in 0..6 {
-        assert!((parsed_cell[k] - tri_cell[k]).abs() < 1e-2, "cell[{k}] mismatch");
+        assert!((parsed_cell[k] - tri_cell[k]).abs() < 1e-2, "gro cell[{k}] mismatch");
+    }
+    let vasp_cell_text = export::format_poscar(&app.mol.atoms, app.mol.origin, Some(tri_cell));
+    let vasp_cell = formats::parse("vasp", &vasp_cell_text)
+        .expect("triclinic POSCAR export must re-parse")
+        .cell
+        .expect("triclinic POSCAR export must preserve unit cell");
+    for k in 0..6 {
+        assert!((vasp_cell[k] - tri_cell[k]).abs() < 1e-2, "vasp cell[{k}] mismatch");
     }
 }
 

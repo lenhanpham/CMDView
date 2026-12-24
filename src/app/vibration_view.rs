@@ -222,7 +222,12 @@ impl App {
             canvas.text(px(12, scale), px(16, scale), "No vibrational data", 0x475569, scale);
             return;
         };
-        let prog = match vib.program { Program::Gaussian => "Gaussian", Program::Orca => "ORCA", _ => "" };
+        let prog = match vib.program {
+            Program::Gaussian => "Gaussian",
+            Program::Orca => "ORCA",
+            Program::Vasp => "VASP",
+            _ => "",
+        };
         let imag = vib.imaginary_count();
         let header = if imag > 0 {
             format!("{prog} Vibrations ({} modes, {imag} imag)", vib.modes.len())

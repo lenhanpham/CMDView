@@ -76,6 +76,46 @@ pub fn cell_from_vectors(va: [f64; 3], vb: [f64; 3], vc: [f64; 3]) -> Option<[f6
     cell_vectors(vals).map(|_| vals)
 }
 
+/// Converts a Cartesian point `p` into fractional coordinates with respect to basis `[va, vb, vc]`
+pub fn cart_to_frac(va: [f64; 3], vb: [f64; 3], vc: [f64; 3], p: [f64; 3]) -> Option<[f64; 3]> {
+    // Solve M * f = p where columns of M are va, vb, vc
+    let c0 = [
+        vb[1] * vc[2] - vb[2] * vc[1],
+        vb[2] * vc[0] - vb[0] * vc[2],
+        vb[0] * vc[1] - vb[1] * vc[0],
+    ];
+    let det = va[0] * c0[0] + va[1] * c0[1] + va[2] * c0[2];
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let c1 = [
+        vc[1] * va[2] - vc[2] * va[1],
+        vc[2] * va[0] - vc[0] * va[2],
+        vc[0] * va[1] - vc[1] * va[0],
+    ];
+    let c2 = [
+        va[1] * vb[2] - va[2] * vb[1],
+        va[2] * vb[0] - va[0] * vb[2],
+        va[0] * vb[1] - va[1] * vb[0],
+    ];
+    let fx = (p[0] * c0[0] + p[1] * c0[1] + p[2] * c0[2]) * inv_det;
+    let fy = (p[0] * c1[0] + p[1] * c1[1] + p[2] * c1[2]) * inv_det;
+    let fz = (p[0] * c2[0] + p[1] * c2[1] + p[2] * c2[2]) * inv_det;
+    (fx.is_finite() && fy.is_finite() && fz.is_finite()).then_some([fx, fy, fz])
+}
+
+/// Converts fractional coordinates `f` into canonical Cartesian coordinates aligned with `cell_vectors(cell)`
+pub fn frac_to_canon(cell: [f64; 6], f: [f64; 3]) -> Option<[f32; 3]> {
+    let [va, vb, vc] = cell_vectors(cell)?;
+    let (fx, fy, fz) = (f[0] as f32, f[1] as f32, f[2] as f32);
+    Some([
+        va[0] * fx + vb[0] * fy + vc[0] * fz,
+        va[1] * fx + vb[1] * fy + vc[1] * fz,
+        va[2] * fx + vb[2] * fy + vc[2] * fz,
+    ])
+}
+
 /// Phân tích chuỗi `Lattice="ax ay az bx by bz cx cy cz"` trong dòng chú thích extended-XYZ
 pub fn parse_extxyz_lattice(comment: &str) -> Option<[f64; 6]> {
     let lower = comment.to_ascii_lowercase();

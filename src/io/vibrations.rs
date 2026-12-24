@@ -1,6 +1,8 @@
-//! Đọc tần số dao động, mode dịch chuyển chuẩn và cường độ IR từ output Gaussian (.log/.out) và ORCA (.out)
+//! Đọc tần số dao động, mode dịch chuyển chuẩn và cường độ IR/Raman từ output Gaussian (.log/.out), ORCA (.out) và VASP (vasprun.xml)
 use crate::chem::{symbol, Atom};
-use crate::io::text::{is_dashes, read_lossy_line};
+use crate::io::cell::{cart_to_frac, cell_from_vectors, frac_to_canon};
+use crate::io::formats::vasp::{parse_vec3_f64, vasp_symbol, xml_rc_cells, xml_tag_text};
+use crate::io::text::{is_dashes, parse_f64, read_lossy_line};
 use crate::io::trajectory::Program;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -45,7 +47,7 @@ const VIB_OVERLAP: usize = 64;
 impl Vibrations {
     pub fn from_file(path: &Path) -> Option<Self> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if !matches!(ext.as_str(), "log" | "out") {
+        if !matches!(ext.as_str(), "log" | "out" | "xml") {
             return None;
         }
         let mut file = std::fs::File::open(path).ok()?;
@@ -67,6 +69,7 @@ impl Vibrations {
         let mut vib = match program {
             Program::Gaussian => parse_gaussian_vibrations(file, len)?,
             Program::Orca => parse_orca_vibrations(file, len)?,
+            Program::Vasp => parse_vasp_vibrations(file)?,
             _ => return None,
         };
         if vib.base_atoms.is_empty() || vib.modes.is_empty() {
@@ -147,6 +150,9 @@ fn detect_program<R: Read + Seek>(file: &mut R) -> Option<Program> {
     let mut buf = Vec::new();
     for _ in 0..2000 {
         let Some(line) = read_lossy_line(&mut reader, &mut buf) else { break };
+        if line.contains("<modeling>") {
+            return Some(Program::Vasp);
+        }
         if line.contains("Entering Gaussian System")
             || line.contains("Gaussian 16")
             || line.contains("Gaussian 09")
@@ -778,4 +784,276 @@ fn parse_orca_vibrations<R: Read + Seek>(file: &mut R, len: u64) -> Option<Vibra
     }
 
     (!modes.is_empty()).then_some(Vibrations { program: Program::Orca, base_atoms, modes })
+}
+
+/// Parses VASP `<dynmat>` vibrational frequencies and normal modes from `vasprun.xml`.
+fn parse_vasp_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
+    const THZ_TO_CM1: f64 = 33.3564095198152;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut raw = Vec::with_capacity(256);
+
+    let mut in_atominfo = false;
+    let mut in_atoms_arr = false;
+    let mut in_types_arr = false;
+    let mut atom_entries: Vec<(String, usize)> = Vec::new();
+    let mut type_masses: Vec<f64> = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum StructTarget {
+        None,
+        Initial,
+        Final,
+    }
+    let mut starget = StructTarget::None;
+    let mut in_basis = false;
+    let mut in_pos = false;
+    let mut cur_basis: Vec<[f64; 3]> = Vec::with_capacity(3);
+    let mut cur_pos: Vec<[f64; 3]> = Vec::new();
+    let mut initial_geom: Option<([[f64; 3]; 3], [f64; 6], Vec<[f64; 3]>)> = None;
+    let mut final_geom: Option<([[f64; 3]; 3], [f64; 6], Vec<[f64; 3]>)> = None;
+
+    let mut in_dynmat = false;
+    let mut in_eigvecs = false;
+    let mut collecting_eigvals = false;
+    let mut collecting_row = false;
+    let mut eigval_buf = String::new();
+    let mut row_buf = String::new();
+    let mut eigvals: Vec<f64> = Vec::new();
+    let mut eigrows: Vec<Vec<f64>> = Vec::new();
+
+    while let Some(line) = read_lossy_line(&mut reader, &mut raw) {
+        let t = line.trim();
+
+        if t.contains("<atominfo>") {
+            in_atominfo = true;
+            continue;
+        }
+        if in_atominfo {
+            if t.contains("</atominfo>") {
+                in_atominfo = false;
+                in_atoms_arr = false;
+                in_types_arr = false;
+            } else if t.contains("<array") && t.contains("name=\"atoms\"") {
+                in_atoms_arr = true;
+                in_types_arr = false;
+            } else if t.contains("<array") && t.contains("name=\"atomtypes\"") {
+                in_types_arr = true;
+                in_atoms_arr = false;
+            } else if t.contains("</array>") {
+                in_atoms_arr = false;
+                in_types_arr = false;
+            } else if t.contains("<rc>") {
+                let cs = xml_rc_cells(t);
+                if in_atoms_arr && cs.len() >= 2 {
+                    let sym = vasp_symbol(cs[0]);
+                    let tidx = cs[1].parse::<usize>().unwrap_or(1);
+                    atom_entries.push((sym, tidx));
+                } else if in_types_arr && cs.len() >= 3 {
+                    let mass = parse_f64(cs[2]).filter(|&m| m > 0.0).unwrap_or(1.0);
+                    type_masses.push(mass);
+                }
+            }
+            continue;
+        }
+
+        if t.starts_with("<structure") {
+            if t.contains("name=\"initialpos\"") {
+                starget = StructTarget::Initial;
+            } else if t.contains("name=\"finalpos\"") {
+                starget = StructTarget::Final;
+            } else {
+                starget = StructTarget::None;
+            }
+            if starget != StructTarget::None {
+                cur_basis.clear();
+                cur_pos.clear();
+                in_basis = false;
+                in_pos = false;
+            }
+            continue;
+        }
+        if starget != StructTarget::None {
+            if t.contains("</structure>") {
+                if cur_basis.len() == 3 && !cur_pos.is_empty() {
+                    let basis = [cur_basis[0], cur_basis[1], cur_basis[2]];
+                    if let Some(cell) = cell_from_vectors(basis[0], basis[1], basis[2]) {
+                        let g = (basis, cell, std::mem::take(&mut cur_pos));
+                        match starget {
+                            StructTarget::Initial => initial_geom = Some(g),
+                            StructTarget::Final => final_geom = Some(g),
+                            StructTarget::None => {}
+                        }
+                    }
+                }
+                starget = StructTarget::None;
+                in_basis = false;
+                in_pos = false;
+            } else if t.contains("<varray") && t.contains("name=\"basis\"") {
+                in_basis = true;
+                in_pos = false;
+            } else if t.contains("<varray") && t.contains("name=\"positions\"") {
+                in_pos = true;
+                in_basis = false;
+            } else if t.contains("</varray>") {
+                in_basis = false;
+                in_pos = false;
+            } else if (in_basis || in_pos) && t.contains("<v>") {
+                if let Some(txt) = xml_tag_text(t, "v") {
+                    if let Some(v) = parse_vec3_f64(txt) {
+                        if in_basis {
+                            cur_basis.push(v);
+                        } else {
+                            cur_pos.push(v);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if t.contains("<dynmat>") {
+            in_dynmat = true;
+            in_eigvecs = false;
+            collecting_eigvals = false;
+            collecting_row = false;
+            eigvals.clear();
+            eigrows.clear();
+            continue;
+        }
+        if !in_dynmat {
+            continue;
+        }
+        if t.contains("</dynmat>") {
+            in_dynmat = false;
+            in_eigvecs = false;
+            collecting_eigvals = false;
+            collecting_row = false;
+            continue;
+        }
+
+        if collecting_eigvals {
+            if let Some(end) = t.find("</v>") {
+                eigval_buf.push(' ');
+                eigval_buf.push_str(&t[..end]);
+                eigvals = eigval_buf.split_whitespace().filter_map(parse_f64).collect();
+                eigval_buf.clear();
+                collecting_eigvals = false;
+            } else {
+                eigval_buf.push(' ');
+                eigval_buf.push_str(t);
+            }
+            continue;
+        }
+
+        if t.contains("name=\"eigenvalues\"") && t.contains("<v") {
+            if let Some(txt) = xml_tag_text(t, "v") {
+                eigvals = txt.split_whitespace().filter_map(parse_f64).collect();
+            } else if let Some(gt) = t.find('>') {
+                eigval_buf.clear();
+                eigval_buf.push_str(&t[gt + 1..]);
+                collecting_eigvals = true;
+            }
+            continue;
+        }
+
+        if t.contains("<varray") && t.contains("name=\"eigenvectors\"") {
+            in_eigvecs = true;
+            continue;
+        }
+        if in_eigvecs {
+            if t.contains("</varray>") {
+                in_eigvecs = false;
+                collecting_row = false;
+                continue;
+            }
+            if collecting_row {
+                if let Some(end) = t.find("</v>") {
+                    row_buf.push(' ');
+                    row_buf.push_str(&t[..end]);
+                    let vals: Vec<f64> = row_buf.split_whitespace().filter_map(parse_f64).collect();
+                    if !vals.is_empty() {
+                        eigrows.push(vals);
+                    }
+                    row_buf.clear();
+                    collecting_row = false;
+                } else {
+                    row_buf.push(' ');
+                    row_buf.push_str(t);
+                }
+            } else if t.contains("<v>") || t.contains("<v ") {
+                if let Some(txt) = xml_tag_text(t, "v") {
+                    let vals: Vec<f64> = txt.split_whitespace().filter_map(parse_f64).collect();
+                    if !vals.is_empty() {
+                        eigrows.push(vals);
+                    }
+                } else if let Some(gt) = t.find('>') {
+                    row_buf.clear();
+                    row_buf.push_str(&t[gt + 1..]);
+                    collecting_row = true;
+                }
+            }
+        }
+    }
+
+    let natom = atom_entries.len();
+    if natom == 0 || eigvals.is_empty() || eigrows.is_empty() {
+        return None;
+    }
+    let (basis, cell, fracs) = initial_geom.or(final_geom)?;
+    if fracs.len() != natom {
+        return None;
+    }
+
+    let mut base_atoms = Vec::with_capacity(natom);
+    let mut inv_sqrt_mass = Vec::with_capacity(natom);
+    for ((sym, tidx), f) in atom_entries.into_iter().zip(fracs) {
+        base_atoms.push(Atom { s: sym, p: frac_to_canon(cell, f)? });
+        let m = type_masses.get(tidx.saturating_sub(1)).copied().unwrap_or(1.0).max(1e-6);
+        inv_sqrt_mass.push(1.0 / m.sqrt());
+    }
+
+    let mut raw_modes: Vec<(f32, Vec<[f32; 3]>)> = Vec::new();
+    for (&ev, row) in eigvals.iter().zip(&eigrows) {
+        if row.len() != natom * 3 {
+            continue;
+        }
+        // VASP dynmat convention: negative eigenvalue -> real mode, positive eigenvalue -> imaginary mode
+        let freq_cm1 = if ev < 0.0 {
+            ((-ev).sqrt() * THZ_TO_CM1) as f32
+        } else {
+            -((ev.sqrt() * THZ_TO_CM1) as f32)
+        };
+        let mut disp = Vec::with_capacity(natom);
+        for i in 0..natom {
+            let s = inv_sqrt_mass[i];
+            let d_raw = [row[3 * i] * s, row[3 * i + 1] * s, row[3 * i + 2] * s];
+            let d_canon = cart_to_frac(basis[0], basis[1], basis[2], d_raw)
+                .and_then(|df| frac_to_canon(cell, df))
+                .unwrap_or([d_raw[0] as f32, d_raw[1] as f32, d_raw[2] as f32]);
+            disp.push(d_canon);
+        }
+        let norm2: f32 = disp.iter().map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sum();
+        if norm2 < 1e-12 {
+            continue;
+        }
+        raw_modes.push((freq_cm1, disp));
+    }
+
+    // Sort ascending (imaginary modes first, highest stretches last) to match Gaussian/ORCA tables
+    raw_modes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let modes: Vec<VibMode> = raw_modes
+        .into_iter()
+        .enumerate()
+        .map(|(k, (freq_cm1, disp))| VibMode {
+            index: k + 1,
+            freq_cm1,
+            symmetry: "A".into(),
+            ir_intensity: None,
+            raman_activity: None,
+            disp,
+        })
+        .collect();
+
+    (!modes.is_empty()).then_some(Vibrations { program: Program::Vasp, base_atoms, modes })
 }

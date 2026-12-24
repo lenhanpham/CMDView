@@ -261,13 +261,14 @@ impl App {
     pub(crate) fn sync_subwindows(&mut self, el: &ActiveEventLoop) {
         if self.plot.want && self.traj.trajectory.is_some() {
             let title = match &self.traj.trajectory {
-                Some(t) if matches!(t.program, Program::Dcd | Program::Xtc | Program::Xyz | Program::Pdb | Program::Gro) => {
+                Some(t) if matches!(t.program, Program::Dcd | Program::Xtc | Program::Xyz | Program::Pdb | Program::Gro | Program::Xdatcar) => {
                     let kind = match t.program {
                         Program::Dcd => "DCD",
                         Program::Xtc => "XTC",
                         Program::Xyz => "XYZ",
                         Program::Pdb => "PDB",
                         Program::Gro => "GRO",
+                        Program::Xdatcar => "XDATCAR",
                         _ => "Trajectory",
                     };
                     let rtag = t.range.filter(|r| r.is_sliced()).map_or_else(String::new, |r| {

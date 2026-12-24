@@ -494,3 +494,37 @@ fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
     assert!((big_ov.modes[0].ir_intensity.unwrap() - 55.0).abs() < 1e-2);
     assert!((big_ov.modes[0].raman_activity.unwrap() - 88.0).abs() < 1e-2);
 }
+
+#[test]
+fn vasp_dynmat_vibrations_parse_and_animate() {
+    let vib = Vibrations::from_file(Path::new("tests/vasp_6_imine/vasprun.xml"))
+        .expect("vasprun.xml with <dynmat> must parse vibrations");
+    assert_eq!(vib.program, Program::Vasp);
+    assert_eq!(vib.base_atoms.len(), 5);
+    assert_eq!(vib.modes.len(), 15);
+    // Sorted ascending: 3 imaginary modes first (-48.12, -38.58, -27.47 cm-1), N-H stretch 3344.20 cm-1 last
+    assert_eq!(vib.imaginary_count(), 3);
+    assert!((vib.modes[0].freq_cm1 - (-48.1245)).abs() < 0.05, "mode 0 = {}", vib.modes[0].freq_cm1);
+    assert!((vib.modes[14].freq_cm1 - 3344.1985).abs() < 0.05, "mode 14 = {}", vib.modes[14].freq_cm1);
+    // Highest stretch (3344 cm-1) is localized on N-H (atom 4 = H has max normalized displacement = 1.0)
+    let h_disp = vib.modes[14].disp[4];
+    let h_mag = (h_disp[0] * h_disp[0] + h_disp[1] * h_disp[1] + h_disp[2] * h_disp[2]).sqrt();
+    assert!((h_mag - 1.0).abs() < 1e-3, "expected H atom 4 to dominate N-H stretch, mag={h_mag}");
+
+    // End-to-end App workflow: open vasprun.xml -> toggle_vibrations -> select mode -> animate & paint
+    let mut app = App::new();
+    app.open(Path::new("tests/vasp_6_imine/vasprun.xml"));
+    app.toggle_vibrations();
+    assert!(app.vib_win.want);
+    assert!(app.vib.vibrations.is_some());
+    app.select_vib_mode(14);
+    assert!(app.message.contains("3344.20 cm-1"));
+    app.vib.phase = std::f32::consts::FRAC_PI_2;
+    app.apply_vib_frame();
+
+    let mut vpx = vec![0xffffffu32; 540 * 520];
+    let mut vbuf = Buffers::default();
+    let mut vcan = Canvas { px: &mut vpx, buf: &mut vbuf, w: 540, h: 520 };
+    app.paint_vib(&mut vcan, 1.0);
+    assert!(vpx.iter().any(|&c| c != 0xffffff));
+}

@@ -350,6 +350,7 @@ impl App {
                     Program::Xyz => "Load XYZ Trajectory",
                     Program::Pdb => "Load PDB Trajectory",
                     Program::Gro => "Load GRO Trajectory",
+                    Program::Xdatcar => "Load XDATCAR Trajectory",
                     _ => "Load Trajectory",
                 };
                 canvas.text(bx + px(14, scale), by + px(12, scale), heading, 0x0f172a, scale);

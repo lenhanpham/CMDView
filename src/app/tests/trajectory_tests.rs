@@ -633,3 +633,173 @@ fn real_gro_and_xtc_fixtures_decode_accurately_and_step_cleanly() {
     let (_, stop, _, _) = app.parsed_traj_range();
     assert!(stop >= 20, "expected >= 20 frames in tests/traj.gro, got {stop}");
 }
+
+#[test]
+fn vasp_xdatcar_and_vasprun_trajectories_energies_and_npt_cells() {
+    // 1. Real XDATCAR (tests/vasp_6_imine/XDATCAR: 31 configurations, 5 atoms)
+    let mut app = App::new();
+    app.open(Path::new("tests/vasp_6_imine/XDATCAR"));
+    assert_eq!(app.mol.atoms.len(), 5);
+    assert!(app.dialogs.traj_prompt.is_some());
+    assert_eq!(app.parsed_traj_range(), (1, 31, 1, 31));
+    // Slice 2..=30 step 4 -> 8 frames
+    assert!(app.handle_traj_prompt_key(&Key::Character("2".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("3".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Character("0".into())));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
+    assert!(app.handle_traj_prompt_key(&Key::Character("4".into())));
+    assert_eq!(app.parsed_traj_range(), (2, 30, 4, 8));
+    assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Enter)));
+
+    let xtraj = app.traj.trajectory.as_ref().expect("XDATCAR trajectory should attach");
+    assert_eq!(xtraj.program, Program::Xdatcar);
+    assert_eq!(xtraj.len(), 8);
+    assert_eq!(xtraj.index_bytes(), 8 * std::mem::size_of::<u64>());
+    assert_eq!(app.traj.step_label.as_deref(), Some("Config 2"));
+    app.select_step(7);
+    assert_eq!(app.traj.step_label.as_deref(), Some("Config 30"));
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(info_lines.iter().any(|l| l.contains("XDATCAR Trajectory: 8/31 frames, 2..=30 step 4")));
+
+    // 2. Variable-cell NPT XDATCAR (repeated header per frame) + truncated tail
+    let npt_xdatcar = "\
+NPT run
+1.0
+10.0 0.0 0.0
+0.0 10.0 0.0
+0.0 0.0 10.0
+C O
+1 1
+Direct configuration=     1
+0.1 0.1 0.1
+0.22 0.1 0.1
+NPT run
+1.0
+12.0 0.0 0.0
+0.0 12.0 0.0
+0.0 0.0 12.0
+C O
+1 1
+Direct configuration=     2
+0.1 0.1 0.1
+0.20 0.1 0.1
+NPT run
+1.0
+14.0 0.0 0.0
+0.0 14.0 0.0
+0.0 0.0 14.0
+C O
+1 1
+Direct configuration=     3
+0.1 0.1 0.1
+";
+    let tmp_xdat = std::env::temp_dir().join("cmdview_test_XDATCAR_npt");
+    std::fs::write(&tmp_xdat, npt_xdatcar).unwrap();
+    let mut npt_traj = Trajectory::from_file(&tmp_xdat).unwrap();
+    let _ = std::fs::remove_file(&tmp_xdat);
+    assert_eq!(npt_traj.program, Program::Xdatcar);
+    assert_eq!(npt_traj.len(), 2);
+    assert!(npt_traj.truncated_note.is_some());
+    let mut fbuf = vec![[0.0f32; 3]; 2];
+    let ex0 = npt_traj.load_frame(0, &mut fbuf).unwrap();
+    assert!((ex0.cell.unwrap()[0] - 10.0).abs() < 1e-4);
+    let ex1 = npt_traj.load_frame(1, &mut fbuf).unwrap();
+    assert!((ex1.cell.unwrap()[0] - 12.0).abs() < 1e-4);
+    assert!((fbuf[1][0] - 2.4).abs() < 1e-4);
+
+    // 3. Real vasprun.xml (tests/vasp_6_imine/vasprun.xml: 31 steps with energies)
+    let mut vapp = App::new();
+    vapp.open(Path::new("tests/vasp_6_imine/vasprun.xml"));
+    assert_eq!(vapp.mol.atoms.len(), 5);
+    assert!(vapp.dialogs.traj_prompt.is_none());
+    vapp.toggle_energy_plot();
+    assert!(vapp.plot.want);
+    assert_eq!(vapp.traj.energy_unit, EnergyUnit::Ev);
+    let vtraj = vapp.traj.trajectory.as_ref().expect("vasprun.xml trajectory should load");
+    assert_eq!(vtraj.program, Program::Vasp);
+    assert!(vtraj.has_energy);
+    assert_eq!(vtraj.len(), 31);
+    let e0_ev = vtraj.energy(0) * crate::io::trajectory::HARTREE_TO_EV;
+    let e30_ev = vtraj.energy(30) * crate::io::trajectory::HARTREE_TO_EV;
+    assert!((e0_ev - (-27.39901062)).abs() < 1e-5, "step 1 energy {e0_ev}");
+    assert!((e30_ev - (-27.39346927)).abs() < 1e-5, "step 31 energy {e30_ev}");
+
+    // Render Energy Evolution plot in eV without error
+    let mut px = vec![0xffffffu32; 720 * 420];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 720, h: 420 };
+    vapp.paint_plot(&mut canvas, 1.0);
+    assert!(px.iter().any(|&c| c == 0xf59e0b));
+
+    // 4. Synthetic AIMD vasprun.xml (IBRION=0, POTIM=1.5 fs, variable cell, truncated tail)
+    let aimd_xml = "\
+<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>
+<modeling>
+ <incar>
+  <i type=\"int\" name=\"IBRION\"> 0 </i>
+  <i name=\"POTIM\"> 1.50 </i>
+ </incar>
+ <atominfo>
+  <array name=\"atoms\">
+   <set>
+    <rc><c>C </c><c> 1</c></rc>
+    <rc><c>O </c><c> 2</c></rc>
+   </set>
+  </array>
+ </atominfo>
+ <calculation>
+  <scstep>
+   <energy><i name=\"e_0_energy\"> -5.0 </i></energy>
+  </scstep>
+  <structure>
+   <crystal>
+    <varray name=\"basis\">
+     <v> 10.0 0.0 0.0 </v>
+     <v> 0.0 10.0 0.0 </v>
+     <v> 0.0 0.0 10.0 </v>
+    </varray>
+   </crystal>
+   <varray name=\"positions\">
+    <v> 0.1 0.1 0.1 </v>
+    <v> 0.22 0.1 0.1 </v>
+   </varray>
+  </structure>
+  <energy>
+   <i name=\"e_0_energy\"> -14.500 </i>
+  </energy>
+ </calculation>
+ <calculation>
+  <structure>
+   <crystal>
+    <varray name=\"basis\">
+     <v> 11.0 0.0 0.0 </v>
+     <v> 0.0 11.0 0.0 </v>
+     <v> 0.0 0.0 11.0 </v>
+    </varray>
+   </crystal>
+   <varray name=\"positions\">
+    <v> 0.1 0.1 0.1 </v>
+    <v> 0.21 0.1 0.1 </v>
+   </varray>
+  </structure>
+  <energy>
+   <i name=\"e_0_energy\"> -14.250 </i>
+  </energy>
+ </calculation>
+ <calculation>
+  <structure>
+   <varray name=\"positions\">
+    <v> 0.1 0.1 0.1 </v>
+";
+    let mut md_traj = Trajectory::from_bytes(aimd_xml.as_bytes()).unwrap();
+    assert_eq!(md_traj.program, Program::Vasp);
+    assert_eq!(md_traj.kind, CalcKind::Trajectory);
+    assert_eq!(md_traj.x_label, "Time (fs)");
+    assert_eq!(md_traj.len(), 2);
+    assert!((md_traj.x_val(1) - 1.5).abs() < 1e-5);
+    assert_eq!(md_traj.label(1), Some("t = 1.5 fs"));
+    let mut md_buf = vec![[0.0f32; 3]; 2];
+    let md_ex1 = md_traj.load_frame(1, &mut md_buf).unwrap();
+    assert!((md_ex1.cell.unwrap()[0] - 11.0).abs() < 1e-4);
+}

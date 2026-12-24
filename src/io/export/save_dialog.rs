@@ -87,6 +87,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
                 ("CIF (*.cif)", "*.cif"),
                 ("PDB (*.pdb)", "*.pdb"),
                 ("GRO (*.gro)", "*.gro"),
+                ("VASP POSCAR (*.vasp)", "*.vasp"),
             ],
             "Save Coordinates",
             "xyz",
@@ -172,6 +173,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
                 4 => "cif",
                 5 => "pdb",
                 6 => "gro",
+                7 => "vasp",
                 _ => "xyz",
             },
         };
@@ -184,7 +186,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
     let prompt = match kind {
         SaveDialog::Png => "Export Publication PNG",
-        SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb, .gro)",
+        SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb, .gro, .vasp)",
         SaveDialog::Csv => "Export Energy CSV (.csv)",
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => "Export IR Spectrum PNG (.png)",
@@ -210,7 +212,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let default_str = default_full.to_string_lossy().into_owned();
     let (title, filter) = match kind {
         SaveDialog::Png => ("Export Publication PNG", "PNG Image | *.png"),
-        SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb *.gro"),
+        SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb *.gro *.vasp"),
         SaveDialog::Csv => ("Export Energy CSV", "CSV Data | *.csv"),
         SaveDialog::VibCsv => ("Export Vibrations CSV", "CSV Data | *.csv"),
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => ("Export IR Spectrum PNG", "PNG Image | *.png"),
