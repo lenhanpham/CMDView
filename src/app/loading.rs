@@ -59,6 +59,17 @@ impl App {
         self.vib_win.want = false;
         self.spectra.want = false;
         self.spectra.kind = SpectrumKind::Ir;
+        self.uvvis.spectrum = None;
+        self.uvvis.want = false;
+        self.uvvis.selected = None;
+        self.uvvis.hover_row = None;
+        self.uvvis.scroll = 0;
+        self.uvvis.fwhm_input = None;
+        self.view.props_open = false;
+        self.view.props_hover = None;
+        self.view.props_focus = None;
+        self.view.props_tooltip.clear();
+        self.view.props_avail = None;
         self.mol.cell = cell;
         self.view.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         self.message = format!("{}: {} atoms", path.display(), atoms.len());

@@ -1,5 +1,6 @@
 //! Hộp thoại lưu file gốc theo từng hệ điều hành (không cần thư viện ngoài).
 
+use crate::io::uvvis::OpticalKind;
 use crate::io::vibrations::SpectrumKind;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,8 @@ pub enum SaveDialog {
     Csv,
     VibCsv,
     SpectrumPng(SpectrumKind),
+    UvVisPng(OpticalKind),
+    UvVisCsv(OpticalKind),
 }
 
 pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
@@ -32,6 +35,10 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
         SaveDialog::VibCsv => format!("{stem}_vibrations.csv"),
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => format!("{stem}_ir.png"),
         SaveDialog::SpectrumPng(SpectrumKind::Raman) => format!("{stem}_raman.png"),
+        SaveDialog::UvVisPng(OpticalKind::UvVis) => format!("{stem}_uvvis.png"),
+        SaveDialog::UvVisPng(OpticalKind::Ecd) => format!("{stem}_ecd.png"),
+        SaveDialog::UvVisCsv(OpticalKind::UvVis) => format!("{stem}_uvvis.csv"),
+        SaveDialog::UvVisCsv(OpticalKind::Ecd) => format!("{stem}_ecd.csv"),
     };
     pick_save_path_platform(kind, &dir, &default_name)
 }
@@ -112,6 +119,26 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
             "Export Raman Spectrum PNG",
             "png",
         ),
+        SaveDialog::UvVisPng(OpticalKind::UvVis) => (
+            &[("PNG Image (*.png)", "*.png")],
+            "Export UV-Vis Spectrum PNG",
+            "png",
+        ),
+        SaveDialog::UvVisPng(OpticalKind::Ecd) => (
+            &[("PNG Image (*.png)", "*.png")],
+            "Export ECD Spectrum PNG",
+            "png",
+        ),
+        SaveDialog::UvVisCsv(OpticalKind::UvVis) => (
+            &[("CSV Data (*.csv)", "*.csv")],
+            "Export UV-Vis CSV",
+            "csv",
+        ),
+        SaveDialog::UvVisCsv(OpticalKind::Ecd) => (
+            &[("CSV Data (*.csv)", "*.csv")],
+            "Export ECD CSV",
+            "csv",
+        ),
     };
     let mut filter = Vec::<u16>::new();
     for &(desc, pat) in filter_pairs {
@@ -165,8 +192,8 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let mut path = PathBuf::from(String::from_utf16_lossy(&file_buf[..end]));
     if path.extension().is_none() {
         let ext = match kind {
-            SaveDialog::Png | SaveDialog::SpectrumPng(_) => "png",
-            SaveDialog::Csv | SaveDialog::VibCsv => "csv",
+            SaveDialog::Png | SaveDialog::SpectrumPng(_) | SaveDialog::UvVisPng(_) => "png",
+            SaveDialog::Csv | SaveDialog::VibCsv | SaveDialog::UvVisCsv(_) => "csv",
             SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => match ofn.n_filter_index {
                 2 => "mol",
                 3 => "mol2",
@@ -191,6 +218,10 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => "Export IR Spectrum PNG (.png)",
         SaveDialog::SpectrumPng(SpectrumKind::Raman) => "Export Raman Spectrum PNG (.png)",
+        SaveDialog::UvVisPng(OpticalKind::UvVis) => "Export UV-Vis Spectrum PNG (.png)",
+        SaveDialog::UvVisPng(OpticalKind::Ecd) => "Export ECD Spectrum PNG (.png)",
+        SaveDialog::UvVisCsv(OpticalKind::UvVis) => "Export UV-Vis CSV (.csv)",
+        SaveDialog::UvVisCsv(OpticalKind::Ecd) => "Export ECD CSV (.csv)",
     };
     let script = format!(
         "POSIX path of (choose file name with prompt \"{prompt}\" default name \"{default_name}\" default location POSIX file \"{}\")",
@@ -217,6 +248,10 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::VibCsv => ("Export Vibrations CSV", "CSV Data | *.csv"),
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => ("Export IR Spectrum PNG", "PNG Image | *.png"),
         SaveDialog::SpectrumPng(SpectrumKind::Raman) => ("Export Raman Spectrum PNG", "PNG Image | *.png"),
+        SaveDialog::UvVisPng(OpticalKind::UvVis) => ("Export UV-Vis Spectrum PNG", "PNG Image | *.png"),
+        SaveDialog::UvVisPng(OpticalKind::Ecd) => ("Export ECD Spectrum PNG", "PNG Image | *.png"),
+        SaveDialog::UvVisCsv(OpticalKind::UvVis) => ("Export UV-Vis CSV", "CSV Data | *.csv"),
+        SaveDialog::UvVisCsv(OpticalKind::Ecd) => ("Export ECD CSV", "CSV Data | *.csv"),
     };
     if let Ok(out) = std::process::Command::new("zenity")
         .args([

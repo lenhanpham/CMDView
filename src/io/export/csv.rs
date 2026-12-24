@@ -1,6 +1,7 @@
 //! Xuất bảng dữ liệu quỹ đạo (theo luồng) và bảng tần số dao động sang CSV.
 
 use crate::io::trajectory::{EnergyUnit, Trajectory};
+use crate::io::uvvis::{Polarization, UvVisData, UvVisSpectrum, VaspOpticalMode, EV_TO_NM};
 use crate::io::vibrations::Vibrations;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -75,6 +76,71 @@ pub fn format_vibrations_csv(vib: &Vibrations, scale_factor: f32) -> String {
 
 pub fn save_vibrations_csv(path: &Path, vib: &Vibrations, scale_factor: f32) -> Result<(), String> {
     let content = format_vibrations_csv(vib, scale_factor);
+    std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
+}
+
+/// Formats UV-Vis / ECD excited states or VASP dielectric optical curves as CSV.
+pub fn format_uvvis_csv(spec: &UvVisSpectrum) -> String {
+    let mut s = String::new();
+    match &spec.data {
+        UvVisData::Discrete { states, has_rotatory } => {
+            if *has_rotatory {
+                s.push_str("State,Spin,Symmetry,Energy_eV,Wavelength_nm,Oscillator_Strength,Rotatory_Strength_cgs,Major_Transitions\n");
+            } else {
+                s.push_str("State,Spin,Symmetry,Energy_eV,Wavelength_nm,Oscillator_Strength,Major_Transitions\n");
+            }
+            for st in states {
+                let tr = csv_escape(&st.transition_summary());
+                if *has_rotatory {
+                    let rot = st.rotatory.map(|r| format!("{r:.4}")).unwrap_or_default();
+                    let _ = writeln!(
+                        s,
+                        "{},{},{},{:.4},{:.2},{:.6},{},{}",
+                        st.index,
+                        st.multiplicity.short(),
+                        csv_escape(&st.symmetry),
+                        st.energy_ev,
+                        st.wavelength_nm,
+                        st.f_osc,
+                        rot,
+                        tr
+                    );
+                } else {
+                    let _ = writeln!(
+                        s,
+                        "{},{},{},{:.4},{:.2},{:.6},{}",
+                        st.index,
+                        st.multiplicity.short(),
+                        csv_escape(&st.symmetry),
+                        st.energy_ev,
+                        st.wavelength_nm,
+                        st.f_osc,
+                        tr
+                    );
+                }
+            }
+        }
+        UvVisData::Dielectric { energies_ev, eps_imag, eps_real, .. } => {
+            s.push_str("Energy_eV,Wavelength_nm,Eps1_Iso,Eps2_Iso,Absorption_cm-1,Eps2_XX,Eps2_YY,Eps2_ZZ\n");
+            for i in 0..energies_ev.len() {
+                let e = energies_ev[i] as f64;
+                let nm = if e > 1e-4 { EV_TO_NM / e } else { 0.0 };
+                let e1 = Polarization::Iso.select(eps_real[i]);
+                let e2 = Polarization::Iso.select(eps_imag[i]);
+                let alpha = spec.eval_dielectric(e, VaspOpticalMode::Absorption, Polarization::Iso);
+                let _ = writeln!(
+                    s,
+                    "{:.4},{:.2},{:.5},{:.5},{:.2},{:.5},{:.5},{:.5}",
+                    e, nm, e1, e2, alpha, eps_imag[i][0], eps_imag[i][1], eps_imag[i][2]
+                );
+            }
+        }
+    }
+    s
+}
+
+pub fn save_uvvis_csv(path: &Path, spec: &UvVisSpectrum) -> Result<(), String> {
+    let content = format_uvvis_csv(spec);
     std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
 }
 

@@ -60,3 +60,27 @@ pub(crate) struct TrajBoxLayout {
     pub(crate) ok_r: Rect,
     pub(crate) cancel_r: Rect,
 }
+
+pub(crate) struct SubmenuLayout {
+    pub(crate) panel_r: Rect,
+    pub(crate) items: Vec<Rect>,
+}
+
+pub(crate) struct UvVisLayout {
+    pub(crate) plot_r: Rect,
+    pub(crate) uv_r: Rect,
+    pub(crate) ecd_r: Rect,
+    pub(crate) axis_r: Rect,
+    pub(crate) aux_a_r: Rect,     // Gauss/Lorentz (discrete) or Abs/Eps2/Eps1 (VASP)
+    pub(crate) aux_b_r: Rect,     // Spin filter (discrete) or Polarization (VASP)
+    pub(crate) minus_r: Rect,     // FWHM -
+    pub(crate) fwhm_r: Rect,      // FWHM TextInput
+    pub(crate) plus_r: Rect,      // FWHM +
+    pub(crate) grid_r: Rect,
+    pub(crate) sticks_r: Rect,
+    pub(crate) png_r: Rect,
+    pub(crate) csv_r: Rect,
+    pub(crate) table_hdr_y: i32,
+    pub(crate) table_top: i32,
+    pub(crate) row_h: i32,
+}

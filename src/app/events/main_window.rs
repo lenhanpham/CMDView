@@ -11,6 +11,7 @@ impl App {
                 self.plot.win.close();
                 self.vib_win.win.close();
                 self.spectra.win.close();
+                self.uvvis.win.close();
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),
@@ -48,8 +49,15 @@ impl App {
             }
             WindowEvent::CursorLeft { .. } => {
                 let mut redraw = self.view.menu_hover.take().is_some();
+                if self.view.props_hover.take().is_some() {
+                    redraw = true;
+                }
+                let now = std::time::Instant::now();
                 let target = self.view.menu_focus;
-                if self.view.tooltip.set_target_at(target, std::time::Instant::now(), false) {
+                if self.view.tooltip.set_target_at(target, now, false) {
+                    redraw = true;
+                }
+                if self.view.props_tooltip.set_target_at(self.view.props_focus, now, false) {
                     redraw = true;
                 }
                 if redraw {

@@ -10,6 +10,7 @@ mod molecule;
 mod scene;
 mod spectra_view;
 mod trajectory_view;
+mod uvvis_view;
 mod vibration_view;
 mod windows;
 #[cfg(test)]
@@ -22,6 +23,9 @@ use crate::chem::bonds::{Bond, Method};
 use crate::chem::{len, sub, Atom, PairGrid};
 use crate::io::formats;
 use crate::io::trajectory::{EnergyUnit, Trajectory};
+use crate::io::uvvis::{
+    Broadening, OpticalAxis, OpticalKind, Polarization, SpinFilter, UvVisSpectrum, VaspOpticalMode,
+};
 use crate::io::vibrations::{SpectrumKind, Vibrations};
 use crate::render::Buffers;
 use crate::ui::TextInput;
@@ -70,6 +74,11 @@ struct ViewState {
     menu_hover: Option<usize>,
     menu_focus: Option<usize>,
     tooltip: crate::ui::TooltipState,
+    props_open: bool,
+    props_hover: Option<usize>,
+    props_focus: Option<usize>,
+    props_tooltip: crate::ui::TooltipState,
+    props_avail: Option<(bool, bool)>,
     show_info: bool,
     projected: Vec<(f32, f32, f32, f32)>, // x, y, độ sâu, bán kính
     last_k: f32,
@@ -109,6 +118,25 @@ struct SpectraWin {
     transmittance: bool,
     show_sticks: bool,
     show_grid: bool,
+    want: bool,
+}
+
+struct UvVisWin {
+    win: SubWindow,
+    spectrum: Option<UvVisSpectrum>,
+    kind: OpticalKind,
+    axis: OpticalAxis,
+    broadening: Broadening,
+    fwhm_ev: f32,
+    fwhm_input: Option<TextInput>,
+    spin: SpinFilter,
+    vasp_mode: VaspOpticalMode,
+    pol: Polarization,
+    show_sticks: bool,
+    show_grid: bool,
+    selected: Option<usize>,
+    hover_row: Option<usize>,
+    scroll: usize,
     want: bool,
 }
 
@@ -152,6 +180,7 @@ pub(crate) struct App {
     plot: PlotWin,
     vib_win: VibWin,
     spectra: SpectraWin,
+    uvvis: UvVisWin,
     vib: VibState,
     dialogs: Dialogs,
     input: InputState,
@@ -194,6 +223,11 @@ impl App {
                 menu_hover: None,
                 menu_focus: None,
                 tooltip: crate::ui::TooltipState::default(),
+                props_open: false,
+                props_hover: None,
+                props_focus: None,
+                props_tooltip: crate::ui::TooltipState::default(),
+                props_avail: None,
                 show_info: false,
                 projected: vec![],
                 last_k: 1.0,
@@ -229,6 +263,24 @@ impl App {
                 transmittance: false,
                 show_sticks: true,
                 show_grid: true,
+                want: false,
+            },
+            uvvis: UvVisWin {
+                win: SubWindow::new((780, 560)),
+                spectrum: None,
+                kind: OpticalKind::UvVis,
+                axis: OpticalAxis::Nm,
+                broadening: Broadening::Gaussian,
+                fwhm_ev: 0.30,
+                fwhm_input: None,
+                spin: SpinFilter::All,
+                vasp_mode: VaspOpticalMode::Absorption,
+                pol: Polarization::Iso,
+                show_sticks: true,
+                show_grid: true,
+                selected: None,
+                hover_row: None,
+                scroll: 0,
                 want: false,
             },
             vib: VibState {

@@ -2,12 +2,16 @@
 
 use super::{App, Style};
 use crate::chem::bonds::Method;
+use crate::io::uvvis::UvVisSpectrum;
+use crate::io::vibrations::Vibrations;
 use crate::ui::{
-    layout::{px, Rect},
+    layout::{px, Rect, SubmenuLayout},
     rect,
     widgets::{layout_tooltip, TooltipSpec},
 };
 use std::time::Instant;
+
+pub(crate) const PROPS_MENU_ROW: usize = 9;
 
 pub(crate) struct MenuItem {
     pub(crate) label: String,
@@ -18,6 +22,25 @@ pub(crate) struct MenuItem {
 }
 
 impl MenuItem {
+    pub(crate) fn tooltip_spec(&self) -> TooltipSpec<'_> {
+        TooltipSpec {
+            title: self.title,
+            shortcut: self.shortcut,
+            desc: self.desc,
+        }
+    }
+}
+
+pub(crate) struct PropertyMenuItem {
+    pub(crate) label: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) shortcut: &'static str,
+    pub(crate) desc: &'static str,
+    pub(crate) active: bool,
+    pub(crate) enabled: bool,
+}
+
+impl PropertyMenuItem {
     pub(crate) fn tooltip_spec(&self) -> TooltipSpec<'_> {
         TooltipSpec {
             title: self.title,
@@ -105,11 +128,11 @@ impl App {
                 active: Some(self.plot.want),
             },
             MenuItem {
-                label: "Vibrations".into(),
-                title: "Vibrations",
-                shortcut: "V",
-                desc: "Open or close vibrational modes and spectra.",
-                active: Some(self.vib_win.want),
+                label: "Properties".into(),
+                title: "Properties & analysis",
+                shortcut: "V / O",
+                desc: "Open Vibrations, UV-Vis / ECD, and molecular property analyses.",
+                active: Some(self.view.props_open || self.vib_win.want || self.uvvis.want),
             },
             MenuItem {
                 label: "Export PNG".into(),
@@ -122,7 +145,7 @@ impl App {
                 label: "Save Coords".into(),
                 title: "Save coordinates",
                 shortcut: "E",
-                desc: "Export geometry to XYZ, MOL, MOL2, CIF, or PDB.",
+                desc: "Export geometry to XYZ, MOL, MOL2, CIF, PDB, GRO, or POSCAR.",
                 active: None,
             },
             MenuItem {
@@ -160,12 +183,24 @@ impl App {
             5 => self.reset(),
             6 => self.cycle_method(),
             7 => self.view.kekule = !self.view.kekule,
-            8 => self.toggle_energy_plot(),
-            9 => self.toggle_vibrations(),
-            10 => self.open_export_prompt(),
-            11 => self.save_coordinates(),
+            8 => {
+                self.close_props_submenu();
+                self.toggle_energy_plot();
+            }
+            9 => self.toggle_props_submenu(),
+            10 => {
+                self.close_props_submenu();
+                self.open_export_prompt();
+            }
+            11 => {
+                self.close_props_submenu();
+                self.save_coordinates();
+            }
             12 => self.view.show_cell = !self.view.show_cell,
-            13 => self.view.show_info = !self.view.show_info,
+            13 => {
+                self.close_props_submenu();
+                self.view.show_info = !self.view.show_info;
+            }
             _ => {}
         }
         if self.view.show_info
@@ -174,6 +209,182 @@ impl App {
             || self.dialogs.error_prompt.is_some()
         {
             self.clear_menu_tooltip();
+        }
+    }
+
+    pub(crate) fn ensure_props_availability(&mut self) -> (bool, bool) {
+        if let Some(cached) = self.view.props_avail {
+            let has_vib = cached.0 || self.vib.vibrations.is_some();
+            let has_uv = cached.1 || self.uvvis.spectrum.is_some();
+            self.view.props_avail = Some((has_vib, has_uv));
+            return (has_vib, has_uv);
+        }
+        let has_vib = self.vib.vibrations.is_some()
+            || self.mol.source_path.as_deref().and_then(Vibrations::from_file).is_some();
+        let has_uv = self.uvvis.spectrum.is_some()
+            || self.mol.source_path.as_deref().and_then(UvVisSpectrum::from_file).is_some();
+        self.view.props_avail = Some((has_vib, has_uv));
+        (has_vib, has_uv)
+    }
+
+    pub(crate) fn props_menu_items(&self) -> [PropertyMenuItem; 2] {
+        let (has_vib, has_uv) = self.view.props_avail.unwrap_or((
+            self.vib.vibrations.is_some(),
+            self.uvvis.spectrum.is_some(),
+        ));
+        let has_vib = has_vib || self.vib.vibrations.is_some();
+        let has_uv = has_uv || self.uvvis.spectrum.is_some();
+        [
+            PropertyMenuItem {
+                label: "Vibrations",
+                title: if has_vib { "Vibrations" } else { "Vibrations (unavailable)" },
+                shortcut: if has_vib { "V" } else { "" },
+                desc: if has_vib {
+                    "Open vibrational normal modes and IR / Raman spectra."
+                } else {
+                    "No vibrational frequency data found in this file."
+                },
+                active: self.vib_win.want,
+                enabled: has_vib,
+            },
+            PropertyMenuItem {
+                label: "UV-Vis / ECD",
+                title: if has_uv { "UV-Vis / ECD" } else { "UV-Vis / ECD (unavailable)" },
+                shortcut: if has_uv { "O" } else { "" },
+                desc: if has_uv {
+                    "Open excited-state transitions and UV-Vis / ECD spectra."
+                } else {
+                    "No TD-DFT or optical absorption data found in this file."
+                },
+                active: self.uvvis.want,
+                enabled: has_uv,
+            },
+        ]
+    }
+
+    pub(crate) fn toggle_props_submenu(&mut self) {
+        if self.view.props_open {
+            self.close_props_submenu();
+        } else {
+            self.ensure_props_availability();
+            self.view.props_open = true;
+            self.view.props_hover = None;
+            self.view.props_focus = None;
+            self.view.props_tooltip.clear();
+            self.view.tooltip.clear();
+        }
+    }
+
+    pub(crate) fn close_props_submenu(&mut self) {
+        self.view.props_open = false;
+        self.view.props_hover = None;
+        self.view.props_focus = None;
+        self.view.props_tooltip.clear();
+    }
+
+    pub(crate) fn trigger_props_item(&mut self, idx: usize) -> bool {
+        let items = self.props_menu_items();
+        if !items.get(idx).is_some_and(|it| it.enabled) {
+            return false;
+        }
+        self.close_props_submenu();
+        match idx {
+            0 => self.toggle_vibrations(),
+            1 => self.toggle_uvvis(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Computes right-hand flyout submenu geometry, automatically opening downward or flipping
+    /// upward to stay inside the main window bounds.
+    pub(crate) fn props_submenu_layout_at(&self, canvas_w: i32, canvas_h: i32, scale: f32) -> SubmenuLayout {
+        let anchor = self.menu_item_rect_at(PROPS_MENU_ROW, scale);
+        let main_panel = self.menu_panel_rect_at(scale);
+        let n = self.props_menu_items().len() as i32;
+        let gap = px(6, scale);
+        let pad = px(8, scale);
+        let item_w = px(124, scale);
+        let item_h = px(24, scale);
+        let item_gap = px(4, scale);
+        let margin = px(4, scale);
+
+        let sub_w = item_w + pad * 2;
+        let sub_h = pad * 2 + n * item_h + (n - 1).max(0) * item_gap;
+
+        let x = (main_panel.0 + main_panel.2 + gap).min((canvas_w - margin - sub_w).max(margin));
+        let down_y = anchor.1 - pad;
+        let up_y = anchor.1 + anchor.3 + pad - sub_h;
+        let y = if down_y >= margin && down_y + sub_h <= canvas_h - margin {
+            down_y
+        } else if up_y >= margin && up_y + sub_h <= canvas_h - margin {
+            up_y
+        } else {
+            down_y.clamp(margin, (canvas_h - margin - sub_h).max(margin))
+        };
+
+        let items = (0..n)
+            .map(|i| (x + pad, y + pad + i * (item_h + item_gap), item_w, item_h))
+            .collect();
+        SubmenuLayout { panel_r: (x, y, sub_w, sub_h), items }
+    }
+
+    pub(crate) fn props_submenu_tooltip_layout_at(
+        &self,
+        row: usize,
+        canvas_w: i32,
+        canvas_h: i32,
+        scale: f32,
+    ) -> (Rect, Vec<String>) {
+        let items = self.props_menu_items();
+        let item = &items[row.min(items.len() - 1)];
+        let sub = self.props_submenu_layout_at(canvas_w, canvas_h, scale);
+        let anchor = sub.items[row.min(sub.items.len() - 1)];
+        layout_tooltip(anchor, sub.panel_r.0 + sub.panel_r.2, &item.tooltip_spec(), canvas_w, canvas_h, scale)
+    }
+
+    pub(crate) fn props_hover_at(&self, pt: (f32, f32)) -> Option<usize> {
+        if !self.view.show_menu
+            || !self.view.props_open
+            || self.dialogs.error_prompt.is_some()
+            || self.dialogs.traj_prompt.is_some()
+            || self.dialogs.export_prompt.is_some()
+            || self.view.show_info
+        {
+            return None;
+        }
+        let (cw, ch) = self.view.last_size;
+        if cw <= 0 || ch <= 0 {
+            return None;
+        }
+        let sub = self.props_submenu_layout_at(cw, ch, self.scale());
+        sub.items.iter().position(|&r| rect::contains(r, pt))
+    }
+
+    fn is_over_props_tooltip_or_bridge(&self, row: usize, pt: (f32, f32)) -> bool {
+        let (cw, ch) = self.view.last_size;
+        if cw <= 0 || ch <= 0 {
+            return false;
+        }
+        let scale = self.scale();
+        let (tip_r, _) = self.props_submenu_tooltip_layout_at(row, cw, ch, scale);
+        if rect::contains(tip_r, pt) {
+            return true;
+        }
+        let sub = self.props_submenu_layout_at(cw, ch, scale);
+        let Some(&btn) = sub.items.get(row) else {
+            return false;
+        };
+        let bridge_y0 = btn.1.min(tip_r.1);
+        let bridge_y1 = (btn.1 + btn.3).max(tip_r.1 + tip_r.3);
+        if tip_r.0 >= btn.0 + btn.2 {
+            let bridge = (btn.0 + btn.2, bridge_y0, tip_r.0 - (btn.0 + btn.2), bridge_y1 - bridge_y0);
+            rect::contains(bridge, pt)
+        } else {
+            let bridge_x0 = btn.0.min(tip_r.0);
+            let bridge_x1 = (btn.0 + btn.2).max(tip_r.0 + tip_r.2);
+            let bridge = (bridge_x0, bridge_y0, bridge_x1 - bridge_x0, bridge_y1 - bridge_y0);
+            rect::contains(bridge, pt)
         }
     }
 
@@ -272,6 +483,19 @@ impl App {
         if self.view.tooltip.clear() {
             changed = true;
         }
+        if self.view.props_open {
+            self.view.props_open = false;
+            changed = true;
+        }
+        if self.view.props_hover.take().is_some() {
+            changed = true;
+        }
+        if self.view.props_focus.take().is_some() {
+            changed = true;
+        }
+        if self.view.props_tooltip.clear() {
+            changed = true;
+        }
         changed
     }
 
@@ -280,8 +504,30 @@ impl App {
     }
 
     pub(crate) fn update_menu_hover_at(&mut self, now: Instant) -> bool {
-        let direct = self.menu_hover_at(self.input.mouse);
         let mut changed = false;
+
+        // 1. Submenu hover & tooltip (when Properties flyout is open)
+        if self.view.props_open {
+            let direct_sub = self.props_hover_at(self.input.mouse);
+            if direct_sub.is_some() && self.view.props_focus.take().is_some() {
+                changed = true;
+            }
+            let effective_sub = direct_sub.or_else(|| {
+                let row = self.view.props_tooltip.active_row()?;
+                self.is_over_props_tooltip_or_bridge(row, self.input.mouse).then_some(row)
+            });
+            if effective_sub != self.view.props_hover {
+                self.view.props_hover = effective_sub;
+                changed = true;
+            }
+            let sub_target = self.view.props_hover.or(self.view.props_focus);
+            if self.view.props_tooltip.set_target_at(sub_target, now, false) {
+                changed = true;
+            }
+        }
+
+        // 2. Main menu hover & tooltip (suppress parent Properties tooltip while submenu is open)
+        let direct = self.menu_hover_at(self.input.mouse);
         if direct.is_some() && self.view.menu_focus.take().is_some() {
             changed = true;
         }
@@ -301,11 +547,42 @@ impl App {
             self.view.menu_hover = effective_hover;
             changed = true;
         }
-        let target = self.view.menu_hover.or(self.view.menu_focus);
+        let raw_target = self.view.menu_hover.or(self.view.menu_focus);
+        let target = if self.view.props_open && raw_target == Some(PROPS_MENU_ROW) {
+            None
+        } else {
+            raw_target
+        };
         if self.view.tooltip.set_target_at(target, now, false) {
             changed = true;
         }
         changed
+    }
+
+    pub(crate) fn step_props_focus(&mut self, delta: isize) -> bool {
+        if !self.view.props_open {
+            return false;
+        }
+        let items = self.props_menu_items();
+        let n = items.len();
+        if !items.iter().any(|it| it.enabled) {
+            return false;
+        }
+        let step = if delta >= 0 { 1isize } else { -1isize };
+        let mut cur = match self.view.props_focus {
+            None => if step > 0 { 0 } else { n - 1 },
+            Some(c) => ((c as isize + step).rem_euclid(n as isize)) as usize,
+        };
+        for _ in 0..n {
+            if items[cur].enabled {
+                self.view.props_focus = Some(cur);
+                self.view.props_hover = None;
+                self.view.props_tooltip.set_target_at(Some(cur), Instant::now(), true);
+                return true;
+            }
+            cur = ((cur as isize + step).rem_euclid(n as isize)) as usize;
+        }
+        false
     }
 
     /// Điều hướng menu bằng phím Tab / Shift+Tab và hiện tooltip ngay cho mục đang chọn.
@@ -317,6 +594,9 @@ impl App {
             || self.view.show_info
         {
             return false;
+        }
+        if self.view.props_open {
+            return self.step_props_focus(delta);
         }
         let n = 14isize;
         let next = match self.view.menu_focus {
@@ -330,7 +610,10 @@ impl App {
     }
 
     pub(crate) fn tick_tooltip(&mut self) -> bool {
-        self.view.tooltip.tick_at(Instant::now())
+        let now = Instant::now();
+        let a = self.view.tooltip.tick_at(now);
+        let b = self.view.props_tooltip.tick_at(now);
+        a || b
     }
 
     pub(crate) fn click_menu(&mut self) -> bool {
@@ -344,6 +627,28 @@ impl App {
             if !self.view.show_menu {
                 self.clear_menu_tooltip();
             }
+            return true;
+        }
+        if self.view.props_open {
+            if let Some(sub_idx) = self.props_hover_at(self.input.mouse) {
+                self.view.props_focus = None;
+                let _ = self.trigger_props_item(sub_idx);
+                return true;
+            }
+            let (cw, ch) = self.view.last_size;
+            if cw > 0 && ch > 0 {
+                let sub = self.props_submenu_layout_at(cw, ch, self.scale());
+                if rect::contains(sub.panel_r, self.input.mouse) {
+                    return true;
+                }
+            }
+            if let Some(row) = self.menu_hover_at(self.input.mouse) {
+                self.view.menu_focus = None;
+                self.trigger_menu(row);
+                return true;
+            }
+            // Click outside closes the open Properties submenu without picking atoms behind it
+            self.close_props_submenu();
             return true;
         }
         if let Some(row) = self.menu_hover_at(self.input.mouse) {

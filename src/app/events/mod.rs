@@ -4,6 +4,7 @@ mod keymap;
 mod main_window;
 mod plot_window;
 mod spectra_window;
+mod uvvis_window;
 mod vib_window;
 
 use super::App;
@@ -67,6 +68,10 @@ impl ApplicationHandler for App {
             self.handle_spectra_event(el, event);
             return;
         }
+        if self.uvvis.win.is(wid) {
+            self.handle_uvvis_event(el, event);
+            return;
+        }
         self.handle_main_event(el, event);
     }
 
@@ -88,6 +93,9 @@ impl ApplicationHandler for App {
         if let Some(t) = self.view.tooltip.next_wake(now) {
             schedule(t);
         }
+        if let Some(t) = self.view.props_tooltip.next_wake(now) {
+            schedule(t);
+        }
         if self.plot.win.tooltip.tick_at(now) {
             self.plot.win.request_redraw();
         }
@@ -104,6 +112,12 @@ impl ApplicationHandler for App {
             self.spectra.win.request_redraw();
         }
         if let Some(t) = self.spectra.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
+        if self.uvvis.win.tooltip.tick_at(now) {
+            self.uvvis.win.request_redraw();
+        }
+        if let Some(t) = self.uvvis.win.tooltip.next_wake(now) {
             schedule(t);
         }
 

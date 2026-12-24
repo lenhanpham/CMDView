@@ -25,6 +25,7 @@ impl App {
             Key::Character("p" | "P") => self.open_export_prompt(),
             Key::Character("t" | "T") => self.toggle_energy_plot(),
             Key::Character("v" | "V") => self.toggle_vibrations(),
+            Key::Character("o" | "O") => self.toggle_uvvis(),
             Key::Character("r" | "R") => self.reset(),
             Key::Character("a" | "A") => self.view.axes = !self.view.axes,
             Key::Character("u" | "U") => self.view.show_cell = !self.view.show_cell,
@@ -35,6 +36,20 @@ impl App {
             Key::Character("i" | "I") => self.view.show_info = !self.view.show_info,
             Key::Character("[") if self.traj.trajectory.is_some() => self.change_stride(-1),
             Key::Character("]") if self.traj.trajectory.is_some() => self.change_stride(1),
+            Key::Named(NamedKey::ArrowUp) if self.view.props_open => {
+                return self.step_props_focus(-1);
+            }
+            Key::Named(NamedKey::ArrowDown) if self.view.props_open => {
+                return self.step_props_focus(1);
+            }
+            Key::Named(NamedKey::ArrowLeft) if self.view.props_open => {
+                self.close_props_submenu();
+                self.view.menu_focus = Some(super::super::menu::PROPS_MENU_ROW);
+            }
+            Key::Named(NamedKey::ArrowRight) if self.view.menu_focus == Some(super::super::menu::PROPS_MENU_ROW) && !self.view.props_open => {
+                self.toggle_props_submenu();
+                let _ = self.step_props_focus(1);
+            }
             Key::Named(NamedKey::ArrowLeft) if self.traj.trajectory.is_some() => {
                 self.traj.playing = false;
                 self.step_by(-1);
@@ -64,8 +79,17 @@ impl App {
                 return self.step_menu_focus(delta);
             }
             Key::Named(NamedKey::Enter) => {
-                if let Some(row) = self.view.menu_focus {
+                if self.view.props_open {
+                    if let Some(sub_idx) = self.view.props_focus {
+                        let _ = self.trigger_props_item(sub_idx);
+                    } else {
+                        self.close_props_submenu();
+                    }
+                } else if let Some(row) = self.view.menu_focus {
                     self.trigger_menu(row);
+                    if self.view.props_open {
+                        let _ = self.step_props_focus(1);
+                    }
                 } else {
                     return false;
                 }

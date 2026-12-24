@@ -297,6 +297,13 @@ impl App {
         } else {
             self.spectra.win.close();
         }
+
+        if self.uvvis.want && self.uvvis.spectrum.is_some() {
+            let title = self.uvvis_window_title();
+            self.uvvis.win.ensure_open(el, &title, (780, 560));
+        } else {
+            self.uvvis.win.close();
+        }
     }
 
     pub(crate) fn request_redraw_all(&self) {
@@ -306,5 +313,6 @@ impl App {
         self.plot.win.request_redraw();
         self.vib_win.win.request_redraw();
         self.spectra.win.request_redraw();
+        self.uvvis.win.request_redraw();
     }
 }

@@ -6,5 +6,6 @@ pub(crate) mod export;
 pub(crate) mod formats;
 pub(crate) mod text;
 pub(crate) mod trajectory;
+pub(crate) mod uvvis;
 pub(crate) mod vibrations;
 pub(crate) mod xtc;

@@ -80,6 +80,42 @@ impl App {
         self.message = msg;
     }
 
+    pub(crate) fn export_uvvis_csv(&mut self) {
+        let Some(spec) = &self.uvvis.spectrum else { return };
+        let kind = self.uvvis.kind;
+        let Some(path) = export::pick_save_path(export::SaveDialog::UvVisCsv(kind), self.mol.source_path.as_deref()) else {
+            return;
+        };
+        let msg = match export::save_uvvis_csv(&path, spec) {
+            Ok(()) => format!("Exported CSV: {}", path.display()),
+            Err(e) => e,
+        };
+        let base_title = self.uvvis_window_title();
+        self.uvvis.win.set_title(&format!("{base_title} | {msg}"));
+        self.message = msg;
+    }
+
+    pub(crate) fn export_uvvis_png(&mut self) {
+        if self.uvvis.spectrum.is_none() { return; }
+        let kind = self.uvvis.kind;
+        let Some(path) = export::pick_save_path(export::SaveDialog::UvVisPng(kind), self.mol.source_path.as_deref()) else {
+            return;
+        };
+        let (w, h) = (1600i32, 960i32);
+        let mut px = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+        self.paint_uvvis_ex(&mut canvas, 2.0, true);
+        let label = kind.label();
+        let msg = match export::save_png(&path, w as u32, h as u32, &px, 300) {
+            Ok(()) => format!("Exported {label} PNG: {}", path.display()),
+            Err(e) => e,
+        };
+        let base_title = self.uvvis_window_title();
+        self.uvvis.win.set_title(&format!("{base_title} | {msg}"));
+        self.message = msg;
+    }
+
 
     /// Kết xuất ảnh độ phân giải cao theo mật độ `dpi` (mặc định 300 DPI) chỉ cho vùng chứa đối tượng hiển thị
     pub(crate) fn render_publication(&mut self, dpi: u32) -> (u32, u32, Vec<u32>) {

@@ -288,23 +288,90 @@ impl App {
                     let is_active = item.active == Some(true);
                     let is_hovered = self.view.menu_hover == Some(row) || self.view.menu_focus == Some(row);
                     crate::ui::widgets::draw_menu_button(canvas, r, &item.label, is_active, is_hovered, scale);
+                    // Right-pointing chevron indicator on Properties submenu row
+                    if row == super::menu::PROPS_MENU_ROW {
+                        let chev_color = if is_active {
+                            0xffffff
+                        } else if is_hovered {
+                            0x1e40af
+                        } else {
+                            0x64748b
+                        };
+                        let cx = r.0 + r.2 - px(10, scale);
+                        let cy = r.1 + r.3 / 2;
+                        let half = px(3, scale).max(2);
+                        for step in 0..=half {
+                            let x = cx - half + step;
+                            let span = half - step;
+                            for dy in -span..=span {
+                                canvas.set(x, cy + dy, chev_color);
+                            }
+                        }
+                    }
                 }
-                if !self.view.show_info
+                let modal_clear = !self.view.show_info
                     && self.dialogs.export_prompt.is_none()
                     && self.dialogs.traj_prompt.is_none()
-                    && self.dialogs.error_prompt.is_none()
-                {
-                    if let Some((row, opacity)) = self.view.tooltip.render_state_at(std::time::Instant::now()) {
-                        if let Some(item) = items.get(row) {
-                            let (tip_r, lines) = self.menu_tooltip_layout_at(row, canvas.w, canvas.h, scale);
+                    && self.dialogs.error_prompt.is_none();
+                if modal_clear && self.view.props_open {
+                    let sub = self.props_submenu_layout_at(canvas.w, canvas.h, scale);
+                    let sp = sub.panel_r;
+                    // Subtle drop shadow + rounded flyout card matching main menu style
+                    canvas.rounded_rect(
+                        sp.0 + px(2, scale),
+                        sp.1 + px(2, scale),
+                        sp.2,
+                        sp.3,
+                        8.0 * scale,
+                        0x0f172a,
+                        0x0f172a,
+                        0.12,
+                    );
+                    canvas.rounded_rect(sp.0, sp.1, sp.2, sp.3, 8.0 * scale, 0xffffff, 0xe2e8f0, 0.98);
+                    let prop_items = self.props_menu_items();
+                    for (idx, pitem) in prop_items.iter().enumerate() {
+                        let r = sub.items[idx];
+                        let is_hovered = self.view.props_hover == Some(idx) || self.view.props_focus == Some(idx);
+                        crate::ui::widgets::draw_ui_button_state(
+                            canvas,
+                            r,
+                            pitem.label,
+                            pitem.active,
+                            is_hovered,
+                            pitem.enabled,
+                            true,
+                            scale,
+                        );
+                    }
+                    if let Some((row, opacity)) = self.view.props_tooltip.render_state_at(std::time::Instant::now()) {
+                        if let Some(pitem) = prop_items.get(row) {
+                            let (tip_r, lines) =
+                                self.props_submenu_tooltip_layout_at(row, canvas.w, canvas.h, scale);
                             crate::ui::widgets::draw_tooltip_box(
                                 canvas,
                                 tip_r,
-                                &item.tooltip_spec(),
+                                &pitem.tooltip_spec(),
                                 &lines,
                                 opacity,
                                 scale,
                             );
+                        }
+                    }
+                }
+                if modal_clear {
+                    if let Some((row, opacity)) = self.view.tooltip.render_state_at(std::time::Instant::now()) {
+                        if !(self.view.props_open && row == super::menu::PROPS_MENU_ROW) {
+                            if let Some(item) = items.get(row) {
+                                let (tip_r, lines) = self.menu_tooltip_layout_at(row, canvas.w, canvas.h, scale);
+                                crate::ui::widgets::draw_tooltip_box(
+                                    canvas,
+                                    tip_r,
+                                    &item.tooltip_spec(),
+                                    &lines,
+                                    opacity,
+                                    scale,
+                                );
+                            }
                         }
                     }
                 }

@@ -1,6 +1,6 @@
 [package]
 name = "CMDView"
-version = "0.0.12"
+version = "0.0.13"
 edition = "2024"
 authors = ["Le Nhan Pham"]
 build = "build/build.rs"
