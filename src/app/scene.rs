@@ -189,10 +189,14 @@ impl App {
                 let symbol = if self.view.symbols { a.s.as_str() } else { "" };
                 let number = if self.view.numbers { (i + 1).to_string() } else { String::new() };
                 let label = format!("{symbol}{number}");
-                let c = element(&a.s).0;
+                let c = atom_colors[i];
                 let lum = 0.299 * (c >> 16 & 255) as f32 + 0.587 * (c >> 8 & 255) as f32 + 0.114 * (c & 255) as f32;
                 let text_color = if lum < 110.0 { 0xffffff } else { 0x101418 };
-                canvas.text_on_ball(&label, text_color, scale, vx, vy, vz, vr);
+                let label_r = match self.view.style {
+                    Style::BallAndStick | Style::Sphere => vr,
+                    Style::Stick => k * atom_cov[i] * 0.4,
+                };
+                canvas.text_on_ball(&label, text_color, label_r, vx, vy, vz, vr);
             }
         }
         // Vẽ khung ô mạng đơn vị (12 cạnh, kiểm tra độ sâu theo bộ đệm z và hỗ trợ xuất PNG)

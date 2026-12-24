@@ -135,6 +135,63 @@ fn labels_and_numbers_are_centered_on_atoms() {
 }
 
 #[test]
+fn labels_scale_proportionally_with_atom_sphere_in_ball_stick_and_sphere_modes() {
+    let mut app = load_xyz("1\n\nC 0.0 0.0 0.0\n");
+    app.view.show_menu = false;
+    app.view.axes = false;
+    app.view.symbols = true;
+    app.view.numbers = true;
+    let (w, h) = (400, 400);
+
+    let measure_label = |app: &mut App, style: Style, zoom: f32| -> (f32, f32, f32) {
+        app.view.style = style;
+        app.view.zoom = zoom;
+        let px = render(app, w, h);
+        let (cx, cy, _, vr) = app.view.projected[0];
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0, h, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if px[(y * w + x) as usize] == 0x101418 {
+                    let dist = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                    assert!(
+                        dist <= vr + 0.75,
+                        "style={style:?} zoom={zoom}: label pixel at ({x},{y}) dist={dist:.2} exceeds sphere r={vr:.2}"
+                    );
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(min_x <= max_x && min_y <= max_y, "label pixels not found for {style:?} zoom={zoom}");
+        ((max_x - min_x + 1) as f32, (max_y - min_y + 1) as f32, vr)
+    };
+
+    for style in [Style::BallAndStick, Style::Sphere] {
+        let (w_small, h_small, r_small) = measure_label(&mut app, style, 0.35);
+        let (w_mid, h_mid, r_mid) = measure_label(&mut app, style, 0.70);
+        let (w_big, h_big, r_big) = measure_label(&mut app, style, 1.40);
+
+        let ratio_r1 = r_mid / r_small;
+        let ratio_w1 = w_mid / w_small;
+        let ratio_h1 = h_mid / h_small;
+        assert!(
+            (ratio_w1 - ratio_r1).abs() < 0.25 && (ratio_h1 - ratio_r1).abs() < 0.25,
+            "style={style:?}: expected ~{ratio_r1:.2}x scaling, got w={ratio_w1:.2}x h={ratio_h1:.2}x"
+        );
+
+        let ratio_r2 = r_big / r_mid;
+        let ratio_w2 = w_big / w_mid;
+        let ratio_h2 = h_big / h_mid;
+        assert!(
+            (ratio_w2 - ratio_r2).abs() < 0.2 && (ratio_h2 - ratio_r2).abs() < 0.2,
+            "style={style:?}: expected ~{ratio_r2:.2}x scaling, got w={ratio_w2:.2}x h={ratio_h2:.2}x"
+        );
+    }
+}
+
+#[test]
 fn label_hidden_behind_front_atom_and_front_bond() {
     // Trường hợp 1: Nguyên tử C (nhãn tối #101418) nằm ngay phía sau nguyên tử O (đỏ, nhãn trắng #ffffff)
     let mut app = load_xyz("2\n\nC 0.0 0.0 -2.0\nO 0.0 0.0 2.0\n");

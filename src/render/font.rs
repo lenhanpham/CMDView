@@ -219,7 +219,7 @@ impl FontEngine {
     }
 
     fn glyph(&mut self, ch: char, px_size: f32, bold: bool) -> &RasterGlyph {
-        let size_key = (px_size.clamp(6.0, 200.0) * 4.0).round() as u16;
+        let size_key = (px_size.clamp(3.0, 300.0) * 4.0).round() as u16;
         let key = (ch, size_key, bold);
         if !self.cache.contains_key(&key) {
             let quantized_px = size_key as f32 / 4.0;

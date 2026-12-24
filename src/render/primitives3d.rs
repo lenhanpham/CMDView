@@ -203,22 +203,36 @@ impl Canvas<'_> {
         }
     }
 
-    /// Vẽ chữ mượt gắn chính giữa trên bề mặt trước của quả cầu 3D (bị che khuất nếu nằm sau nguyên tử/liên kết khác)
+    /// Vẽ chữ mượt gắn chính giữa trên bề mặt trước của quả cầu 3D (bị che khuất nếu nằm sau nguyên tử/liên kết khác).
+    /// Cỡ chữ tự động co giãn tỷ lệ thuận với `label_r` (bán kính hình chiếu của quả cầu nguyên tử) và luôn nằm gọn trong mặt cầu.
     pub(crate) fn text_on_ball(
         &mut self,
         text: &str,
         color: u32,
-        scale: f32,
+        label_r: f32,
         cx: f32,
         cy: f32,
         cz: f32,
         r: f32,
     ) {
+        if text.is_empty() || label_r < 2.5 {
+            return;
+        }
         let r2 = r * r;
-        let px_size = (12.0 * scale).max(8.0);
+        let ref_px = 20.0f32;
+        let w_ref = super::font::measure_text(text, ref_px, true).max(1.0);
+        let h_ref = super::font::cap_height(ref_px, true).max(1.0);
+        let half_diag_ref = (0.5 * w_ref).hypot(0.5 * h_ref);
+        let by_diag = (0.80 * label_r) / half_diag_ref;
+        let by_height = (0.95 * label_r) / h_ref;
+        let px_size = (ref_px * by_diag.min(by_height)).min(300.0);
+        if px_size < 3.0 {
+            return;
+        }
         if let Some(glyphs) = super::font::layout_glyphs(text, px_size, true) {
             let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
             let (mut min_y, mut max_y) = (i32::MAX, i32::MIN);
+            let thresh = if px_size < 7.0 { 48u8 } else { 128u8 };
             for (gx, g) in &glyphs {
                 if g.w <= 0 || g.h <= 0 {
                     continue;
@@ -228,7 +242,7 @@ impl Canvas<'_> {
                 for row in 0..g.h {
                     let ro = (row * g.w) as usize;
                     for col in 0..g.w {
-                        if g.alpha[ro + col as usize] >= 128 {
+                        if g.alpha[ro + col as usize] >= thresh {
                             min_x = min_x.min(x0 + col);
                             max_x = max_x.max(x0 + col);
                             min_y = min_y.min(y0 + row);
@@ -273,7 +287,7 @@ impl Canvas<'_> {
             return;
         }
         // Fallback font8x8 nếu hệ thống không có phông TrueType
-        let s = scale.round().max(1.0) as i32;
+        let s = (px_size / 8.0).round().max(1.0) as i32;
         let text_w = (text.chars().count() as f32 * 8.0 - 1.0).max(0.0) * s as f32;
         let text_h = 7.0 * s as f32;
         let x = (cx - text_w * 0.5).round() as i32;

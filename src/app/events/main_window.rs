@@ -1,6 +1,6 @@
 //! Xử lý sự kiện cho cửa sổ hiển thị 3D chính.
 
-use crate::app::{App, MAX_ZOOM};
+use crate::app::{App, MAX_ZOOM, MIN_ZOOM};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 
@@ -104,7 +104,7 @@ impl App {
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
                 };
                 // Giới hạn mức thu phóng
-                self.view.zoom = (self.view.zoom * (steps * 0.1).exp()).clamp(0.2, MAX_ZOOM);
+                self.view.zoom = (self.view.zoom * (steps * 0.1).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.dismiss_error_on_key(&event.logical_key) {

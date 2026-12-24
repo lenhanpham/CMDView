@@ -38,7 +38,8 @@ use winit::event::MouseButton;
 use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
-pub(crate) const MAX_ZOOM: f32 = 8.0;
+pub(crate) const MIN_ZOOM: f32 = 0.05;
+pub(crate) const MAX_ZOOM: f32 = 10_000.0;
 pub(crate) const STRIDES: [usize; 7] = [1, 2, 5, 10, 50, 100, 500];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
