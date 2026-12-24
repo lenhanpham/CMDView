@@ -108,8 +108,8 @@ fn orca_5_and_6_tddft_fixtures_parse_uvvis_ecd_and_handle_aborted_runs() {
 
 #[test]
 fn vasp_tddft_vasprun_parses_dielectric_tensor_absorption_and_transitions() {
-    let spec = UvVisSpectrum::from_file(Path::new("tests/vasp_tddft/vasprun.xml"))
-        .expect("tests/vasp_tddft/vasprun.xml must parse dielectric optical data");
+    let spec = UvVisSpectrum::from_file(Path::new("tests/vasp_tddft/vasprun-td.xml"))
+        .expect("tests/vasp_tddft/vasprun-td.xml must parse dielectric optical data");
     assert_eq!(spec.program, Program::Vasp);
     assert!(spec.is_dielectric());
     assert!(!spec.has_ecd());
@@ -184,7 +184,7 @@ fn uvvis_and_ecd_window_ui_states_switching_rendering_and_csv() {
     assert!(csv.contains("41.0808"));
 
     // On VASP dielectric file, ECD button is disabled (#F8FAFC) and skipped by Tab focus
-    app.open(Path::new("tests/vasp_tddft/vasprun.xml"));
+    app.open(Path::new("tests/vasp_tddft/vasprun-td.xml"));
     app.toggle_uvvis();
     assert!(app.uvvis.want);
     assert!(!app.has_ecd());
