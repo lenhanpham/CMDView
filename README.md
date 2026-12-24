@@ -23,6 +23,7 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 - **Bond Perception**: Single, double, triple, aromatic (dashed or Kekulé), and dative/transition-state (dashed) bonds via valence, bond-length, single-only, or file-defined algorithms.
 - **Energy Evolution & Trajectory Plot**: Energy evolution vs geometry (Optimisation, IRC, and Scanning).
 - **Vibrational Frequencies & IR and Raman Spectra**: Visualisation of vibrational modes and IR spectra.
+- **UV-Vis & ECD Spectra (TD-DFT / TDA & VASP)**: Excited-state analysis and optical spectrum plotting from **Gaussian**, **ORCA** (5 & 6), and **VASP** (`vasprun.xml` dielectric tensor / optical transitions).
 - **Publication Export & Save**: Export high-resolution PNG images at custom DPI (default `300` DPI, `P` / `Ctrl+P`) and save coordinates to `XYZ`, `MOL`, `MOL2`, `CIF`, `PDB`, `GRO`, or `VASP POSCAR` (`E` / `Ctrl+S`).
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
 
@@ -69,6 +70,7 @@ Windows users can download the binary file and run it directly on your windows
 | **`K`** | Toggle Kekulé / aromatic ring display |
 | **`T`** | Open / close separate **Energy Evolution / Trajectory** window (Gaussian/ORCA Opt, IRC, Scan; VASP `vasprun.xml` / `XDATCAR`; multi-frame `XYZ`/`PDB`/`GRO`; `DCD`/`XTC`; click **`CSV`** / **`C`** for CSV or **`Coords`** / **`S`** to save frame coordinates) |
 | **`V`** | Open / close separate **Vibrational Frequencies** window (Gaussian/ORCA and VASP `vasprun.xml` modes, editable **`Scale`** factor, animation, 3D vectors, **`IR`**/**`Raman`** spectrum window, **`CSV`** export) |
+| **`O`** | Open / close separate **UV-Vis / ECD** spectrum & excited-state window (Gaussian/ORCA TD-DFT/TDA, VASP `vasprun.xml`; switch **`UV-Vis`** / **`ECD`**, **`nm`** / **`eV`**, **`Gauss`** / **`Lorentz`**, editable FWHM, spin/polarization filter, **`PNG`** / **`CSV`** export) |
 | **`←`** / **`→`** / **`Home`** / **`End`** / **`Space`** | Step backward / forward / first / last / play-pause trajectory (in either window) |
 | **`P`** / **`Ctrl + P`** | Export publication PNG image (custom DPI prompt, default `300`) |
 | **`E`** / **`Ctrl + S`** | Save coordinates (`XYZ`, `MOL`, `MOL2`, `CIF`, `PDB`, `GRO`, `VASP POSCAR`) |
