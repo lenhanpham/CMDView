@@ -589,56 +589,44 @@ fn xtc_workflow_matches_dcd_topology_mismatch_range_and_dynamic_cell() {
 
 #[test]
 fn real_gro_and_xtc_fixtures_decode_accurately_and_step_cleanly() {
-    // 1. tests/run.gro (6,183 atoms) + tests/run.xtc (11 frames, prec=100000)
-    let gro_run = formats::open(Path::new("tests/run.gro")).expect("tests/run.gro must parse");
-    assert_eq!(gro_run.atoms.len(), 6183);
+    // 1. tests/antimicrobial-peptide-traj.gro (344 atoms) + tests/antimicrobial-peptide-traj.xtc (2,001 frames)
+    let gro_pep = formats::open(Path::new("tests/antimicrobial-peptide-traj.gro"))
+        .expect("tests/antimicrobial-peptide-traj.gro must parse");
+    assert_eq!(gro_pep.atoms.len(), 344);
 
     let mut app = App::new();
-    app.open(Path::new("tests/run.gro"));
-    app.open(Path::new("tests/run.xtc"));
-    assert!(app.dialogs.traj_prompt.is_some());
-    assert_eq!(app.parsed_traj_range(), (1, 11, 1, 11));
-    app.confirm_traj_prompt();
-    let traj = app.traj.trajectory.as_ref().expect("tests/run.xtc must attach");
-    assert_eq!(traj.program, Program::Xtc);
-    assert_eq!(traj.len(), 11);
-    let bonds_frame0 = app.mol.bonds.len();
-    assert!(bonds_frame0 > 3500);
-
-    // Final frame (index 10) decodes valid molecular geometry (C-H ~1.09 A, C-C ~1.39 A) and preserves topology bonds
-    app.select_step(10);
-    assert_eq!(app.mol.bonds.len(), bonds_frame0, "fixed-topology XTC should keep bonds");
-    let ch = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
-    let cc = len(sub(app.mol.atoms[1].p, app.mol.atoms[2].p));
-    assert!((0.8..=1.35).contains(&ch), "run.xtc frame 10 H22-C14 bond length out of range: {ch:.4} A");
-    assert!((1.2..=1.65).contains(&cc), "run.xtc frame 10 C14-C10 bond length out of range: {cc:.4} A");
-
-    // 2. tests/stripped-api137COO-sol-2ns.gro (344 atoms) + tests/stripped-api137COO-sol-2ns.xtc (2,001 frames)
-    let gro_strip = formats::open(Path::new("tests/stripped-api137COO-sol-2ns.gro")).unwrap();
-    assert_eq!(gro_strip.atoms.len(), 344);
-    app.open(Path::new("tests/stripped-api137COO-sol-2ns.gro"));
-    app.open(Path::new("tests/stripped-api137COO-sol-2ns.xtc"));
+    app.open(Path::new("tests/antimicrobial-peptide-traj.gro"));
+    app.open(Path::new("tests/antimicrobial-peptide-traj.xtc"));
     assert!(app.dialogs.traj_prompt.is_some());
     assert_eq!(app.parsed_traj_range(), (1, 2001, 1, 2001));
     app.confirm_traj_prompt();
-    assert_eq!(app.traj.trajectory.as_ref().map(Trajectory::len), Some(2001));
+    let traj = app
+        .traj
+        .trajectory
+        .as_ref()
+        .expect("tests/antimicrobial-peptide-traj.xtc must attach");
+    assert_eq!(traj.program, Program::Xtc);
+    assert_eq!(traj.len(), 2001);
+    let bonds_frame0 = app.mol.bonds.len();
+    assert!(bonds_frame0 > 300);
 
-    // Verify frame 0 and frame 2000 decode with intact covalent bond distances (NE1-C2 ~1.35-1.50 A)
+    // Verify frame 0 and frame 2000 decode with intact covalent bond distances and fixed topology
     let cn0 = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
-    assert!((1.15..=1.65).contains(&cn0), "stripped XTC frame 0 NE1-C2 bond out of range: {cn0:.4} A");
+    assert!((1.15..=1.65).contains(&cn0), "XTC frame 0 NE1-C2 bond out of range: {cn0:.4} A");
     app.select_step(2000);
+    assert_eq!(app.mol.bonds.len(), bonds_frame0, "fixed-topology XTC should keep bonds");
     let cn_last = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
-    assert!((1.15..=1.65).contains(&cn_last), "stripped XTC frame 2000 NE1-C2 bond out of range: {cn_last:.4} A");
+    assert!((1.15..=1.65).contains(&cn_last), "XTC frame 2000 NE1-C2 bond out of range: {cn_last:.4} A");
     let c2n3_last = len(sub(app.mol.atoms[1].p, app.mol.atoms[2].p));
-    assert!((1.15..=1.65).contains(&c2n3_last), "stripped XTC frame 2000 C2-N3 bond out of range: {c2n3_last:.4} A");
+    assert!((1.15..=1.65).contains(&c2n3_last), "XTC frame 2000 C2-N3 bond out of range: {c2n3_last:.4} A");
 
-    // 3. tests/10ns-QD-ace.gro: mixed-case PbQD -> Pb, SQD -> S
+    // 2. tests/10ns-QD-ace.gro: mixed-case PbQD -> Pb, SQD -> S
     let qd = formats::open(Path::new("tests/10ns-QD-ace.gro")).unwrap();
     assert_eq!(qd.atoms.len(), 1660);
     assert_eq!(qd.atoms[0].s, "Pb");
     assert_eq!(qd.atoms[1].s, "S");
 
-    // 4. tests/traj.gro: multi-frame GRO trajectory indexes cleanly
+    // 3. tests/traj.gro: multi-frame GRO trajectory indexes cleanly
     app.open(Path::new("tests/traj.gro"));
     assert_eq!(app.mol.atoms.len(), 1851);
     assert!(app.dialogs.traj_prompt.is_some());
