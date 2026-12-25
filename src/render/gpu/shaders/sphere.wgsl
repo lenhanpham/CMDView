@@ -239,8 +239,7 @@ fn fs_main(in: VsOut) -> FsOut {
     }
     let d2 = dot(in.local_px, in.local_px);
     let d = sqrt(d2);
-    let cover = in.r_px - d + 0.5;
-    if (cover <= 0.0) {
+    if (d > max(in.r_px, 0.5)) {
         discard;
     }
 

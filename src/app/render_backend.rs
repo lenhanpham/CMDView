@@ -240,12 +240,14 @@ impl RenderBackend {
     }
 
     #[allow(unused_variables)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_window(
         &mut self,
         window: &Arc<Window>,
         frame: &SceneFrame<'_>,
         dynamic_div: i32,
         sample_index: u32,
+        sample_count: u32,
         overlay_dirty: bool,
         paint_overlay: impl FnMut(&mut Canvas<'_>),
     ) -> DrawOutcome {
@@ -253,7 +255,7 @@ impl RenderBackend {
             RenderBackend::Cpu(cpu) => cpu.draw_window(window, frame, dynamic_div, paint_overlay),
             #[cfg(feature = "gpu")]
             RenderBackend::Gpu(gpu) => {
-                match gpu.draw_window(window, frame, sample_index, overlay_dirty, paint_overlay) {
+                match gpu.draw_window(window, frame, sample_index, sample_count, overlay_dirty, paint_overlay) {
                     crate::render::gpu::GpuDrawOutcome::Presented(ms) => DrawOutcome::Presented(ms),
                     crate::render::gpu::GpuDrawOutcome::Skipped => DrawOutcome::Skipped,
                     crate::render::gpu::GpuDrawOutcome::Fallback(r) => DrawOutcome::Fallback(r),

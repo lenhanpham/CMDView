@@ -5,7 +5,8 @@ use crate::render::gpu::GpuRenderer;
 use crate::render::material::{BackgroundStyle, QualityPreset};
 use crate::render::scene::SceneFrame;
 
-/// Render a high-resolution publication image in GPU tiles `<= min(max_tex, 2048)` with `samples` accumulated AA passes.
+/// Render a publication image in GPU tiles `<= min(max_tex, 2048)` with `samples` accumulated AA passes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tiled_hq(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -16,6 +17,7 @@ pub(crate) fn render_tiled_hq(
     full_h: u32,
     samples: u32,
     transparent_bg: bool,
+    force_ultra: bool,
 ) -> Result<Vec<[f32; 4]>, String> {
     let fmt = wgpu::TextureFormat::Rgba8Unorm;
     let mut offscreen = GpuRenderer::new(device, queue, fmt, tier)?;
@@ -24,7 +26,9 @@ pub(crate) fn render_tiled_hq(
     let (k_full, pan_x_full, pan_y_full) = frame.camera.ortho_params();
 
     let mut look = *frame.look;
-    look.quality = QualityPreset::Ultra;
+    if force_ultra {
+        look.quality = QualityPreset::Ultra;
+    }
     if transparent_bg {
         look.background = BackgroundStyle::Transparent;
     }
@@ -79,18 +83,29 @@ pub(crate) fn render_tiled_hq(
                 bands_override: None,
             };
 
-            // Dispatch in small batches (8 samples per submit) for GPU watchdog safety
-            let mut s = 0u32;
-            while s < spp {
-                let batch_end = (s + 8).min(spp);
+            // Submit each sample separately so every pass sees its own Halton/RGSS subpixel jitter uniform
+            // (wgpu flushes queue.write_buffer before submit, so multiple writes in one submit would alias).
+            for sample_idx in 0..spp {
+                let is_last = sample_idx + 1 == spp;
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("CMDView Tiled HQ Batch"),
+                    label: Some("CMDView Tiled Sample"),
                 });
-                for sample_idx in s..batch_end {
-                    offscreen.encode_scene(device, queue, &mut encoder, &view, tw, th, &tile_frame, sample_idx);
-                }
+                offscreen.encode_scene_pass(
+                    device,
+                    queue,
+                    &mut encoder,
+                    &view,
+                    tw,
+                    th,
+                    &tile_frame,
+                    sample_idx,
+                    sample_idx == 0,
+                    is_last,
+                );
                 queue.submit(std::iter::once(encoder.finish()));
-                s = batch_end;
+                if (sample_idx + 1) % 8 == 0 && !is_last {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                }
             }
 
             // Read back RGBA8 tile via aligned staging buffer

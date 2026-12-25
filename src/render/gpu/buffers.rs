@@ -59,10 +59,14 @@ impl CameraUniform {
                 (1.0, dist, tan_h)
             }
         };
-        let (jx, jy) = if sample_index == 0 {
-            (0.0, 0.0)
-        } else {
-            (halton(sample_index, 2) - 0.5, halton(sample_index, 3) - 0.5)
+        let (jx, jy) = match sample_index {
+            0 => (0.0, 0.0),
+            // Exact symmetric 4x Rotated Grid (RGSS) for samples 1..=4 (zero mean shift, optimal 5-sample AA)
+            1 => (0.125, 0.375),
+            2 => (-0.125, -0.375),
+            3 => (0.375, -0.125),
+            4 => (-0.375, 0.125),
+            _ => (halton(sample_index, 2) - 0.5, halton(sample_index, 3) - 0.5),
         };
         Self {
             rot_row0: [cam.rot[0][0], cam.rot[0][1], cam.rot[0][2], 0.0],

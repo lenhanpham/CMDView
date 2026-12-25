@@ -25,6 +25,8 @@ pub(crate) enum RenderAction {
     SetMaterial(MaterialPreset),
     SetLight(LightPreset),
     SetCameraFixedLights(bool),
+    ApplySuggestedLighting,
+    ResetLightingSliders,
     ToggleShadows,
     ToggleAo,
     ToggleOutlines,
@@ -92,6 +94,7 @@ impl App {
     pub(crate) fn cycle_quality_preset(&mut self) {
         self.render_settings.quality = self.render_settings.quality.next();
         self.view.gpu_slow_frames = 0;
+        self.view.gpu_interactive_1x = false;
         self.reset_gpu_refinement();
         self.message = format!("Render quality: {}", self.render_settings.quality.label());
         self.view.overlay_dirty = true;
@@ -381,6 +384,40 @@ impl App {
                         value_text,
                     });
                 }
+
+                y += 4 * row_step + px(14, scale);
+                controls.push(RenderControl {
+                    rect: (pad, y, bw2, bh),
+                    label: "Best Suggestion",
+                    active: false,
+                    enabled: is_gpu,
+                    tooltip: TooltipSpec {
+                        title: "Apply suggested lighting",
+                        shortcut: "",
+                        desc: if is_gpu {
+                            "Apply curated azimuth, elevation, intensity, and exposure for the active light preset."
+                        } else {
+                            "Requires GPU renderer."
+                        },
+                    },
+                    action: RenderAction::ApplySuggestedLighting,
+                });
+                controls.push(RenderControl {
+                    rect: (pad + bw2 + gap, y, bw2, bh),
+                    label: "Reset Sliders",
+                    active: false,
+                    enabled: is_gpu,
+                    tooltip: TooltipSpec {
+                        title: "Reset lighting sliders",
+                        shortcut: "",
+                        desc: if is_gpu {
+                            "Restore default azimuth (-32 deg), elevation (32 deg), intensity (1.0x), and exposure (1.0x)."
+                        } else {
+                            "Requires GPU renderer."
+                        },
+                    },
+                    action: RenderAction::ResetLightingSliders,
+                });
             }
 
             RenderTab::Effects => {
@@ -749,6 +786,7 @@ impl App {
             RenderAction::SetQuality(q) => {
                 self.render_settings.quality = q;
                 self.view.gpu_slow_frames = 0;
+                self.view.gpu_interactive_1x = false;
                 self.reset_gpu_refinement();
                 self.message = format!("Render quality: {}", q.label());
             }
@@ -758,6 +796,7 @@ impl App {
             RenderAction::ResetDefaults => {
                 self.render_settings = RenderSettings::default();
                 self.view.gpu_slow_frames = 0;
+                self.view.gpu_interactive_1x = false;
                 self.bump_style_rev();
                 self.reset_gpu_refinement();
                 self.message = "Restored default render settings".into();
@@ -795,6 +834,27 @@ impl App {
             RenderAction::SetCameraFixedLights(cam_fixed) => {
                 self.render_settings.camera_fixed_lights = cam_fixed;
                 self.reset_gpu_refinement();
+            }
+            RenderAction::ApplySuggestedLighting => {
+                let (az, el, ki, exp) = self.render_settings.light_preset.suggested_sliders();
+                self.render_settings.key_azimuth_deg = az;
+                self.render_settings.key_elevation_deg = el;
+                self.render_settings.key_intensity = ki;
+                self.render_settings.exposure = exp;
+                self.reset_gpu_refinement();
+                self.message = format!(
+                    "Applied suggested lighting for {}",
+                    self.render_settings.light_preset.label()
+                );
+            }
+            RenderAction::ResetLightingSliders => {
+                let def = RenderSettings::default();
+                self.render_settings.key_azimuth_deg = def.key_azimuth_deg;
+                self.render_settings.key_elevation_deg = def.key_elevation_deg;
+                self.render_settings.key_intensity = def.key_intensity;
+                self.render_settings.exposure = def.exposure;
+                self.reset_gpu_refinement();
+                self.message = "Reset lighting sliders to defaults".into();
             }
             RenderAction::ToggleShadows => {
                 self.render_settings.shadows = !self.render_settings.shadows;
@@ -968,7 +1028,7 @@ impl App {
                 let status = self.renderer_status_line();
                 canvas.text_ui(pad + px(10, scale), layout.content_y + px(18, scale), &status, 0x0f172a, 12.5 * scale, true, 1.0);
                 let target_spp = self.render_settings.quality.refinement_samples();
-                let detail = if self.backend.is_tier_a() && self.render_settings.uses_pbr() && target_spp > 0 {
+                let detail = if self.backend.is_tier_a() && target_spp > 0 {
                     format!(
                         "Frame: {:.1} ms  |  Progressive AA: {}/{} samples",
                         self.view.full_res_frame_ms,

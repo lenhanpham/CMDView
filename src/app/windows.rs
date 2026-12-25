@@ -455,13 +455,35 @@ impl App {
         }
     }
 
+    /// Schedule idle Tier-A GPU progressive AA refinement after an interactive drag ends.
+    pub(crate) fn schedule_gpu_refinement_idle(&mut self, now: Instant) {
+        if !self.backend.is_tier_a()
+            || self.traj.playing
+            || self.vib.playing
+            || self.input.drag.is_some()
+            || self.view.cam_transition.is_some()
+            || self.view.pending_main_redraw
+        {
+            return;
+        }
+        let target = self.render_settings.quality.refinement_samples();
+        if target == 0 {
+            return;
+        }
+        if self.view.refine_samples_done == 0 {
+            self.view.refine_samples_done = 1;
+        }
+        if self.view.refine_samples_done < target {
+            self.view.refine_due = Some(now + std::time::Duration::from_millis(35));
+        }
+    }
+
     /// Advance idle GPU progressive AA refinement in `about_to_wait` (0% idle CPU after convergence).
     pub(crate) fn tick_gpu_refinement(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let Some(due) = self.view.refine_due else {
             return (false, None);
         };
         if !self.backend.is_tier_a()
-            || !self.render_settings.uses_pbr()
             || self.traj.playing
             || self.vib.playing
             || self.input.drag.is_some()
@@ -496,26 +518,53 @@ impl App {
         self.view.pending_main_redraw = false;
         let div = self.view.interactive_div;
         let is_refine_step = std::mem::take(&mut self.view.refine_step_pending);
-        let sample_index = if is_refine_step {
-            self.view.refine_samples_done
+        let target_spp = self.render_settings.quality.refinement_samples();
+        let (sample_index, sample_count) = if is_refine_step {
+            let start = self.view.refine_samples_done;
+            let remaining = target_spp.saturating_sub(start).max(1);
+            let batch = if self.view.full_res_frame_ms <= 22.0 {
+                4
+            } else if self.view.full_res_frame_ms <= 40.0 {
+                2
+            } else {
+                1
+            };
+            (start, batch.min(remaining))
         } else {
             self.view.refine_samples_done = 0;
             self.view.refine_due = None;
-            0
+            // On Tier A GPU (Balanced/High/Ultra), render 5-sample centered RGSS even during
+            // live rotation/pan/zoom for crisp anti-aliased spheres and bonds; automatically
+            // drop to 1 sample + FXAA 3.11 if a very large scene exceeds 28 ms/frame.
+            let interactive_spp = if self.backend.is_tier_a()
+                && target_spp >= 5
+                && !self.view.gpu_interactive_1x
+            {
+                5
+            } else {
+                1
+            };
+            (0, interactive_spp)
         };
         let size = window.inner_size();
         if size.width > 0 && size.height > 0 {
             let (wi, hi) = (size.width as i32, size.height as i32);
             let scale = self.scale();
             let eff_div = if self.backend.is_gpu() { 1 } else { div };
-            match self.draw_window_via_backend(&window, wi, hi, scale, eff_div, sample_index) {
+            match self.draw_window_via_backend(&window, wi, hi, scale, eff_div, sample_index, sample_count) {
                 super::render_backend::DrawOutcome::Presented(elapsed_ms) => {
-                    if eff_div <= 1 {
+                    if eff_div <= 1 && !is_refine_step {
                         self.view.full_res_frame_ms = elapsed_ms;
                     }
-                    // GPU frame-time watchdog: auto-drop quality if sustained > 50 ms
+                    // Adaptive interactive AA & GPU frame-time watchdog
                     if self.backend.is_gpu() && !is_refine_step {
-                        if elapsed_ms > 50.0 {
+                        if sample_count > 1 && elapsed_ms > 28.0 {
+                            self.view.gpu_slow_frames = self.view.gpu_slow_frames.saturating_add(1);
+                            if self.view.gpu_slow_frames >= 2 {
+                                self.view.gpu_slow_frames = 0;
+                                self.view.gpu_interactive_1x = true;
+                            }
+                        } else if elapsed_ms > 50.0 {
                             self.view.gpu_slow_frames = self.view.gpu_slow_frames.saturating_add(1);
                             if self.view.gpu_slow_frames >= 12 {
                                 self.view.gpu_slow_frames = 0;
@@ -528,28 +577,26 @@ impl App {
                                     self.render_win.win.request_redraw();
                                 }
                             }
-                        } else if elapsed_ms <= 45.0 {
+                        } else if elapsed_ms <= 24.0 {
                             self.view.gpu_slow_frames = 0;
                         }
                     }
-                    // Schedule idle progressive AA refinement on Tier A PBR scenes
-                    if self.backend.is_tier_a()
-                        && self.render_settings.uses_pbr()
-                        && !self.traj.playing
-                        && !self.vib.playing
-                        && self.input.drag.is_none()
-                        && self.view.cam_transition.is_none()
-                    {
-                        let done = sample_index + 1;
+                    // Track accumulated samples in hdr_accum and schedule idle progressive AA refinement
+                    if self.backend.is_tier_a() {
+                        let done = sample_index + sample_count;
                         self.view.refine_samples_done = done;
-                        let target = self.render_settings.quality.refinement_samples();
-                        if done < target {
-                            let delay_ms = if done == 1 { 120 } else { 16 };
+                        if !self.traj.playing
+                            && !self.vib.playing
+                            && self.input.drag.is_none()
+                            && self.view.cam_transition.is_none()
+                            && done < target_spp
+                        {
+                            let delay_ms = if !is_refine_step { 35 } else { 16 };
                             self.view.refine_due = Some(Instant::now() + std::time::Duration::from_millis(delay_ms));
                         } else {
                             self.view.refine_due = None;
                         }
-                        if self.render_win.want && (done == 1 || done == target || done % 8 == 0) {
+                        if self.render_win.want && (!is_refine_step || done >= target_spp || done % 4 == 0) {
                             self.render_win.win.request_redraw();
                         }
                     }

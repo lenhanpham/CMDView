@@ -273,6 +273,19 @@ impl LightPreset {
             LightPreset::Flat => "Flat",
         }
     }
+
+    /// Curated `(key_azimuth_deg, key_elevation_deg, key_intensity, exposure)` values for this preset.
+    pub(crate) fn suggested_sliders(self) -> (f32, f32, f32, f32) {
+        match self {
+            LightPreset::Headlight => (-32.0, 32.0, 1.00, 1.05),
+            LightPreset::StudioThreePoint => (-38.0, 36.0, 1.05, 1.00),
+            LightPreset::SoftBox => (-24.0, 48.0, 0.95, 1.02),
+            LightPreset::Sunlight => (-45.0, 42.0, 0.90, 0.95),
+            LightPreset::Overcast => (-20.0, 55.0, 1.10, 1.08),
+            LightPreset::RimBacklit => (-30.0, 25.0, 1.00, 1.05),
+            LightPreset::Flat => (0.0, 20.0, 0.85, 1.10),
+        }
+    }
 }
 
 /// Real-time quality tiers.
@@ -458,6 +471,11 @@ impl RenderSettings {
             || self.outlines
             || self.depth_cue
             || !matches!(self.background, BackgroundStyle::Solid(_))
+            || !self.camera_fixed_lights
+            || (self.key_azimuth_deg - -32.0).abs() > 1e-3
+            || (self.key_elevation_deg - 32.0).abs() > 1e-3
+            || (self.key_intensity - 1.0).abs() > 1e-3
+            || (self.exposure - 1.0).abs() > 1e-3
     }
 
     /// Compute the normalized key-light direction vector from `(key_azimuth_deg, key_elevation_deg)`.

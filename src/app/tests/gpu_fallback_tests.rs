@@ -371,6 +371,120 @@ mod gpu_unit_tests {
     }
 
     #[test]
+    fn gpu_pbr_materials_and_auto_metal_preserve_exact_background_color() {
+        use crate::app::tests::load_xyz;
+        use crate::render::gpu::{create_headless_device, GpuRenderer};
+        use crate::render::material::{BackgroundStyle, MaterialPreset};
+
+        let Some((device, queue, tier)) = create_headless_device() else {
+            return;
+        };
+
+        let mut renderer = GpuRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            tier,
+        )
+        .expect("GpuRenderer creation failed");
+
+        let mut app = load_xyz("2\n\nFe 0.0 0.0 0.0\nC 1.8 0.0 0.0\n");
+        app.view.show_menu = false;
+        app.view.axes = false;
+
+        let (w, h) = (120u32, 90u32);
+        let cases: &[(&str, bool, MaterialPreset, BackgroundStyle, f32, u32)] = &[
+            ("auto-metal white", true, MaterialPreset::Plastic, BackgroundStyle::Solid(0xffffff), 1.0, 0xffffff),
+            ("metal preset white", false, MaterialPreset::Metal, BackgroundStyle::Solid(0xffffff), 1.0, 0xffffff),
+            ("gold preset white low exposure", false, MaterialPreset::Gold, BackgroundStyle::Solid(0xffffff), 0.5, 0xffffff),
+            ("matte preset light gray", false, MaterialPreset::Matte, BackgroundStyle::Solid(0xf1f5f9), 1.0, 0xf1f5f9),
+            ("chrome preset dark slate", false, MaterialPreset::Chrome, BackgroundStyle::Solid(0x0f172a), 1.4, 0x0f172a),
+        ];
+
+        for &(label, auto_metal, mat, bg, exposure, expected_rgb) in cases {
+            app.render_settings.metal_elements_auto = auto_metal;
+            app.render_settings.atom_material = mat;
+            app.render_settings.bond_material = mat;
+            app.render_settings.background = bg;
+            app.render_settings.exposure = exposure;
+            app.bump_style_rev();
+
+            let px = app
+                .render_headless_gpu(&mut renderer, &device, &queue, w, h)
+                .expect("GPU offscreen render failed");
+            // Check all 4 corners (pure background)
+            for &(cx, cy) in &[(1u32, 1u32), (w - 2, 1), (1, h - 2), (w - 2, h - 2)] {
+                let got = px[(cy * w + cx) as usize];
+                let dr = (((got >> 16) & 255) as i32 - ((expected_rgb >> 16) & 255) as i32).abs();
+                let dg = (((got >> 8) & 255) as i32 - ((expected_rgb >> 8) & 255) as i32).abs();
+                let db = ((got & 255) as i32 - (expected_rgb & 255) as i32).abs();
+                assert!(
+                    dr <= 1 && dg <= 1 && db <= 1,
+                    "{label}: corner ({cx},{cy}) expected #{expected_rgb:06x}, got #{got:06x}"
+                );
+            }
+        }
+
+        // Fast GPU tiled export (5-sample centered RGSS, force_ultra = false) preserves PBR materials & dark slate background
+        app.render_settings.atom_material = MaterialPreset::Gold;
+        app.render_settings.background = BackgroundStyle::Solid(0x0f172a);
+        app.bump_style_rev();
+        app.sync_scene_cache(true);
+        let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+        let frame = app.build_frame(cam, &[], None);
+        let fast_img = crate::render::gpu::tiled::render_tiled_hq(
+            &device, &queue, tier, 2048, &frame, w, h, 5, false, false,
+        )
+        .expect("GPU fast tiled export failed");
+        assert_eq!(fast_img.len(), (w * h) as usize);
+        let corner = fast_img[(w + 1) as usize];
+        assert!(
+            (corner[0] * 255.0 - 0x0f as f32).abs() <= 1.5
+                && (corner[1] * 255.0 - 0x17 as f32).abs() <= 1.5
+                && (corner[2] * 255.0 - 0x2a as f32).abs() <= 1.5,
+            "fast tiled export corner expected #0f172a, got {:?}",
+            corner
+        );
+
+        // Default Headlight + Plastic mode on Tier A gets smooth AA edges in BOTH single-sample FXAA and 5-sample RGSS
+        if tier == GpuTier::TierA {
+            app.render_settings = crate::render::material::RenderSettings::default();
+            app.bump_style_rev();
+            let px_fxaa = app
+                .render_headless_gpu_samples(&mut renderer, &device, &queue, w, h, 1)
+                .expect("Headlight FXAA render failed");
+            let px_rgss = app
+                .render_headless_gpu_samples(&mut renderer, &device, &queue, w, h, 5)
+                .expect("Headlight 5-sample RGSS render failed");
+            // Corner background stays exact #FFFFFF
+            assert_eq!(px_fxaa[(w + 1) as usize], 0xffffff);
+            assert_eq!(px_rgss[(w + 1) as usize], 0xffffff);
+            // Count smooth anti-aliased boundary pixels blended against white background (bright gray/tint != 0xffffff)
+            let count_aa_edge = |px: &[u32]| -> usize {
+                px.iter()
+                    .filter(|&&c| {
+                        if c == 0xffffff {
+                            return false;
+                        }
+                        let r = (c >> 16) & 255;
+                        let g = (c >> 8) & 255;
+                        let b = c & 255;
+                        r > 180 && g > 180 && b > 180
+                    })
+                    .count()
+            };
+            assert!(
+                count_aa_edge(&px_fxaa) >= 20,
+                "Headlight FXAA should smooth silhouette edges against white background"
+            );
+            assert!(
+                count_aa_edge(&px_rgss) >= 20,
+                "Headlight 5-sample RGSS should smooth silhouette edges against white background"
+            );
+        }
+    }
+
+    #[test]
     fn gpu_compute_shell_packing_and_headless_crosscheck() {
         use crate::chem::basis::{Orbital, Shell, ShellConvention, Spin, Wavefunction};
         use crate::chem::esp::EspEvaluator;
@@ -593,6 +707,41 @@ fn phase4_hotkeys_render_window_tabs_and_auto_metal_work() {
     }
     assert!(app.trigger_render_action(RenderAction::SetQuality(QualityPreset::High)));
     assert_eq!(app.render_settings.quality, QualityPreset::High);
+
+    // Lighting sliders and Scene-Fixed Lights engage PBR when moved from defaults,
+    // and Best Suggestion / Reset Sliders apply and restore curated values.
+    let mut rs = crate::render::material::RenderSettings::default();
+    assert!(!rs.uses_pbr());
+    rs.key_azimuth_deg = 15.0;
+    assert!(rs.uses_pbr());
+    rs = crate::render::material::RenderSettings::default();
+    rs.key_elevation_deg = 50.0;
+    assert!(rs.uses_pbr());
+    rs = crate::render::material::RenderSettings::default();
+    rs.key_intensity = 1.4;
+    assert!(rs.uses_pbr());
+    rs = crate::render::material::RenderSettings::default();
+    rs.exposure = 1.25;
+    assert!(rs.uses_pbr());
+    rs = crate::render::material::RenderSettings::default();
+    rs.camera_fixed_lights = false;
+    assert!(rs.uses_pbr());
+
+    assert!(app.trigger_render_action(RenderAction::ResetDefaults));
+    assert!(!app.render_settings.uses_pbr());
+    for &lp in &LightPreset::ALL {
+        assert!(app.trigger_render_action(RenderAction::SetLight(lp)));
+        assert!(app.trigger_render_action(RenderAction::ApplySuggestedLighting));
+        let (az, el, ki, exp) = lp.suggested_sliders();
+        assert_eq!(app.render_settings.key_azimuth_deg, az);
+        assert_eq!(app.render_settings.key_elevation_deg, el);
+        assert_eq!(app.render_settings.key_intensity, ki);
+        assert_eq!(app.render_settings.exposure, exp);
+        assert!(app.render_settings.uses_pbr());
+    }
+    assert!(app.trigger_render_action(RenderAction::SetLight(LightPreset::Headlight)));
+    assert!(app.trigger_render_action(RenderAction::ResetLightingSliders));
+    assert!(!app.render_settings.uses_pbr());
 }
 
 #[test]

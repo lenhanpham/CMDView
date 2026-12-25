@@ -1,8 +1,9 @@
 // HDR post-processing & presentation shader:
 // - Pass A (`fs_post`): Background (Solid / VerticalGradient / RadialVignette / Transparent),
-//   depth-based 12-tap SSAO, depth-cue fog, and depth-discontinuity scene outlines -> accum buffer.
-// - Pass B (`fs_present`): Exposure, ACES filmic tone mapping (in PBR mode), FXAA (on single-sample
-//   interactive frames), and optional sRGB gamma encoding for non-sRGB swapchains.
+//   depth-based 12-tap SSAO, exposure + ACES filmic tone mapping on 3D scene radiance only
+//   (keeping the selected background color exact), depth-cue fog, and scene outlines -> accum buffer.
+// - Pass B (`fs_present`): FXAA (on single-sample interactive frames) and optional sRGB gamma
+//   encoding for non-sRGB swapchains.
 
 struct PostUniform {
     // [width, height, z_range_ang, k_px_per_ang]
@@ -97,6 +98,15 @@ fn depth_to_vz(d: f32) -> f32 {
     return (0.5 - d) * u_post.view.z;
 }
 
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u_post.view.x), i32(u_post.view.y));
@@ -106,6 +116,7 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
     let use_ao = (flags & 2u) != 0u;
     let use_outlines = (flags & 4u) != 0u;
     let use_depth_cue = (flags & 8u) != 0u;
+    let exposure = max(u_post.bg1.w, 0.05);
 
     let scene = textureLoad(t_color, px, 0);
     let d0 = textureLoad(t_depth, px, 0);
@@ -117,19 +128,13 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
 
     var rgb = scene.rgb;
     var alpha = scene.a;
-    // Composite transparent scene edges over background if alpha < 1
-    if (alpha < 0.999) {
-        rgb = rgb + bg.rgb * (1.0 - alpha);
-        alpha = max(alpha, bg.a);
-    }
 
-    if (use_pbr && d0 < 0.9999) {
-        let vz0 = depth_to_vz(d0);
-        let k = max(u_post.view.w, 1.0);
-        let ratio = max(u_post.misc.w, 1.0);
-
-        // 1. Depth-based 12-tap Vogel-disk Screen-Space Ambient Occlusion
-        if (use_ao) {
+    if (use_pbr) {
+        // 1. Depth-based 12-tap Vogel-disk Screen-Space Ambient Occlusion (in linear HDR space)
+        if (use_ao && d0 < 0.9999) {
+            let vz0 = depth_to_vz(d0);
+            let k = max(u_post.view.w, 1.0);
+            let ratio = max(u_post.misc.w, 1.0);
             let rad_ang = 1.65;
             let rad_px = clamp(rad_ang * k, 4.0 * ratio, 42.0 * ratio);
             let sample_idx = u_post.misc.y;
@@ -159,65 +164,75 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
             rgb = rgb * ao;
         }
 
-        // 2. Depth cue (atmospheric fog toward background for back atoms)
-        if (use_depth_cue) {
-            let strength = clamp(u_post.misc.x, 0.0, 1.0);
-            let fog_span = max(u_post.view.z * 0.28, 4.0);
-            let back_dist = clamp((-vz0) / fog_span + 0.15, 0.0, 1.0);
-            let fog_f = clamp(back_dist * strength * 0.85, 0.0, 0.88);
-            rgb = mix(rgb, bg.rgb, fog_f);
+        // Apply exposure & ACES filmic tone mapping ONLY to the 3D scene radiance,
+        // keeping the selected background color (e.g. pure White #FFFFFF) exact and un-darkened.
+        if (alpha < 0.999) {
+            let unpremul = rgb / max(alpha, 1e-4);
+            let mapped = aces_tonemap(max(unpremul, vec3<f32>(0.0)) * exposure);
+            rgb = mapped * alpha + bg.rgb * (1.0 - alpha);
+            alpha = max(alpha, bg.a);
+        } else {
+            rgb = aces_tonemap(max(rgb, vec3<f32>(0.0)) * exposure);
         }
 
-        // 3. Silhouette & depth-discontinuity outlines
-        if (use_outlines) {
-            let ow = max(i32(round(u_post.outline.w)), 1);
-            let thresh_ang = max(0.45, 7.5 / k);
-            var edge = 0.0;
-            var dirs = array<vec2<i32>, 8>(
-                vec2<i32>( 1,  0), vec2<i32>(-1,  0),
-                vec2<i32>( 0,  1), vec2<i32>( 0, -1),
-                vec2<i32>( 1,  1), vec2<i32>(-1,  1),
-                vec2<i32>( 1, -1), vec2<i32>(-1, -1),
-            );
-            for (var i = 0; i < 8; i = i + 1) {
-                let ds = load_depth_clamped(px + dirs[i] * ow, dims);
-                if (ds >= 0.9999) {
-                    edge = 1.0;
-                } else {
-                    let dz = vz0 - depth_to_vz(ds);
-                    if (dz > thresh_ang) {
-                        edge = max(edge, smoothstep(thresh_ang, thresh_ang * 1.8, dz));
+        if (d0 < 0.9999) {
+            let vz0 = depth_to_vz(d0);
+            let k = max(u_post.view.w, 1.0);
+
+            // 2. Depth cue (atmospheric fog toward exact background color for back atoms)
+            if (use_depth_cue) {
+                let strength = clamp(u_post.misc.x, 0.0, 1.0);
+                let fog_span = max(u_post.view.z * 0.28, 4.0);
+                let back_dist = clamp((-vz0) / fog_span + 0.15, 0.0, 1.0);
+                let fog_f = clamp(back_dist * strength * 0.85, 0.0, 0.88);
+                rgb = mix(rgb, bg.rgb, fog_f);
+            }
+
+            // 3. Silhouette & depth-discontinuity outlines
+            if (use_outlines) {
+                let ow = max(i32(round(u_post.outline.w)), 1);
+                let thresh_ang = max(0.45, 7.5 / k);
+                var edge = 0.0;
+                var dirs = array<vec2<i32>, 8>(
+                    vec2<i32>( 1,  0), vec2<i32>(-1,  0),
+                    vec2<i32>( 0,  1), vec2<i32>( 0, -1),
+                    vec2<i32>( 1,  1), vec2<i32>(-1,  1),
+                    vec2<i32>( 1, -1), vec2<i32>(-1, -1),
+                );
+                for (var i = 0; i < 8; i = i + 1) {
+                    let ds = load_depth_clamped(px + dirs[i] * ow, dims);
+                    if (ds >= 0.9999) {
+                        edge = 1.0;
+                    } else {
+                        let dz = vz0 - depth_to_vz(ds);
+                        if (dz > thresh_ang) {
+                            edge = max(edge, smoothstep(thresh_ang, thresh_ang * 1.8, dz));
+                        }
                     }
                 }
-            }
-            if (edge > 0.01) {
-                let oc = srgb_to_linear_vec(u_post.outline.rgb);
-                rgb = mix(rgb, oc, clamp(edge * 0.88, 0.0, 1.0));
+                if (edge > 0.01) {
+                    let oc = srgb_to_linear_vec(u_post.outline.rgb);
+                    rgb = mix(rgb, oc, clamp(edge * 0.88, 0.0, 1.0));
+                }
             }
         }
+    } else if (alpha < 0.999) {
+        // Legacy Headlight mode: composite transparent scene edges over sRGB background
+        rgb = rgb + bg.rgb * (1.0 - alpha);
+        alpha = max(alpha, bg.a);
     }
 
     return vec4<f32>(rgb, alpha);
 }
 
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+fn fxaa_luma(c: vec3<f32>, use_pbr: bool) -> f32 {
+    let cl = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let srgb = select(cl, linear_to_srgb_vec(cl), use_pbr);
+    return dot(srgb, vec3<f32>(0.299, 0.587, 0.114));
 }
 
-fn luma_of(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-fn map_pixel(c: vec3<f32>, use_pbr: bool, exposure: f32) -> vec3<f32> {
-    if (use_pbr) {
-        return aces_tonemap(max(c, vec3<f32>(0.0)) * exposure);
-    }
-    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+fn load_luma(p: vec2<i32>, dims: vec2<i32>, use_pbr: bool) -> f32 {
+    return fxaa_luma(load_color_clamped(p, dims).rgb, use_pbr);
 }
 
 @fragment
@@ -228,33 +243,98 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
     let use_pbr = (flags & 1u) != 0u;
     let target_is_srgb = (flags & 16u) != 0u;
     let use_fxaa = (flags & 32u) != 0u;
-    let exposure = max(u_post.bg1.w, 0.05);
 
     let center_raw = load_color_clamped(px, dims);
-    var col = map_pixel(center_raw.rgb, use_pbr, exposure);
+    var col = clamp(center_raw.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var out_a = clamp(center_raw.a, 0.0, 1.0);
 
-    // Lightweight luma-adaptive edge smoothing on single-sample PBR interactive frames
-    if (use_pbr && use_fxaa) {
-        let c_n = map_pixel(load_color_clamped(px + vec2<i32>(0, -1), dims).rgb, true, exposure);
-        let c_s = map_pixel(load_color_clamped(px + vec2<i32>(0,  1), dims).rgb, true, exposure);
-        let c_w = map_pixel(load_color_clamped(px + vec2<i32>(-1, 0), dims).rgb, true, exposure);
-        let c_e = map_pixel(load_color_clamped(px + vec2<i32>( 1, 0), dims).rgb, true, exposure);
+    // Contour-tracing FXAA 3.11 on single-sample frames (active in both Headlight and PBR modes)
+    if (use_fxaa) {
+        let l_m = fxaa_luma(col, use_pbr);
+        let l_n = load_luma(px + vec2<i32>( 0, -1), dims, use_pbr);
+        let l_s = load_luma(px + vec2<i32>( 0,  1), dims, use_pbr);
+        let l_w = load_luma(px + vec2<i32>(-1,  0), dims, use_pbr);
+        let l_e = load_luma(px + vec2<i32>( 1,  0), dims, use_pbr);
 
-        let l_c = luma_of(linear_to_srgb_vec(col));
-        let l_n = luma_of(linear_to_srgb_vec(c_n));
-        let l_s = luma_of(linear_to_srgb_vec(c_s));
-        let l_w = luma_of(linear_to_srgb_vec(c_w));
-        let l_e = luma_of(linear_to_srgb_vec(c_e));
+        let l_min = min(l_m, min(min(l_n, l_s), min(l_w, l_e)));
+        let l_max = max(l_m, max(max(l_n, l_s), max(l_w, l_e)));
+        let l_range = l_max - l_min;
 
-        let l_min = min(l_c, min(min(l_n, l_s), min(l_w, l_e)));
-        let l_max = max(l_c, max(max(l_n, l_s), max(l_w, l_e)));
-        let contrast = l_max - l_min;
-        if (contrast > max(0.06, l_max * 0.14)) {
-            let avg = (c_n + c_s + c_w + c_e) * 0.25;
-            let l_avg = (l_n + l_s + l_w + l_e) * 0.25;
-            let subpix = clamp(abs(l_avg - l_c) / max(contrast, 1e-4), 0.0, 1.0);
-            let blend = subpix * subpix * 0.42;
-            col = mix(col, avg, blend);
+        if (l_range >= max(0.0312, l_max * 0.125)) {
+            let l_nw = load_luma(px + vec2<i32>(-1, -1), dims, use_pbr);
+            let l_ne = load_luma(px + vec2<i32>( 1, -1), dims, use_pbr);
+            let l_sw = load_luma(px + vec2<i32>(-1,  1), dims, use_pbr);
+            let l_se = load_luma(px + vec2<i32>( 1,  1), dims, use_pbr);
+
+            let edge_h = abs((l_nw + l_ne) - 2.0 * l_n)
+                + 2.0 * abs((l_w + l_e) - 2.0 * l_m)
+                + abs((l_sw + l_se) - 2.0 * l_s);
+            let edge_v = abs((l_nw + l_sw) - 2.0 * l_w)
+                + 2.0 * abs((l_n + l_s) - 2.0 * l_m)
+                + abs((l_ne + l_se) - 2.0 * l_e);
+            let is_horiz = edge_h >= edge_v;
+
+            let l_pos = select(l_e, l_s, is_horiz);
+            let l_neg = select(l_w, l_n, is_horiz);
+            let g_pos = abs(l_pos - l_m);
+            let g_neg = abs(l_neg - l_m);
+            let is_neg_steeper = g_neg >= g_pos;
+
+            let grad_scaled = 0.25 * max(g_pos, g_neg);
+            let l_edge_avg = 0.5 * (l_m + select(l_pos, l_neg, is_neg_steeper));
+            let perp = select(
+                vec2<i32>(select(1, -1, is_neg_steeper), 0),
+                vec2<i32>(0, select(1, -1, is_neg_steeper)),
+                is_horiz,
+            );
+            let tang = select(vec2<i32>(0, 1), vec2<i32>(1, 0), is_horiz);
+
+            var steps = array<i32, 10>(1, 1, 1, 1, 1, 2, 2, 2, 4, 4);
+            var off_n = 0;
+            var off_p = 0;
+            var done_n = false;
+            var done_p = false;
+            var end_n = 0.0;
+            var end_p = 0.0;
+            for (var i = 0; i < 10; i = i + 1) {
+                let st = steps[i];
+                if (!done_n) {
+                    off_n = off_n + st;
+                    let pn = px - tang * off_n;
+                    end_n = 0.5 * (load_luma(pn, dims, use_pbr) + load_luma(pn + perp, dims, use_pbr)) - l_edge_avg;
+                    done_n = abs(end_n) >= grad_scaled;
+                }
+                if (!done_p) {
+                    off_p = off_p + st;
+                    let pp = px + tang * off_p;
+                    end_p = 0.5 * (load_luma(pp, dims, use_pbr) + load_luma(pp + perp, dims, use_pbr)) - l_edge_avg;
+                    done_p = abs(end_p) >= grad_scaled;
+                }
+                if (done_n && done_p) {
+                    break;
+                }
+            }
+
+            let dist_n = max(f32(off_n) - 0.5, 0.5);
+            let dist_p = max(f32(off_p) - 0.5, 0.5);
+            let span = max(dist_n + dist_p, 1.0);
+            let near_n = dist_n < dist_p;
+            let dist_min = min(dist_n, dist_p);
+            let l_m_lt_avg = l_m < l_edge_avg;
+            let good_span = select((end_p < 0.0) != l_m_lt_avg, (end_n < 0.0) != l_m_lt_avg, near_n);
+            let edge_blend = select(0.0, max(0.5 - dist_min / span, 0.0), good_span);
+
+            let l_avg_3x3 = (2.0 * (l_n + l_s + l_w + l_e) + (l_nw + l_ne + l_sw + l_se)) / 12.0;
+            let subpix_a = clamp(abs(l_avg_3x3 - l_m) / max(l_range, 1e-4), 0.0, 1.0);
+            let subpix_b = (-2.0 * subpix_a + 3.0) * subpix_a * subpix_a;
+            let subpix_blend = subpix_b * subpix_b * 0.75;
+
+            let final_blend = max(edge_blend, subpix_blend);
+            if (final_blend > 0.001) {
+                let nb = load_color_clamped(px + perp, dims);
+                col = mix(col, clamp(nb.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), final_blend);
+                out_a = mix(out_a, clamp(nb.a, 0.0, 1.0), final_blend);
+            }
         }
     }
 
@@ -269,5 +349,5 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
         col = srgb_to_linear_vec(col);
     }
 
-    return vec4<f32>(col, center_raw.a);
+    return vec4<f32>(col, out_a);
 }

@@ -110,6 +110,7 @@ struct ViewState {
     refine_step_pending: bool,
     refine_due: Option<Instant>,
     gpu_slow_frames: u32,
+    gpu_interactive_1x: bool,
     projected: Vec<(f32, f32, f32, f32)>, // x, y, độ sâu, bán kính (computed on demand for picking/tests)
     last_k: f32,
     last_size: (i32, i32),
@@ -480,6 +481,7 @@ impl App {
                 refine_step_pending: false,
                 refine_due: None,
                 gpu_slow_frames: 0,
+                gpu_interactive_1x: false,
                 projected: vec![],
                 last_k: 1.0,
                 last_size: (900, 700),
@@ -606,6 +608,7 @@ impl App {
         self.view.zoom = 1.0;
         self.view.pan = (0.0, 0.0);
         self.view.cam_transition = None;
+        self.view.gpu_interactive_1x = false;
         self.reset_gpu_refinement();
         self.input.pick.clear();
         self.bump_geometry_rev();

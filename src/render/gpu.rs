@@ -324,8 +324,9 @@ impl GpuRenderer {
         }
     }
 
-    /// Encode all 3D scene passes (shadow map, atoms, bonds, arrows, cell, labels, surfaces, outlines, post-FX, axes).
-    pub(crate) fn encode_scene(
+    /// Encode one 3D scene sample, optionally skipping the shadow map or final presentation pass for multi-sample batches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_scene_pass(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -335,12 +336,14 @@ impl GpuRenderer {
         h: u32,
         frame: &SceneFrame<'_>,
         sample_index: u32,
+        run_shadows: bool,
+        do_present: bool,
     ) {
         let swapchain_is_srgb = self.target_format.has_srgb_suffix();
         let use_hdr = self.post.is_some();
         let use_pbr = frame.look.uses_pbr();
         let scene_is_linear = if use_hdr { use_pbr } else { swapchain_is_srgb };
-        let eff_sample = if use_hdr && use_pbr { sample_index } else { 0 };
+        let eff_sample = if use_hdr { sample_index } else { 0 };
 
         let (shadow_u, use_shadows) = self.buffers.update_camera_and_lights(
             queue,
@@ -354,7 +357,7 @@ impl GpuRenderer {
         self.labels.sync_atom_labels(device, queue, frame);
 
         // Pass 0: Key-light depth shadow map (resized lazily to quality tier)
-        if use_shadows {
+        if use_shadows && run_shadows {
             let desired_sz = frame.look.quality.shadow_map_size().max(512);
             let clamped_sz = if self.tier == GpuTier::TierB {
                 desired_sz.min(1024)
@@ -834,8 +837,8 @@ impl GpuRenderer {
             if swapchain_is_srgb {
                 pflags |= 16;
             }
-            if use_pbr && eff_sample == 0 {
-                pflags |= 32; // FXAA on single-sample interactive frames
+            if eff_sample == 0 {
+                pflags |= 32; // FXAA 3.11 on single-sample frames (both Headlight and PBR)
             }
             let pu = PostUniform {
                 view: [w as f32, h as f32, z_range, k],
@@ -890,8 +893,8 @@ impl GpuRenderer {
                 rpass.draw(0..3, 0..1);
             }
 
-            // Step B: Present HDR accum -> swapchain color_view (ACES + FXAA + gamma)
-            {
+            // Step B: Present HDR accum -> swapchain color_view (FXAA + gamma)
+            if do_present {
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("CMDView Pass 3.6 Present"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -915,7 +918,7 @@ impl GpuRenderer {
         }
 
         // Pass 4: Live GPU axes triad + X/Y/Z letters (crisp, un-jittered, directly on swapchain)
-        if frame.show_axes {
+        if do_present && frame.show_axes {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("CMDView Pass 4 Axes Triad"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -946,15 +949,16 @@ impl GpuRenderer {
         }
     }
 
-    /// Render a `SceneFrame` offscreen to a `0x00RRGGBB` pixel buffer (used for headless GPU parity tests).
+    /// Render a `SceneFrame` offscreen to a `0x00RRGGBB` pixel buffer with `samples` accumulated AA passes.
     #[cfg(test)]
-    pub(crate) fn render_offscreen_rgb(
+    pub(crate) fn render_offscreen_rgb_samples(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         w: u32,
         h: u32,
         frame: &SceneFrame<'_>,
+        samples: u32,
     ) -> Result<Vec<u32>, String> {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("CMDView Offscreen Color"),
@@ -983,32 +987,38 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("CMDView Offscreen Encoder"),
-        });
-        self.encode_scene(device, queue, &mut encoder, &view, w, h, frame, 0);
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bpr),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(std::iter::once(encoder.finish()));
+        let spp = samples.max(1);
+        for s in 0..spp {
+            let is_last = s + 1 == spp;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("CMDView Offscreen Encoder"),
+            });
+            self.encode_scene_pass(device, queue, &mut encoder, &view, w, h, frame, s, s == 0, is_last);
+            if is_last {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            queue.submit(std::iter::once(encoder.finish()));
+        }
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1075,6 +1085,7 @@ impl GpuBackend {
         window: &Arc<Window>,
         frame: &SceneFrame<'_>,
         sample_index: u32,
+        sample_count: u32,
         overlay_dirty: bool,
         paint_overlay: impl FnMut(&mut Canvas<'_>),
     ) -> GpuDrawOutcome {
@@ -1100,46 +1111,53 @@ impl GpuBackend {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("CMDView Main Encoder"),
-            });
+        let count = sample_count.max(1);
+        for offset in 0..count {
+            let s = sample_index + offset;
+            let is_last = offset + 1 == count;
+            let mut encoder = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("CMDView Main Encoder"),
+                });
 
-        self.renderer.encode_scene(
-            &self.ctx.device,
-            &self.ctx.queue,
-            &mut encoder,
-            &view,
-            w,
-            h,
-            frame,
-            sample_index,
-        );
+            self.renderer.encode_scene_pass(
+                &self.ctx.device,
+                &self.ctx.queue,
+                &mut encoder,
+                &view,
+                w,
+                h,
+                frame,
+                s,
+                offset == 0,
+                is_last,
+            );
 
-        // Pass 5: Gamma-space UI overlay composite on top of 3D scene & axes
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("CMDView Pass 5 UI Overlay"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.overlay.draw(&mut rpass);
+            // Pass 5: Gamma-space UI overlay composite on top of 3D scene & axes (final sample only)
+            if is_last {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("CMDView Pass 5 UI Overlay"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.overlay.draw(&mut rpass);
+            }
+
+            self.ctx.queue.submit(std::iter::once(encoder.finish()));
         }
-
-        self.ctx.queue.submit(std::iter::once(encoder.finish()));
         self.ctx.queue.present(surface_tex);
         self.ctx.mark_present_succeeded();
 

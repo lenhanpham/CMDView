@@ -303,7 +303,7 @@ fn fs_main(in: VsOut) -> FsOut {
             let t_approx = clamp(s_xy / max(len3 * uxy2, 1e-4), 0.0, 1.0);
             local_half = max(in.half_px * (1.0 - t_approx), 0.2);
         }
-        if (d_perp > local_half + 0.5) {
+        if (d_perp > max(local_half, 0.5)) {
             discard;
         }
         let h_rad = sqrt(max(local_half * local_half - d_perp * d_perp, 0.0)) / uxy;
@@ -316,7 +316,7 @@ fn fs_main(in: VsOut) -> FsOut {
             let p_min = min(z0, z1);
             let p_max = max(z0, z1);
             let end_margin = min(c_max - p_min, p_max - c_min) * abs(u.z) * uxy;
-            if (end_margin + 0.5 <= 0.0) {
+            if (end_margin <= 0.0) {
                 discard;
             }
             let qz = clamp(c_max, p_min, p_max);
@@ -325,7 +325,7 @@ fn fs_main(in: VsOut) -> FsOut {
             is_cap = p_max < c_max;
         } else {
             let end_margin = min(s_xy, len3 - s_xy);
-            if (end_margin + 0.5 <= 0.0) {
+            if (end_margin <= 0.0) {
                 discard;
             }
             pz = in.a_px.z + c_max;
@@ -333,7 +333,7 @@ fn fs_main(in: VsOut) -> FsOut {
         }
     } else {
         d_perp = length(q);
-        if (d_perp > local_half + 0.5) {
+        if (d_perp > max(local_half, 0.5)) {
             discard;
         }
         if (in.b_px.z >= in.a_px.z) {

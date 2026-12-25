@@ -167,29 +167,61 @@ impl App {
 
         match mode {
             PubRenderMode::FastRaster => {
-                if !transparent && !bit16 {
-                    let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
-                    self.message = match export::save_png(&path, w_u32, h_u32, &px, dpi) {
-                        Ok(()) => format!("Exported PNG ({w_u32}x{h_u32}, {dpi} DPI): {}", path.display()),
-                        Err(e) => e,
-                    };
-                } else {
-                    let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
-                    let srgb_rgba = rgb_u32_to_pub_rgba(&px, transparent);
-                    self.message = match export::save_pub_png(&path, w_u32, h_u32, &srgb_rgba, dpi, transparent, bit16) {
-                        Ok(()) => format!(
-                            "Exported {} PNG ({w_u32}x{h_u32}, {dpi} DPI): {}",
-                            pub_format_tag(transparent, bit16),
-                            path.display()
-                        ),
-                        Err(e) => e,
-                    };
+                #[cfg(feature = "gpu")]
+                let gpu_result = self.try_render_gpu_tiled_hq(out_w, out_h, ratio, cam_ov, 5, transparent, false);
+                #[cfg(not(feature = "gpu"))]
+                let gpu_result: Option<Result<Vec<[f32; 4]>, String>> = None;
+
+                match gpu_result {
+                    Some(Ok(srgb_rgba)) => {
+                        self.message = match export::save_pub_png(&path, w_u32, h_u32, &srgb_rgba, dpi, transparent, bit16) {
+                            Ok(()) => format!(
+                                "Exported {} PNG ({w_u32}x{h_u32}, {dpi} DPI): {}",
+                                pub_format_tag(transparent, bit16),
+                                path.display()
+                            ),
+                            Err(e) => e,
+                        };
+                    }
+                    Some(Err(err)) => {
+                        crate::platform::log_error(&format!("GPU Fast Raster failed ({err}); falling back to CPU"));
+                        let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
+                        let srgb_rgba = rgb_u32_to_pub_rgba(&px, transparent);
+                        self.message = match export::save_pub_png(&path, w_u32, h_u32, &srgb_rgba, dpi, transparent, bit16) {
+                            Ok(()) => format!(
+                                "Exported {} PNG ({w_u32}x{h_u32}, {dpi} DPI): {}",
+                                pub_format_tag(transparent, bit16),
+                                path.display()
+                            ),
+                            Err(e) => e,
+                        };
+                    }
+                    None => {
+                        if !transparent && !bit16 {
+                            let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
+                            self.message = match export::save_png(&path, w_u32, h_u32, &px, dpi) {
+                                Ok(()) => format!("Exported PNG ({w_u32}x{h_u32}, {dpi} DPI): {}", path.display()),
+                                Err(e) => e,
+                            };
+                        } else {
+                            let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
+                            let srgb_rgba = rgb_u32_to_pub_rgba(&px, transparent);
+                            self.message = match export::save_pub_png(&path, w_u32, h_u32, &srgb_rgba, dpi, transparent, bit16) {
+                                Ok(()) => format!(
+                                    "Exported {} PNG ({w_u32}x{h_u32}, {dpi} DPI): {}",
+                                    pub_format_tag(transparent, bit16),
+                                    path.display()
+                                ),
+                                Err(e) => e,
+                            };
+                        }
+                    }
                 }
             }
 
             PubRenderMode::HqRaster => {
                 #[cfg(feature = "gpu")]
-                let gpu_result = self.try_render_gpu_tiled_hq(out_w, out_h, ratio, cam_ov, samples, transparent);
+                let gpu_result = self.try_render_gpu_tiled_hq(out_w, out_h, ratio, cam_ov, samples, transparent, true);
                 #[cfg(not(feature = "gpu"))]
                 let gpu_result: Option<Result<Vec<[f32; 4]>, String>> = None;
 
@@ -298,6 +330,7 @@ impl App {
     }
 
     #[cfg(feature = "gpu")]
+    #[allow(clippy::too_many_arguments)]
     fn try_render_gpu_tiled_hq(
         &mut self,
         out_w: i32,
@@ -306,6 +339,7 @@ impl App {
         cam_ov: (f32, f32, f32),
         samples: u32,
         transparent: bool,
+        force_ultra: bool,
     ) -> Option<Result<Vec<[f32; 4]>, String>> {
         if !self.backend.is_gpu() {
             return None;
@@ -331,6 +365,7 @@ impl App {
                 out_h as u32,
                 samples,
                 transparent,
+                force_ultra,
             ))
         } else {
             None

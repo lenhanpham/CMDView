@@ -106,7 +106,9 @@ impl App {
                             self.right_click();
                         }
                     } else {
-                        self.schedule_full_res_restore(std::time::Instant::now());
+                        let now = std::time::Instant::now();
+                        self.schedule_full_res_restore(now);
+                        self.schedule_gpu_refinement_idle(now);
                         return;
                     }
                 }

@@ -373,6 +373,7 @@ impl App {
     }
 
     /// Render the main live window through `RenderBackend`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_window_via_backend(
         &mut self,
         window: &Arc<Window>,
@@ -381,6 +382,7 @@ impl App {
         scale: f32,
         dynamic_div: i32,
         sample_index: u32,
+        sample_count: u32,
     ) -> super::render_backend::DrawOutcome {
         self.sync_scene_cache(false);
         let camera = self.make_camera(w, h, 1.0, None);
@@ -399,7 +401,7 @@ impl App {
         let outcome = {
             let surface_draws = self.build_surface_draws(show_surfaces);
             let frame = self.build_frame(camera, &surface_draws, None);
-            backend.draw_window(window, &frame, dynamic_div, sample_index, overlay_dirty, |canvas| {
+            backend.draw_window(window, &frame, dynamic_div, sample_index, sample_count, overlay_dirty, |canvas| {
                 self.paint_scene_overlay(canvas, scale, false, show_surfaces, draw_axes_in_overlay);
             })
         };
@@ -480,6 +482,19 @@ impl App {
         w: u32,
         h: u32,
     ) -> Result<Vec<u32>, String> {
+        self.render_headless_gpu_samples(renderer, device, queue, w, h, 1)
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn render_headless_gpu_samples(
+        &mut self,
+        renderer: &mut crate::render::gpu::GpuRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        samples: u32,
+    ) -> Result<Vec<u32>, String> {
         self.sync_scene_cache(true);
         let camera = self.make_camera(w as i32, h as i32, 1.0, None);
         let show_surfaces = self
@@ -489,7 +504,7 @@ impl App {
             .any(|s| s.visible && !s.meshes.is_empty());
         let surface_draws = self.build_surface_draws(show_surfaces);
         let frame = self.build_frame(camera, &surface_draws, None);
-        renderer.render_offscreen_rgb(device, queue, w, h, &frame)
+        renderer.render_offscreen_rgb_samples(device, queue, w, h, &frame, samples)
     }
 
     #[cfg(test)]
