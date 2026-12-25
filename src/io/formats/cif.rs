@@ -118,7 +118,9 @@ pub(crate) fn cif(text: &str) -> Option<Structure> {
             i += 1;
         }
     }
-    let valid_cell = cell_vectors(cell).map(|_| cell);
+    let valid_cell = cell_vectors(cell)
+        .filter(|_| !(cartesian && crate::io::cell::is_placeholder_unit_cell(cell)))
+        .map(|_| cell);
     let atoms = if cartesian {
         sites.into_iter().map(|(s, p)| Atom { s, p }).collect()
     } else if ops.is_empty() || (ops.len() == 1 && is_identity_op(&ops[0])) {

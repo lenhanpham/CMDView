@@ -637,7 +637,7 @@ fn reset_centers_quantum_dot_in_main_window() {
 }
 
 #[test]
-fn reset_prioritizes_unit_cell_when_available() {
+fn reset_centers_atoms_even_when_unit_cell_is_present() {
     let mut app = load_xyz("2\n\nC 1.0 1.0 1.0\nO 2.2 1.0 1.0\n");
     // Ô mạng 20 x 10 x 10 Å với các nguyên tử chỉ nằm ở một góc gần (1, 1, 1)
     let cell = [20.0f64, 10.0, 10.0, 90.0, 90.0, 90.0];
@@ -646,21 +646,17 @@ fn reset_prioritizes_unit_cell_when_available() {
     app.rotate(0.5, 0.7);
 
     app.reset();
-    // Tâm phải nằm đúng tại trung điểm ô mạng (10, 5, 5), không phải trung điểm nguyên tử (1.6, 1, 1)
-    assert!((app.mol.origin[0] - 10.0).abs() < 1e-4);
-    assert!((app.mol.origin[1] - 5.0).abs() < 1e-4);
-    assert!((app.mol.origin[2] - 5.0).abs() < 1e-4);
+    // Tâm khung nhìn phải đặt đúng tại trung điểm hệ nguyên tử (1.6, 1.0, 1.0), không lệch theo ô mạng
+    assert!((app.mol.origin[0] - 1.6).abs() < 1e-4);
+    assert!((app.mol.origin[1] - 1.0).abs() < 1e-4);
+    assert!((app.mol.origin[2] - 1.0).abs() < 1e-4);
+    assert_eq!(app.mol.cell, Some(cell));
 
     let (w, h) = (900, 700);
     let _ = render(&mut app, w, h);
-    let k = (w.min(h) as f32) / 2.0 / app.view.size * app.view.zoom;
-    let vecs = formats::cell_vectors(cell).unwrap();
-    let corners = crate::app::cell_corners(vecs, app.mol.origin);
     let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-    for c in corners {
-        let sx = w as f32 * 0.5 + c[0] * k;
-        let sy = h as f32 * 0.5 - c[1] * k;
+    for &(sx, sy, _, _) in &app.view.projected {
         min_x = min_x.min(sx);
         max_x = max_x.max(sx);
         min_y = min_y.min(sy);
@@ -668,6 +664,45 @@ fn reset_prioritizes_unit_cell_when_available() {
     }
     assert!(((min_x + max_x) * 0.5 - w as f32 * 0.5).abs() < 1.0);
     assert!(((min_y + max_y) * 0.5 - h as f32 * 0.5).abs() < 1.0);
+}
+
+#[test]
+fn reset_frames_large_protein_mmcif_objects_centered_in_viewport() {
+    for path in ["tests/proteins/7b3y.cif", "tests/proteins/9d8j.cif"] {
+        let p = std::path::Path::new(path);
+        if !p.exists() {
+            continue;
+        }
+        let mut app = App::new();
+        app.open(p);
+        assert!(app.mol.atoms.len() > 1000, "{path} should load protein atoms");
+        assert!(app.mol.cell.is_none(), "{path} placeholder 1x1x1 cell should be discarded");
+
+        let (w, h) = (900, 700);
+        app.view.last_size = (w, h);
+        app.ensure_projected();
+
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &(sx, sy, _, _) in &app.view.projected {
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            min_y = min_y.min(sy);
+            max_y = max_y.max(sy);
+        }
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        assert!(
+            (cx - w as f32 * 0.5).abs() < 1.0 && (cy - h as f32 * 0.5).abs() < 1.0,
+            "{path}: protein should be centered at ({}, {}), got ({cx}, {cy})",
+            w as f32 * 0.5,
+            h as f32 * 0.5
+        );
+        assert!(
+            min_x >= 0.0 && max_x <= w as f32 && min_y >= 0.0 && max_y <= h as f32,
+            "{path}: protein shifted out of viewport: x=[{min_x}, {max_x}], y=[{min_y}, {max_y}]"
+        );
+    }
 }
 
 #[test]

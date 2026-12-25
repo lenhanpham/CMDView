@@ -29,6 +29,17 @@ pub fn cell_vectors(cell: [f64; 6]) -> Option<[[f32; 3]; 3]> {
     ])
 }
 
+/// Returns `true` for the standard 1x1x1 Å, 90x90x90° placeholder cell written by cryo-EM/NMR PDB/mmCIF files.
+pub fn is_placeholder_unit_cell(cell: [f64; 6]) -> bool {
+    let [a, b, c, al, be, ga] = cell;
+    (a - 1.0).abs() < 1e-3
+        && (b - 1.0).abs() < 1e-3
+        && (c - 1.0).abs() < 1e-3
+        && (al - 90.0).abs() < 1e-2
+        && (be - 90.0).abs() < 1e-2
+        && (ga - 90.0).abs() < 1e-2
+}
+
 /// Phân tích dòng PDB `CRYST1` -> `[a, b, c, alpha, beta, gamma]`
 pub fn parse_cryst1(line: &str) -> Option<[f64; 6]> {
     if !line.starts_with("CRYST1") {
@@ -55,6 +66,9 @@ pub fn parse_cryst1(line: &str) -> Option<[f64; 6]> {
             w[6].parse().ok()?,
         ])
     })?;
+    if is_placeholder_unit_cell(vals) {
+        return None;
+    }
     cell_vectors(vals).map(|_| vals)
 }
 
@@ -73,6 +87,9 @@ pub fn cell_from_vectors(va: [f64; 3], vb: [f64; 3], vc: [f64; 3]) -> Option<[f6
         (dot64(u, v) / (lu * lv)).clamp(-1.0, 1.0).acos().to_degrees()
     };
     let vals = [a, b, c, angle(vb, vc, b, c), angle(va, vc, a, c), angle(va, vb, a, b)];
+    if is_placeholder_unit_cell(vals) {
+        return None;
+    }
     cell_vectors(vals).map(|_| vals)
 }
 

@@ -44,7 +44,7 @@ use winit::event::MouseButton;
 use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
-pub(crate) const MIN_ZOOM: f32 = 0.05;
+pub(crate) const MIN_ZOOM: f32 = 0.000001;
 pub(crate) const MAX_ZOOM: f32 = 10_000.0;
 pub(crate) const STRIDES: [usize; 7] = [1, 2, 5, 10, 50, 100, 500];
 
@@ -609,22 +609,14 @@ impl App {
         self.reset_gpu_refinement();
         self.input.pick.clear();
         self.bump_geometry_rev();
-        if let Some(cell_vecs) = self.mol.cell.and_then(formats::cell_vectors) {
-            let world_center = cell_center(cell_vecs);
-            let delta = sub(world_center, self.mol.origin);
-            for a in &mut self.mol.atoms {
-                a.p = sub(a.p, delta);
-            }
-            self.mol.origin = world_center;
-            let max_r = cell_corners(cell_vecs, world_center)
-                .into_iter()
-                .map(len)
-                .fold(1.0, f32::max);
-            self.view.size = max_r + 1.0;
-        } else if !self.mol.atoms.is_empty() {
+        if !self.mol.atoms.is_empty() {
             let has_visible = (0..self.mol.atoms.len()).any(|i| self.visible(i));
             let delta = if has_visible {
-                bounding_center((0..self.mol.atoms.len()).filter(|&i| self.visible(i)).map(|i| self.mol.atoms[i].p))
+                bounding_center(
+                    (0..self.mol.atoms.len())
+                        .filter(|&i| self.visible(i))
+                        .map(|i| self.mol.atoms[i].p),
+                )
             } else {
                 bounding_center(self.mol.atoms.iter().map(|a| a.p))
             };
@@ -639,6 +631,14 @@ impl App {
             let max_r = (0..self.mol.atoms.len())
                 .filter(|&i| !has_visible || self.visible(i))
                 .map(|i| len(self.mol.atoms[i].p))
+                .fold(1.0, f32::max);
+            self.view.size = max_r + 1.0;
+        } else if let Some(cell_vecs) = self.mol.cell.and_then(formats::cell_vectors) {
+            let world_center = cell_center(cell_vecs);
+            self.mol.origin = world_center;
+            let max_r = cell_corners(cell_vecs, world_center)
+                .into_iter()
+                .map(len)
                 .fold(1.0, f32::max);
             self.view.size = max_r + 1.0;
         }
