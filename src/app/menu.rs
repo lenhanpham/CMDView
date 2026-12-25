@@ -95,9 +95,9 @@ impl App {
             MenuItem {
                 label: "View".into(),
                 title: "View & display",
-                shortcut: "H / S / R / B",
-                desc: "Hydrogens, labels, display style, axes, bonds, and unit cell.",
-                active: Some(self.view.open_submenu == Some(OpenSubmenu::View)),
+                shortcut: "H / S / R / G",
+                desc: "Hydrogens, labels, style, axes, bonds, unit cell, and Render window.",
+                active: Some(self.view.open_submenu == Some(OpenSubmenu::View) || self.render_win.want),
             },
             MenuItem {
                 label: "Trajectory".into(),
@@ -134,6 +134,7 @@ impl App {
             Style::Sphere => Style::Stick,
             Style::Stick => Style::BallAndStick,
         };
+        self.bump_style_rev();
     }
 
     pub(crate) fn trigger_menu(&mut self, index: usize) {
@@ -215,7 +216,7 @@ impl App {
         (has_vib, has_uv, has_surf)
     }
 
-    pub(crate) fn view_menu_items(&self) -> [SubmenuItem; 9] {
+    pub(crate) fn view_menu_items(&self) -> [SubmenuItem; 10] {
         let method = match self.mol.method {
             Method::Valence => "Valence",
             Method::Length => "Length",
@@ -298,6 +299,14 @@ impl App {
                 shortcut: "U",
                 desc: "Show or hide the periodic crystal cell edges.",
                 active: self.view.show_cell && self.mol.cell.is_some(),
+                enabled: true,
+            },
+            SubmenuItem {
+                label: "Render...".into(),
+                title: "Render & camera settings",
+                shortcut: "G",
+                desc: "Open the Render window for GPU/CPU, materials, lighting, effects, and camera.",
+                active: self.render_win.want,
                 enabled: true,
             },
         ]
@@ -408,6 +417,7 @@ impl App {
                 6 => self.cycle_method(),
                 7 => self.view.kekule = !self.view.kekule,
                 8 => self.view.show_cell = !self.view.show_cell,
+                9 => self.toggle_render_window(),
                 _ => return false,
             },
             OpenSubmenu::Properties => match idx {

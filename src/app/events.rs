@@ -3,13 +3,14 @@
 mod keymap;
 mod main_window;
 mod plot_window;
+mod render_window;
 mod spectra_window;
 mod surface_window;
 mod uvvis_window;
 mod vib_window;
 
 use super::App;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -45,15 +46,14 @@ impl ApplicationHandler for App {
             .with_inner_size(LogicalSize::new(900, 700))
             // Icon trên thanh tiêu đề và thanh tác vụ (ảnh RGBA 64×64)
             .with_window_icon(
-                Icon::from_rgba(include_bytes!("../../../assets/icon.rgba").to_vec(), 64, 64).ok(),
+                Icon::from_rgba(include_bytes!("../../assets/icon.rgba").to_vec(), 64, 64).ok(),
             );
-        let window = Rc::new(el.create_window(attrs).expect("failed to create window"));
-        let context = softbuffer::Context::new(window.clone()).expect("failed to create graphics context");
-        self.surface = Some(
-            softbuffer::Surface::new(&context, window.clone()).expect("failed to create drawing surface"),
-        );
+        let window = Arc::new(el.create_window(attrs).expect("failed to create window"));
+        // First paint is always CPU (instant startup); GPU probe runs off-thread if enabled.
+        self.backend.attach_window(&window);
         window.request_redraw();
         self.window = Some(window);
+        self.start_gpu_probe_if_needed();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
@@ -77,6 +77,10 @@ impl ApplicationHandler for App {
             self.handle_surface_event(el, event);
             return;
         }
+        if self.render_win.win.is(wid) {
+            self.handle_render_event(el, event);
+            return;
+        }
         self.handle_main_event(el, event);
     }
 
@@ -90,7 +94,36 @@ impl ApplicationHandler for App {
             });
         };
 
+        if let Some(t) = self.poll_gpu_probe(now) {
+            schedule(t);
+        }
+        if let Some(t) = self.poll_pub_export(now) {
+            schedule(t);
+        }
+        let (_, pacer_wake) = self.tick_main_redraw_pacer(now);
+        if let Some(t) = pacer_wake {
+            schedule(t);
+        }
+        let (_, restore_wake) = self.tick_full_res_restore(now);
+        if let Some(t) = restore_wake {
+            schedule(t);
+        }
+        let (cam_moved, cam_wake) = self.tick_camera_transition(now);
+        if cam_moved {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+        if let Some(t) = cam_wake {
+            schedule(t);
+        }
+        let (_, refine_wake) = self.tick_gpu_refinement(now);
+        if let Some(t) = refine_wake {
+            schedule(t);
+        }
+
         if self.tick_tooltip() {
+            self.view.overlay_dirty = true;
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -129,6 +162,12 @@ impl ApplicationHandler for App {
             self.surf_win.win.request_redraw();
         }
         if let Some(t) = self.surf_win.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
+        if self.render_win.win.tooltip.tick_at(now) {
+            self.render_win.win.request_redraw();
+        }
+        if let Some(t) = self.render_win.win.tooltip.next_wake(now) {
             schedule(t);
         }
         if self.fields.active_job.is_some() {

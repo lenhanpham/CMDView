@@ -1,0 +1,729 @@
+//! Unit tests for renderer settings, CLI/env overrides, fallback policy, overlay alpha recovery, and WGSL validation.
+
+use crate::app::settings::{
+    resolve_renderer_preference, CliOptions, RendererPreference, Settings,
+};
+use crate::app::App;
+use crate::platform::display_has_remote_host;
+use crate::render::material::{LightPreset, MaterialPreset, QualityPreset};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[test]
+fn cli_and_env_override_priority_works() {
+    let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+
+    let c1 = CliOptions::parse_args(args(&["cmdview", "tests/C2H4.xyz"]));
+    assert_eq!(c1.renderer, None);
+    assert_eq!(c1.file, Some(PathBuf::from("tests/C2H4.xyz")));
+
+    let c2 = CliOptions::parse_args(args(&["cmdview", "--cpu", "mol.xyz"]));
+    assert_eq!(c2.renderer, Some(RendererPreference::Cpu));
+    assert_eq!(c2.file, Some(PathBuf::from("mol.xyz")));
+
+    let c3 = CliOptions::parse_args(args(&["cmdview", "--renderer=gpu", "a.pdb"]));
+    assert_eq!(c3.renderer, Some(RendererPreference::Gpu));
+    assert_eq!(c3.file, Some(PathBuf::from("a.pdb")));
+
+    let c4 = CliOptions::parse_args(args(&["cmdview", "a.pdb", "--renderer", "auto"]));
+    assert_eq!(c4.renderer, Some(RendererPreference::Auto));
+    assert_eq!(c4.file, Some(PathBuf::from("a.pdb")));
+
+    // Priority: CLI > env > saved
+    assert_eq!(
+        resolve_renderer_preference(
+            Some(RendererPreference::Cpu),
+            Some("gpu"),
+            RendererPreference::Auto
+        ),
+        RendererPreference::Cpu
+    );
+    assert_eq!(
+        resolve_renderer_preference(None, Some("gpu"), RendererPreference::Cpu),
+        RendererPreference::Gpu
+    );
+    assert_eq!(
+        resolve_renderer_preference(None, Some("invalid"), RendererPreference::Cpu),
+        RendererPreference::Cpu
+    );
+    assert_eq!(
+        resolve_renderer_preference(None, None, RendererPreference::Auto),
+        RendererPreference::Auto
+    );
+}
+
+#[test]
+fn settings_ini_roundtrip_and_corrupt_recovery() {
+    let s = Settings {
+        renderer: RendererPreference::Gpu,
+        quality: QualityPreset::Ultra,
+        light_preset: LightPreset::StudioThreePoint,
+        atom_material: MaterialPreset::Metal,
+        bond_material: MaterialPreset::Wood,
+        background_rgb: 0x112233,
+    };
+    let text = s.to_ini();
+    assert_eq!(Settings::parse_ini(&text), s);
+
+    // Corrupt lines, unknown keys, and bad hex values fall back gracefully to defaults.
+    let corrupt = "\
+        # comment\n\
+        not_a_pair\n\
+        renderer=quantum_banana\n\
+        quality=high\n\
+        background=zzzzzz\n\
+        unknown_key=12345\n";
+    let parsed = Settings::parse_ini(corrupt);
+    assert_eq!(parsed.renderer, RendererPreference::Auto);
+    assert_eq!(parsed.quality, QualityPreset::High);
+    assert_eq!(parsed.background_rgb, 0xffffff);
+}
+
+#[test]
+fn remote_x11_display_detection() {
+    assert!(!display_has_remote_host(""));
+    assert!(!display_has_remote_host(":0"));
+    assert!(!display_has_remote_host(":1.0"));
+    assert!(!display_has_remote_host("/private/tmp/com.apple.launchd/org.xquartz:0"));
+    assert!(display_has_remote_host("localhost:10.0"));
+    assert!(display_has_remote_host("192.168.1.5:0.0"));
+}
+
+#[test]
+fn info_box_reports_renderer_status() {
+    let app = App::new();
+    let (_, _, _, _, lines) = app.info_box();
+    assert!(
+        lines.iter().any(|l| l.starts_with("Renderer: CPU")),
+        "Info box should report active renderer status: {lines:?}"
+    );
+}
+
+#[cfg(feature = "gpu")]
+mod gpu_unit_tests {
+    use super::*;
+    use crate::gpu::context::LossTracker;
+    use crate::gpu::probe::{
+        decide, is_software_adapter_name, AdapterKind, AdapterSummary, ApiBackend, Decision,
+        GpuTier, ProbeInputs,
+    };
+    use crate::render::gpu::overlay::{recover_premultiplied_rgba, OVERLAY_WGSL};
+    use crate::render::{Buffers, Canvas};
+    use std::time::{Duration, Instant};
+
+    fn hardware_tier_a() -> AdapterSummary {
+        AdapterSummary {
+            name: "Discrete GPU".into(),
+            driver: "Vendor Driver".into(),
+            backend: ApiBackend::Vulkan,
+            kind: AdapterKind::DiscreteGpu,
+            max_texture_dimension_2d: 16384,
+            max_storage_buffers_per_shader_stage: 8,
+            has_compute: true,
+            supports_rgba16f_render: true,
+        }
+    }
+
+    fn base_inputs() -> ProbeInputs {
+        ProbeInputs {
+            preference: RendererPreference::Auto,
+            crash_marker: false,
+            remote_session: false,
+            allow_software_gpu: false,
+            timed_out: false,
+            adapter: Some(hardware_tier_a()),
+        }
+    }
+
+    #[test]
+    fn fallback_policy_table_covers_all_cases() {
+        // 1. Clean hardware adapter in Auto -> Tier A GPU
+        assert_eq!(
+            decide(&base_inputs()),
+            Decision::UseGpu {
+                tier: GpuTier::TierA,
+                adapter: hardware_tier_a(),
+            }
+        );
+
+        // 2. Forced CPU ignores hardware adapter
+        let mut p = base_inputs();
+        p.preference = RendererPreference::Cpu;
+        assert!(matches!(decide(&p), Decision::UseCpu { .. }));
+
+        // 3. Crash marker disables GPU in Auto, but forced GPU allows retry
+        let mut p = base_inputs();
+        p.crash_marker = true;
+        assert!(matches!(decide(&p), Decision::UseCpu { .. }));
+        p.preference = RendererPreference::Gpu;
+        assert!(matches!(decide(&p), Decision::UseGpu { tier: GpuTier::TierA, .. }));
+
+        // 4. Remote session chooses CPU in Auto, allows forced GPU
+        let mut p = base_inputs();
+        p.remote_session = true;
+        assert!(matches!(decide(&p), Decision::UseCpu { .. }));
+        p.preference = RendererPreference::Gpu;
+        assert!(matches!(decide(&p), Decision::UseGpu { .. }));
+
+        // 5. Probe timeout or no adapter -> CPU
+        let mut p = base_inputs();
+        p.timed_out = true;
+        assert!(matches!(decide(&p), Decision::UseCpu { .. }));
+        let mut p = base_inputs();
+        p.adapter = None;
+        assert!(matches!(decide(&p), Decision::UseCpu { .. }));
+
+        // 6. Software adapters (llvmpipe, lavapipe, WARP, SwiftShader, Cpu kind) -> CPU in Auto
+        for name in [
+            "llvmpipe (LLVM 19.1.0, 256 bits)",
+            "lavapipe",
+            "Microsoft Basic Render Driver",
+            "Google SwiftShader",
+            "SVGA3D; build: RELEASE",
+        ] {
+            assert!(is_software_adapter_name(name, ""), "expected software: {name}");
+            let mut p = base_inputs();
+            let mut a = hardware_tier_a();
+            a.name = name.into();
+            p.adapter = Some(a);
+            assert!(matches!(decide(&p), Decision::UseCpu { .. }), "Auto should skip {name}");
+            // Forced GPU or allow_software_gpu permits software adapter
+            p.allow_software_gpu = true;
+            assert!(matches!(decide(&p), Decision::UseGpu { .. }));
+            p.allow_software_gpu = false;
+            p.preference = RendererPreference::Gpu;
+            assert!(matches!(decide(&p), Decision::UseGpu { .. }));
+        }
+
+        // 7. Tier B (OpenGL downlevel, no compute, 4096 texture limit)
+        let mut p = base_inputs();
+        let mut gl = hardware_tier_a();
+        gl.backend = ApiBackend::Gl;
+        gl.has_compute = false;
+        gl.supports_rgba16f_render = false;
+        gl.max_texture_dimension_2d = 4096;
+        p.adapter = Some(gl.clone());
+        assert_eq!(decide(&p), Decision::UseGpu { tier: GpuTier::TierB, adapter: gl });
+
+        // 8. Below 4096 texture limit -> rejected to CPU
+        let mut p = base_inputs();
+        let mut tiny = hardware_tier_a();
+        tiny.max_texture_dimension_2d = 2048;
+        p.adapter = Some(tiny);
+        assert!(matches!(decide(&p), Decision::UseCpu { .. }));
+    }
+
+    #[test]
+    fn loss_tracker_allows_one_reinit_then_falls_back_within_60s() {
+        let mut tracker = LossTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.allow_reinit(t0));
+        assert!(!tracker.allow_reinit(t0 + Duration::from_secs(15)));
+        assert!(tracker.allow_reinit(t0 + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn overlay_black_white_alpha_recovery_is_exact() {
+        let (w, h) = (80i32, 40i32);
+        let len = (w * h) as usize;
+        let mut black = vec![0x0000_0000u32; len];
+        let mut white = vec![0x00ff_ffffu32; len];
+        let mut buf = Buffers::default();
+
+        let draw = |px: &mut [u32], buf: &mut Buffers| {
+            let mut c = Canvas { px, buf, w, h };
+            // Opaque blue button + semi-transparent dark card
+            c.rounded_rect(4, 4, 30, 20, 4.0, 0x2563eb, 0x2563eb, 1.0);
+            c.rounded_rect(40, 4, 30, 20, 4.0, 0x1f2937, 0x374151, 0.5);
+        };
+        draw(&mut black, &mut buf);
+        draw(&mut white, &mut buf);
+
+        let mut rgba = vec![0u8; len * 4];
+        recover_premultiplied_rgba(&black, &white, &mut rgba);
+
+        // Untouched corner pixel -> fully transparent
+        let p0 = 0;
+        assert_eq!(&rgba[p0..p0 + 4], &[0, 0, 0, 0]);
+
+        // Interior of opaque #2563EB button -> exact RGB, alpha 255
+        let pi = (14 * w as usize + 18) * 4;
+        assert_eq!(&rgba[pi..pi + 4], &[0x25, 0x63, 0xeb, 255]);
+
+        // Interior of 50% alpha card -> alpha ~= 128 and premultiplied RGB matches black render
+        let ps = (14 * w as usize + 54) * 4;
+        let alpha = rgba[ps + 3];
+        assert!((alpha as i32 - 128).abs() <= 2, "expected alpha ~128, got {alpha}");
+        let b_px = black[14 * w as usize + 54];
+        assert_eq!(rgba[ps], ((b_px >> 16) & 255) as u8);
+        assert_eq!(rgba[ps + 1], ((b_px >> 8) & 255) as u8);
+        assert_eq!(rgba[ps + 2], (b_px & 255) as u8);
+    }
+
+    #[test]
+    fn all_gpu_wgsl_shaders_validate_offline_with_naga() {
+        use crate::gpu::compute::density::DENSITY_WGSL;
+        use crate::gpu::compute::esp::ESP_WGSL;
+        use crate::gpu::compute::orbitals::ORBITAL_WGSL;
+        use crate::render::gpu::labels::LABELS_WGSL;
+        use crate::render::gpu::pathtrace::TRACE_WGSL;
+        use crate::render::gpu::pipelines::impostor::{AXES_WGSL, CYLINDER_WGSL, SPHERE_WGSL};
+        use crate::render::gpu::pipelines::iso_preview::ISO_PREVIEW_WGSL;
+        use crate::render::gpu::pipelines::mesh::{MESH_WGSL, OIT_RESOLVE_WGSL, OUTLINE_WGSL};
+        use crate::render::gpu::pipelines::post::POST_WGSL;
+        use crate::render::gpu::pipelines::shadow::SHADOW_WGSL;
+
+        let shaders = [
+            ("overlay.wgsl", OVERLAY_WGSL),
+            ("sphere.wgsl", SPHERE_WGSL),
+            ("cylinder.wgsl", CYLINDER_WGSL),
+            ("axes.wgsl", AXES_WGSL),
+            ("labels.wgsl", LABELS_WGSL),
+            ("mesh.wgsl", MESH_WGSL),
+            ("oit_resolve.wgsl", OIT_RESOLVE_WGSL),
+            ("outline.wgsl", OUTLINE_WGSL),
+            ("shadow.wgsl", SHADOW_WGSL),
+            ("post.wgsl", POST_WGSL),
+            ("trace.wgsl", TRACE_WGSL),
+            ("orbital.wgsl", ORBITAL_WGSL),
+            ("density.wgsl", DENSITY_WGSL),
+            ("esp.wgsl", ESP_WGSL),
+            ("iso_preview.wgsl", ISO_PREVIEW_WGSL),
+        ];
+        for (name, src) in shaders {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} failed to parse:\n{}", e.emit_to_string(src)));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name} failed naga validation: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn quad_wireframe_index_extractor_skips_interior_diagonals() {
+        use crate::render::gpu::buffers::build_quad_wireframe_indices;
+        // One quad split into two triangles ([0,1,2], [0,2,3]) -> 4 perimeter edges = 8 indices
+        let tris = [[0u32, 1, 2], [0, 2, 3]];
+        let edges = build_quad_wireframe_indices(&tris);
+        assert_eq!(edges, vec![0, 1, 1, 2, 2, 3, 3, 0]);
+    }
+
+    #[test]
+    fn gpu_headless_parity_with_cpu_when_adapter_available() {
+        use crate::app::tests::load_xyz;
+        use crate::app::Style;
+        use crate::render::gpu::{create_headless_device, GpuRenderer};
+
+        let Some((device, queue, tier)) = create_headless_device() else {
+            // Headless environment without Vulkan/GL/DX12/Metal driver: skip cleanly.
+            return;
+        };
+
+        let mut renderer = GpuRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            tier,
+        )
+        .expect("GpuRenderer creation failed on available adapter");
+
+        let mut app = load_xyz(
+            "4\n\n\
+             C  0.00  0.00  0.00\n\
+             O  1.22  0.00  0.00\n\
+             H -0.60  0.94  0.00\n\
+             H -0.60 -0.94  0.00\n",
+        );
+        app.view.show_menu = false;
+        app.view.axes = false;
+        app.view.style = Style::BallAndStick;
+        app.rotate(0.3, 0.4);
+
+        let (w, h) = (240i32, 180i32);
+        // Pure 3D CPU render (for_export = true hides collapsed menu header pill)
+        let cpu_px = app.render_offscreen_via_backend(w, h, 1.0, 1.0, true, None);
+        let gpu_px = app
+            .render_headless_gpu(&mut renderer, &device, &queue, w as u32, h as u32)
+            .expect("GPU offscreen render failed");
+
+        let mut inter = 0usize;
+        let mut union = 0usize;
+        for (&c, &g) in cpu_px.iter().zip(&gpu_px) {
+            let cm = c != 0xffffff;
+            let gm = g != 0xffffff;
+            if cm && gm {
+                inter += 1;
+            }
+            if cm || gm {
+                union += 1;
+            }
+        }
+        assert!(union > 500, "rendered scene should be non-blank (union={union})");
+        let iou = inter as f64 / union as f64;
+        assert!(
+            iou >= 0.94,
+            "GPU vs CPU silhouette IoU too low: {iou:.4} (inter={inter}, union={union})"
+        );
+    }
+
+    #[test]
+    fn gpu_compute_shell_packing_and_headless_crosscheck() {
+        use crate::chem::basis::{Orbital, Shell, ShellConvention, Spin, Wavefunction};
+        use crate::chem::esp::EspEvaluator;
+        use crate::chem::grid::FieldKind;
+        use crate::chem::orbital_eval::{auto_grid_spec, GridQuality};
+        use crate::chem::Atom;
+        use crate::gpu::compute::density::{eval_density_from_orbitals_gpu, eval_density_matrix_gpu};
+        use crate::gpu::compute::esp::eval_esp_points_gpu;
+        use crate::gpu::compute::orbitals::eval_orbital_on_grid_gpu;
+        use crate::gpu::compute::pack_wavefunction_shells;
+        use crate::render::gpu::create_headless_device;
+
+        let shells = vec![
+            Shell::new([0.0, 0.0, 0.0], 0, true, ShellConvention::Fchk, vec![3.42, 0.62], &[0.15, 0.54], true, true),
+            Shell::new([0.0, 0.0, 0.0], 1, true, ShellConvention::Fchk, vec![0.85], &[1.0], true, true),
+            Shell::new([0.0, 0.0, 1.4], 2, true, ShellConvention::Fchk, vec![0.60], &[1.0], true, true),
+            Shell::new([0.0, 0.0, 1.4], 3, false, ShellConvention::MoldenStandard, vec![0.50], &[1.0], true, true),
+            Shell::new([0.0, 0.0, 1.4], 4, true, ShellConvention::MoldenFlipFg, vec![0.40], &[1.0], true, true),
+        ];
+        let nbf: usize = shells.iter().map(Shell::nbf).sum();
+        assert_eq!(nbf, 1 + 3 + 5 + 10 + 9);
+        let mut coefs = vec![0.0; nbf];
+        coefs[0] = 0.72;
+        coefs[3] = -0.45;
+        coefs[4] = 0.25;
+        let wf = Wavefunction {
+            atoms: vec![
+                Atom { s: "O".into(), p: [0.0, 0.0, 0.0] },
+                Atom { s: "H".into(), p: [0.0, 0.0, 0.74] },
+            ],
+            coords_bohr: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]],
+            nuclear_charges: vec![8.0, 1.0],
+            shells,
+            nbf,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.5,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: "A1".into(),
+                coefs,
+            }],
+            densities: Vec::new(),
+        };
+
+        let (g_shells, g_prims) = pack_wavefunction_shells(&wf).expect("pack_wavefunction_shells");
+        assert_eq!(g_shells.len(), 5);
+        assert_eq!(g_prims.len(), 6);
+        assert_eq!(g_shells[0].meta[2], 0);
+        assert_eq!(g_shells[1].meta[2], 1);
+        assert_eq!(g_shells[2].meta[2], 4);
+        assert_eq!(g_shells[3].meta[2], 9);
+        assert_eq!(g_shells[4].meta[2], 19);
+
+        // If a Tier A GPU adapter is available, run full orbital/density/ESP GPU vs CPU f64 cross-check
+        let Some((device, queue, tier)) = create_headless_device() else {
+            return;
+        };
+        if tier != GpuTier::TierA {
+            return;
+        }
+        let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
+        let g_mo = eval_orbital_on_grid_gpu(&device, &queue, &wf, 0, spec, "MO 1".into(), None)
+            .expect("GPU orbital compute + CPU f64 validation")
+            .expect("not cancelled");
+        assert_eq!(g_mo.dims, spec.dims);
+
+        let g_dens = eval_density_from_orbitals_gpu(&device, &queue, &wf, false, spec, "Rho".into(), None)
+            .expect("GPU orbital density + CPU f64 validation")
+            .expect("not cancelled");
+        assert_eq!(g_dens.dims, spec.dims);
+
+        let dm = wf.total_density_lower_tri();
+        let g_dm = eval_density_matrix_gpu(&device, &queue, &wf, &dm, FieldKind::Density, spec, "DM".into(), None)
+            .expect("GPU density matrix + CPU f64 validation")
+            .expect("not cancelled");
+        assert_eq!(g_dm.dims, spec.dims);
+
+        let esp_eval = EspEvaluator::new(&wf, &dm);
+        let pts = vec![[1.5, 0.5, 0.2], [-1.2, 0.8, 1.0], [0.0, 2.2, 0.7]];
+        let g_esp = eval_esp_points_gpu(&device, &queue, &esp_eval, &pts, None)
+            .expect("GPU ESP + CPU f64 validation")
+            .expect("not cancelled");
+        assert_eq!(g_esp.len(), pts.len());
+    }
+}
+
+#[test]
+fn materials_and_light_rig_cover_all_presets() {
+    use crate::render::material::{LightPreset, MaterialPreset, QualityPreset, RenderSettings};
+
+    assert_eq!(MaterialPreset::ALL.len(), 19);
+    for (i, &m) in MaterialPreset::ALL.iter().enumerate() {
+        assert_eq!(m.index() as usize, i);
+        assert!(!m.label().is_empty());
+        let p = m.params();
+        assert!((0.0..=1.0).contains(&p.metallic));
+        assert!((0.01..=1.0).contains(&p.roughness));
+    }
+
+    let mut rs = RenderSettings::default();
+    assert!(!rs.uses_pbr());
+    for &lp in &LightPreset::ALL {
+        rs.light_preset = lp;
+        let rig = rs.build_light_rig();
+        let d0 = rig.lights[0].dir;
+        let l = (d0[0] * d0[0] + d0[1] * d0[1] + d0[2] * d0[2]).sqrt();
+        assert!((l - 1.0).abs() < 1e-4, "key light dir should be unit length for {lp:?}");
+    }
+    assert!(rs.uses_pbr());
+    assert_eq!(QualityPreset::Performance.next(), QualityPreset::Balanced);
+    assert_eq!(QualityPreset::Ultra.next(), QualityPreset::Performance);
+}
+
+#[test]
+fn camera_best_view_slerp_and_saved_slots_work() {
+    use crate::app::camera_views::best_view_rotation;
+    use crate::app::tests::load_xyz;
+    use crate::render::camera::Projection;
+    use std::time::{Duration, Instant};
+
+    // Planar rod elongated along Z (span 10), medium along Y (span 2), flat along X (span 0)
+    let pts = [
+        [0.0, -1.0, -5.0],
+        [0.0, 1.0, -5.0],
+        [0.0, -1.0, 5.0],
+        [0.0, 1.0, 5.0],
+    ];
+    let r = best_view_rotation(&pts);
+    // Determinant must be +1 (right-handed rotation)
+    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    assert!((det - 1.0).abs() < 1e-4, "expected proper rotation det=+1, got {det}");
+    // Longest axis (world Z) should map onto view X (|r[0][2]| ~= 1)
+    assert!(r[0][2].abs() > 0.99, "expected longest axis along view X, got {:?}", r[0]);
+    // Thinnest axis (world X) should map onto view Z (|r[2][0]| ~= 1)
+    assert!(r[2][0].abs() > 0.99, "expected thinnest axis along view Z, got {:?}", r[2]);
+
+    // Saved slot + smooth transition + projection toggle
+    let mut app = load_xyz("2\n\nFe 0 0 0\nC 2 0 0\n");
+    app.view.zoom = 1.75;
+    app.toggle_projection();
+    assert!(matches!(app.view.projection, Projection::Perspective { .. }));
+    app.save_camera_slot(0);
+
+    app.reset();
+    app.toggle_projection();
+    assert_eq!(app.view.projection, Projection::Orthographic);
+    assert!(app.recall_camera_slot(0));
+    assert!((app.view.zoom - 1.75).abs() < 1e-5);
+    assert!(matches!(app.view.projection, Projection::Perspective { .. }));
+    assert!(app.view.cam_transition.is_some());
+
+    // Advance transition to completion
+    let (changed, next) = app.tick_camera_transition(Instant::now() + Duration::from_secs(1));
+    assert!(changed);
+    assert!(next.is_none());
+    assert!(app.view.cam_transition.is_none());
+}
+
+#[test]
+fn phase4_hotkeys_render_window_tabs_and_auto_metal_work() {
+    use crate::app::render_view::RenderAction;
+    use crate::app::tests::load_xyz;
+    use crate::app::RenderTab;
+    use crate::render::material::{MaterialPreset, QualityPreset};
+    use crate::render::{Buffers, Canvas};
+    use winit::keyboard::{Key, ModifiersState};
+
+    let mut app = load_xyz("2\n\nFe 0 0 0\nC 2.1 0 0\n");
+    assert!(!app.render_win.want);
+    assert!(app.handle_main_key(&Key::Character("g".into())));
+    assert!(app.render_win.want);
+
+    let q0 = app.render_settings.quality;
+    assert!(app.handle_main_key(&Key::Character("q".into())));
+    assert_eq!(app.render_settings.quality, q0.next());
+
+    assert!(app.handle_main_key(&Key::Character("c".into())));
+    assert!(matches!(
+        app.view.projection,
+        crate::render::camera::Projection::Perspective { .. }
+    ));
+
+    // X / Shift+X camera direction hotkeys
+    assert!(app.handle_main_key(&Key::Character("x".into())));
+    assert!(app.view.cam_transition.is_some());
+    app.input.mods = ModifiersState::SHIFT;
+    assert!(app.handle_main_key(&Key::Character("y".into())));
+    assert!(app.message.contains("-Y"));
+    app.input.mods = ModifiersState::empty();
+
+    // Auto-metal assigns Metal material to Fe and keeps C on atom_material (Wood)
+    app.render_settings.atom_material = MaterialPreset::Wood;
+    app.render_settings.metal_elements_auto = true;
+    app.sync_scene_cache(false);
+    assert_eq!(app.scene_cache.atom_instances[0].material_id, MaterialPreset::Metal.index());
+    assert_eq!(app.scene_cache.atom_instances[1].material_id, MaterialPreset::Wood.index());
+
+    // Paint all 5 Render subwindow tabs cleanly without panic
+    let (w, h) = (520i32, 560i32);
+    let mut px = vec![0xffffffu32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    for tab in [
+        RenderTab::Renderer,
+        RenderTab::Materials,
+        RenderTab::Lighting,
+        RenderTab::Effects,
+        RenderTab::Camera,
+    ] {
+        assert!(app.trigger_render_action(RenderAction::Tab(tab)));
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+        app.paint_render_window(&mut canvas, 1.0);
+        let lay = app.render_layout(w, h, 1.0);
+        assert!(lay.controls.len() >= 5);
+    }
+    assert!(app.trigger_render_action(RenderAction::SetQuality(QualityPreset::High)));
+    assert_eq!(app.render_settings.quality, QualityPreset::High);
+}
+
+#[test]
+fn png_encoder_supports_rgba8_rgb16_and_rgba16_headers() {
+    use crate::io::export::{encode_png_rgb16, encode_png_rgba16, encode_png_rgba8, encode_pub_png};
+
+    let (w, h) = (8u32, 6u32);
+    let n = (w * h) as usize;
+    let srgb: Vec<[f32; 4]> = (0..n)
+        .map(|i| [i as f32 / n as f32, 0.5, 0.25, if i % 2 == 0 { 1.0 } else { 0.0 }])
+        .collect();
+
+    let cases = [
+        (encode_pub_png(w, h, &srgb, 300, false, false), 8u8, 2u8),
+        (encode_pub_png(w, h, &srgb, 300, true, false), 8u8, 6u8),
+        (encode_pub_png(w, h, &srgb, 600, false, true), 16u8, 2u8),
+        (encode_pub_png(w, h, &srgb, 600, true, true), 16u8, 6u8),
+        (encode_png_rgba8(w, h, &vec![128u8; n * 4], 300), 8u8, 6u8),
+        (encode_png_rgb16(w, h, &vec![32768u16; n * 3], 300), 16u8, 2u8),
+        (encode_png_rgba16(w, h, &vec![65535u16; n * 4], 300), 16u8, 6u8),
+    ];
+    for (bytes, exp_depth, exp_ctype) in cases {
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&bytes[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), w);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), h);
+        assert_eq!(bytes[24], exp_depth);
+        assert_eq!(bytes[25], exp_ctype);
+        assert!(bytes.windows(4).any(|c| c == b"pHYs"));
+        assert!(bytes.windows(4).any(|c| c == b"IDAT"));
+        assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"IEND");
+    }
+}
+
+#[test]
+fn sah_bvh_and_cpu_path_tracer_render_pbr_and_transparent_bg() {
+    use crate::app::tests::load_xyz;
+    use crate::render::material::{LightPreset, MaterialPreset};
+    use crate::render::raytrace::bvh::RtScene;
+    use crate::render::raytrace::cpu_tracer::trace_cpu;
+    use crate::render::raytrace::PathTraceConfig;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let mut app = load_xyz(
+        "4\n\n\
+         C  0.00  0.00  0.00\n\
+         O  1.22  0.00  0.00\n\
+         H -0.60  0.94  0.00\n\
+         H -0.60 -0.94  0.00\n",
+    );
+    app.render_settings.light_preset = LightPreset::StudioThreePoint;
+    app.render_settings.atom_material = MaterialPreset::Wood;
+    app.render_settings.bond_material = MaterialPreset::Gold;
+    app.sync_scene_cache(true);
+
+    let (w, h) = (96u32, 72u32);
+    let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+    let frame = app.build_frame(cam, &[], None);
+    let rt_scene = RtScene::from_frame(&frame);
+    assert_eq!(rt_scene.spheres.len(), 4);
+    assert!(!rt_scene.cylinders.is_empty());
+    assert!(!rt_scene.nodes.is_empty());
+
+    // Ray along -Z through origin hits central carbon atom
+    let hit = rt_scene.intersect([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 0.001, 100.0);
+    assert!(hit.is_some(), "BVH ray through origin should hit central C atom");
+    // Ray far off-axis misses cleanly
+    assert!(rt_scene.intersect([50.0, 50.0, 10.0], [0.0, 0.0, -1.0], 0.001, 100.0).is_none());
+
+    // Render with transparent background via multithreaded CPU path tracer
+    let cfg = PathTraceConfig {
+        width: w,
+        height: h,
+        samples: 4,
+        max_bounces: 2,
+        transparent_bg: true,
+        dof_aperture: 0.0,
+        dof_focus_dist: 0.0,
+        camera: cam,
+        look: app.render_settings,
+    };
+    let done = AtomicUsize::new(0);
+    let cancel = AtomicBool::new(false);
+    let img = trace_cpu(&rt_scene, &cfg, &done, &cancel).expect("CPU path trace should complete");
+    assert_eq!(img.len(), (w * h) as usize);
+    assert!(done.load(Ordering::Relaxed) >= 1);
+    // Corner pixel is transparent background; center pixel hits the molecule
+    assert!(img[0][3] < 0.01, "corner should be transparent, got alpha={}", img[0][3]);
+    let center = img[(h as usize / 2) * w as usize + (w as usize / 2)];
+    assert!(center[3] > 0.9, "center should be opaque atom hit, got alpha={}", center[3]);
+
+    // Pre-cancelled job aborts immediately and returns None
+    cancel.store(true, Ordering::Relaxed);
+    assert!(trace_cpu(&rt_scene, &cfg, &done, &cancel).is_none());
+}
+
+#[test]
+fn publication_export_modal_options_and_size_presets_work() {
+    use crate::app::tests::load_xyz;
+    use crate::render::raytrace::{PubRenderMode, PubSizePreset};
+    use crate::render::{Buffers, Canvas};
+
+    let mut app = load_xyz("2\n\nC 0 0 0\nO 1.2 0 0\n");
+    app.open_export_prompt();
+    assert!(app.dialogs.export_prompt.is_some());
+
+    let lay = app.export_box();
+    // Click Path Traced mode button
+    app.input.mouse = ((lay.mode_r[2].0 + 4) as f32, (lay.mode_r[2].1 + 4) as f32);
+    assert!(app.export_click_options());
+    assert_eq!(app.dialogs.export_mode, PubRenderMode::PathTraced);
+
+    // Click Slide 16:9 preset
+    app.input.mouse = ((lay.size_r[4].0 + 4) as f32, (lay.size_r[4].1 + 4) as f32);
+    assert!(app.export_click_options());
+    assert_eq!(app.dialogs.export_size_preset, PubSizePreset::Slide16x9);
+    let (sw, sh, _, _) = app.export_dims_for_preset(300, PubSizePreset::Slide16x9);
+    assert_eq!((sw, sh), (3840, 2160));
+
+    // Toggle Transparent BG and 16-bit
+    app.input.mouse = ((lay.transparent_r.0 + 4) as f32, (lay.transparent_r.1 + 4) as f32);
+    assert!(app.export_click_options());
+    assert!(app.dialogs.export_transparent);
+    app.input.mouse = ((lay.bit16_r.0 + 4) as f32, (lay.bit16_r.1 + 4) as f32);
+    assert!(app.export_click_options());
+    assert!(app.dialogs.export_bit16);
+
+    // Paint main scene with upgraded export modal open
+    let (w, h) = (900i32, 700i32);
+    let mut px = vec![0xffffffu32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+    app.paint(&mut canvas);
+}

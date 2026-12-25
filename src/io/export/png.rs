@@ -4,19 +4,112 @@ use std::path::Path;
 
 pub fn encode_png(w: u32, h: u32, px: &[u32], dpi: u32) -> Vec<u8> {
     assert_eq!(px.len(), (w as usize) * (h as usize));
-    let row_bytes = (w as usize) * 3;
+    let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for &c in px {
+        raw.push(((c >> 16) & 255) as u8);
+        raw.push(((c >> 8) & 255) as u8);
+        raw.push((c & 255) as u8);
+    }
+    encode_png_raw(w, h, 8, 2, 3, &raw, dpi)
+}
+
+/// Encode 8-bit RGBA PNG (`IHDR` color type 6, bit depth 8) with transparent background support.
+pub fn encode_png_rgba8(w: u32, h: u32, rgba: &[u8], dpi: u32) -> Vec<u8> {
+    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    encode_png_raw(w, h, 8, 6, 4, rgba, dpi)
+}
+
+/// Encode 16-bit RGB PNG (`IHDR` color type 2, bit depth 16, big-endian channels).
+pub fn encode_png_rgb16(w: u32, h: u32, rgb16: &[u16], dpi: u32) -> Vec<u8> {
+    assert_eq!(rgb16.len(), (w as usize) * (h as usize) * 3);
+    let mut raw = Vec::with_capacity(rgb16.len() * 2);
+    for &v in rgb16 {
+        raw.extend_from_slice(&v.to_be_bytes());
+    }
+    encode_png_raw(w, h, 16, 2, 6, &raw, dpi)
+}
+
+/// Encode 16-bit RGBA PNG (`IHDR` color type 6, bit depth 16, big-endian channels).
+pub fn encode_png_rgba16(w: u32, h: u32, rgba16: &[u16], dpi: u32) -> Vec<u8> {
+    assert_eq!(rgba16.len(), (w as usize) * (h as usize) * 4);
+    let mut raw = Vec::with_capacity(rgba16.len() * 2);
+    for &v in rgba16 {
+        raw.extend_from_slice(&v.to_be_bytes());
+    }
+    encode_png_raw(w, h, 16, 6, 8, &raw, dpi)
+}
+
+/// Convert sRGB `[r, g, b, a]` floats in `[0, 1]` and encode as 8/16-bit RGB/RGBA PNG.
+pub fn encode_pub_png(
+    w: u32,
+    h: u32,
+    srgb_rgba: &[[f32; 4]],
+    dpi: u32,
+    transparent: bool,
+    bit16: bool,
+) -> Vec<u8> {
+    assert_eq!(srgb_rgba.len(), (w as usize) * (h as usize));
+    match (transparent, bit16) {
+        (false, false) => {
+            let mut raw = Vec::with_capacity(srgb_rgba.len() * 3);
+            for &[r, g, b, _] in srgb_rgba {
+                raw.push((r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                raw.push((g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                raw.push((b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+            encode_png_raw(w, h, 8, 2, 3, &raw, dpi)
+        }
+        (true, false) => {
+            let mut raw = Vec::with_capacity(srgb_rgba.len() * 4);
+            for &[r, g, b, a] in srgb_rgba {
+                raw.push((r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                raw.push((g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                raw.push((b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                raw.push((a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+            encode_png_rgba8(w, h, &raw, dpi)
+        }
+        (false, true) => {
+            let mut rgb16 = Vec::with_capacity(srgb_rgba.len() * 3);
+            for &[r, g, b, _] in srgb_rgba {
+                rgb16.push((r.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+                rgb16.push((g.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+                rgb16.push((b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+            }
+            encode_png_rgb16(w, h, &rgb16, dpi)
+        }
+        (true, true) => {
+            let mut rgba16 = Vec::with_capacity(srgb_rgba.len() * 4);
+            for &[r, g, b, a] in srgb_rgba {
+                rgba16.push((r.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+                rgba16.push((g.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+                rgba16.push((b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+                rgba16.push((a.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+            }
+            encode_png_rgba16(w, h, &rgba16, dpi)
+        }
+    }
+}
+
+fn encode_png_raw(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    bpp: usize,
+    raw: &[u8],
+    dpi: u32,
+) -> Vec<u8> {
+    let row_bytes = (w as usize) * bpp;
+    assert_eq!(raw.len(), row_bytes * (h as usize));
     let mut filtered = Vec::with_capacity((row_bytes + 1) * h as usize);
     for y in 0..h as usize {
-        // Bộ lọc Sub (1): lưu hiệu với điểm ảnh ngay bên trái để tối ưu nén vùng nền và chuyển sắc
+        // PNG Sub filter (1): subtract the byte `bpp` bytes to the left
         filtered.push(1);
-        let row = &px[y * w as usize..(y + 1) * w as usize];
-        let (mut pr, mut pg, mut pb) = (0u8, 0u8, 0u8);
-        for &c in row {
-            let (r, g, b) = ((c >> 16 & 255) as u8, (c >> 8 & 255) as u8, (c & 255) as u8);
-            filtered.push(r.wrapping_sub(pr));
-            filtered.push(g.wrapping_sub(pg));
-            filtered.push(b.wrapping_sub(pb));
-            (pr, pg, pb) = (r, g, b);
+        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
+        for i in 0..row_bytes {
+            let left = if i >= bpp { row[i - bpp] } else { 0 };
+            filtered.push(row[i].wrapping_sub(left));
         }
     }
 
@@ -27,8 +120,8 @@ pub fn encode_png(w: u32, h: u32, px: &[u32], dpi: u32) -> Vec<u8> {
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&w.to_be_bytes());
     ihdr[4..8].copy_from_slice(&h.to_be_bytes());
-    ihdr[8] = 8; // 8-bit mỗi kênh
-    ihdr[9] = 2; // RGB
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
     push_chunk(&mut out, *b"IHDR", &ihdr);
 
     // Khai báo mật độ điểm ảnh (pixel/mét = dpi / 0.0254) cho ảnh xuất bản
@@ -46,6 +139,19 @@ pub fn encode_png(w: u32, h: u32, px: &[u32], dpi: u32) -> Vec<u8> {
 
 pub fn save_png(path: &Path, w: u32, h: u32, px: &[u32], dpi: u32) -> Result<(), String> {
     let bytes = encode_png(w, h, px, dpi);
+    std::fs::write(path, bytes).map_err(|e| format!("Failed to write PNG: {e}"))
+}
+
+pub fn save_pub_png(
+    path: &Path,
+    w: u32,
+    h: u32,
+    srgb_rgba: &[[f32; 4]],
+    dpi: u32,
+    transparent: bool,
+    bit16: bool,
+) -> Result<(), String> {
+    let bytes = encode_pub_png(w, h, srgb_rgba, dpi, transparent, bit16);
     std::fs::write(path, bytes).map_err(|e| format!("Failed to write PNG: {e}"))
 }
 

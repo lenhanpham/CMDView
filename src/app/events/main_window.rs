@@ -13,20 +13,27 @@ impl App {
                 self.spectra.win.close();
                 self.uvvis.win.close();
                 self.surf_win.win.close();
+                self.render_win.win.close();
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {}
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.cancel_dynamic_res();
+                self.reset_gpu_refinement();
+                self.request_main_redraw_immediate();
+                return;
+            }
             WindowEvent::DroppedFile(path) => self.open(&path),
-            WindowEvent::ModifiersChanged(m) => self.input.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.input.mods = m.state();
+                return;
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x as f32, position.y as f32);
                 let (dx, dy) = (x - self.input.mouse.0, y - self.input.mouse.1);
                 self.input.mouse = (x, y);
                 if self.traj_mouse_move() || self.export_mouse_move() {
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
+                    self.request_main_redraw_immediate();
                     return;
                 }
                 let Some(button) = self.input.drag else {
@@ -34,9 +41,7 @@ impl App {
                         || self.dialogs.traj_prompt.is_some()
                         || self.dialogs.error_prompt.is_some();
                     if self.update_menu_hover() || modal_open {
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
+                        self.request_main_redraw_immediate();
                     }
                     return;
                 };
@@ -47,6 +52,12 @@ impl App {
                 } else {
                     self.rotate(dy * 0.01, dx * 0.01);
                 }
+                self.view.cam_transition = None;
+                self.reset_gpu_refinement();
+                let now = std::time::Instant::now();
+                self.begin_interactive_camera_motion(now);
+                self.request_main_redraw_paced(now);
+                return;
             }
             WindowEvent::CursorLeft { .. } => {
                 let mut redraw = self.view.menu_hover.take().is_some();
@@ -62,39 +73,41 @@ impl App {
                     redraw = true;
                 }
                 if redraw {
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
+                    self.request_main_redraw_immediate();
                 }
                 return;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
-                    self.view.menu_focus = None;
+                    let focus_cleared = self.view.menu_focus.take().is_some();
                     if button == MouseButton::Left && (self.traj_mouse_down() || self.export_mouse_down()) {
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
+                        self.request_main_redraw_immediate();
                         return;
                     }
                     if self.dialogs.traj_prompt.is_none() && self.dialogs.export_prompt.is_none() {
                         self.input.drag = Some(button);
                     }
                     self.input.moved = 0.0;
+                    if focus_cleared {
+                        self.request_main_redraw_immediate();
+                    }
+                    return;
                 } else {
                     if button == MouseButton::Left && (self.traj_mouse_up() || self.export_mouse_up()) {
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
+                        self.request_main_redraw_immediate();
                         return;
                     }
                     self.input.drag = None;
                     if self.input.moved < 5.0 {
+                        self.cancel_dynamic_res();
                         if button == MouseButton::Left {
                             self.click();
                         } else if button == MouseButton::Right {
                             self.right_click();
                         }
+                    } else {
+                        self.schedule_full_res_restore(std::time::Instant::now());
+                        return;
                     }
                 }
             }
@@ -105,6 +118,11 @@ impl App {
                 };
                 // Giới hạn mức thu phóng
                 self.view.zoom = (self.view.zoom * (steps * 0.1).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.reset_gpu_refinement();
+                let now = std::time::Instant::now();
+                self.begin_interactive_camera_motion(now);
+                self.request_main_redraw_paced(now);
+                return;
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.dismiss_error_on_key(&event.logical_key) {

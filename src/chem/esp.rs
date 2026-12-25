@@ -15,19 +15,19 @@ const MAX_L_SUM: usize = 8; // Supports up to g-g shell pairs (4 + 4)
 const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 165
 
 /// One pre-contracted Gaussian primitive pair with Hermite Coulomb weights `D_{t,u,v}`.
-struct HermitePair {
-    p: [f64; 3],
-    gamma: f64,
-    l_sum: usize,
+pub(crate) struct HermitePair {
+    pub(crate) p: [f64; 3],
+    pub(crate) gamma: f64,
+    pub(crate) l_sum: usize,
     /// Non-zero `(t, u, v, weight)` entries (sparse for fast evaluation).
-    terms: Vec<(u8, u8, u8, f64)>,
+    pub(crate) terms: Vec<(u8, u8, u8, f64)>,
 }
 
 /// Pre-contracted wavefunction density ready for fast ESP evaluation at arbitrary points.
 pub(crate) struct EspEvaluator {
-    nuc_coords: Vec<[f64; 3]>,
-    nuc_charges: Vec<f64>,
-    pairs: Vec<HermitePair>,
+    pub(crate) nuc_coords: Vec<[f64; 3]>,
+    pub(crate) nuc_charges: Vec<f64>,
+    pub(crate) pairs: Vec<HermitePair>,
 }
 
 impl EspEvaluator {

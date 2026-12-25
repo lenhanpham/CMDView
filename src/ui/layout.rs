@@ -50,6 +50,11 @@ pub(crate) struct SpectraLayout {
 pub(crate) struct ExportBoxLayout {
     pub(crate) box_r: Rect,
     pub(crate) field_r: Rect,
+    pub(crate) mode_r: [Rect; 3],
+    pub(crate) size_r: [Rect; 5],
+    pub(crate) samples_r: [Rect; 4],
+    pub(crate) transparent_r: Rect,
+    pub(crate) bit16_r: Rect,
     pub(crate) ok_r: Rect,
     pub(crate) cancel_r: Rect,
 }

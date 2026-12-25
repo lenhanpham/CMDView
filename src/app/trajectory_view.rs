@@ -120,11 +120,13 @@ impl App {
         let need_rebuild_atoms = self.mol.atoms.len() != natom;
         if need_rebuild_atoms {
             self.mol.atoms = traj.symbols.iter().map(|s| Atom { s: s.clone(), p: [0.0; 3] }).collect();
+            self.mol.elem_cache_dirty = true;
         }
         let origin = self.mol.origin;
         for (a, &p) in self.mol.atoms.iter_mut().zip(&self.traj.frame_buf) {
             a.p = sub(p, origin);
         }
+        self.bump_geometry_rev();
         if extras.cell.is_some() {
             self.mol.cell = extras.cell;
         }

@@ -1,6 +1,8 @@
 //! Bộ kiểm thử cấp ứng dụng cho `App`.
 
+mod gpu_fallback_tests;
 mod interaction_tests;
+mod perf_golden_tests;
 mod render_tests;
 mod surface_tests;
 mod trajectory_tests;

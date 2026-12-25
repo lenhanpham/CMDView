@@ -28,8 +28,20 @@ impl App {
                 self.confirm_export_prompt();
             } else if rect::contains(lay.cancel_r, self.input.mouse) || !rect::contains(lay.box_r, self.input.mouse) {
                 self.dialogs.export_prompt = None;
+            } else {
+                self.export_click_options();
             }
             return;
+        }
+        if self.dialogs.pub_job.is_some() {
+            let (card_r, cancel_r) = self.export_progress_card();
+            if rect::contains(cancel_r, self.input.mouse) {
+                self.cancel_pub_export();
+                return;
+            }
+            if rect::contains(card_r, self.input.mouse) {
+                return;
+            }
         }
         if self.view.show_info {
             self.input.last_bond_click = None;
@@ -42,6 +54,7 @@ impl App {
             self.input.last_bond_click = None;
             return;
         }
+        self.ensure_projected();
         let atom = self.hit_atom();
         let bond = self.hit_bond();
         match (atom, bond) {
@@ -49,11 +62,13 @@ impl App {
                 self.input.last_bond_click = None;
                 if self.input.pick.len() == 4 { self.input.pick.clear(); }
                 if !self.input.pick.contains(&i) { self.input.pick.push(i); }
+                self.bump_style_rev();
             }
             (Some((i, _)), None) => {
                 self.input.last_bond_click = None;
                 if self.input.pick.len() == 4 { self.input.pick.clear(); }
                 if !self.input.pick.contains(&i) { self.input.pick.push(i); }
+                self.bump_style_rev();
             }
             (_, Some((n, _))) => {
                 let now = Instant::now();
@@ -77,10 +92,14 @@ impl App {
                     }
                     self.input.last_bond_click = Some((n, now));
                 }
+                self.bump_topology_rev();
             }
             (None, None) => {
                 self.input.last_bond_click = None;
-                self.input.pick.clear();
+                if !self.input.pick.is_empty() {
+                    self.input.pick.clear();
+                    self.bump_style_rev();
+                }
             }
         }
     }
@@ -108,6 +127,7 @@ impl App {
             }
             return;
         }
+        self.ensure_projected();
         let Some((n, zb)) = self.hit_bond() else { return };
         if let Some((_, za)) = self.hit_atom() {
             if za >= zb { return; }
@@ -115,5 +135,6 @@ impl App {
         // Nhấp chuột phải vào liên kết để xóa liên kết đó
         self.mol.bonds.remove(n);
         self.input.last_bond_click = None;
+        self.bump_topology_rev();
     }
 }

@@ -125,7 +125,7 @@ fn shell_offsets(shells: &[Shell]) -> Vec<usize> {
 }
 
 /// Evaluate a single molecular orbital at a Cartesian Bohr point.
-#[cfg(test)]
+#[cfg(any(test, feature = "gpu"))]
 pub(crate) fn eval_orbital_at_point(wf: &Wavefunction, mo_idx: usize, p: [f64; 3]) -> f64 {
     let Some(mo) = wf.orbitals.get(mo_idx) else {
         return 0.0;
@@ -151,7 +151,7 @@ pub(crate) fn eval_orbital_at_point(wf: &Wavefunction, mo_idx: usize, p: [f64; 3
 }
 
 /// Evaluate a packed lower-triangular density matrix `phi^T P phi` at a Cartesian Bohr point.
-#[cfg(test)]
+#[cfg(any(test, feature = "gpu"))]
 pub(crate) fn eval_density_matrix_at_point(
     wf: &Wavefunction,
     lower_tri: &[f64],

@@ -1,8 +1,15 @@
 //! Hành động xuất PNG độ phân giải cao, tọa độ cấu trúc, bảng CSV và ảnh phổ IR.
 
-use super::App;
+use super::{App, PubExportJob};
 use crate::io::export;
+use crate::render::raytrace::bvh::RtScene;
+use crate::render::raytrace::cpu_tracer::trace_cpu;
+use crate::render::raytrace::{PathTraceConfig, PubRenderMode};
 use crate::render::{Buffers, Canvas};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 impl App {
     pub(crate) fn open_file_dialog(&mut self) {
@@ -125,21 +132,13 @@ impl App {
 
 
     /// Kết xuất ảnh độ phân giải cao theo mật độ `dpi` (mặc định 300 DPI) chỉ cho vùng chứa đối tượng hiển thị
+    #[allow(dead_code)]
     pub(crate) fn render_publication(&mut self, dpi: u32) -> (u32, u32, Vec<u32>) {
         let (cx_rel, cy_rel, _, _, k_screen) = self.export_bounds();
         let (out_w, out_h, ratio) = self.export_dims(dpi);
         let pub_scale = (self.scale() * ratio).max(1.0);
         let export_cam = Some((k_screen * ratio, -cx_rel * ratio, -cy_rel * ratio));
-
-        let mut px = vec![0xffffffu32; (out_w * out_h) as usize];
-        let mut buf = Buffers::default();
-        buf.reset(px.len());
-        let saved_view = std::mem::take(&mut self.view.projected);
-        {
-            let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: out_w, h: out_h };
-            self.paint_scene(&mut canvas, pub_scale, ratio, true, export_cam);
-        }
-        self.view.projected = saved_view;
+        let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, export_cam);
         (out_w as u32, out_h as u32, px)
     }
 
@@ -152,11 +151,379 @@ impl App {
             return;
         };
         let dpi = dpi.clamp(36, 2400);
-        let (w, h, px) = self.render_publication(dpi);
-        self.message = match export::save_png(&path, w, h, &px, dpi) {
-            Ok(()) => format!("Exported PNG ({w}x{h}, {dpi} DPI): {}", path.display()),
-            Err(e) => e,
+        self.start_publication_export(path, dpi);
+    }
+
+    /// Execute or launch the configured publication export (Fast Raster, Tiled HQ Raster, or GPU/CPU Path Traced).
+    pub(crate) fn start_publication_export(&mut self, path: PathBuf, dpi: u32) {
+        let preset = self.dialogs.export_size_preset;
+        let mode = self.dialogs.export_mode;
+        let samples = self.dialogs.export_samples;
+        let transparent = self.dialogs.export_transparent;
+        let bit16 = self.dialogs.export_bit16;
+        let (out_w, out_h, ratio, cam_ov) = self.export_dims_for_preset(dpi, preset);
+        let (w_u32, h_u32) = (out_w as u32, out_h as u32);
+        let pub_scale = (self.scale() * ratio).max(1.0);
+
+        match mode {
+            PubRenderMode::FastRaster => {
+                if !transparent && !bit16 {
+                    let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
+                    self.message = match export::save_png(&path, w_u32, h_u32, &px, dpi) {
+                        Ok(()) => format!("Exported PNG ({w_u32}x{h_u32}, {dpi} DPI): {}", path.display()),
+                        Err(e) => e,
+                    };
+                } else {
+                    let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
+                    let srgb_rgba = rgb_u32_to_pub_rgba(&px, transparent);
+                    self.message = match export::save_pub_png(&path, w_u32, h_u32, &srgb_rgba, dpi, transparent, bit16) {
+                        Ok(()) => format!(
+                            "Exported {} PNG ({w_u32}x{h_u32}, {dpi} DPI): {}",
+                            pub_format_tag(transparent, bit16),
+                            path.display()
+                        ),
+                        Err(e) => e,
+                    };
+                }
+            }
+
+            PubRenderMode::HqRaster => {
+                #[cfg(feature = "gpu")]
+                let gpu_result = self.try_render_gpu_tiled_hq(out_w, out_h, ratio, cam_ov, samples, transparent);
+                #[cfg(not(feature = "gpu"))]
+                let gpu_result: Option<Result<Vec<[f32; 4]>, String>> = None;
+
+                let srgb_rgba = match gpu_result {
+                    Some(Ok(img)) => img,
+                    Some(Err(err)) => {
+                        crate::platform::log_error(&format!("GPU Tiled HQ failed ({err}); falling back to CPU"));
+                        self.render_cpu_supersampled(out_w, out_h, pub_scale, ratio, cam_ov, transparent)
+                    }
+                    None => self.render_cpu_supersampled(out_w, out_h, pub_scale, ratio, cam_ov, transparent),
+                };
+                self.message = match export::save_pub_png(&path, w_u32, h_u32, &srgb_rgba, dpi, transparent, bit16) {
+                    Ok(()) => format!(
+                        "Exported HQ {} PNG ({w_u32}x{h_u32}, {dpi} DPI): {}",
+                        pub_format_tag(transparent, bit16),
+                        path.display()
+                    ),
+                    Err(e) => e,
+                };
+            }
+
+            PubRenderMode::PathTraced => {
+                self.cancel_pub_export();
+                self.sync_scene_cache(true);
+                let camera = self.make_camera(out_w, out_h, ratio, Some(cam_ov));
+                let show_surfaces = self
+                    .fields
+                    .surfaces
+                    .iter()
+                    .any(|s| s.visible && !s.meshes.is_empty());
+                let rt_scene = {
+                    let surface_draws = self.build_surface_draws(show_surfaces);
+                    let frame = self.build_frame(camera, &surface_draws, None);
+                    RtScene::from_frame(&frame)
+                };
+                let cfg = PathTraceConfig {
+                    width: w_u32,
+                    height: h_u32,
+                    samples: samples.clamp(4, 1024),
+                    max_bounces: 3,
+                    transparent_bg: transparent,
+                    dof_aperture: 0.0,
+                    dof_focus_dist: 0.0,
+                    camera,
+                    look: self.render_settings,
+                };
+
+                // Prefer GPU compute path tracer on Tier A GPU; fall back seamlessly to identical multithreaded Rust CPU path tracer
+                #[cfg(feature = "gpu")]
+                if self.backend.is_tier_a() {
+                    if let super::render_backend::RenderBackend::Gpu(gpu) = &self.backend {
+                        match crate::render::gpu::pathtrace::GpuPathTraceJob::new(
+                            &gpu.ctx.device,
+                            &gpu.ctx.queue,
+                            &rt_scene,
+                            cfg,
+                        ) {
+                            Ok(job) => {
+                                self.dialogs.pub_job = Some(PubExportJob::GpuPathTrace {
+                                    path,
+                                    w: w_u32,
+                                    h: h_u32,
+                                    dpi,
+                                    transparent,
+                                    bit16,
+                                    job: Box::new(job),
+                                });
+                                self.message = format!("Path tracing on GPU ({w_u32}x{h_u32}, {samples} spp)...");
+                                self.view.overlay_dirty = true;
+                                return;
+                            }
+                            Err(err) => {
+                                crate::platform::log_error(&format!("GPU path tracer init failed ({err}); using CPU path tracer"));
+                            }
+                        }
+                    }
+                }
+
+                // CPU multithreaded path tracer (identical BVH, lighting, materials, glass refraction)
+                let total_tiles = (w_u32 as usize).div_ceil(32) * (h_u32 as usize).div_ceil(32);
+                let tiles_done = Arc::new(AtomicUsize::new(0));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let td_bg = tiles_done.clone();
+                let c_bg = cancel.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let img = trace_cpu(&rt_scene, &cfg, &td_bg, &c_bg);
+                    let _ = tx.send(img);
+                });
+                self.dialogs.pub_job = Some(PubExportJob::CpuPathTrace {
+                    path,
+                    w: w_u32,
+                    h: h_u32,
+                    dpi,
+                    transparent,
+                    bit16,
+                    tiles_done,
+                    total_tiles: total_tiles.max(1),
+                    cancel,
+                    rx,
+                });
+                self.message = format!("Path tracing on CPU ({w_u32}x{h_u32}, {samples} spp)...");
+                self.view.overlay_dirty = true;
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn try_render_gpu_tiled_hq(
+        &mut self,
+        out_w: i32,
+        out_h: i32,
+        ratio: f32,
+        cam_ov: (f32, f32, f32),
+        samples: u32,
+        transparent: bool,
+    ) -> Option<Result<Vec<[f32; 4]>, String>> {
+        if !self.backend.is_gpu() {
+            return None;
+        }
+        self.sync_scene_cache(true);
+        let camera = self.make_camera(out_w, out_h, ratio, Some(cam_ov));
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty());
+        let backend = std::mem::take(&mut self.backend);
+        let res = if let super::render_backend::RenderBackend::Gpu(gpu) = &backend {
+            let surface_draws = self.build_surface_draws(show_surfaces);
+            let frame = self.build_frame(camera, &surface_draws, None);
+            Some(crate::render::gpu::tiled::render_tiled_hq(
+                &gpu.ctx.device,
+                &gpu.ctx.queue,
+                gpu.ctx.tier,
+                gpu.ctx.adapter.max_texture_dimension_2d,
+                &frame,
+                out_w as u32,
+                out_h as u32,
+                samples,
+                transparent,
+            ))
+        } else {
+            None
         };
+        self.backend = backend;
+        res
+    }
+
+    fn render_cpu_supersampled(
+        &mut self,
+        out_w: i32,
+        out_h: i32,
+        pub_scale: f32,
+        ratio: f32,
+        cam_ov: (f32, f32, f32),
+        transparent: bool,
+    ) -> Vec<[f32; 4]> {
+        // 2x supersampling when image fits comfortably in memory (<= 3000 px), else direct
+        if out_w <= 3000 && out_h <= 3000 {
+            let (sw, sh) = (out_w * 2, out_h * 2);
+            let ss_ov = (cam_ov.0 * 2.0, cam_ov.1 * 2.0, cam_ov.2 * 2.0);
+            let hi = self.render_offscreen_via_backend(sw, sh, pub_scale * 2.0, ratio * 2.0, true, Some(ss_ov));
+            let mut out = vec![[0.0f32; 4]; (out_w * out_h) as usize];
+            for y in 0..out_h as usize {
+                for x in 0..out_w as usize {
+                    let mut acc = [0.0f32; 4];
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let c = hi[(y * 2 + dy) * sw as usize + (x * 2 + dx)];
+                            let is_bg = transparent && c == 0xffffff;
+                            if !is_bg {
+                                acc[0] += ((c >> 16) & 255) as f32 / 255.0;
+                                acc[1] += ((c >> 8) & 255) as f32 / 255.0;
+                                acc[2] += (c & 255) as f32 / 255.0;
+                                acc[3] += 1.0;
+                            }
+                        }
+                    }
+                    let a = acc[3] * 0.25;
+                    if transparent {
+                        if acc[3] > 0.0 {
+                            out[y * out_w as usize + x] = [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], a];
+                        } else {
+                            out[y * out_w as usize + x] = [0.0, 0.0, 0.0, 0.0];
+                        }
+                    } else {
+                        out[y * out_w as usize + x] = [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25, 1.0];
+                    }
+                }
+            }
+            out
+        } else {
+            let px = self.render_offscreen_via_backend(out_w, out_h, pub_scale, ratio, true, Some(cam_ov));
+            rgb_u32_to_pub_rgba(&px, transparent)
+        }
+    }
+
+    /// Return `(done, total, label)` if an async publication export job is currently running.
+    pub(crate) fn pub_export_progress(&self) -> Option<(usize, usize, &'static str)> {
+        match self.dialogs.pub_job.as_ref()? {
+            PubExportJob::CpuPathTrace { tiles_done, total_tiles, .. } => {
+                Some((tiles_done.load(Ordering::Relaxed), *total_tiles, "Path Tracing (CPU)"))
+            }
+            #[cfg(feature = "gpu")]
+            PubExportJob::GpuPathTrace { job, .. } => {
+                let (d, t) = job.progress();
+                Some((d, t, "Path Tracing (GPU)"))
+            }
+        }
+    }
+
+    pub(crate) fn cancel_pub_export(&mut self) -> bool {
+        let Some(job) = self.dialogs.pub_job.take() else {
+            return false;
+        };
+        match job {
+            PubExportJob::CpuPathTrace { cancel, .. } => {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            #[cfg(feature = "gpu")]
+            PubExportJob::GpuPathTrace { .. } => {}
+        }
+        self.message = "Cancelled publication export".into();
+        self.view.overlay_dirty = true;
+        true
+    }
+
+    /// Advance GPU batched path-trace or poll CPU path-trace background thread from `about_to_wait`.
+    pub(crate) fn poll_pub_export(&mut self, now: Instant) -> Option<Instant> {
+        let job = self.dialogs.pub_job.take()?;
+        match job {
+            PubExportJob::CpuPathTrace {
+                path,
+                w,
+                h,
+                dpi,
+                transparent,
+                bit16,
+                tiles_done,
+                total_tiles,
+                cancel,
+                rx,
+            } => match rx.try_recv() {
+                Ok(Some(img)) => {
+                    self.message = match export::save_pub_png(&path, w, h, &img, dpi, transparent, bit16) {
+                        Ok(()) => format!(
+                            "Exported Path-Traced {} PNG ({w}x{h}, {dpi} DPI): {}",
+                            pub_format_tag(transparent, bit16),
+                            path.display()
+                        ),
+                        Err(e) => e,
+                    };
+                    self.request_main_redraw_immediate();
+                    None
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.message = "Publication export cancelled".into();
+                    self.request_main_redraw_immediate();
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.dialogs.pub_job = Some(PubExportJob::CpuPathTrace {
+                        path,
+                        w,
+                        h,
+                        dpi,
+                        transparent,
+                        bit16,
+                        tiles_done,
+                        total_tiles,
+                        cancel,
+                        rx,
+                    });
+                    self.view.overlay_dirty = true;
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    Some(now + Duration::from_millis(50))
+                }
+            },
+            #[cfg(feature = "gpu")]
+            PubExportJob::GpuPathTrace {
+                path,
+                w,
+                h,
+                dpi,
+                transparent,
+                bit16,
+                mut job,
+            } => {
+                let step_res = if let super::render_backend::RenderBackend::Gpu(gpu) = &self.backend {
+                    job.step(&gpu.ctx.device, &gpu.ctx.queue)
+                } else {
+                    Err("GPU backend no longer active".into())
+                };
+                match step_res {
+                    Err(err) => {
+                        self.message = format!("GPU path trace failed: {err}");
+                        self.request_main_redraw_immediate();
+                        None
+                    }
+                    Ok(()) if job.is_done() => {
+                        let img = job.take_output();
+                        self.message = match export::save_pub_png(&path, w, h, &img, dpi, transparent, bit16) {
+                            Ok(()) => format!(
+                                "Exported Path-Traced {} PNG ({w}x{h}, {dpi} DPI): {}",
+                                pub_format_tag(transparent, bit16),
+                                path.display()
+                            ),
+                            Err(e) => e,
+                        };
+                        self.request_main_redraw_immediate();
+                        None
+                    }
+                    Ok(()) => {
+                        self.dialogs.pub_job = Some(PubExportJob::GpuPathTrace {
+                            path,
+                            w,
+                            h,
+                            dpi,
+                            transparent,
+                            bit16,
+                            job,
+                        });
+                        self.view.overlay_dirty = true;
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                        Some(now + Duration::from_millis(16))
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn save_coordinates(&mut self) {
@@ -201,4 +568,30 @@ impl App {
         self.message = msg;
     }
 
+}
+
+fn rgb_u32_to_pub_rgba(px: &[u32], transparent: bool) -> Vec<[f32; 4]> {
+    px.iter()
+        .map(|&c| {
+            if transparent && c == 0xffffff {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                [
+                    ((c >> 16) & 255) as f32 / 255.0,
+                    ((c >> 8) & 255) as f32 / 255.0,
+                    (c & 255) as f32 / 255.0,
+                    1.0,
+                ]
+            }
+        })
+        .collect()
+}
+
+fn pub_format_tag(transparent: bool, bit16: bool) -> &'static str {
+    match (transparent, bit16) {
+        (false, false) => "RGB8",
+        (true, false) => "RGBA8",
+        (false, true) => "RGB16",
+        (true, true) => "RGBA16",
+    }
 }

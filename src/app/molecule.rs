@@ -5,6 +5,72 @@ use crate::chem::bonds::{self, Bond, Method};
 use crate::chem::{cross, dot, len, sub};
 
 impl App {
+    pub(crate) fn bump_geometry_rev(&mut self) {
+        self.scene_cache.revs.geometry = self.scene_cache.revs.geometry.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn bump_topology_rev(&mut self) {
+        self.scene_cache.revs.topology = self.scene_cache.revs.topology.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn bump_style_rev(&mut self) {
+        self.scene_cache.revs.style = self.scene_cache.revs.style.wrapping_add(1).max(1);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bump_label_rev(&mut self) {
+        self.scene_cache.revs.labels = self.scene_cache.revs.labels.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn sync_atom_cache(&mut self) {
+        if !self.mol.elem_cache_dirty && self.mol.elem_cache.len() == self.mol.atoms.len() {
+            return;
+        }
+        self.mol.elem_cache.clear();
+        self.mol.elem_cache.reserve(self.mol.atoms.len());
+        for a in &self.mol.atoms {
+            let (color, cov, vdw) = crate::chem::element(&a.s);
+            let lum = 0.299 * (color >> 16 & 255) as f32
+                + 0.587 * (color >> 8 & 255) as f32
+                + 0.114 * (color & 255) as f32;
+            let text_color = if lum < 110.0 { 0xffffff } else { 0x101418 };
+            self.mol.elem_cache.push(super::AtomElemCache {
+                color,
+                cov,
+                vdw,
+                is_h: a.s == "H",
+                text_color,
+            });
+        }
+        self.mol.elem_cache_dirty = false;
+        self.mol.label_cache.clear();
+    }
+
+    pub(crate) fn sync_label_cache(&mut self) {
+        let mode = (self.view.symbols, self.view.numbers);
+        if self.mol.label_cache.len() == self.mol.atoms.len() && self.mol.label_cache_mode == mode {
+            return;
+        }
+        self.mol.label_cache.clear();
+        self.mol.label_cache.reserve(self.mol.atoms.len());
+        for (i, a) in self.mol.atoms.iter().enumerate() {
+            if a.s == "H" {
+                self.mol.label_cache.push(String::new());
+            } else {
+                let mut s = String::new();
+                if mode.0 {
+                    s.push_str(&a.s);
+                }
+                if mode.1 {
+                    use std::fmt::Write;
+                    let _ = write!(s, "{}", i + 1);
+                }
+                self.mol.label_cache.push(s);
+            }
+        }
+        self.mol.label_cache_mode = mode;
+    }
+
     pub(crate) fn rebuild_pairs(&mut self) {
         self.mol.pair_grid.find_pairs(&self.mol.atoms, &mut self.mol.pairs);
     }
@@ -12,6 +78,7 @@ impl App {
     pub(crate) fn perceive(&mut self) {
         self.mol.bonds = bonds::perceive(&self.mol.atoms, &self.mol.pairs, &self.mol.file_bonds, self.mol.method);
         self.input.last_bond_click = None;
+        self.bump_topology_rev();
     }
 
     pub(crate) fn measure(&self) -> String {
@@ -66,6 +133,7 @@ impl App {
                 dative: false,
                 side: [0.0; 3],
             });
+            self.bump_topology_rev();
         }
         self.input.pick.clear();
         self.input.last_bond_click = None;

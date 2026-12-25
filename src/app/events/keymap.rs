@@ -33,6 +33,36 @@ impl App {
             Key::Character("a" | "A") => self.view.axes = !self.view.axes,
             Key::Character("u" | "U") => self.view.show_cell = !self.view.show_cell,
             Key::Character("k" | "K") => self.view.kekule = !self.view.kekule,
+            Key::Character("g" | "G") => self.toggle_render_window(),
+            Key::Character("q" | "Q") => self.cycle_quality_preset(),
+            Key::Character("c" | "C") => self.toggle_projection(),
+            Key::Character("x" | "X") => {
+                use crate::render::camera::CameraDirection;
+                let dir = if self.input.mods.shift_key() {
+                    CameraDirection::NegX
+                } else {
+                    CameraDirection::PosX
+                };
+                self.view_along_direction(dir);
+            }
+            Key::Character("y" | "Y") => {
+                use crate::render::camera::CameraDirection;
+                let dir = if self.input.mods.shift_key() {
+                    CameraDirection::NegY
+                } else {
+                    CameraDirection::PosY
+                };
+                self.view_along_direction(dir);
+            }
+            Key::Character("z" | "Z") => {
+                use crate::render::camera::CameraDirection;
+                let dir = if self.input.mods.shift_key() {
+                    CameraDirection::NegZ
+                } else {
+                    CameraDirection::PosZ
+                };
+                self.view_along_direction(dir);
+            }
             Key::Character("\u{0002}") => self.add_bond(),
             Key::Character("b" | "B") if self.input.mods.control_key() => self.add_bond(),
             Key::Character("b" | "B") => self.cycle_method(),
@@ -112,6 +142,9 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Escape) => {
+                if self.cancel_pub_export() {
+                    return true;
+                }
                 self.view.show_info = false;
                 self.input.pick.clear();
                 self.clear_menu_tooltip();

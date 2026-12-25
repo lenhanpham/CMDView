@@ -1,13 +1,19 @@
 //! Dựng cảnh 3D (nguyên tử, liên kết, vector dao động, ô mạng đơn vị, nhãn, trục, overlay) và chọn đối tượng.
 
 use super::{App, Style};
-use crate::chem::{dot, element, len, sub};
 use crate::io::formats;
 use crate::io::trajectory::Program;
+use crate::render::camera::Camera;
 use crate::render::mesh_raster::{MeshMaterial, OutlineSpec};
+use crate::render::scene::{
+    ArrowSet, AtomInstance, AtomRadiusStyle, BondInstance, BondKind, IsoPreviewSpec, LabelSet,
+    SceneFrame, SurfaceDraw,
+};
 use crate::render::Canvas;
-use crate::surface::TransparencyMode;
+use crate::surface::{LobeMode, TransparencyMode};
 use crate::ui::px;
+use std::sync::Arc;
+use winit::window::Window;
 
 impl App {
     pub(crate) fn rotate(&mut self, ax: f32, ay: f32) {
@@ -22,14 +28,477 @@ impl App {
         }
     }
 
-    pub(crate) fn visible(&self, i: usize) -> bool { self.view.show_h || self.mol.atoms[i].s != "H" }
+    pub(crate) fn visible(&self, i: usize) -> bool {
+        self.view.show_h || self.mol.atoms[i].s != "H"
+    }
 
+    pub(crate) fn make_camera(
+        &self,
+        w: i32,
+        h: i32,
+        ratio: f32,
+        export_override: Option<(f32, f32, f32)>,
+    ) -> Camera {
+        Camera {
+            rot: self.view.rot,
+            zoom: self.view.zoom,
+            pan: self.view.pan,
+            size: self.view.size,
+            projection: self.view.projection,
+            viewport: (w, h),
+            ratio,
+            export_override,
+        }
+    }
 
+    fn atom_radius_style(&self) -> AtomRadiusStyle {
+        match self.view.style {
+            Style::BallAndStick => AtomRadiusStyle::BallAndStick,
+            Style::Sphere => AtomRadiusStyle::Sphere,
+            Style::Stick => AtomRadiusStyle::Stick,
+        }
+    }
+
+    /// Synchronize cached world-space atom, bond, label, and surface color buffers (rebuilt only on revision change).
+    pub(crate) fn sync_scene_cache(&mut self, for_export: bool) {
+        self.sync_atom_cache();
+        if self.view.symbols || self.view.numbers {
+            self.sync_label_cache();
+        }
+        self.scene_cache.revs.surfaces = self.fields.surface_rev;
+
+        // Compact fingerprint of picked atom indices (at most 4 atoms)
+        let mut pick_sig: u64 = 0;
+        if !for_export {
+            for &idx in &self.input.pick {
+                pick_sig = pick_sig.wrapping_mul(1_000_003).wrapping_add(idx as u64 + 1);
+            }
+        }
+
+        // 1. Rebuild AtomInstances only when geometry, show_h, pick state, material, or export mode changed
+        let atom_mat_idx = self.render_settings.atom_material.index();
+        let auto_metal = self.render_settings.metal_elements_auto;
+        let metal_mat_idx = crate::render::material::MaterialPreset::Metal.index();
+        let atoms_dirty = self.scene_cache.atoms_geom_rev != self.scene_cache.revs.geometry
+            || self.scene_cache.atom_instances.len() != self.mol.atoms.len()
+            || self.scene_cache.atoms_show_h != self.view.show_h
+            || self.scene_cache.atoms_for_export != for_export
+            || self.scene_cache.atoms_pick_sig != pick_sig
+            || self.scene_cache.atoms_mat_idx != atom_mat_idx
+            || self.scene_cache.atoms_auto_metal != auto_metal;
+        if atoms_dirty {
+            let show_h = self.view.show_h;
+            let pick = &self.input.pick;
+            self.scene_cache.atom_instances.clear();
+            self.scene_cache
+                .atom_instances
+                .reserve(self.mol.atoms.len());
+            for (i, (a, ec)) in self.mol.atoms.iter().zip(&self.mol.elem_cache).enumerate() {
+                let material_id = if auto_metal && crate::chem::is_metal(&a.s) {
+                    metal_mat_idx
+                } else {
+                    atom_mat_idx
+                };
+                self.scene_cache.atom_instances.push(AtomInstance {
+                    pos: a.p,
+                    color: ec.color,
+                    cov: ec.cov,
+                    vdw: ec.vdw,
+                    text_color: ec.text_color,
+                    is_h: ec.is_h,
+                    visible: show_h || !ec.is_h,
+                    picked: !for_export && !pick.is_empty() && pick.contains(&i),
+                    material_id,
+                });
+            }
+            self.scene_cache.atoms_geom_rev = self.scene_cache.revs.geometry;
+            self.scene_cache.atoms_show_h = show_h;
+            self.scene_cache.atoms_for_export = for_export;
+            self.scene_cache.atoms_pick_sig = pick_sig;
+            self.scene_cache.atoms_mat_idx = atom_mat_idx;
+            self.scene_cache.atoms_auto_metal = auto_metal;
+        }
+
+        // 2. Rebuild BondInstances only when topology, kekule, or PBC clipping changed
+        let clip_pbc = self.mol.cell.is_some()
+            && self.traj.trajectory.as_ref().is_some_and(|t| {
+                matches!(t.program, Program::Dcd | Program::Xtc | Program::Gro)
+            });
+        let bonds_dirty = self.scene_cache.bonds_topo_rev != self.scene_cache.revs.topology
+            || self.scene_cache.bond_instances.len() != self.mol.bonds.len()
+            || self.scene_cache.bonds_kekule != self.view.kekule
+            || self.scene_cache.bonds_clip_pbc != clip_pbc;
+        if bonds_dirty {
+            let kekule = self.view.kekule;
+            self.scene_cache.bond_instances.clear();
+            self.scene_cache
+                .bond_instances
+                .reserve(self.mol.bonds.len());
+            for b in &self.mol.bonds {
+                let kind = if b.dative {
+                    BondKind::Dative
+                } else if b.aromatic && !kekule {
+                    BondKind::Aromatic
+                } else {
+                    BondKind::Solid(b.order)
+                };
+                let max_pbc_dist = if clip_pbc {
+                    (self.mol.elem_cache[b.a].cov + self.mol.elem_cache[b.b].cov + 1.0).max(3.5)
+                } else {
+                    0.0
+                };
+                self.scene_cache.bond_instances.push(BondInstance {
+                    a: b.a as u32,
+                    b: b.b as u32,
+                    side: b.side,
+                    kind,
+                    max_pbc_dist,
+                });
+            }
+            self.scene_cache.bonds_topo_rev = self.scene_cache.revs.topology;
+            self.scene_cache.bonds_kekule = kekule;
+            self.scene_cache.bonds_clip_pbc = clip_pbc;
+        }
+
+        // 3. Synchronize surface color buffers (mapped colors cached by key; uniform colors updated in-place)
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty())
+            && !self.surfaces_hidden_by_motion();
+        if !show_surfaces {
+            self.scene_cache.surface_color_keys.clear();
+            self.scene_cache.surface_colors.clear();
+            return;
+        }
+
+        let mut slot = 0usize;
+        for surf in &self.fields.surfaces {
+            if !surf.visible {
+                continue;
+            }
+            let app = &surf.appearance;
+            for (mi, mesh) in surf.meshes.iter().enumerate() {
+                if mesh.is_empty() {
+                    continue;
+                }
+                if slot >= self.scene_cache.surface_colors.len() {
+                    self.scene_cache.surface_colors.push(Vec::new());
+                    self.scene_cache.surface_color_keys.push(None);
+                }
+                if surf.is_mapped() && mesh.val.len() == mesh.pos.len() {
+                    let key = Some((
+                        surf.id,
+                        mi,
+                        mesh.val.len(),
+                        app.colormap as u8,
+                        app.map_min.to_bits(),
+                        app.map_max.to_bits(),
+                        app.colormap_reverse,
+                    ));
+                    if self.scene_cache.surface_color_keys[slot] != key {
+                        let buf = &mut self.scene_cache.surface_colors[slot];
+                        buf.clear();
+                        buf.reserve(mesh.val.len());
+                        for &val in &mesh.val {
+                            buf.push(app.colormap.sample_value(
+                                val,
+                                app.map_min,
+                                app.map_max,
+                                app.colormap_reverse,
+                            ));
+                        }
+                        self.scene_cache.surface_color_keys[slot] = key;
+                    }
+                } else {
+                    let col = if mesh.sign >= 0 {
+                        app.pos_color
+                    } else {
+                        app.neg_color
+                    };
+                    let buf = &mut self.scene_cache.surface_colors[slot];
+                    if buf.len() == 1 {
+                        buf[0] = col;
+                    } else {
+                        buf.clear();
+                        buf.push(col);
+                    }
+                    self.scene_cache.surface_color_keys[slot] = None;
+                }
+                slot += 1;
+            }
+        }
+        self.scene_cache.surface_colors.truncate(slot);
+        self.scene_cache.surface_color_keys.truncate(slot);
+    }
+
+    pub(crate) fn build_surface_draws(&self, show_surfaces: bool) -> Vec<SurfaceDraw<'_>> {
+        if !show_surfaces {
+            return Vec::new();
+        }
+        let dragging_iso_surf = if self.backend.is_gpu() && self.surf_win.drag == Some(super::SurfaceDrag::Iso) {
+            self.fields.selected_surface
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(self.scene_cache.surface_colors.len());
+        let mut slot = 0usize;
+        for (surf_idx, surf) in self.fields.surfaces.iter().enumerate() {
+            if !surf.visible {
+                continue;
+            }
+            let app = &surf.appearance;
+            for mesh in &surf.meshes {
+                if mesh.is_empty() {
+                    continue;
+                }
+                if dragging_iso_surf == Some(surf_idx) {
+                    slot += 1;
+                    continue;
+                }
+                let material = MeshMaterial {
+                    opacity: app.opacity,
+                    ambient: app.ambient,
+                    diffuse: app.diffuse,
+                    specular: app.specular,
+                    shininess: app.shininess,
+                    rim_strength: app.rim_strength,
+                    cel_bands: app.cel_bands,
+                    mesh_overlay: app.mesh_overlay,
+                    flat_shading: app.flat_shading,
+                    all_layers: app.layer_mode == TransparencyMode::AllLayers,
+                    surface_id: 0,
+                };
+                let outline = OutlineSpec {
+                    enabled: app.outline,
+                    width_px: app.outline_width,
+                    color: app.outline_color,
+                };
+                out.push(SurfaceDraw {
+                    pos: &mesh.pos,
+                    nrm: &mesh.nrm,
+                    tri: &mesh.tri,
+                    colors: &self.scene_cache.surface_colors[slot],
+                    material,
+                    outline,
+                    wireframe: app.wireframe,
+                    dots: app.dots,
+                });
+                slot += 1;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn build_frame<'a>(
+        &'a self,
+        camera: Camera,
+        surfaces: &'a [SurfaceDraw<'a>],
+        bands_override: Option<usize>,
+    ) -> SceneFrame<'a> {
+        let arrows = if self.vib.vectors {
+            self.vib
+                .vibrations
+                .as_ref()
+                .zip(self.vib.mode)
+                .and_then(|(vib, idx)| vib.modes.get(idx))
+                .map(|mode| ArrowSet {
+                    disp: &mode.disp,
+                    color: if mode.freq_cm1 < 0.0 { 0xdc2626 } else { 0x2563eb },
+                    scale: 0.55 + self.vib.amp * 1.4,
+                })
+        } else {
+            None
+        };
+        let cell_corners = if self.view.show_cell {
+            self.mol
+                .cell
+                .and_then(formats::cell_vectors)
+                .map(|vecs| super::cell_corners(vecs, self.mol.origin))
+        } else {
+            None
+        };
+        let labels = (self.view.symbols || self.view.numbers).then_some(LabelSet {
+            texts: &self.mol.label_cache,
+        });
+        let iso_preview = if self.backend.is_gpu()
+            && self.surf_win.drag == Some(super::SurfaceDrag::Iso)
+            && !self.surfaces_hidden_by_motion()
+        {
+            self.fields.active_surface().and_then(|surf| {
+                if !surf.visible {
+                    return None;
+                }
+                let grid = self.fields.grids.get(surf.field_idx)?;
+                let app = &surf.appearance;
+                Some(IsoPreviewSpec {
+                    grid,
+                    mol_origin_ang: self.mol.origin,
+                    iso: surf.iso,
+                    lobe_mode: match app.lobe_mode {
+                        LobeMode::Both => 0,
+                        LobeMode::PositiveOnly => 1,
+                        LobeMode::NegativeOnly => 2,
+                    },
+                    pos_color: app.pos_color,
+                    neg_color: app.neg_color,
+                    opacity: app.opacity,
+                    ambient: app.ambient,
+                    diffuse: app.diffuse,
+                    specular: app.specular,
+                    shininess: app.shininess,
+                    rim_strength: app.rim_strength,
+                })
+            })
+        } else {
+            None
+        };
+        SceneFrame {
+            camera,
+            atoms: &self.scene_cache.atom_instances,
+            atom_style: self.atom_radius_style(),
+            bonds: &self.scene_cache.bond_instances,
+            arrows,
+            cell_corners,
+            labels,
+            surfaces,
+            iso_preview,
+            show_axes: self.view.axes,
+            ui_scale: self.scale(),
+            look: &self.render_settings,
+            revs: self.scene_cache.revs,
+            bands_override,
+        }
+    }
+
+    /// Render the main live window through `RenderBackend`.
+    pub(crate) fn draw_window_via_backend(
+        &mut self,
+        window: &Arc<Window>,
+        w: i32,
+        h: i32,
+        scale: f32,
+        dynamic_div: i32,
+        sample_index: u32,
+    ) -> super::render_backend::DrawOutcome {
+        self.sync_scene_cache(false);
+        let camera = self.make_camera(w, h, 1.0, None);
+        self.view.last_k = camera.ortho_params().0;
+        self.view.last_size = (w, h);
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty())
+            && !self.surfaces_hidden_by_motion();
+        // On GPU, axes triad & letters are rendered by GPU Pass 4, so rotating never dirties the CPU UI overlay.
+        let overlay_dirty = self.view.overlay_dirty;
+        let draw_axes_in_overlay = !self.backend.is_gpu();
+        let mut backend = std::mem::take(&mut self.backend);
+        let outcome = {
+            let surface_draws = self.build_surface_draws(show_surfaces);
+            let frame = self.build_frame(camera, &surface_draws, None);
+            backend.draw_window(window, &frame, dynamic_div, sample_index, overlay_dirty, |canvas| {
+                self.paint_scene_overlay(canvas, scale, false, show_surfaces, draw_axes_in_overlay);
+            })
+        };
+        self.backend = backend;
+        if matches!(outcome, super::render_backend::DrawOutcome::Presented(_)) {
+            self.view.overlay_dirty = false;
+        }
+        outcome
+    }
+
+    /// Render an offscreen publication image through `RenderBackend`.
+    pub(crate) fn render_offscreen_via_backend(
+        &mut self,
+        w: i32,
+        h: i32,
+        scale: f32,
+        ratio: f32,
+        for_export: bool,
+        export_cam: Option<(f32, f32, f32)>,
+    ) -> Vec<u32> {
+        self.sync_scene_cache(for_export);
+        let camera = self.make_camera(w, h, ratio, export_cam);
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty())
+            && !self.surfaces_hidden_by_motion();
+        let mut backend = std::mem::take(&mut self.backend);
+        let px = {
+            let surface_draws = self.build_surface_draws(show_surfaces);
+            let frame = self.build_frame(camera, &surface_draws, None);
+            backend.render_offscreen(w, h, &frame, |canvas| {
+                self.paint_scene_overlay(canvas, scale, for_export, show_surfaces, true);
+            })
+        };
+        self.backend = backend;
+        px
+    }
+
+    #[cfg(test)]
     pub(crate) fn paint(&mut self, canvas: &mut Canvas) {
         let scale = self.scale();
         self.paint_scene(canvas, scale, 1.0, false, None);
     }
 
+    /// Render the 3D scene at `1/div` resolution and upscale, keeping 2D HUD overlays at full native resolution.
+    #[cfg(test)]
+    pub(crate) fn paint_dynamic(&mut self, canvas: &mut Canvas, div: i32) {
+        let scale = self.scale();
+        self.sync_scene_cache(false);
+        let camera = self.make_camera(canvas.w, canvas.h, 1.0, None);
+        self.view.last_k = camera.ortho_params().0;
+        self.view.last_size = (canvas.w, canvas.h);
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty())
+            && !self.surfaces_hidden_by_motion();
+        let mut backend = std::mem::take(&mut self.backend);
+        {
+            let surface_draws = self.build_surface_draws(show_surfaces);
+            let frame = self.build_frame(camera, &surface_draws, None);
+            backend.draw_into_canvas(canvas, &frame, div, |c| {
+                self.paint_scene_overlay(c, scale, false, show_surfaces, true);
+            });
+        }
+        self.backend = backend;
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn render_headless_gpu(
+        &mut self,
+        renderer: &mut crate::render::gpu::GpuRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u32>, String> {
+        self.sync_scene_cache(true);
+        let camera = self.make_camera(w as i32, h as i32, 1.0, None);
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty());
+        let surface_draws = self.build_surface_draws(show_surfaces);
+        let frame = self.build_frame(camera, &surface_draws, None);
+        renderer.render_offscreen_rgb(device, queue, w, h, &frame)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paint_with_bands(&mut self, canvas: &mut Canvas, max_bands: usize) {
+        let scale = self.scale();
+        self.paint_into_canvas(canvas, scale, 1.0, false, None, Some(max_bands));
+    }
+
+    #[cfg(test)]
     pub(crate) fn paint_scene(
         &mut self,
         canvas: &mut Canvas,
@@ -38,200 +507,79 @@ impl App {
         for_export: bool,
         export_cam: Option<(f32, f32, f32)>,
     ) {
-        let (w, h) = (canvas.w as f32, canvas.h as f32);
-        let (k, pan_x, pan_y) = if let Some((ek, ex, ey)) = export_cam {
-            (ek, ex, ey)
-        } else {
-            (w.min(h) / 2.0 / self.view.size * self.view.zoom, self.view.pan.0 * ratio, self.view.pan.1 * ratio)
-        };
+        self.paint_into_canvas(canvas, scale, ratio, for_export, export_cam, None);
+    }
+
+    #[cfg(test)]
+    fn paint_into_canvas(
+        &mut self,
+        canvas: &mut Canvas,
+        scale: f32,
+        ratio: f32,
+        for_export: bool,
+        export_cam: Option<(f32, f32, f32)>,
+        bands_override: Option<usize>,
+    ) {
+        self.sync_scene_cache(for_export);
+        let camera = self.make_camera(canvas.w, canvas.h, ratio, export_cam);
         if !for_export {
-            self.view.last_k = k;
+            self.view.last_k = camera.ortho_params().0;
             self.view.last_size = (canvas.w, canvas.h);
         }
-        let mut atom_colors = Vec::with_capacity(self.mol.atoms.len());
-        let mut atom_cov = Vec::with_capacity(self.mol.atoms.len());
-        self.view.projected = self.mol.atoms.iter().map(|a| {
-            let v = self.view.rot.map(|row| dot(row, a.p));
-            let (color, cov, vdw) = element(&a.s);
-            atom_colors.push(color);
-            atom_cov.push(cov);
-            let r = match self.view.style {
-                Style::BallAndStick => k * cov * 0.4,
-                Style::Sphere => k * vdw,
-                Style::Stick => (k * 0.08).max(0.5 * ratio),
-            };
-            (w / 2.0 + pan_x + v[0] * k, h / 2.0 + pan_y - v[1] * k, v[2] * k, r)
-        }).collect();
-        // Vẽ tất cả nguyên tử trước (từ xa tới gần), sau đó vẽ các liên kết trụ 3D theo bộ đệm độ sâu
-        let mut atoms: Vec<usize> = (0..self.view.projected.len()).filter(|&i| self.visible(i)).collect();
-        atoms.sort_by(|&a, &b| self.view.projected[a].2.total_cmp(&self.view.projected[b].2));
-        let outlined = self.view.style != Style::Stick;
-        for &i in &atoms {
-            let (x, y, z, r) = self.view.projected[i];
-            let color = atom_colors[i];
-            let picked = !for_export && self.input.pick.contains(&i);
-            canvas.ball(x, y, z, r, color, picked, outlined, ratio);
-        }
-        if self.view.style != Style::Sphere {
-            let clip_pbc = self.mol.cell.is_some()
-                && self.traj.trajectory.as_ref().is_some_and(|t| {
-                    matches!(t.program, Program::Dcd | Program::Xtc | Program::Gro)
-                });
-            let mut bond_order: Vec<usize> = (0..self.mol.bonds.len())
-                .filter(|&n| {
-                    let b = &self.mol.bonds[n];
-                    if !(self.visible(b.a) && self.visible(b.b)) {
-                        return false;
-                    }
-                    if clip_pbc {
-                        let max_d = (atom_cov[b.a] + atom_cov[b.b] + 1.0).max(3.5);
-                        if len(sub(self.mol.atoms[b.a].p, self.mol.atoms[b.b].p)) > max_d {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .collect();
-            bond_order.sort_by(|&m, &n| {
-                let zm = self.view.projected[self.mol.bonds[m].a].2 + self.view.projected[self.mol.bonds[m].b].2;
-                let zn = self.view.projected[self.mol.bonds[n].a].2 + self.view.projected[self.mol.bonds[n].b].2;
-                zm.total_cmp(&zn)
-            });
-            for n in bond_order {
-                let bond = &self.mol.bonds[n];
-                let (va, vb) = (self.view.projected[bond.a], self.view.projected[bond.b]);
-                let (ca, cb) = (atom_colors[bond.a], atom_colors[bond.b]);
-                let (dx, dy, dz) = (vb.0 - va.0, vb.1 - va.1, vb.2 - va.2);
-                // Pháp tuyến trên màn hình vuông góc với trục liên kết, hướng về phía `side`
-                let side = self.view.rot.map(|row| dot(row, bond.side));
-                let l = dx.hypot(dy);
-                let (mut nx, mut ny) = if l > 1e-3 {
-                    (-dy / l, dx / l)
-                } else {
-                    let sl = side[0].hypot(side[1]);
-                    if sl > 1e-3 { (side[0] / sl, -side[1] / sl) } else { (1.0, 0.0) }
-                };
-                if nx * side[0] - ny * side[1] < 0.0 { (nx, ny) = (-nx, -ny); }
-                let mut stroke = |off: f32, width: f32, from: f32, to: f32, c0: u32, c1: u32| {
-                    let p = |t: f32| [va.0 + dx * t + nx * off * k, va.1 + dy * t + ny * off * k, va.2 + dz * t];
-                    canvas.cylinder(p(from), p(to), (k * width).max(1.0), c0, c1);
-                };
-                if bond.dative {
-                    // Liên kết cho-nhận / trạng thái chuyển tiếp: dạng nét đứt dọc trục 3D
-                    const DASHES: [(f32, f32); 7] = [
-                        (0.03, 0.11), (0.17, 0.25), (0.31, 0.39), (0.46, 0.54),
-                        (0.61, 0.69), (0.75, 0.83), (0.89, 0.97),
-                    ];
-                    for (from, to) in DASHES {
-                        let (c0, c1) = if to <= 0.5 { (ca, ca) } else if from >= 0.5 { (cb, cb) } else { (ca, cb) };
-                        stroke(0.0, 0.11, from, to, c0, c1);
-                    }
-                } else if bond.aromatic && !self.view.kekule {
-                    stroke(0.0, 0.13, 0.0, 1.0, ca, cb);
-                    stroke(0.2, 0.06, 0.125, 0.275, ca, ca);
-                    stroke(0.2, 0.06, 0.4, 0.6, ca, cb);
-                    stroke(0.2, 0.06, 0.725, 0.875, cb, cb);
-                } else {
-                    match bond.order {
-                        // Hai nét bằng nhau, đối xứng qua trục, luôn vuông góc với hướng nhìn
-                        2 => { for off in [-0.1, 0.1] { stroke(off, 0.085, 0.0, 1.0, ca, cb); } }
-                        3 => { for off in [-0.15, 0.0, 0.15] { stroke(off, 0.075, 0.0, 1.0, ca, cb); } }
-                        _ => stroke(0.0, 0.16, 0.0, 1.0, ca, cb),
-                    }
-                }
-            }
-        }
-        // Mũi tên 3D biểu diễn vector dịch chuyển của mode dao động (tùy chọn [Vec], hỗ trợ xuất PNG)
-        if self.vib.vectors {
-            if let (Some(vib), Some(idx)) = (&self.vib.vibrations, self.vib.mode) {
-                if let Some(mode) = vib.modes.get(idx) {
-                    let arrow_color = if mode.freq_cm1 < 0.0 { 0xdc2626 } else { 0x2563eb };
-                    let arrow_scale = 0.55 + self.vib.amp * 1.4;
-                    let shaft_w = (k * 0.075).max(1.8 * ratio);
-                    let head_w = (k * 0.065).max(1.5 * ratio);
-                    for (i, d) in mode.disp.iter().enumerate() {
-                        if i >= self.view.projected.len() || !self.visible(i) { continue; }
-                        let mag = len(*d);
-                        if mag < 0.08 { continue; }
-                        let va = self.view.projected[i];
-                        let rv = self.view.rot.map(|row| dot(row, *d));
-                        let len_px = arrow_scale * k;
-                        let (vx, vy, vz) = (rv[0] * len_px, -rv[1] * len_px, rv[2] * len_px);
-                        let start = [va.0, va.1, va.2];
-                        let tip = [va.0 + vx, va.1 + vy, va.2 + vz];
-                        canvas.cylinder(start, tip, shaft_w, arrow_color, arrow_color);
-                        // Đầu mũi tên 3D hai cánh vuông góc trục chiếu
-                        let l2 = vx.hypot(vy);
-                        if l2 > 1e-2 {
-                            let (ux, uy) = (vx / l2, vy / l2);
-                            let (px, py) = (-uy, ux);
-                            let back_len = (0.22 * k).min(l2 * 0.45);
-                            let side_len = back_len * 0.48;
-                            let back_z = vz * (back_len / l2.max(1e-3)).min(0.45);
-                            for sgn in [-1.0f32, 1.0] {
-                                let barb = [
-                                    tip[0] - ux * back_len + px * side_len * sgn,
-                                    tip[1] - uy * back_len + py * side_len * sgn,
-                                    tip[2] - back_z,
-                                ];
-                                canvas.cylinder(tip, barb, head_w, arrow_color, arrow_color);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if self.view.symbols || self.view.numbers {
-            for &i in &atoms {
-                let a = &self.mol.atoms[i];
-                if a.s == "H" { continue; }
-                let (vx, vy, vz, vr) = self.view.projected[i];
-                let symbol = if self.view.symbols { a.s.as_str() } else { "" };
-                let number = if self.view.numbers { (i + 1).to_string() } else { String::new() };
-                let label = format!("{symbol}{number}");
-                let c = atom_colors[i];
-                let lum = 0.299 * (c >> 16 & 255) as f32 + 0.587 * (c >> 8 & 255) as f32 + 0.114 * (c & 255) as f32;
-                let text_color = if lum < 110.0 { 0xffffff } else { 0x101418 };
-                let label_r = match self.view.style {
-                    Style::BallAndStick | Style::Sphere => vr,
-                    Style::Stick => k * atom_cov[i] * 0.4,
-                };
-                canvas.text_on_ball(&label, text_color, label_r, vx, vy, vz, vr);
-            }
-        }
-        // Vẽ khung ô mạng đơn vị (12 cạnh, kiểm tra độ sâu theo bộ đệm z và hỗ trợ xuất PNG)
-        if self.view.show_cell {
-            if let Some([va, vb, vc]) = self.mol.cell.and_then(formats::cell_vectors) {
-                let mut corners = [[0.0f32; 3]; 8];
-                for idx in 0..8usize {
-                    let fa = (idx & 1) as f32;
-                    let fb = ((idx >> 1) & 1) as f32;
-                    let fc = ((idx >> 2) & 1) as f32;
-                    let world = [
-                        fa * va[0] + fb * vb[0] + fc * vc[0] - self.mol.origin[0],
-                        fa * va[1] + fb * vb[1] + fc * vc[1] - self.mol.origin[1],
-                        fa * va[2] + fb * vb[2] + fc * vc[2] - self.mol.origin[2],
-                    ];
-                    let v = self.view.rot.map(|row| dot(row, world));
-                    corners[idx] = [w / 2.0 + pan_x + v[0] * k, h / 2.0 + pan_y - v[1] * k, v[2] * k];
-                }
-                const EDGES: [(usize, usize); 12] = [
-                    (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3),
-                    (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7),
-                ];
-                let edge_w = (1.5 * ratio).max(1.2);
-                for (a, b) in EDGES {
-                    canvas.line_3d(corners[a], corners[b], edge_w, 0x64748b);
-                }
-            }
-        }
-        let show_surfaces = self.fields.surfaces.iter().any(|s| s.visible && !s.meshes.is_empty())
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty())
             && !self.surfaces_hidden_by_motion();
-        if show_surfaces {
-            self.paint_surfaces_3d(canvas, w, h, k, pan_x, pan_y, ratio);
-        } else {
-            canvas.resolve();
+        let mut backend = std::mem::take(&mut self.backend);
+        {
+            let surface_draws = self.build_surface_draws(show_surfaces);
+            let frame = self.build_frame(camera, &surface_draws, bands_override);
+            backend.draw_into_canvas(canvas, &frame, 1, |c| {
+                self.paint_scene_overlay(c, scale, for_export, show_surfaces, true);
+            });
         }
+        self.backend = backend;
+        #[cfg(test)]
+        if !for_export {
+            self.ensure_projected();
+        }
+    }
+
+    /// Compute screen-space atom projections on demand (used for click picking and tests, never per live frame).
+    pub(crate) fn ensure_projected(&mut self) {
+        let (w, h) = self.view.last_size;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        self.sync_atom_cache();
+        let cam = self.make_camera(w, h, 1.0, None);
+        let (k, _, _) = cam.ortho_params();
+        self.view.last_k = k;
+        let style = self.view.style;
+        self.view.projected.clear();
+        self.view.projected.reserve(self.mol.atoms.len());
+        for (a, ec) in self.mol.atoms.iter().zip(&self.mol.elem_cache) {
+            let p = cam.project_ortho(a.p);
+            let r = match style {
+                Style::BallAndStick => k * ec.cov * 0.4,
+                Style::Sphere => k * ec.vdw,
+                Style::Stick => (k * 0.08).max(0.5),
+            };
+            self.view.projected.push((p[0], p[1], p[2], r));
+        }
+    }
+
+    fn paint_scene_overlay(
+        &self,
+        canvas: &mut Canvas,
+        scale: f32,
+        for_export: bool,
+        show_surfaces: bool,
+        draw_axes: bool,
+    ) {
+        let h = canvas.h as f32;
         // Trục tọa độ ở góc dưới trái, vẽ trước lớp menu để không đè lên nút menu
         let unit = scale;
         let origin = (60.0 * unit, h - 60.0 * unit);
@@ -240,7 +588,7 @@ impl App {
             .map(|(n, (name, color))| (self.view.rot[0][n], -self.view.rot[1][n], self.view.rot[2][n], name, color))
             .collect();
         triad.sort_by(|a, b| a.2.total_cmp(&b.2));
-        if self.view.axes {
+        if draw_axes && self.view.axes {
             for &(dx, dy, _, _, color) in &triad {
                 let tip = (origin.0 + dx * 40.0 * unit, origin.1 + dy * 40.0 * unit);
                 canvas.line_2d(origin, tip, 3.0 * unit, color);
@@ -406,21 +754,131 @@ impl App {
         }
         if !for_export {
             if let Some(input) = &self.dialogs.export_prompt {
+                use crate::app::dialogs::export_png::EXPORT_SAMPLE_CHOICES;
+                use crate::render::raytrace::{PubRenderMode, PubSizePreset};
                 let lay = self.export_box();
                 let (bx, by, box_w, box_h) = lay.box_r;
                 let dpi = self.parsed_prompt_dpi();
-                let (pw, ph, _) = self.export_dims(dpi);
-                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0x94a3b8, 0.96);
-                canvas.text(bx + px(14, scale), by + px(12, scale), "Export Publication PNG", 0x0f172a, scale);
-                canvas.text(bx + px(14, scale), by + px(34, scale), "Resolution (DPI):", 0x334155, scale);
-                // Ô nhập giá trị DPI (hỗ trợ bôi đen, mũi tên trái/phải, Delete)
-                input.paint(canvas, lay.field_r, scale);
-                let size_text = format!("Output: {pw} x {ph} px ({dpi} DPI)");
-                canvas.text(bx + px(14, scale), by + px(56, scale), &size_text, 0x64748b, scale);
-                // Nút Export và Cancel đồng bộ giao diện nút bo góc
+                let (pw, ph, _, _) = self.export_dims_for_preset(dpi, self.dialogs.export_size_preset);
+                let pad = px(14, scale);
                 let m = self.input.mouse;
+
+                // Soft shadow + rounded publication export modal card
+                canvas.rounded_rect(bx + px(2, scale), by + px(3, scale), box_w, box_h, 8.0 * scale, 0x0f172a, 0x0f172a, 0.14);
+                canvas.rounded_rect(bx, by, box_w, box_h, 8.0 * scale, 0xf8fafc, 0x94a3b8, 0.98);
+                canvas.text_ui(bx + pad, by + px(18, scale), "Export Publication PNG", 0x0f172a, 13.5 * scale, true, 1.0);
+
+                // Row 1: Render Mode
+                canvas.text_ui(bx + pad, by + px(39, scale), "Render Mode", 0x334155, 11.5 * scale, true, 1.0);
+                for (i, &mode) in PubRenderMode::ALL.iter().enumerate() {
+                    let r = lay.mode_r[i];
+                    crate::ui::widgets::draw_button_ex(
+                        canvas,
+                        r,
+                        mode.label(),
+                        self.dialogs.export_mode == mode,
+                        crate::ui::rect::contains(r, m),
+                        scale,
+                    );
+                }
+
+                // Row 2: Size Preset
+                canvas.text_ui(bx + pad, by + px(83, scale), "Size Preset", 0x334155, 11.5 * scale, true, 1.0);
+                for (i, &preset) in PubSizePreset::ALL.iter().enumerate() {
+                    let r = lay.size_r[i];
+                    crate::ui::widgets::draw_button_ex(
+                        canvas,
+                        r,
+                        preset.label(),
+                        self.dialogs.export_size_preset == preset,
+                        crate::ui::rect::contains(r, m),
+                        scale,
+                    );
+                }
+
+                // Row 3: DPI input + Samples
+                canvas.text_ui(bx + pad, lay.field_r.1 + lay.field_r.3 / 2, "DPI:", 0x334155, 11.5 * scale, true, 1.0);
+                input.paint(canvas, lay.field_r, scale);
+                let samp_enabled = self.dialogs.export_mode != PubRenderMode::FastRaster;
+                canvas.text_ui(
+                    bx + pad + px(138, scale),
+                    lay.field_r.1 + lay.field_r.3 / 2,
+                    "Samples:",
+                    if samp_enabled { 0x334155 } else { 0x94a3b8 },
+                    11.5 * scale,
+                    true,
+                    1.0,
+                );
+                const SAMP_LABELS: [&str; 4] = ["16", "64", "128", "256"];
+                for (i, &spp) in EXPORT_SAMPLE_CHOICES.iter().enumerate() {
+                    let r = lay.samples_r[i];
+                    crate::ui::widgets::draw_button_state(
+                        canvas,
+                        r,
+                        SAMP_LABELS[i],
+                        self.dialogs.export_samples == spp,
+                        samp_enabled && crate::ui::rect::contains(r, m),
+                        samp_enabled,
+                        scale,
+                    );
+                }
+
+                // Row 4: Transparent BG & 16-bit PNG toggles
+                crate::ui::widgets::draw_button_ex(
+                    canvas,
+                    lay.transparent_r,
+                    "Transparent BG (RGBA)",
+                    self.dialogs.export_transparent,
+                    crate::ui::rect::contains(lay.transparent_r, m),
+                    scale,
+                );
+                crate::ui::widgets::draw_button_ex(
+                    canvas,
+                    lay.bit16_r,
+                    "16-bit Precision PNG",
+                    self.dialogs.export_bit16,
+                    crate::ui::rect::contains(lay.bit16_r, m),
+                    scale,
+                );
+
+                // Output summary & engine note
+                let engine_note = match self.dialogs.export_mode {
+                    PubRenderMode::FastRaster => "Fast",
+                    PubRenderMode::HqRaster => if self.backend.is_gpu() { "GPU Tiled HQ" } else { "CPU 2x SSAA" },
+                    PubRenderMode::PathTraced => if self.backend.is_tier_a() { "GPU Compute Path Tracer" } else { "CPU Path Tracer" },
+                };
+                let size_text = format!(
+                    "Output: {pw} x {ph} px ({dpi} DPI)  |  {engine_note}"
+                );
+                canvas.text_ui(bx + pad, by + px(216, scale), &size_text, 0x475569, 11.5 * scale, false, 1.0);
+
                 crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Export", true, crate::ui::rect::contains(lay.ok_r, m), scale);
                 crate::ui::widgets::draw_button_ex(canvas, lay.cancel_r, "Cancel", false, crate::ui::rect::contains(lay.cancel_r, m), scale);
+            }
+            if let Some((done, total, label)) = self.pub_export_progress() {
+                let (card_r, cancel_r) = self.export_progress_card();
+                canvas.rounded_rect(card_r.0, card_r.1, card_r.2, card_r.3, 8.0 * scale, 0xf8fafc, 0x94a3b8, 0.96);
+                let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round() as u32;
+                let txt = format!("{label} — {pct}% ({done}/{total})");
+                canvas.text_ui(card_r.0 + px(12, scale), card_r.1 + px(15, scale), &txt, 0x0f172a, 11.5 * scale, true, 1.0);
+                let bar_x = card_r.0 + px(12, scale);
+                let bar_y = card_r.1 + px(30, scale);
+                let bar_w = (cancel_r.0 - bar_x - px(10, scale)).max(24);
+                let bar_h = px(8, scale).max(6);
+                canvas.rounded_rect(bar_x, bar_y, bar_w, bar_h, (bar_h as f32) * 0.5, 0xe2e8f0, 0xcbd5e1, 1.0);
+                let fill_w = ((bar_w as f32) * frac).round() as i32;
+                if fill_w > 2 {
+                    canvas.rounded_rect(bar_x, bar_y, fill_w, bar_h, (bar_h as f32) * 0.5, 0x2563eb, 0x2563eb, 1.0);
+                }
+                crate::ui::widgets::draw_button_ex(
+                    canvas,
+                    cancel_r,
+                    "Cancel",
+                    false,
+                    crate::ui::rect::contains(cancel_r, self.input.mouse),
+                    scale,
+                );
             }
             if let Some(prompt) = &self.dialogs.traj_prompt {
                 let lay = self.traj_box();
@@ -477,187 +935,13 @@ impl App {
     }
 
     pub(crate) fn surfaces_hidden_by_motion(&self) -> bool {
+        if self.backend.is_gpu() {
+            return false;
+        }
         self.vib.playing
             || (self.vib.mode.is_some() && self.vib.phase.sin().abs() > 1e-4)
             || self.traj.playing
             || (self.traj.trajectory.is_some() && self.traj.current_step > 0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_surfaces_3d(
-        &self,
-        canvas: &mut Canvas,
-        w: f32,
-        h: f32,
-        k: f32,
-        pan_x: f32,
-        pan_y: f32,
-        ratio: f32,
-    ) {
-        struct PreparedMesh {
-            pos_screen: Vec<[f32; 3]>,
-            nrm_view: Vec<[f32; 3]>,
-            vert_colors: Vec<u32>,
-            surf_idx: usize,
-            mesh_idx: usize,
-        }
-
-        let mut prepared = Vec::new();
-        let mut has_opaque_tri = false;
-        let mut has_trans_tri = false;
-
-        for (si, surf) in self.fields.surfaces.iter().enumerate() {
-            if !surf.visible {
-                continue;
-            }
-            let app = &surf.appearance;
-            let is_opaque = !app.wireframe && !app.dots && app.opacity >= 0.995;
-            let is_trans = !app.wireframe && !app.dots && app.opacity < 0.995;
-            for (mi, mesh) in surf.meshes.iter().enumerate() {
-                if mesh.is_empty() {
-                    continue;
-                }
-                if is_opaque {
-                    has_opaque_tri = true;
-                } else if is_trans {
-                    has_trans_tri = true;
-                }
-                let mut pos_screen = Vec::with_capacity(mesh.pos.len());
-                for p in &mesh.pos {
-                    let v = self.view.rot.map(|row| dot(row, *p));
-                    pos_screen.push([
-                        w * 0.5 + pan_x + v[0] * k,
-                        h * 0.5 + pan_y - v[1] * k,
-                        v[2] * k,
-                    ]);
-                }
-                let mut nrm_view = Vec::with_capacity(mesh.nrm.len());
-                for n in &mesh.nrm {
-                    let rv = self.view.rot.map(|row| dot(row, *n));
-                    nrm_view.push(rv);
-                }
-                let vert_colors = if surf.is_mapped() && mesh.val.len() == mesh.pos.len() {
-                    mesh.val
-                        .iter()
-                        .map(|&val| {
-                            app.colormap.sample_value(
-                                val,
-                                app.map_min,
-                                app.map_max,
-                                app.colormap_reverse,
-                            )
-                        })
-                        .collect()
-                } else {
-                    vec![if mesh.sign >= 0 {
-                        app.pos_color
-                    } else {
-                        app.neg_color
-                    }]
-                };
-                prepared.push(PreparedMesh {
-                    pos_screen,
-                    nrm_view,
-                    vert_colors,
-                    surf_idx: si,
-                    mesh_idx: mi,
-                });
-            }
-        }
-
-        let make_mat = |app: &crate::surface::Appearance, surface_id: u16| MeshMaterial {
-            opacity: app.opacity,
-            ambient: app.ambient,
-            diffuse: app.diffuse,
-            specular: app.specular,
-            shininess: app.shininess,
-            rim_strength: app.rim_strength,
-            cel_bands: app.cel_bands,
-            mesh_overlay: app.mesh_overlay,
-            flat_shading: app.flat_shading,
-            all_layers: app.layer_mode == TransparencyMode::AllLayers,
-            surface_id,
-        };
-
-        // Pass 1: opaque surfaces, wireframes, and dots (depth-tested with atoms & bonds)
-        if has_opaque_tri {
-            canvas.buf.reset_surface();
-        }
-        let mut opaque_outlines: Vec<OutlineSpec> = Vec::new();
-        for pm in &prepared {
-            let surf = &self.fields.surfaces[pm.surf_idx];
-            let mesh = &surf.meshes[pm.mesh_idx];
-            let app = &surf.appearance;
-            if app.wireframe {
-                canvas.draw_surface_wireframe(
-                    &pm.pos_screen,
-                    &pm.vert_colors,
-                    &mesh.tri,
-                    (1.1 * ratio).max(0.9),
-                );
-            } else if app.dots {
-                let mat = make_mat(app, 0);
-                canvas.draw_surface_dots(
-                    &pm.pos_screen,
-                    &pm.nrm_view,
-                    &pm.vert_colors,
-                    (1.4 * ratio).max(1.0),
-                    &mat,
-                );
-            } else if app.opacity >= 0.995 {
-                opaque_outlines.push(OutlineSpec {
-                    enabled: app.outline,
-                    width_px: app.outline_width * ratio,
-                    color: app.outline_color,
-                });
-                let sid = opaque_outlines.len() as u16;
-                let mat = make_mat(app, sid);
-                canvas.draw_surface_mesh(
-                    &pm.pos_screen,
-                    &pm.nrm_view,
-                    &pm.vert_colors,
-                    &mesh.tri,
-                    &mat,
-                );
-            }
-        }
-
-        // Resolve anti-aliased atom/bond edges before outlines & transparent overlay
-        canvas.resolve();
-
-        if has_opaque_tri {
-            canvas.apply_surface_outlines(&opaque_outlines, (0.28 * k).max(6.0), false);
-        }
-
-        // Pass 2: transparent surfaces -> dedicated surface layer + outlines + composite
-        if has_trans_tri {
-            canvas.buf.reset_surface();
-            let mut trans_outlines: Vec<OutlineSpec> = Vec::new();
-            for pm in &prepared {
-                let surf = &self.fields.surfaces[pm.surf_idx];
-                let mesh = &surf.meshes[pm.mesh_idx];
-                let app = &surf.appearance;
-                if app.wireframe || app.dots || app.opacity >= 0.995 {
-                    continue;
-                }
-                trans_outlines.push(OutlineSpec {
-                    enabled: app.outline,
-                    width_px: app.outline_width * ratio,
-                    color: app.outline_color,
-                });
-                let sid = trans_outlines.len() as u16;
-                let mat = make_mat(app, sid);
-                canvas.draw_surface_mesh(
-                    &pm.pos_screen,
-                    &pm.nrm_view,
-                    &pm.vert_colors,
-                    &mesh.tri,
-                    &mat,
-                );
-            }
-            canvas.apply_surface_outlines(&trans_outlines, (0.28 * k).max(6.0), true);
-            canvas.composite_surface_layer();
-        }
     }
 
     /// Draw a clean colormap legend bar at the bottom-right when any visible surface is scalar-mapped.

@@ -443,7 +443,7 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
     let vsub = app.submenu_layout_at(OpenSubmenu::View, w, 460, 1.0);
-    assert_eq!(vsub.items.len(), 9);
+    assert_eq!(vsub.items.len(), 10);
     assert!(vsub.panel_r.0 > panel.0 + panel.2);
     let px_view = render(&mut app, w, 460);
     // Show H (idx 0) bật (#2563EB), Element (idx 1) tắt (#F3F4F6)

@@ -36,6 +36,8 @@ impl App {
     pub(crate) fn restore_vib_equilibrium(&mut self) {
         if let Some(vib) = &self.vib.vibrations {
             self.mol.atoms = vib.base_atoms.iter().map(|a| Atom { s: a.s.clone(), p: sub(a.p, self.mol.origin) }).collect();
+            self.mol.elem_cache_dirty = true;
+            self.bump_geometry_rev();
             self.input.pick.retain(|&i| i < self.mol.atoms.len());
             self.rebuild_pairs();
             self.perceive();
@@ -169,6 +171,7 @@ impl App {
             let d = mode.disp[i];
             self.mol.atoms[i].p = [b[0] + s * d[0], b[1] + s * d[1], b[2] + s * d[2]];
         }
+        self.bump_geometry_rev();
     }
 
     pub(crate) fn vib_scale(&self) -> f32 {

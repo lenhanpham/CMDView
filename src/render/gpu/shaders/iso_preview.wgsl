@@ -1,0 +1,262 @@
+// Live GPU 3D-texture isosurface ray-march preview shader (active while dragging the Isovalue slider).
+// Samples an `R32Float` 3D volume texture via manual trilinear `textureLoad` (universally supported
+// without `FLOAT32_FILTERABLE`), respects exact scene depth occlusion, supports triclinic grids,
+// orthographic & perspective cameras, and shades with matching Blinn-Phong + Fresnel rim.
+
+struct CameraUniform {
+    rot_row0: vec4<f32>,
+    rot_row1: vec4<f32>,
+    rot_row2: vec4<f32>,
+    viewport_k_ratio: vec4<f32>,
+    pan_z_srgb: vec4<f32>,
+    proj_misc: vec4<f32>,
+    jitter_sample: vec4<f32>,
+};
+
+struct IsoPreviewUniform {
+    // [origin_world_x, origin_world_y, origin_world_z, iso_val]
+    origin_iso: vec4<f32>,
+    // World-to-grid-index 3x3 matrix rows (maps `p_world - origin_world` -> `(i, j, k)`)
+    inv_row0: vec4<f32>,
+    inv_row1: vec4<f32>,
+    inv_row2: vec4<f32>,
+    // [nx, ny, nz, lobe_mode] (0=Both, 1=Positive, 2=Negative)
+    dims_lobe: vec4<f32>,
+    // [pos_r, pos_g, pos_b, opacity]
+    pos_col_op: vec4<f32>,
+    // [neg_r, neg_g, neg_b, rim_strength]
+    neg_col_rim: vec4<f32>,
+    // [ambient, diffuse, specular, shininess]
+    shading: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_cam: CameraUniform;
+@group(1) @binding(0) var<uniform> u_iso: IsoPreviewUniform;
+@group(1) @binding(1) var t_vol: texture_3d<f32>;
+@group(1) @binding(2) var t_depth: texture_depth_2d;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    var out: VsOut;
+    out.pos = vec4<f32>(pts[vid], 0.0, 1.0);
+    return out;
+}
+
+fn srgb_to_linear_vec(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+// Texture stores (x = k, y = j, z = i) matching ScalarGrid's contiguous k-major memory layout.
+fn sample_grid(g: vec3<f32>, max_i: vec3<i32>) -> f32 {
+    let gf = floor(g);
+    let f = g - gf;
+    let i0 = clamp(vec3<i32>(gf), vec3<i32>(0), max_i);
+    let i1 = min(i0 + vec3<i32>(1), max_i);
+
+    let v000 = textureLoad(t_vol, vec3<i32>(i0.z, i0.y, i0.x), 0).r;
+    let v100 = textureLoad(t_vol, vec3<i32>(i0.z, i0.y, i1.x), 0).r;
+    let v010 = textureLoad(t_vol, vec3<i32>(i0.z, i1.y, i0.x), 0).r;
+    let v110 = textureLoad(t_vol, vec3<i32>(i0.z, i1.y, i1.x), 0).r;
+    let v001 = textureLoad(t_vol, vec3<i32>(i1.z, i0.y, i0.x), 0).r;
+    let v101 = textureLoad(t_vol, vec3<i32>(i1.z, i0.y, i1.x), 0).r;
+    let v011 = textureLoad(t_vol, vec3<i32>(i1.z, i1.y, i0.x), 0).r;
+    let v111 = textureLoad(t_vol, vec3<i32>(i1.z, i1.y, i1.x), 0).r;
+
+    let x00 = mix(v000, v100, f.x);
+    let x10 = mix(v010, v110, f.x);
+    let x01 = mix(v001, v101, f.x);
+    let x11 = mix(v011, v111, f.x);
+    let y0 = mix(x00, x10, f.y);
+    let y1 = mix(x01, x11, f.y);
+    return mix(y0, y1, f.z);
+}
+
+fn world_to_grid(pw: vec3<f32>) -> vec3<f32> {
+    let d = pw - u_iso.origin_iso.xyz;
+    return vec3<f32>(
+        dot(u_iso.inv_row0.xyz, d),
+        dot(u_iso.inv_row1.xyz, d),
+        dot(u_iso.inv_row2.xyz, d),
+    );
+}
+
+fn dir_world_to_grid(dw: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(u_iso.inv_row0.xyz, dw),
+        dot(u_iso.inv_row1.xyz, dw),
+        dot(u_iso.inv_row2.xyz, dw),
+    );
+}
+
+fn eval_signed_iso(val: f32, iso: f32, lobe_mode: u32) -> vec2<f32> {
+    // Returns (signed_distance_to_nearest_iso, sign_flag: +1 or -1)
+    if (lobe_mode == 1u) {
+        return vec2<f32>(val - iso, 1.0);
+    }
+    if (lobe_mode == 2u) {
+        return vec2<f32>(-val - iso, -1.0);
+    }
+    // Both lobes: positive if val >= 0, negative if val < 0
+    return vec2<f32>(abs(val) - iso, select(-1.0, 1.0, val >= 0.0));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let w = u_cam.viewport_k_ratio.x;
+    let h = u_cam.viewport_k_ratio.y;
+    let k_ortho = max(u_cam.viewport_k_ratio.z, 1e-5);
+    let pan_x = u_cam.pan_z_srgb.x;
+    let pan_y = u_cam.pan_z_srgb.y;
+    let z_range = u_cam.pan_z_srgb.z;
+    let is_persp = u_cam.proj_misc.x > 0.5;
+    let cam_dist = select(z_range * 0.48, u_cam.proj_misc.y, is_persp);
+
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), vec2<i32>(i32(w) - 1, i32(h) - 1));
+    let scene_depth = textureLoad(t_depth, px, 0);
+    let scene_vz = (0.5 - scene_depth) * z_range;
+
+    let right = u_cam.rot_row0.xyz;
+    let up = u_cam.rot_row1.xyz;
+    let fwd = u_cam.rot_row2.xyz;
+
+    let vx = (in.pos.x - (w * 0.5 + pan_x)) / k_ortho;
+    let vy = ((h * 0.5 + pan_y) - in.pos.y) / k_ortho;
+
+    var ro_w: vec3<f32>;
+    var rd_w: vec3<f32>;
+    if (!is_persp) {
+        ro_w = right * vx + up * vy + fwd * cam_dist;
+        rd_w = -fwd;
+    } else {
+        ro_w = fwd * cam_dist;
+        rd_w = normalize(right * vx + up * vy - ro_w);
+    }
+
+    let ro_g = world_to_grid(ro_w);
+    let rd_g = dir_world_to_grid(rd_w);
+    let g_max = u_iso.dims_lobe.xyz - vec3<f32>(1.001);
+    let inv_rd = vec3<f32>(
+        select(1e8, 1.0 / rd_g.x, abs(rd_g.x) > 1e-8),
+        select(1e8, 1.0 / rd_g.y, abs(rd_g.y) > 1e-8),
+        select(1e8, 1.0 / rd_g.z, abs(rd_g.z) > 1e-8),
+    );
+    let t0v = (vec3<f32>(0.0) - ro_g) * inv_rd;
+    let t1v = (g_max - ro_g) * inv_rd;
+    let tmin_v = min(t0v, t1v);
+    let tmax_v = max(t0v, t1v);
+    let t_enter = max(max(tmin_v.x, tmin_v.y), max(tmin_v.z, 0.0));
+    let t_exit = min(min(tmax_v.x, tmax_v.y), tmax_v.z);
+    if (t_exit <= t_enter) {
+        discard;
+    }
+
+    let max_i = vec3<i32>(u_iso.dims_lobe.xyz) - vec3<i32>(1);
+    let iso = max(u_iso.origin_iso.w, 1e-6);
+    let lobe_mode = u32(u_iso.dims_lobe.w + 0.5);
+
+    let steps = 80;
+    let dt = (t_exit - t_enter) / f32(steps);
+    var t_prev = t_enter;
+    var f_prev = eval_signed_iso(sample_grid(ro_g + rd_g * t_prev, max_i), iso, lobe_mode);
+    var hit = false;
+    var t_hit = t_enter;
+    var hit_sign = 1.0;
+
+    for (var s = 1; s <= steps; s = s + 1) {
+        let t_cur = t_enter + f32(s) * dt;
+        // Stop marching behind opaque scene geometry
+        let pw_cur = ro_w + rd_w * t_cur;
+        let vz_cur = dot(fwd, pw_cur);
+        if (scene_depth < 0.9995 && vz_cur < scene_vz) {
+            break;
+        }
+        let f_cur = eval_signed_iso(sample_grid(ro_g + rd_g * t_cur, max_i), iso, lobe_mode);
+        if ((f_prev.x < 0.0 && f_cur.x >= 0.0) || (f_prev.x >= 0.0 && f_cur.x < 0.0)) {
+            // 4-step bisection root refinement
+            var lo = t_prev;
+            var hi = t_cur;
+            var flo = f_prev.x;
+            for (var b = 0; b < 4; b = b + 1) {
+                let mid = 0.5 * (lo + hi);
+                let fm = eval_signed_iso(sample_grid(ro_g + rd_g * mid, max_i), iso, lobe_mode).x;
+                if ((flo < 0.0 && fm < 0.0) || (flo >= 0.0 && fm >= 0.0)) {
+                    lo = mid;
+                    flo = fm;
+                } else {
+                    hi = mid;
+                }
+            }
+            t_hit = 0.5 * (lo + hi);
+            hit_sign = eval_signed_iso(sample_grid(ro_g + rd_g * t_hit, max_i), iso, lobe_mode).y;
+            hit = true;
+            break;
+        }
+        t_prev = t_cur;
+        f_prev = f_cur;
+    }
+
+    if (!hit) {
+        discard;
+    }
+
+    let pw_hit = ro_w + rd_w * t_hit;
+    let vz_hit = dot(fwd, pw_hit);
+    if (scene_depth < 0.9995 && vz_hit < scene_vz) {
+        discard;
+    }
+
+    // Central-difference gradient normal in grid space -> world space -> view space
+    let g_hit = ro_g + rd_g * t_hit;
+    let eps = 0.75;
+    let gx = sample_grid(g_hit + vec3<f32>(eps, 0.0, 0.0), max_i) - sample_grid(g_hit - vec3<f32>(eps, 0.0, 0.0), max_i);
+    let gy = sample_grid(g_hit + vec3<f32>(0.0, eps, 0.0), max_i) - sample_grid(g_hit - vec3<f32>(0.0, eps, 0.0), max_i);
+    let gz = sample_grid(g_hit + vec3<f32>(0.0, 0.0, eps), max_i) - sample_grid(g_hit - vec3<f32>(0.0, 0.0, eps), max_i);
+    let grad_g = vec3<f32>(gx, gy, gz);
+    // Transform covector gradient via transpose(inv_mat)
+    let n_w = vec3<f32>(
+        u_iso.inv_row0.x * grad_g.x + u_iso.inv_row1.x * grad_g.y + u_iso.inv_row2.x * grad_g.z,
+        u_iso.inv_row0.y * grad_g.x + u_iso.inv_row1.y * grad_g.y + u_iso.inv_row2.y * grad_g.z,
+        u_iso.inv_row0.z * grad_g.x + u_iso.inv_row1.z * grad_g.y + u_iso.inv_row2.z * grad_g.z,
+    );
+    var n_v = vec3<f32>(dot(right, n_w), dot(up, n_w), dot(fwd, n_w));
+    let nl = length(n_v);
+    if (nl > 1e-6) {
+        n_v = n_v / nl;
+    } else {
+        n_v = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    if (n_v.z < 0.0) {
+        n_v = -n_v;
+    }
+
+    let l1 = vec3<f32>(-0.3713907, 0.4332891, 0.8211252);
+    let h1 = vec3<f32>(-0.1946814, 0.2271283, 0.9542039);
+    let diff = 0.72 * max(dot(n_v, l1), 0.0) + 0.28 * n_v.z;
+    let ndoth = max(dot(n_v, h1), 0.0);
+    let spec = u_iso.shading.z * pow(ndoth, max(u_iso.shading.w, 1.0));
+    let f = clamp(1.0 - n_v.z, 0.0, 1.0);
+    let fresnel = f * f * f;
+
+    let base_col = select(u_iso.neg_col_rim.rgb, u_iso.pos_col_op.rgb, hit_sign >= 0.0);
+    let lit = u_iso.shading.x + u_iso.shading.y * diff;
+    let rim = u_iso.neg_col_rim.w * 0.28 * fresnel;
+    var rgb = clamp(base_col * lit + vec3<f32>(spec + rim), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u_cam.pan_z_srgb.w > 0.5) {
+        rgb = srgb_to_linear_vec(rgb);
+    }
+
+    let op = u_iso.pos_col_op.w;
+    let alpha = select(1.0, clamp(op + u_iso.neg_col_rim.w * (1.0 - op) * fresnel, 0.0, 1.0), op < 0.995);
+    return vec4<f32>(rgb, alpha);
+}

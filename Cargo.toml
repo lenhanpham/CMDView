@@ -1,14 +1,22 @@
 [package]
 name = "CMDView"
-version = "0.0.15"
+version = "0.0.16"
 edition = "2024"
 authors = ["Le Nhan Pham"]
 build = "build/build.rs"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu"]
 
 [dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }
 font8x8 = "0.3"
+wgpu = { version = "31", optional = true, default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
 
 # Enable X11 only when compiling on Linux
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -24,3 +32,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[lints.clippy]
+mod_module_files = "warn"

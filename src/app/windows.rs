@@ -221,28 +221,346 @@ impl SubWindow {
 }
 
 impl App {
-    pub(crate) fn draw(&mut self) {
-        let (Some(window), Some(mut surface)) = (self.window.clone(), self.surface.take()) else {
+    /// Target interval between paced interactive main-window redraws (tracks monitor refresh, default 60 Hz).
+    pub(crate) fn main_frame_interval(&self) -> std::time::Duration {
+        let mhz = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&hz| (24_000..=480_000).contains(&hz));
+        match mhz {
+            Some(hz) => std::time::Duration::from_secs_f64(1000.0 / hz as f64),
+            None => std::time::Duration::from_micros(16_667),
+        }
+    }
+
+    pub(crate) fn renderer_status_line(&self) -> String {
+        self.backend.status_line(&self.renderer_reason)
+    }
+
+    /// Spawn the non-blocking background GPU probe if configured (`Auto` or `Gpu`).
+    pub(crate) fn start_gpu_probe_if_needed(&mut self) {
+        #[cfg(not(feature = "gpu"))]
+        {
+            self.renderer_reason = "Built without GPU feature".into();
+        }
+        #[cfg(feature = "gpu")]
+        {
+            use crate::app::settings::{self, RendererPreference};
+            use crate::gpu::probe::PendingGpuProbe;
+            use crate::platform;
+
+            if self.renderer_pref == RendererPreference::Cpu {
+                self.renderer_reason = "User selected CPU".into();
+                return;
+            }
+            let crash_marker = settings::has_crash_marker();
+            if crash_marker && self.renderer_pref != RendererPreference::Gpu {
+                self.renderer_reason =
+                    "Disabled after previous GPU driver crash (choose GPU to retry)".into();
+                self.message =
+                    "GPU disabled after a previous driver crash — using CPU renderer".into();
+                self.view.overlay_dirty = true;
+                return;
+            }
+            let allow_sw = settings::env_allow_software_gpu();
+            let remote = platform::is_remote_session();
+            if remote && self.renderer_pref == RendererPreference::Auto && !allow_sw {
+                self.renderer_reason = "Remote display session (auto CPU)".into();
+                return;
+            }
+            self.gpu_probe = Some(PendingGpuProbe::spawn(
+                self.renderer_pref,
+                crash_marker,
+                remote,
+                allow_sw,
+                std::time::Duration::from_secs(3),
+            ));
+        }
+    }
+
+    /// Poll the background GPU probe from `about_to_wait`. Returns a `WaitUntil` wake time while still probing.
+    pub(crate) fn poll_gpu_probe(&mut self, now: Instant) -> Option<Instant> {
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = now;
+            None
+        }
+        #[cfg(feature = "gpu")]
+        {
+            let decision = {
+                let probe = self.gpu_probe.as_ref()?;
+                match probe.poll(now) {
+                    Some(d) => d,
+                    None => return Some(probe.next_wake(now)),
+                }
+            };
+            self.gpu_probe = None;
+            match decision {
+                crate::gpu::probe::Decision::UseCpu { reason } => {
+                    self.renderer_reason = reason;
+                    self.view.overlay_dirty = true;
+                    if self.view.show_info {
+                        self.request_main_redraw_immediate();
+                    }
+                }
+                crate::gpu::probe::Decision::UseGpu { tier, adapter } => {
+                    self.activate_gpu(&adapter, tier);
+                }
+            }
+            None
+        }
+    }
+
+    /// Hot-switch the main window from CPU to GPU (main thread only; drops `softbuffer` before swapchain creation).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn activate_gpu(
+        &mut self,
+        adapter: &crate::gpu::probe::AdapterSummary,
+        tier: crate::gpu::probe::GpuTier,
+    ) {
+        let Some(window) = self.window.clone() else {
             return;
         };
-        let size = window.inner_size();
-        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
-            surface.resize(w, h).expect("failed to resize surface");
-            let mut buffer = surface.buffer_mut().expect("failed to acquire buffer");
-            buffer.fill(0xffffff);
-            let mut buf = std::mem::take(&mut self.buf);
-            buf.reset(buffer.len());
-            let mut canvas = Canvas {
-                px: &mut buffer,
-                buf: &mut buf,
-                w: w.get() as i32,
-                h: h.get() as i32,
-            };
-            self.paint(&mut canvas);
-            self.buf = buf;
-            buffer.present().expect("failed to present buffer");
+        self.backend.detach_window();
+        match crate::render::gpu::GpuBackend::new(window.clone(), adapter, tier) {
+            Ok(gpu) => {
+                self.fields.gpu_compute = if tier == crate::gpu::probe::GpuTier::TierA {
+                    Some((gpu.ctx.device.clone(), gpu.ctx.queue.clone()))
+                } else {
+                    None
+                };
+                self.backend = super::render_backend::RenderBackend::Gpu(Box::new(gpu));
+                self.gpu_last_adapter = Some((adapter.clone(), tier));
+                self.renderer_reason.clear();
+                self.cancel_dynamic_res();
+                self.view.overlay_dirty = true;
+                self.request_main_redraw_immediate();
+            }
+            Err(err) => {
+                // Clean Rust error (not a driver segfault): remove crash marker and restore CPU surface.
+                super::settings::clear_crash_marker();
+                crate::platform::log_error(&err);
+                self.switch_to_cpu(err);
+            }
         }
-        self.surface = Some(surface);
+    }
+
+    /// Hot-switch the main window back to the pure-CPU `softbuffer` renderer cleanly.
+    #[allow(dead_code)]
+    pub(crate) fn switch_to_cpu(&mut self, reason: String) {
+        #[cfg(feature = "gpu")]
+        {
+            self.fields.gpu_compute = None;
+        }
+        self.backend = super::render_backend::RenderBackend::default();
+        if let Some(window) = self.window.clone() {
+            self.backend.attach_window(&window);
+        }
+        self.renderer_reason = reason;
+        self.view.overlay_dirty = true;
+        self.request_main_redraw_immediate();
+    }
+
+    /// Request an immediate redraw of the main 3D window only (does not repaint subwindows).
+    pub(crate) fn request_main_redraw_immediate(&mut self) {
+        self.view.pending_main_redraw = false;
+        self.view.overlay_dirty = true;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Request a refresh-rate paced redraw of the main 3D window only; coalesces rapid camera events.
+    pub(crate) fn request_main_redraw_paced(&mut self, now: Instant) -> bool {
+        let interval = self.main_frame_interval();
+        let ready = self
+            .view
+            .last_draw_start
+            .is_none_or(|t| now.saturating_duration_since(t) >= interval);
+        if ready {
+            self.view.pending_main_redraw = false;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            true
+        } else {
+            self.view.pending_main_redraw = true;
+            false
+        }
+    }
+
+    /// Advance the main-window frame pacer in `about_to_wait`.
+    /// Returns `(redraw_requested, next_wake)` so callers can schedule `WaitUntil` without busy-polling.
+    pub(crate) fn tick_main_redraw_pacer(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        if !self.view.pending_main_redraw {
+            return (false, None);
+        }
+        let interval = self.main_frame_interval();
+        let due = self.view.last_draw_start.map_or(now, |t| t + interval);
+        if now >= due {
+            self.view.pending_main_redraw = false;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            (true, None)
+        } else {
+            (false, Some(due))
+        }
+    }
+
+    /// Choose an interactive dynamic-resolution divisor (`1`, `2`, or `3`) based on recent full-res frame time.
+    pub(crate) fn begin_interactive_camera_motion(&mut self, now: Instant) {
+        let div = if self.view.full_res_frame_ms > 60.0 {
+            3
+        } else if self.view.full_res_frame_ms > 16.0 {
+            2
+        } else {
+            1
+        };
+        self.view.interactive_div = div;
+        if div > 1 {
+            self.view.full_res_due = Some(now + std::time::Duration::from_millis(120));
+        } else {
+            self.view.full_res_due = None;
+        }
+    }
+
+    /// Cancel interactive dynamic resolution so the next frame renders at full resolution immediately.
+    pub(crate) fn cancel_dynamic_res(&mut self) {
+        self.view.interactive_div = 1;
+        self.view.full_res_due = None;
+    }
+
+    /// Schedule full-resolution restore 120 ms after interactive drag ends (if currently downscaled).
+    pub(crate) fn schedule_full_res_restore(&mut self, now: Instant) {
+        if self.view.interactive_div > 1 {
+            self.view.full_res_due = Some(now + std::time::Duration::from_millis(120));
+        }
+    }
+
+    /// Advance the 120 ms full-resolution restore timer in `about_to_wait`.
+    pub(crate) fn tick_full_res_restore(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        let Some(due) = self.view.full_res_due else {
+            return (false, None);
+        };
+        if now >= due {
+            self.view.interactive_div = 1;
+            self.view.full_res_due = None;
+            self.request_main_redraw_immediate();
+            (true, None)
+        } else {
+            (false, Some(due))
+        }
+    }
+
+    /// Advance idle GPU progressive AA refinement in `about_to_wait` (0% idle CPU after convergence).
+    pub(crate) fn tick_gpu_refinement(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        let Some(due) = self.view.refine_due else {
+            return (false, None);
+        };
+        if !self.backend.is_tier_a()
+            || !self.render_settings.uses_pbr()
+            || self.traj.playing
+            || self.vib.playing
+            || self.input.drag.is_some()
+            || self.view.cam_transition.is_some()
+        {
+            self.view.refine_due = None;
+            return (false, None);
+        }
+        let target = self.render_settings.quality.refinement_samples();
+        if self.view.refine_samples_done >= target || target == 0 {
+            self.view.refine_due = None;
+            return (false, None);
+        }
+        if now >= due {
+            self.view.refine_due = None;
+            self.view.refine_step_pending = true;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            (true, None)
+        } else {
+            (false, Some(due))
+        }
+    }
+
+    pub(crate) fn draw(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let t0 = Instant::now();
+        self.view.last_draw_start = Some(t0);
+        self.view.pending_main_redraw = false;
+        let div = self.view.interactive_div;
+        let is_refine_step = std::mem::take(&mut self.view.refine_step_pending);
+        let sample_index = if is_refine_step {
+            self.view.refine_samples_done
+        } else {
+            self.view.refine_samples_done = 0;
+            self.view.refine_due = None;
+            0
+        };
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            let (wi, hi) = (size.width as i32, size.height as i32);
+            let scale = self.scale();
+            let eff_div = if self.backend.is_gpu() { 1 } else { div };
+            match self.draw_window_via_backend(&window, wi, hi, scale, eff_div, sample_index) {
+                super::render_backend::DrawOutcome::Presented(elapsed_ms) => {
+                    if eff_div <= 1 {
+                        self.view.full_res_frame_ms = elapsed_ms;
+                    }
+                    // GPU frame-time watchdog: auto-drop quality if sustained > 50 ms
+                    if self.backend.is_gpu() && !is_refine_step {
+                        if elapsed_ms > 50.0 {
+                            self.view.gpu_slow_frames = self.view.gpu_slow_frames.saturating_add(1);
+                            if self.view.gpu_slow_frames >= 12 {
+                                self.view.gpu_slow_frames = 0;
+                                if let Some(lower) = lower_quality(self.render_settings.quality) {
+                                    self.render_settings.quality = lower;
+                                    self.message = format!(
+                                        "Auto-adjusted render quality to {} for smoother interaction",
+                                        lower.label()
+                                    );
+                                    self.render_win.win.request_redraw();
+                                }
+                            }
+                        } else if elapsed_ms <= 45.0 {
+                            self.view.gpu_slow_frames = 0;
+                        }
+                    }
+                    // Schedule idle progressive AA refinement on Tier A PBR scenes
+                    if self.backend.is_tier_a()
+                        && self.render_settings.uses_pbr()
+                        && !self.traj.playing
+                        && !self.vib.playing
+                        && self.input.drag.is_none()
+                        && self.view.cam_transition.is_none()
+                    {
+                        let done = sample_index + 1;
+                        self.view.refine_samples_done = done;
+                        let target = self.render_settings.quality.refinement_samples();
+                        if done < target {
+                            let delay_ms = if done == 1 { 120 } else { 16 };
+                            self.view.refine_due = Some(Instant::now() + std::time::Duration::from_millis(delay_ms));
+                        } else {
+                            self.view.refine_due = None;
+                        }
+                        if self.render_win.want && (done == 1 || done == target || done % 8 == 0) {
+                            self.render_win.win.request_redraw();
+                        }
+                    }
+                }
+                super::render_backend::DrawOutcome::Skipped => {}
+                #[cfg(feature = "gpu")]
+                super::render_backend::DrawOutcome::Fallback(reason) => {
+                    self.handle_gpu_runtime_fallback(reason);
+                }
+            }
+        }
         // Ensure playback always yields after rendering so OS input/window events are never starved
         if self.traj.playing {
             let min_next = Instant::now() + std::time::Duration::from_millis(16);
@@ -311,9 +629,47 @@ impl App {
         } else {
             self.surf_win.win.close();
         }
+
+        if self.render_win.want {
+            self.render_win
+                .win
+                .ensure_open(el, "CMDView — Render & Camera", (520, 560));
+        } else {
+            self.render_win.win.close();
+        }
     }
 
-    pub(crate) fn request_redraw_all(&self) {
+    #[cfg(feature = "gpu")]
+    fn handle_gpu_runtime_fallback(&mut self, reason: String) {
+        let now = Instant::now();
+        // Drop broken GPU context before attempting re-init or CPU re-attach.
+        self.backend = super::render_backend::RenderBackend::default();
+        if self.gpu_loss_tracker.allow_reinit(now) {
+            if let (Some(window), Some((adapter, tier))) =
+                (self.window.clone(), self.gpu_last_adapter.clone())
+            {
+                if let Ok(gpu) = crate::render::gpu::GpuBackend::new(window, &adapter, tier) {
+                    self.fields.gpu_compute = if tier == crate::gpu::probe::GpuTier::TierA {
+                        Some((gpu.ctx.device.clone(), gpu.ctx.queue.clone()))
+                    } else {
+                        None
+                    };
+                    self.backend = super::render_backend::RenderBackend::Gpu(Box::new(gpu));
+                    self.view.overlay_dirty = true;
+                    self.request_main_redraw_immediate();
+                    return;
+                }
+                super::settings::clear_crash_marker();
+            }
+        }
+        self.message = format!("Switched to CPU renderer ({reason})");
+        self.switch_to_cpu(reason);
+    }
+
+    pub(crate) fn request_redraw_all(&mut self) {
+        self.view.pending_main_redraw = false;
+        self.view.overlay_dirty = true;
+        self.cancel_dynamic_res();
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -322,5 +678,16 @@ impl App {
         self.spectra.win.request_redraw();
         self.uvvis.win.request_redraw();
         self.surf_win.win.request_redraw();
+        self.render_win.win.request_redraw();
+    }
+}
+
+fn lower_quality(q: crate::render::material::QualityPreset) -> Option<crate::render::material::QualityPreset> {
+    use crate::render::material::QualityPreset;
+    match q {
+        QualityPreset::Ultra => Some(QualityPreset::High),
+        QualityPreset::High => Some(QualityPreset::Balanced),
+        QualityPreset::Balanced => Some(QualityPreset::Performance),
+        QualityPreset::Performance => None,
     }
 }

@@ -36,7 +36,50 @@ on:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
+    name: Build GPU+CPU (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Install Mesa lavapipe (Linux GPU CI)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests (GPU + CPU fallback + WGSL validation)
+        env:
+          CMDVIEW_ALLOW_SOFTWARE_GPU: "1"
+        run: cargo test --verbose
+
+      - name: Build release (GPU+CPU)
+        run: cargo build --release --verbose
+
+      - name: Report release binary size (Unix)
+        if: runner.os != 'Windows'
+        run: ls -lh target/release/CMDView
+
+      - name: Report release binary size (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Get-Item target/release/CMDView.exe | Select-Object Name, Length
+
+  build-cpu-only:
+    name: Build CPU-Only (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -55,8 +98,17 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
-        run: cargo test --verbose
+      - name: Run tests (CPU-only)
+        run: cargo test --no-default-features --verbose
 
-      - name: Build release
-        run: cargo build --release --verbose
+      - name: Build release (CPU-only)
+        run: cargo build --release --no-default-features --verbose
+
+      - name: Report CPU-only binary size (Unix)
+        if: runner.os != 'Windows'
+        run: ls -lh target/release/CMDView
+
+      - name: Report CPU-only binary size (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Get-Item target/release/CMDView.exe | Select-Object Name, Length

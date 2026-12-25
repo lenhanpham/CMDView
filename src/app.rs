@@ -1,5 +1,6 @@
 //! Trạng thái ứng dụng `App` (đã gom thành các nhóm cấu trúc con gọn gàng) và các module chức năng.
 
+mod camera_views;
 pub(crate) mod dialogs;
 mod events;
 mod export_actions;
@@ -8,7 +9,10 @@ mod input;
 mod loading;
 mod menu;
 mod molecule;
+mod render_backend;
+mod render_view;
 mod scene;
+pub(crate) mod settings;
 mod spectra_view;
 mod surface_view;
 mod trajectory_view;
@@ -29,10 +33,12 @@ use crate::io::uvvis::{
     Broadening, OpticalAxis, OpticalKind, Polarization, SpinFilter, UvVisSpectrum, VaspOpticalMode,
 };
 use crate::io::vibrations::{SpectrumKind, Vibrations};
-use crate::render::Buffers;
+use crate::render::camera::Projection;
+use crate::render::material::RenderSettings;
+use crate::render::scene::{AtomInstance, BondInstance, SceneRevisions};
 use crate::ui::TextInput;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use winit::event::MouseButton;
 use winit::keyboard::ModifiersState;
@@ -49,8 +55,21 @@ pub(crate) enum Style {
     Stick,
 }
 
+#[derive(Clone, Copy)]
+struct AtomElemCache {
+    color: u32,
+    cov: f32,
+    vdw: f32,
+    is_h: bool,
+    text_color: u32,
+}
+
 struct Molecule {
     atoms: Vec<Atom>,
+    elem_cache: Vec<AtomElemCache>,
+    elem_cache_dirty: bool,
+    label_cache: Vec<String>,
+    label_cache_mode: (bool, bool),
     bonds: Vec<Bond>,
     pairs: Vec<(usize, usize)>,
     pair_grid: PairGrid,
@@ -83,9 +102,72 @@ struct ViewState {
     sub_tooltip: crate::ui::TooltipState,
     props_avail: Option<(bool, bool, bool)>,
     show_info: bool,
-    projected: Vec<(f32, f32, f32, f32)>, // x, y, độ sâu, bán kính
+    projection: Projection,
+    persp_fov_deg: f32,
+    saved_views: [Option<camera_views::SavedCameraView>; 9],
+    cam_transition: Option<camera_views::CameraTransition>,
+    refine_samples_done: u32,
+    refine_step_pending: bool,
+    refine_due: Option<Instant>,
+    gpu_slow_frames: u32,
+    projected: Vec<(f32, f32, f32, f32)>, // x, y, độ sâu, bán kính (computed on demand for picking/tests)
     last_k: f32,
     last_size: (i32, i32),
+    last_draw_start: Option<Instant>,
+    pending_main_redraw: bool,
+    full_res_frame_ms: f32,
+    interactive_div: i32,
+    full_res_due: Option<Instant>,
+    overlay_dirty: bool,
+}
+
+/// Cached world-space instance buffers and revision counters feeding `SceneFrame`.
+struct SceneCache {
+    revs: SceneRevisions,
+    atoms_geom_rev: u64,
+    atoms_show_h: bool,
+    atoms_for_export: bool,
+    atoms_pick_sig: u64,
+    atoms_mat_idx: u16,
+    atoms_auto_metal: bool,
+    atom_instances: Vec<AtomInstance>,
+
+    bonds_topo_rev: u64,
+    bonds_kekule: bool,
+    bonds_clip_pbc: bool,
+    bond_instances: Vec<BondInstance>,
+
+    /// Reusable color buffers aligned 1:1 with currently visible surface meshes.
+    /// Key = `Some((surf_id, mesh_idx, n_verts, cm_id, min_bits, max_bits, rev))` for mapped meshes, `None` for uniform.
+    surface_color_keys: Vec<Option<(usize, usize, usize, u8, u32, u32, bool)>>,
+    surface_colors: Vec<Vec<u32>>,
+}
+
+impl Default for SceneCache {
+    fn default() -> Self {
+        Self {
+            revs: SceneRevisions {
+                geometry: 1,
+                topology: 1,
+                style: 1,
+                labels: 1,
+                surfaces: 1,
+            },
+            atoms_geom_rev: 0,
+            atoms_show_h: true,
+            atoms_for_export: false,
+            atoms_pick_sig: 0,
+            atoms_mat_idx: u16::MAX,
+            atoms_auto_metal: false,
+            atom_instances: Vec::new(),
+            bonds_topo_rev: 0,
+            bonds_kekule: false,
+            bonds_clip_pbc: false,
+            bond_instances: Vec::new(),
+            surface_color_keys: Vec::new(),
+            surface_colors: Vec::new(),
+        }
+    }
 }
 
 struct TrajState {
@@ -183,6 +265,43 @@ struct SurfaceWin {
     active_input: Option<(SurfaceTextField, TextInput)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RenderTab {
+    Renderer,
+    Materials,
+    Lighting,
+    Effects,
+    Camera,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MaterialScope {
+    All,
+    Atoms,
+    Bonds,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RenderDrag {
+    KeyAzimuth,
+    KeyElevation,
+    KeyIntensity,
+    Exposure,
+    ShadowSoftness,
+    OutlineWidth,
+    DepthCueStrength,
+    PerspFov,
+}
+
+struct RenderWin {
+    win: SubWindow,
+    want: bool,
+    tab: RenderTab,
+    mat_scope: MaterialScope,
+    save_slot_mode: bool,
+    drag: Option<RenderDrag>,
+}
+
 struct VibState {
     vibrations: Option<Vibrations>,
     mode: Option<usize>,
@@ -196,9 +315,40 @@ struct VibState {
     scale_input: Option<TextInput>,
 }
 
+pub(crate) enum PubExportJob {
+    CpuPathTrace {
+        path: PathBuf,
+        w: u32,
+        h: u32,
+        dpi: u32,
+        transparent: bool,
+        bit16: bool,
+        tiles_done: Arc<std::sync::atomic::AtomicUsize>,
+        total_tiles: usize,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        rx: std::sync::mpsc::Receiver<Option<Vec<[f32; 4]>>>,
+    },
+    #[cfg(feature = "gpu")]
+    GpuPathTrace {
+        path: PathBuf,
+        w: u32,
+        h: u32,
+        dpi: u32,
+        transparent: bool,
+        bit16: bool,
+        job: Box<crate::render::gpu::pathtrace::GpuPathTraceJob>,
+    },
+}
+
 struct Dialogs {
     export_dpi: u32,
+    export_mode: crate::render::raytrace::PubRenderMode,
+    export_size_preset: crate::render::raytrace::PubSizePreset,
+    export_samples: u32,
+    export_transparent: bool,
+    export_bit16: bool,
     export_prompt: Option<TextInput>,
+    pub_job: Option<PubExportJob>,
     traj_prompt: Option<TrajPrompt>,
     error_prompt: Option<Vec<String>>,
 }
@@ -213,9 +363,21 @@ struct InputState {
 }
 
 pub(crate) struct App {
-    window: Option<Rc<Window>>,
-    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
-    buf: Buffers,
+    window: Option<Arc<Window>>,
+    backend: render_backend::RenderBackend,
+    render_settings: RenderSettings,
+    #[allow(dead_code)]
+    settings: settings::Settings,
+    #[allow(dead_code)]
+    renderer_pref: settings::RendererPreference,
+    renderer_reason: String,
+    #[cfg(feature = "gpu")]
+    gpu_probe: Option<crate::gpu::probe::PendingGpuProbe>,
+    #[cfg(feature = "gpu")]
+    gpu_loss_tracker: crate::gpu::context::LossTracker,
+    #[cfg(feature = "gpu")]
+    gpu_last_adapter: Option<(crate::gpu::probe::AdapterSummary, crate::gpu::probe::GpuTier)>,
+    scene_cache: SceneCache,
     message: String,
     mol: Molecule,
     view: ViewState,
@@ -225,6 +387,7 @@ pub(crate) struct App {
     spectra: SpectraWin,
     uvvis: UvVisWin,
     surf_win: SurfaceWin,
+    render_win: RenderWin,
     fields: fields::FieldState,
     vib: VibState,
     dialogs: Dialogs,
@@ -232,17 +395,52 @@ pub(crate) struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::new_internal(settings::Settings::default(), settings::RendererPreference::Cpu)
+    }
+
+    pub(crate) fn new_with_cli(cli_renderer: Option<settings::RendererPreference>) -> Self {
+        let saved = settings::Settings::load();
+        let env_val = settings::env_renderer_override();
+        let pref = settings::resolve_renderer_preference(cli_renderer, env_val.as_deref(), saved.renderer);
+        Self::new_internal(saved, pref)
+    }
+
+    fn new_internal(saved: settings::Settings, renderer_pref: settings::RendererPreference) -> Self {
+        let render_settings = saved.to_render_settings();
+        #[cfg(not(feature = "gpu"))]
+        let initial_reason = "Built without GPU feature".to_string();
+        #[cfg(feature = "gpu")]
+        let initial_reason = if renderer_pref == settings::RendererPreference::Cpu {
+            "User selected CPU".to_string()
+        } else {
+            "Probing GPU...".to_string()
+        };
         let mut a = App {
             window: None,
-            surface: None,
-            buf: Buffers::default(),
+            backend: render_backend::RenderBackend::default(),
+            render_settings,
+            settings: saved,
+            renderer_pref,
+            renderer_reason: initial_reason,
+            #[cfg(feature = "gpu")]
+            gpu_probe: None,
+            #[cfg(feature = "gpu")]
+            gpu_loss_tracker: crate::gpu::context::LossTracker::default(),
+            #[cfg(feature = "gpu")]
+            gpu_last_adapter: None,
+            scene_cache: SceneCache::default(),
             message: format!(
                 "Drag and drop a coordinate file ({}) into the window",
                 formats::supported_formats_label()
             ),
             mol: Molecule {
                 atoms: vec![],
+                elem_cache: vec![],
+                elem_cache_dirty: true,
+                label_cache: vec![],
+                label_cache_mode: (false, false),
                 bonds: vec![],
                 pairs: vec![],
                 pair_grid: PairGrid::default(),
@@ -274,9 +472,23 @@ impl App {
                 sub_tooltip: crate::ui::TooltipState::default(),
                 props_avail: None,
                 show_info: false,
+                projection: Projection::Orthographic,
+                persp_fov_deg: 35.0,
+                saved_views: [None; 9],
+                cam_transition: None,
+                refine_samples_done: 0,
+                refine_step_pending: false,
+                refine_due: None,
+                gpu_slow_frames: 0,
                 projected: vec![],
                 last_k: 1.0,
                 last_size: (900, 700),
+                last_draw_start: None,
+                pending_main_redraw: false,
+                full_res_frame_ms: 0.0,
+                interactive_div: 1,
+                full_res_due: None,
+                overlay_dirty: true,
             },
             traj: TrajState {
                 trajectory: None,
@@ -343,6 +555,14 @@ impl App {
                 drag: None,
                 active_input: None,
             },
+            render_win: RenderWin {
+                win: SubWindow::new((520, 560)),
+                want: false,
+                tab: RenderTab::Renderer,
+                mat_scope: MaterialScope::All,
+                save_slot_mode: false,
+                drag: None,
+            },
             fields: fields::FieldState::default(),
             vib: VibState {
                 vibrations: None,
@@ -358,7 +578,13 @@ impl App {
             },
             dialogs: Dialogs {
                 export_dpi: 300,
+                export_mode: crate::render::raytrace::PubRenderMode::FastRaster,
+                export_size_preset: crate::render::raytrace::PubSizePreset::AutoDpi,
+                export_samples: 64,
+                export_transparent: false,
+                export_bit16: false,
                 export_prompt: None,
+                pub_job: None,
                 traj_prompt: None,
                 error_prompt: None,
             },
@@ -379,7 +605,10 @@ impl App {
         self.view.rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         self.view.zoom = 1.0;
         self.view.pan = (0.0, 0.0);
+        self.view.cam_transition = None;
+        self.reset_gpu_refinement();
         self.input.pick.clear();
+        self.bump_geometry_rev();
         if let Some(cell_vecs) = self.mol.cell.and_then(formats::cell_vectors) {
             let world_center = cell_center(cell_vecs);
             let delta = sub(world_center, self.mol.origin);

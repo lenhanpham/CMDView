@@ -16,6 +16,6 @@ pub(crate) use csv::{save_trajectory_csv, save_uvvis_csv, save_vibrations_csv};
 pub(crate) use cube::format_cube;
 pub(crate) use cube::save_cube;
 #[cfg(test)]
-pub(crate) use png::encode_png;
-pub(crate) use png::save_png;
+pub(crate) use png::{encode_png, encode_png_rgb16, encode_png_rgba16, encode_png_rgba8, encode_pub_png};
+pub(crate) use png::{save_png, save_pub_png};
 pub(crate) use save_dialog::{pick_open_field_path, pick_open_file_path, pick_save_path, SaveDialog};

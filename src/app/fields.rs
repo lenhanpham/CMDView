@@ -72,6 +72,9 @@ pub(crate) struct FieldState {
     /// LRU cache of computed grids keyed by `(descriptor, quality)` capped at 256 MB.
     grid_cache: Vec<(String, ScalarGrid)>,
     pub(crate) active_job: Option<ActiveJob>,
+    pub(crate) surface_rev: u64,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_compute: Option<(wgpu::Device, wgpu::Queue)>,
 }
 
 impl Default for FieldState {
@@ -92,11 +95,18 @@ impl Default for FieldState {
             grid_quality: GridQuality::Medium,
             grid_cache: Vec::new(),
             active_job: None,
+            surface_rev: 1,
+            #[cfg(feature = "gpu")]
+            gpu_compute: None,
         }
     }
 }
 
 impl FieldState {
+    pub(crate) fn bump_surface_rev(&mut self) {
+        self.surface_rev = self.surface_rev.wrapping_add(1).max(1);
+    }
+
     pub(crate) fn clear(&mut self) {
         if let Some(job) = self.active_job.take() {
             job.cancel();
@@ -113,6 +123,7 @@ impl FieldState {
         self.diff_scale_b = -1.0;
         self.dens_diff_a = 0;
         self.dens_diff_b = 1;
+        self.bump_surface_rev();
     }
 
     pub(crate) fn has_any(&self) -> bool {
@@ -252,8 +263,32 @@ impl FieldState {
         let (tx, rx) = mpsc::channel();
         let job_label = format!("Computing {label} ({})...", quality.label());
         let spec = auto_grid_spec(&wf.coords_bohr, quality);
+        #[cfg(feature = "gpu")]
+        let gpu_dev = self.gpu_compute.clone();
         std::thread::spawn(move || {
-            let res = match eval_orbital_on_grid(&wf, mo_idx, spec, label, Some(&ctrl_bg)) {
+            #[cfg(feature = "gpu")]
+            let grid_opt = if let Some((ref dev, ref q)) = gpu_dev {
+                match crate::gpu::compute::orbitals::eval_orbital_on_grid_gpu(
+                    dev,
+                    q,
+                    &wf,
+                    mo_idx,
+                    spec,
+                    label.clone(),
+                    Some(&ctrl_bg),
+                ) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        crate::platform::log_error(&format!("GPU orbital compute fallback to CPU: {err}"));
+                        eval_orbital_on_grid(&wf, mo_idx, spec, label, Some(&ctrl_bg))
+                    }
+                }
+            } else {
+                eval_orbital_on_grid(&wf, mo_idx, spec, label, Some(&ctrl_bg))
+            };
+            #[cfg(not(feature = "gpu"))]
+            let grid_opt = eval_orbital_on_grid(&wf, mo_idx, spec, label, Some(&ctrl_bg));
+            let res = match grid_opt {
                 Some(grid) => JobResult::Grid {
                     cache_key,
                     grid,
@@ -336,23 +371,56 @@ impl FieldState {
         let (tx, rx) = mpsc::channel();
         let job_label = format!("Computing {label} ({})...", quality.label());
         let spec = auto_grid_spec(&wf.coords_bohr, quality);
+        #[cfg(feature = "gpu")]
+        let gpu_dev = self.gpu_compute.clone();
         std::thread::spawn(move || {
-            let grid_opt = match opt {
+            let eval_cpu = |lbl: String| match opt {
                 DensityOption::TotalOrbital => {
-                    eval_density_from_orbitals_on_grid(&wf, false, spec, label, Some(&ctrl_bg))
+                    eval_density_from_orbitals_on_grid(&wf, false, spec, lbl, Some(&ctrl_bg))
                 }
                 DensityOption::SpinOrbital => {
-                    eval_density_from_orbitals_on_grid(&wf, true, spec, label, Some(&ctrl_bg))
+                    eval_density_from_orbitals_on_grid(&wf, true, spec, lbl, Some(&ctrl_bg))
                 }
                 DensityOption::Matrix(i) => wf.densities.get(i).and_then(|dm| {
-                    let kind = if dm.is_spin {
-                        FieldKind::SpinDensity
-                    } else {
-                        FieldKind::Density
-                    };
-                    eval_density_matrix_on_grid(&wf, &dm.lower_tri, kind, spec, label, Some(&ctrl_bg))
+                    let kind = if dm.is_spin { FieldKind::SpinDensity } else { FieldKind::Density };
+                    eval_density_matrix_on_grid(&wf, &dm.lower_tri, kind, spec, lbl, Some(&ctrl_bg))
                 }),
             };
+            #[cfg(feature = "gpu")]
+            let grid_opt = if let Some((ref dev, ref q)) = gpu_dev {
+                let gpu_res = match opt {
+                    DensityOption::TotalOrbital => {
+                        crate::gpu::compute::density::eval_density_from_orbitals_gpu(
+                            dev, q, &wf, false, spec, label.clone(), Some(&ctrl_bg),
+                        )
+                    }
+                    DensityOption::SpinOrbital => {
+                        crate::gpu::compute::density::eval_density_from_orbitals_gpu(
+                            dev, q, &wf, true, spec, label.clone(), Some(&ctrl_bg),
+                        )
+                    }
+                    DensityOption::Matrix(i) => match wf.densities.get(i) {
+                        Some(dm) => {
+                            let kind = if dm.is_spin { FieldKind::SpinDensity } else { FieldKind::Density };
+                            crate::gpu::compute::density::eval_density_matrix_gpu(
+                                dev, q, &wf, &dm.lower_tri, kind, spec, label.clone(), Some(&ctrl_bg),
+                            )
+                        }
+                        None => Ok(None),
+                    },
+                };
+                match gpu_res {
+                    Ok(opt_g) => opt_g,
+                    Err(err) => {
+                        crate::platform::log_error(&format!("GPU density compute fallback to CPU: {err}"));
+                        eval_cpu(label)
+                    }
+                }
+            } else {
+                eval_cpu(label)
+            };
+            #[cfg(not(feature = "gpu"))]
+            let grid_opt = eval_cpu(label);
             let res = match grid_opt {
                 Some(grid) => JobResult::Grid {
                     cache_key,
@@ -406,15 +474,40 @@ impl FieldState {
         let (tx, rx) = mpsc::channel();
         let job_label = format!("Computing {label} ({})...", quality.label());
         let spec = auto_grid_spec(&wf.coords_bohr, quality);
+        #[cfg(feature = "gpu")]
+        let gpu_dev = self.gpu_compute.clone();
         std::thread::spawn(move || {
-            let res = match eval_density_matrix_on_grid(
+            #[cfg(feature = "gpu")]
+            let grid_opt = if let Some((ref dev, ref q)) = gpu_dev {
+                match crate::gpu::compute::density::eval_density_matrix_gpu(
+                    dev,
+                    q,
+                    &wf,
+                    &diff_tri,
+                    FieldKind::DensityDiff,
+                    spec,
+                    label.clone(),
+                    Some(&ctrl_bg),
+                ) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        crate::platform::log_error(&format!("GPU density-diff fallback to CPU: {err}"));
+                        eval_density_matrix_on_grid(&wf, &diff_tri, FieldKind::DensityDiff, spec, label, Some(&ctrl_bg))
+                    }
+                }
+            } else {
+                eval_density_matrix_on_grid(&wf, &diff_tri, FieldKind::DensityDiff, spec, label, Some(&ctrl_bg))
+            };
+            #[cfg(not(feature = "gpu"))]
+            let grid_opt = eval_density_matrix_on_grid(
                 &wf,
                 &diff_tri,
                 FieldKind::DensityDiff,
                 spec,
                 label,
                 Some(&ctrl_bg),
-            ) {
+            );
+            let res = match grid_opt {
                 Some(grid) => JobResult::Grid {
                     cache_key,
                     grid,
@@ -476,12 +569,28 @@ impl FieldState {
         } else {
             "Computing ESP on surface vertices...".to_string()
         };
+        #[cfg(feature = "gpu")]
+        let gpu_dev = self.gpu_compute.clone();
         std::thread::spawn(move || {
             let dm = wf.total_density_lower_tri();
             let eval = EspEvaluator::new(&wf, &dm);
             let mut all_vals = Vec::with_capacity(mesh_pts.len());
             for pts in &mesh_pts {
-                let Some(vals) = eval.eval_points(pts, Some(&ctrl_bg)) else {
+                #[cfg(feature = "gpu")]
+                let vals_opt = if let Some((ref dev, ref q)) = gpu_dev {
+                    match crate::gpu::compute::esp::eval_esp_points_gpu(dev, q, &eval, pts, Some(&ctrl_bg)) {
+                        Ok(opt) => opt,
+                        Err(err) => {
+                            crate::platform::log_error(&format!("GPU ESP compute fallback to CPU: {err}"));
+                            eval.eval_points(pts, Some(&ctrl_bg))
+                        }
+                    }
+                } else {
+                    eval.eval_points(pts, Some(&ctrl_bg))
+                };
+                #[cfg(not(feature = "gpu"))]
+                let vals_opt = eval.eval_points(pts, Some(&ctrl_bg));
+                let Some(vals) = vals_opt else {
                     let _ = tx.send(JobResult::Cancelled);
                     return;
                 };
@@ -631,6 +740,7 @@ impl FieldState {
                 surf.appearance.map_max = mx;
             }
         }
+        self.bump_surface_rev();
     }
 
     /// Apply or clear a mapped scalar field on an existing surface without re-extracting geometry.
@@ -738,6 +848,7 @@ impl FieldState {
                 self.selected_surface = Some(sel - 1);
             }
         }
+        self.bump_surface_rev();
     }
 
     /// Ensure at least one surface exists if grids are loaded.

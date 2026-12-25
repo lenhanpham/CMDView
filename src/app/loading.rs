@@ -135,6 +135,8 @@ impl App {
         self.view.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         self.message = format!("{}: {} atoms", path.display(), atoms.len());
         self.mol.atoms = atoms;
+        self.mol.elem_cache_dirty = true;
+        self.bump_geometry_rev();
         self.rebuild_pairs();
         // Ưu tiên bậc liên kết có sẵn trong file; thiếu H thì dùng độ dài
         self.mol.method = if !file_bonds.is_empty() { Method::File }
@@ -365,6 +367,7 @@ impl App {
         for (a, &p) in self.mol.atoms.iter_mut().zip(&self.traj.frame_buf) {
             a.p = sub(p, center);
         }
+        self.bump_geometry_rev();
         self.view.size = self.mol.atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         if extras.cell.is_some() {
             self.mol.cell = extras.cell;
@@ -428,6 +431,7 @@ impl App {
         for (a, &p) in self.mol.atoms.iter_mut().zip(&self.traj.frame_buf) {
             a.p = sub(p, center);
         }
+        self.bump_geometry_rev();
         self.view.size = self.mol.atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         if extras.cell.is_some() {
             self.mol.cell = extras.cell;
