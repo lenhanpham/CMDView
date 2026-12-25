@@ -375,6 +375,7 @@ impl GpuRenderer {
                 self.buffers.atom_count,
                 self.buffers.cyl_buf.as_ref(),
                 self.buffers.cyl_count,
+                &self.buffers.surfaces,
             );
         }
 

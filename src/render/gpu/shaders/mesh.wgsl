@@ -1,5 +1,6 @@
-// Volumetric isosurface mesh shader: two-sided Blinn-Phong, Fresnel rim, cel bands, flat shading,
-// opaque + surface-ID/depth packing, FrontLayer transparency, WBOIT AllLayers, and wireframe.
+// Volumetric isosurface mesh shader: two-sided shading (legacy Headlight parity AND full 4-light
+// Render & Camera lighting rig + 8-tap rotated-Poisson PCF soft shadows), Fresnel rim, cel bands,
+// flat shading, opaque + surface-ID/depth packing, FrontLayer transparency, WBOIT AllLayers, and wireframe.
 
 struct CameraUniform {
     rot_row0: vec4<f32>,
@@ -9,6 +10,27 @@ struct CameraUniform {
     pan_z_srgb: vec4<f32>,
     proj_misc: vec4<f32>,
     jitter_sample: vec4<f32>,
+};
+
+struct MaterialGpu {
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+    p4: vec4<f32>,
+};
+
+struct SceneLightUniform {
+    light_dir: array<vec4<f32>, 4>,
+    light_col: array<vec4<f32>, 4>,
+    ambient_sky: vec4<f32>,
+    ambient_ground: vec4<f32>,
+    shadow_row0: vec4<f32>,
+    shadow_row1: vec4<f32>,
+    shadow_row2: vec4<f32>,
+    // [shadow_extent, shadow_z_range, shadow_softness, flags_mask] (bit 0: shadows, bit 1: use_pbr, bit 2: hdr_output)
+    shadow_params: vec4<f32>,
+    mats: array<MaterialGpu, 20>,
 };
 
 struct SurfaceMatUniform {
@@ -25,6 +47,15 @@ struct SurfaceMatUniform {
 @group(0) @binding(0)
 var<uniform> u_cam: CameraUniform;
 
+@group(0) @binding(1)
+var<uniform> u_light: SceneLightUniform;
+
+@group(0) @binding(2)
+var t_shadow: texture_depth_2d;
+
+@group(0) @binding(3)
+var s_shadow: sampler_comparison;
+
 @group(1) @binding(0)
 var<uniform> u_mat: SurfaceMatUniform;
 
@@ -40,6 +71,7 @@ struct VsOut {
     @location(0) view_pos: vec3<f32>,
     @location(1) view_nrm: vec3<f32>,
     @location(2) color: vec3<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
 
 fn unpack_u32_rgb(c: u32) -> vec3<f32> {
@@ -54,6 +86,42 @@ fn srgb_to_linear_vec(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
     return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn sample_shadow(world_p: vec3<f32>, n_world: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+    let ext = max(u_light.shadow_params.x, 1.0);
+    let zr = max(u_light.shadow_params.y, 1.0);
+    let softness = u_light.shadow_params.z;
+    let p_bias = world_p + n_world * 0.05;
+    let lx = dot(u_light.shadow_row0.xyz, p_bias);
+    let ly = dot(u_light.shadow_row1.xyz, p_bias);
+    let lz = dot(u_light.shadow_row2.xyz, p_bias);
+    let uv = vec2<f32>(lx / ext * 0.5 + 0.5, 0.5 - ly / ext * 0.5);
+    let ref_z = clamp(0.5 - lz / zr - 0.0028, 0.0001, 0.9999);
+    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99) {
+        return 1.0;
+    }
+    let ang = fract(sin(dot(frag_xy, vec2<f32>(12.9898, 78.233)) + u_cam.jitter_sample.z * 1.618) * 43758.5453) * 6.2831853;
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let rad = 0.0009 + softness * 0.0038;
+    var taps = array<vec2<f32>, 8>(
+        vec2<f32>(-0.70,  0.12),
+        vec2<f32>( 0.65, -0.25),
+        vec2<f32>(-0.18, -0.78),
+        vec2<f32>( 0.22,  0.76),
+        vec2<f32>(-0.45,  0.55),
+        vec2<f32>( 0.50,  0.48),
+        vec2<f32>(-0.52, -0.45),
+        vec2<f32>( 0.44, -0.58),
+    );
+    var vis = 0.0;
+    for (var i = 0; i < 8; i = i + 1) {
+        let o = taps[i];
+        let ro = vec2<f32>(o.x * ca - o.y * sa, o.x * sa + o.y * ca) * rad;
+        vis = vis + textureSampleCompareLevel(t_shadow, s_shadow, uv + ro, ref_z);
+    }
+    return vis * 0.125;
 }
 
 @vertex
@@ -93,6 +161,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.view_pos = vp;
     out.view_nrm = vn;
     out.color = unpack_u32_rgb(in.color_rgb);
+    out.world_pos = in.pos;
     return out;
 }
 
@@ -113,38 +182,99 @@ fn shade_surface(in: VsOut) -> vec4<f32> {
         n = -n;
     }
 
-    // Match CPU mesh_raster.rs key light & halfway vectors exactly
-    let l1 = vec3<f32>(-0.3713907, 0.4332891, 0.8211252);
-    let h1 = vec3<f32>(-0.1946814, 0.2271283, 0.9542039);
-
-    let ndotl1 = max(dot(n, l1), 0.0);
-    let ndotl2 = n.z;
-    var diff = 0.72 * ndotl1 + 0.28 * ndotl2;
-    let cel_bands = u_mat.light_b.z;
-    if (cel_bands > 0.5) {
-        diff = clamp((floor(diff * cel_bands) + 0.5) / cel_bands, 0.18, 1.0);
-    }
-    let ndoth = max(dot(n, h1), 0.0);
-    let specular = u_mat.light_a.w;
-    let shininess = max(u_mat.light_b.x, 1.0);
-    var spec = 0.0;
-    if (specular > 0.001 && ndoth > 0.01) {
-        spec = specular * pow(ndoth, shininess);
-    }
-
     let f = clamp(1.0 - n.z, 0.0, 1.0);
     let fresnel = f * f * f;
 
     let opacity = u_mat.light_a.x;
     let ambient = u_mat.light_a.y;
     let diffuse = u_mat.light_a.z;
+    let specular = u_mat.light_a.w;
+    let shininess = max(u_mat.light_b.x, 1.0);
     let rim_strength = u_mat.light_b.y;
+    let cel_bands = u_mat.light_b.z;
 
-    let lit = ambient + diffuse * diff;
-    let rim_glow = rim_strength * 0.28 * fresnel;
-    var rgb = clamp(in.color * lit + vec3<f32>(spec + rim_glow), vec3<f32>(0.0), vec3<f32>(1.0));
-    if (u_cam.pan_z_srgb.w > 0.5) {
-        rgb = srgb_to_linear_vec(rgb);
+    let sflags = u32(u_light.shadow_params.w);
+    let use_shadows = (sflags & 1u) != 0u;
+    let use_pbr = (sflags & 2u) != 0u;
+    let hdr_out = (sflags & 4u) != 0u;
+
+    var rgb: vec3<f32>;
+
+    if (!use_pbr) {
+        // Legacy Headlight fast path (exact CPU mesh_raster.rs parity)
+        let l1 = vec3<f32>(-0.3713907, 0.4332891, 0.8211252);
+        let h1 = vec3<f32>(-0.1946814, 0.2271283, 0.9542039);
+
+        let ndotl1 = max(dot(n, l1), 0.0);
+        let ndotl2 = n.z;
+        var diff = 0.72 * ndotl1 + 0.28 * ndotl2;
+        if (cel_bands > 0.5) {
+            diff = clamp((floor(diff * cel_bands) + 0.5) / cel_bands, 0.18, 1.0);
+        }
+        let ndoth = max(dot(n, h1), 0.0);
+        var spec = 0.0;
+        if (specular > 0.001 && ndoth > 0.01) {
+            spec = specular * pow(ndoth, shininess);
+        }
+
+        let lit = ambient + diffuse * diff;
+        let rim_glow = rim_strength * 0.28 * fresnel;
+        rgb = clamp(in.color * lit + vec3<f32>(spec + rim_glow), vec3<f32>(0.0), vec3<f32>(1.0));
+        if (u_cam.pan_z_srgb.w > 0.5) {
+            rgb = srgb_to_linear_vec(rgb);
+        }
+    } else {
+        // Full 4-light Render & Camera lighting rig + hemisphere ambient + soft shadows
+        let albedo = srgb_to_linear_vec(in.color);
+        let n_world = normalize(
+            u_cam.rot_row0.xyz * n.x +
+            u_cam.rot_row1.xyz * n.y +
+            u_cam.rot_row2.xyz * n.z
+        );
+        var sh = 1.0;
+        if (use_shadows) {
+            sh = sample_shadow(in.world_pos, n_world, in.clip_pos.xy);
+        }
+
+        let v_dir = vec3<f32>(0.0, 0.0, 1.0);
+        var lo = vec3<f32>(0.0);
+        for (var li = 0; li < 4; li = li + 1) {
+            let l_int = u_light.light_col[li].w;
+            if (l_int <= 0.001) {
+                continue;
+            }
+            let l_dir = normalize(u_light.light_dir[li].xyz);
+            let l_col = u_light.light_col[li].rgb * l_int;
+            var ndotl = max(dot(n, l_dir), 0.0);
+            if (cel_bands > 0.5) {
+                ndotl = clamp((floor(ndotl * cel_bands) + 0.5) / cel_bands, 0.15, 1.0);
+            }
+            let shadow_factor = select(1.0, sh, li == 0);
+            if (ndotl > 0.0001) {
+                var contrib = albedo * (diffuse * 0.48) * l_col * ndotl * shadow_factor;
+                if (specular > 0.001) {
+                    let h_vec = normalize(l_dir + v_dir);
+                    let ndoth = max(dot(n, h_vec), 0.0);
+                    if (ndoth > 0.01) {
+                        contrib = contrib + l_col * (specular * 0.45 * pow(ndoth, shininess)) * ndotl * shadow_factor;
+                    }
+                }
+                lo = lo + contrib;
+            }
+        }
+
+        let hemi_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        let hemi = mix(u_light.ambient_ground.rgb, u_light.ambient_sky.rgb, hemi_t) * u_light.ambient_sky.w;
+        let rim_glow = u_light.ambient_sky.rgb * (rim_strength * 0.28 * fresnel * (0.4 + 0.6 * u_light.ambient_ground.w));
+        rgb = lo + albedo * hemi * (0.45 + ambient * 1.1) + rim_glow;
+
+        if (!hdr_out) {
+            rgb = (rgb * (2.51 * rgb + 0.03)) / (rgb * (2.43 * rgb + 0.59) + 0.14);
+            rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+            if (u_cam.pan_z_srgb.w < 0.5) {
+                rgb = pow(rgb, vec3<f32>(1.0 / 2.2));
+            }
+        }
     }
 
     var alpha = 1.0;

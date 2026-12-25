@@ -161,3 +161,20 @@ fn fs_cylinder(in: CylOut) -> @builtin(frag_depth) f32 {
     let z_hit = mix(in.a_l.z, in.b_l.z, t) + dz;
     return clamp(0.5 - z_hit / max(u_sh.params.y, 1.0), 0.0001, 0.9999);
 }
+
+struct SurfIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) _pad0: f32,
+    @location(2) nrm: vec3<f32>,
+    @location(3) color_rgb: u32,
+};
+
+@vertex
+fn vs_surface(in: SurfIn) -> @builtin(position) vec4<f32> {
+    let lx = dot(u_sh.light_row0.xyz, in.pos);
+    let ly = dot(u_sh.light_row1.xyz, in.pos);
+    let lz = dot(u_sh.light_row2.xyz, in.pos);
+    let ext = max(u_sh.params.x, 1.0);
+    let z = clamp(0.5 - lz / max(u_sh.params.y, 1.0), 0.0001, 0.9999);
+    return vec4<f32>(lx / ext, ly / ext, z, 1.0);
+}

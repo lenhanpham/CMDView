@@ -2,7 +2,7 @@
 
 use crate::gpu::block_on::block_on;
 use crate::gpu::bytes::{as_bytes, PodBytes};
-use crate::render::gpu::buffers::{AtomGpu, CylinderGpu};
+use crate::render::gpu::buffers::{AtomGpu, CylinderGpu, GpuSurfaceMesh, SurfaceVertexGpu};
 
 pub(crate) const SHADOW_WGSL: &str = include_str!("../shaders/shadow.wgsl");
 
@@ -20,6 +20,7 @@ unsafe impl PodBytes for ShadowCameraUniform {}
 pub(crate) struct ShadowPass {
     sphere_pipe: wgpu::RenderPipeline,
     cyl_pipe: wgpu::RenderPipeline,
+    mesh_pipe: wgpu::RenderPipeline,
     cam_buf: wgpu::Buffer,
     cam_bg: wgpu::BindGroup,
     pub(crate) shadow_tex: wgpu::Texture,
@@ -123,6 +124,27 @@ impl ShadowPass {
                 targets: &[],
             }),
             primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mesh_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("CMDView Shadow Surface Pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_surface"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(SurfaceVertexGpu::LAYOUT)],
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
             depth_stencil: depth_state,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
@@ -147,6 +169,7 @@ impl ShadowPass {
         Ok(Self {
             sphere_pipe,
             cyl_pipe,
+            mesh_pipe,
             cam_buf,
             cam_bg,
             shadow_tex,
@@ -169,6 +192,7 @@ impl ShadowPass {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &self,
         queue: &wgpu::Queue,
@@ -178,6 +202,7 @@ impl ShadowPass {
         atom_count: u32,
         cyl_buf: Option<&wgpu::Buffer>,
         cyl_count: u32,
+        surfaces: &[GpuSurfaceMesh],
     ) {
         queue.write_buffer(&self.cam_buf, 0, as_bytes(uniform));
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -209,6 +234,20 @@ impl ShadowPass {
                 rpass.set_bind_group(0, &self.cam_bg, &[]);
                 rpass.set_vertex_buffer(0, cb.slice(..));
                 rpass.draw(0..6, 0..cyl_count);
+            }
+        }
+        // Opaque volumetric surfaces also cast soft shadows onto atoms, bonds, and other lobes
+        let mut bound_mesh = false;
+        for m in surfaces {
+            if !m.wireframe && !m.dots && m.material.opacity >= 0.995 && m.tri_index_count > 0 {
+                if !bound_mesh {
+                    rpass.set_pipeline(&self.mesh_pipe);
+                    rpass.set_bind_group(0, &self.cam_bg, &[]);
+                    bound_mesh = true;
+                }
+                rpass.set_vertex_buffer(0, m.vbuf.slice(..));
+                rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
             }
         }
     }

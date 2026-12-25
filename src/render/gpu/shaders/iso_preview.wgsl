@@ -13,6 +13,26 @@ struct CameraUniform {
     jitter_sample: vec4<f32>,
 };
 
+struct MaterialGpu {
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+    p4: vec4<f32>,
+};
+
+struct SceneLightUniform {
+    light_dir: array<vec4<f32>, 4>,
+    light_col: array<vec4<f32>, 4>,
+    ambient_sky: vec4<f32>,
+    ambient_ground: vec4<f32>,
+    shadow_row0: vec4<f32>,
+    shadow_row1: vec4<f32>,
+    shadow_row2: vec4<f32>,
+    shadow_params: vec4<f32>,
+    mats: array<MaterialGpu, 20>,
+};
+
 struct IsoPreviewUniform {
     // [origin_world_x, origin_world_y, origin_world_z, iso_val]
     origin_iso: vec4<f32>,
@@ -31,6 +51,9 @@ struct IsoPreviewUniform {
 };
 
 @group(0) @binding(0) var<uniform> u_cam: CameraUniform;
+@group(0) @binding(1) var<uniform> u_light: SceneLightUniform;
+@group(0) @binding(2) var t_shadow: texture_depth_2d;
+@group(0) @binding(3) var s_shadow: sampler_comparison;
 @group(1) @binding(0) var<uniform> u_iso: IsoPreviewUniform;
 @group(1) @binding(1) var t_vol: texture_3d<f32>;
 @group(1) @binding(2) var t_depth: texture_depth_2d;
@@ -55,6 +78,42 @@ fn srgb_to_linear_vec(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
     return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn sample_shadow(world_p: vec3<f32>, n_world: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+    let ext = max(u_light.shadow_params.x, 1.0);
+    let zr = max(u_light.shadow_params.y, 1.0);
+    let softness = u_light.shadow_params.z;
+    let p_bias = world_p + n_world * 0.05;
+    let lx = dot(u_light.shadow_row0.xyz, p_bias);
+    let ly = dot(u_light.shadow_row1.xyz, p_bias);
+    let lz = dot(u_light.shadow_row2.xyz, p_bias);
+    let uv = vec2<f32>(lx / ext * 0.5 + 0.5, 0.5 - ly / ext * 0.5);
+    let ref_z = clamp(0.5 - lz / zr - 0.0028, 0.0001, 0.9999);
+    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99) {
+        return 1.0;
+    }
+    let ang = fract(sin(dot(frag_xy, vec2<f32>(12.9898, 78.233)) + u_cam.jitter_sample.z * 1.618) * 43758.5453) * 6.2831853;
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let rad = 0.0009 + softness * 0.0038;
+    var taps = array<vec2<f32>, 8>(
+        vec2<f32>(-0.70,  0.12),
+        vec2<f32>( 0.65, -0.25),
+        vec2<f32>(-0.18, -0.78),
+        vec2<f32>( 0.22,  0.76),
+        vec2<f32>(-0.45,  0.55),
+        vec2<f32>( 0.50,  0.48),
+        vec2<f32>(-0.52, -0.45),
+        vec2<f32>( 0.44, -0.58),
+    );
+    var vis = 0.0;
+    for (var i = 0; i < 8; i = i + 1) {
+        let o = taps[i];
+        let ro = vec2<f32>(o.x * ca - o.y * sa, o.x * sa + o.y * ca) * rad;
+        vis = vis + textureSampleCompareLevel(t_shadow, s_shadow, uv + ro, ref_z);
+    }
+    return vis * 0.125;
 }
 
 // Texture stores (x = k, y = j, z = i) matching ScalarGrid's contiguous k-major memory layout.
@@ -240,20 +299,69 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         n_v = -n_v;
     }
 
-    let l1 = vec3<f32>(-0.3713907, 0.4332891, 0.8211252);
-    let h1 = vec3<f32>(-0.1946814, 0.2271283, 0.9542039);
-    let diff = 0.72 * max(dot(n_v, l1), 0.0) + 0.28 * n_v.z;
-    let ndoth = max(dot(n_v, h1), 0.0);
-    let spec = u_iso.shading.z * pow(ndoth, max(u_iso.shading.w, 1.0));
     let f = clamp(1.0 - n_v.z, 0.0, 1.0);
     let fresnel = f * f * f;
-
     let base_col = select(u_iso.neg_col_rim.rgb, u_iso.pos_col_op.rgb, hit_sign >= 0.0);
-    let lit = u_iso.shading.x + u_iso.shading.y * diff;
-    let rim = u_iso.neg_col_rim.w * 0.28 * fresnel;
-    var rgb = clamp(base_col * lit + vec3<f32>(spec + rim), vec3<f32>(0.0), vec3<f32>(1.0));
-    if (u_cam.pan_z_srgb.w > 0.5) {
-        rgb = srgb_to_linear_vec(rgb);
+
+    let sflags = u32(u_light.shadow_params.w);
+    let use_shadows = (sflags & 1u) != 0u;
+    let use_pbr = (sflags & 2u) != 0u;
+    let hdr_out = (sflags & 4u) != 0u;
+
+    var rgb: vec3<f32>;
+    if (!use_pbr) {
+        let l1 = vec3<f32>(-0.3713907, 0.4332891, 0.8211252);
+        let h1 = vec3<f32>(-0.1946814, 0.2271283, 0.9542039);
+        let diff = 0.72 * max(dot(n_v, l1), 0.0) + 0.28 * n_v.z;
+        let ndoth = max(dot(n_v, h1), 0.0);
+        let spec = u_iso.shading.z * pow(ndoth, max(u_iso.shading.w, 1.0));
+        let lit = u_iso.shading.x + u_iso.shading.y * diff;
+        let rim = u_iso.neg_col_rim.w * 0.28 * fresnel;
+        rgb = clamp(base_col * lit + vec3<f32>(spec + rim), vec3<f32>(0.0), vec3<f32>(1.0));
+        if (u_cam.pan_z_srgb.w > 0.5) {
+            rgb = srgb_to_linear_vec(rgb);
+        }
+    } else {
+        let albedo = srgb_to_linear_vec(base_col);
+        let n_world = normalize(right * n_v.x + up * n_v.y + fwd * n_v.z);
+        var sh = 1.0;
+        if (use_shadows) {
+            sh = sample_shadow(pw_hit, n_world, in.pos.xy);
+        }
+        let v_dir = vec3<f32>(0.0, 0.0, 1.0);
+        let shininess = max(u_iso.shading.w, 1.0);
+        var lo = vec3<f32>(0.0);
+        for (var li = 0; li < 4; li = li + 1) {
+            let l_int = u_light.light_col[li].w;
+            if (l_int <= 0.001) {
+                continue;
+            }
+            let l_dir = normalize(u_light.light_dir[li].xyz);
+            let l_col = u_light.light_col[li].rgb * l_int;
+            let ndotl = max(dot(n_v, l_dir), 0.0);
+            let shadow_factor = select(1.0, sh, li == 0);
+            if (ndotl > 0.0001) {
+                var contrib = albedo * (u_iso.shading.y * 0.48) * l_col * ndotl * shadow_factor;
+                if (u_iso.shading.z > 0.001) {
+                    let h_vec = normalize(l_dir + v_dir);
+                    let ndoth = max(dot(n_v, h_vec), 0.0);
+                    if (ndoth > 0.01) {
+                        contrib = contrib + l_col * (u_iso.shading.z * 0.45 * pow(ndoth, shininess)) * ndotl * shadow_factor;
+                    }
+                }
+                lo = lo + contrib;
+            }
+        }
+        let hemi = mix(u_light.ambient_ground.rgb, u_light.ambient_sky.rgb, clamp(n_v.y * 0.5 + 0.5, 0.0, 1.0)) * u_light.ambient_sky.w;
+        let rim = u_light.ambient_sky.rgb * (u_iso.neg_col_rim.w * 0.28 * fresnel * (0.4 + 0.6 * u_light.ambient_ground.w));
+        rgb = lo + albedo * hemi * (0.45 + u_iso.shading.x * 1.1) + rim;
+        if (!hdr_out) {
+            rgb = (rgb * (2.51 * rgb + 0.03)) / (rgb * (2.43 * rgb + 0.59) + 0.14);
+            rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+            if (u_cam.pan_z_srgb.w < 0.5) {
+                rgb = pow(rgb, vec3<f32>(1.0 / 2.2));
+            }
+        }
     }
 
     let op = u_iso.pos_col_op.w;

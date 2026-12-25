@@ -481,6 +481,70 @@ mod gpu_unit_tests {
                 count_aa_edge(&px_rgss) >= 20,
                 "Headlight 5-sample RGSS should smooth silhouette edges against white background"
             );
+
+            // Volumetric 3D surfaces respond to Render & Camera Lighting direction and Soft Shadows
+            let surf_pos = [
+                [-1.5f32, -1.5, 0.0],
+                [ 1.5, -1.5, 0.0],
+                [ 1.5,  1.5, 0.0],
+                [-1.5,  1.5, 0.0],
+            ];
+            let surf_nrm = [[0.0f32, 0.0, 1.0]; 4];
+            let surf_tri = [[0u32, 1, 2], [0, 2, 3]];
+            let surf_col = [0x3b82f6u32];
+            let sd = crate::render::scene::SurfaceDraw {
+                pos: &surf_pos,
+                nrm: &surf_nrm,
+                tri: &surf_tri,
+                colors: &surf_col,
+                material: crate::render::mesh_raster::MeshMaterial {
+                    opacity: 0.75,
+                    ambient: 0.28,
+                    diffuse: 0.72,
+                    specular: 0.35,
+                    shininess: 32.0,
+                    rim_strength: 0.35,
+                    cel_bands: 0,
+                    flat_shading: false,
+                    all_layers: true,
+                    mesh_overlay: false,
+                    surface_id: 1,
+                },
+                outline: crate::render::mesh_raster::OutlineSpec::default(),
+                wireframe: false,
+                dots: false,
+            };
+            app.render_settings.light_preset = LightPreset::Sunlight;
+            app.render_settings.key_azimuth_deg = -35.0;
+            app.render_settings.key_elevation_deg = 30.0;
+            app.render_settings.key_intensity = 1.8;
+            app.render_settings.shadows = false;
+            app.sync_scene_cache(true);
+            let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+            let sdraws = [sd];
+            let frame_bright = app.build_frame(cam, &sdraws, None);
+            let px_bright = renderer
+                .render_offscreen_rgb_samples(&device, &queue, w, h, &frame_bright, 1)
+                .expect("Surface bright Sunlight render failed");
+
+            app.render_settings.key_intensity = 0.25;
+            let frame_dim = app.build_frame(cam, &sdraws, None);
+            let px_dim = renderer
+                .render_offscreen_rgb_samples(&device, &queue, w, h, &frame_dim, 1)
+                .expect("Surface dim Sunlight render failed");
+            assert_ne!(
+                px_bright, px_dim,
+                "3D transparent surface should respond to Render & Camera lighting intensity"
+            );
+
+            // Enable soft shadows and confirm shadow pass + surface shader validate and render cleanly
+            app.render_settings.key_intensity = 1.5;
+            app.render_settings.shadows = true;
+            let frame_sh = app.build_frame(cam, &sdraws, None);
+            let px_sh = renderer
+                .render_offscreen_rgb_samples(&device, &queue, w, h, &frame_sh, 1)
+                .expect("Surface soft shadow render failed");
+            assert_eq!(px_sh.len(), (w * h) as usize);
         }
     }
 
