@@ -71,6 +71,8 @@ pub(crate) struct FieldState {
     pub(crate) grid_quality: GridQuality,
     /// When true, switching between orbitals or fields preserves the active isovalue for visual comparison.
     pub(crate) iso_locked: bool,
+    /// Reference `max_abs` captured when `iso_locked` was enabled so the iso slider bar stays fixed across fields.
+    pub(crate) iso_lock_max_abs: Option<f32>,
     /// LRU cache of computed grids keyed by `(descriptor, quality)` capped at 256 MB.
     grid_cache: Vec<(String, ScalarGrid)>,
     pub(crate) active_job: Option<ActiveJob>,
@@ -96,6 +98,7 @@ impl Default for FieldState {
             dens_diff_b: 1,
             grid_quality: GridQuality::Medium,
             iso_locked: false,
+            iso_lock_max_abs: None,
             grid_cache: Vec::new(),
             active_job: None,
             surface_rev: 1,
@@ -127,6 +130,7 @@ impl FieldState {
         self.dens_diff_a = 0;
         self.dens_diff_b = 1;
         self.iso_locked = false;
+        self.iso_lock_max_abs = None;
         self.bump_surface_rev();
     }
 
@@ -249,9 +253,24 @@ impl FieldState {
         self.rebuild_surface(surf_idx, mol_origin_ang);
     }
 
+    /// Enable or disable isovalue locking, capturing the active grid's scale so the slider stays fixed.
+    pub(crate) fn set_iso_locked(&mut self, locked: bool) {
+        self.iso_locked = locked;
+        self.iso_lock_max_abs = if locked {
+            self.active_surface()
+                .and_then(|s| self.grids.get(s.field_idx))
+                .map(|g| g.max_abs())
+        } else {
+            None
+        };
+    }
+
     /// Compute and apply the optimal suggested isovalue for the active surface, returning
-    /// `(iso, explanation_note)` when a surface is selected.
+    /// `(iso, explanation_note)` when a surface is selected and unlocked.
     pub(crate) fn suggest_active_iso(&mut self, mol_origin_ang: [f32; 3]) -> Option<(f32, String)> {
+        if self.iso_locked {
+            return None;
+        }
         let si = self.selected_surface?;
         let fi = self.surfaces.get(si)?.field_idx;
         let sugg = self.grids.get(fi)?.suggest_isovalue();

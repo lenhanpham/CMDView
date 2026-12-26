@@ -1252,15 +1252,23 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
     assert!((app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6);
     assert!(app.message.contains("Suggested MO iso"));
 
-    // Lock iso (toolbar index 6) and switch to MO 2 -> preserves MO 1's locked isovalue for comparison
+    // Lock iso (toolbar index 6) and switch to MO 2 -> preserves BOTH iso value AND slider bar position
+    // across orbitals with different max_abs, and disables Suggest/slider edits until unlocked
+    let slider_before_lock = app.active_iso_slider_pos();
     assert!(app.trigger_surface_toolbar(6));
     assert!(app.fields.iso_locked);
+    assert!(!app.trigger_surface_toolbar(7), "Suggest must be blocked while locked");
     app.fields.switch_surface_to_field(si, 1, app.mol.origin);
     assert!(
         (app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6,
         "locked iso should remain {} when switching fields, got {}",
         s0_expected,
         app.fields.surfaces[si].iso
+    );
+    assert!(
+        (app.active_iso_slider_pos() - slider_before_lock).abs() < 1e-6,
+        "locked iso slider position must not move across orbitals (before={slider_before_lock}, after={})",
+        app.active_iso_slider_pos()
     );
 
     // Unlock iso and switch back -> adopts suggested iso automatically
@@ -1275,6 +1283,7 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
     assert_eq!(btns.len(), 8);
     assert_eq!(btns[6].label, "Lock");
     assert_eq!(btns[7].label, "Suggest");
+    assert!(btns[7].enabled);
     assert!(lay.iso_slider_r.0 + lay.iso_slider_r.2 < lay.iso_lock_r.0);
     assert!(lay.iso_lock_r.0 + lay.iso_lock_r.2 < lay.iso_suggest_r.0);
     assert!(lay.iso_suggest_r.0 + lay.iso_suggest_r.2 <= lay.right_r.0 + lay.right_r.2);

@@ -226,7 +226,7 @@ impl App {
         let iso_minus_r = (iso_input_r.0 + iso_input_r.2 + px(4, scale), y, step_w, bh);
         let iso_plus_r = (iso_minus_r.0 + iso_minus_r.2 + px(3, scale), y, step_w, bh);
         let suggest_w = px(58, scale);
-        let lock_w = px(44, scale);
+        let lock_w = px(50, scale);
         let iso_btn_gap = px(4, scale);
         let iso_suggest_r = (ix + iw - suggest_w, y, suggest_w, bh);
         let iso_lock_r = (iso_suggest_r.0 - iso_btn_gap - lock_w, y, lock_w, bh);
@@ -477,7 +477,7 @@ impl App {
             },
             ToolbarButton {
                 rect: lay.iso_lock_r,
-                label: "Lock",
+                label: if self.fields.iso_locked { "Locked" } else { "Lock" },
                 active: self.fields.iso_locked,
                 enabled: has_surf,
                 tooltip: TooltipSpec {
@@ -488,7 +488,7 @@ impl App {
                     },
                     shortcut: "K",
                     desc: if has_surf {
-                        "Keep the current isovalue fixed when switching between orbitals or fields for visual comparison."
+                        "Freeze the isovalue and slider across orbitals and fields for direct visual comparison."
                     } else {
                         "Select or plot a surface first to lock its isovalue."
                     },
@@ -498,14 +498,16 @@ impl App {
                 rect: lay.iso_suggest_r,
                 label: "Suggest",
                 active: false,
-                enabled: has_surf,
+                enabled: has_surf && !self.fields.iso_locked,
                 tooltip: TooltipSpec {
                     title: "Suggest optimal isovalue",
                     shortcut: "S",
-                    desc: if has_surf {
-                        "Auto-estimate an optimal isovalue for the active field (85% enclosed |psi|^2 for MOs, 0.001 e/bohr^3 vdW density, 60% integrated |dRho|, 0.78 ELF, or vacuum-relative potential)."
-                    } else {
+                    desc: if !has_surf {
                         "Select or plot a surface first to estimate an optimal isovalue."
+                    } else if self.fields.iso_locked {
+                        "Unlock isovalue first to apply an auto-suggested value."
+                    } else {
+                        "Auto-estimate an optimal isovalue for the active field (85% enclosed |psi|^2 for MOs, 0.001 e/bohr^3 vdW density, 60% integrated |dRho|, 0.78 ELF, or vacuum-relative potential)."
                     },
                 },
             },
@@ -516,7 +518,16 @@ impl App {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
         let has_surf = self.fields.selected_surface.is_some();
-        [has_wf, has_wf, true, true, has_field, has_field, has_surf, has_surf]
+        [
+            has_wf,
+            has_wf,
+            true,
+            true,
+            has_field,
+            has_field,
+            has_surf,
+            has_surf && !self.fields.iso_locked,
+        ]
     }
 
     pub(crate) fn trigger_surface_toolbar(&mut self, idx: usize) -> bool {
@@ -565,7 +576,16 @@ impl App {
             }
             6 => {
                 if self.fields.selected_surface.is_some() {
-                    self.fields.iso_locked = !self.fields.iso_locked;
+                    let next = !self.fields.iso_locked;
+                    self.fields.set_iso_locked(next);
+                    if next {
+                        if matches!(self.surf_win.active_input, Some((SurfaceTextField::Iso, _))) {
+                            self.surf_win.active_input = None;
+                        }
+                        if self.surf_win.drag == Some(SurfaceDrag::Iso) {
+                            self.surf_win.drag = None;
+                        }
+                    }
                     self.message = if self.fields.iso_locked {
                         let iso = self.fields.active_surface().map_or(0.0, |s| s.iso);
                         format!("Isovalue locked at {}", fmt_iso(iso))
@@ -912,27 +932,45 @@ impl App {
         let lbl_px = 11.5 * scale;
 
         // Isovalue row
+        let iso_editable = has_surf && !self.fields.iso_locked;
         canvas.text_ui(lbl_x, lay.iso_input_r.1 + lay.iso_input_r.3 / 2, "Iso:", 0x334155, lbl_px, true, 1.0);
-        if let Some((SurfaceTextField::Iso, inp)) = &self.surf_win.active_input {
-            inp.paint(canvas, lay.iso_input_r, scale);
+        if iso_editable {
+            if let Some((SurfaceTextField::Iso, inp)) = &self.surf_win.active_input {
+                inp.paint(canvas, lay.iso_input_r, scale);
+            } else {
+                let iso_str = surf_opt.map_or_else(|| "-".into(), |s| fmt_iso(s.iso));
+                draw_input_box(canvas, lay.iso_input_r, &iso_str, true, scale);
+            }
         } else {
             let iso_str = surf_opt.map_or_else(|| "-".into(), |s| fmt_iso(s.iso));
-            draw_input_box(canvas, lay.iso_input_r, &iso_str, has_surf, scale);
+            draw_input_box(canvas, lay.iso_input_r, &iso_str, false, scale);
         }
-        draw_button_state(canvas, lay.iso_minus_r, "-", false, rect::contains(lay.iso_minus_r, m), has_surf, scale);
-        draw_button_state(canvas, lay.iso_plus_r, "+", false, rect::contains(lay.iso_plus_r, m), has_surf, scale);
-        let iso_t = surf_opt.map_or(0.5, |s| {
-            let max_abs = self.fields.grids.get(s.field_idx).map_or(1.0, |g| g.max_abs());
-            iso_to_slider(s.iso, max_abs)
-        });
-        draw_slider(canvas, lay.iso_slider_r, iso_t, rect::contains(lay.iso_slider_r, m) || self.surf_win.drag == Some(SurfaceDrag::Iso), has_surf, scale);
+        draw_button_state(canvas, lay.iso_minus_r, "-", false, iso_editable && rect::contains(lay.iso_minus_r, m), iso_editable, scale);
+        draw_button_state(canvas, lay.iso_plus_r, "+", false, iso_editable && rect::contains(lay.iso_plus_r, m), iso_editable, scale);
+        let iso_t = self.active_iso_slider_pos();
+        draw_slider(
+            canvas,
+            lay.iso_slider_r,
+            iso_t,
+            iso_editable && (rect::contains(lay.iso_slider_r, m) || self.surf_win.drag == Some(SurfaceDrag::Iso)),
+            iso_editable,
+            scale,
+        );
 
         let kind = surf_opt
             .and_then(|s| self.fields.grids.get(s.field_idx))
             .map_or(FieldKind::Orbital, |g| g.kind);
         for (i, &val) in kind.iso_presets().iter().take(4).enumerate() {
             let active = surf_opt.is_some_and(|s| (s.iso - val).abs() / val.max(1e-6) < 0.05);
-            draw_button_state(canvas, lay.iso_chip_r[i], &fmt_iso(val), active, rect::contains(lay.iso_chip_r[i], m), has_surf, scale);
+            draw_button_state(
+                canvas,
+                lay.iso_chip_r[i],
+                &fmt_iso(val),
+                active,
+                iso_editable && rect::contains(lay.iso_chip_r[i], m),
+                iso_editable,
+                scale,
+            );
         }
 
         // Lobes & Layers
@@ -1426,34 +1464,36 @@ impl App {
             }
         }
 
-        if rect::contains(lay.iso_input_r, pt) {
-            let txt = self.fields.surfaces.get(si).map_or_else(String::new, |s| fmt_iso(s.iso));
-            let mut inp = TextInput::new_selected(txt, true, 12);
-            inp.mouse_down(pt.0, lay.iso_input_r.0, scale, true);
-            self.surf_win.active_input = Some((SurfaceTextField::Iso, inp));
-            return true;
-        }
-        if rect::contains(lay.iso_minus_r, pt) {
-            self.step_active_iso(0.8);
-            return true;
-        }
-        if rect::contains(lay.iso_plus_r, pt) {
-            self.step_active_iso(1.25);
-            return true;
-        }
-        if rect::contains(lay.iso_slider_r, pt) {
-            self.surf_win.drag = Some(SurfaceDrag::Iso);
-            self.apply_surface_slider(SurfaceDrag::Iso, &lay, pt.0);
-            return true;
-        }
-        let kind = self.fields.surfaces.get(si).and_then(|s| self.fields.grids.get(s.field_idx)).map_or(FieldKind::Orbital, |g| g.kind);
-        for (i, &val) in kind.iso_presets().iter().take(4).enumerate() {
-            if rect::contains(lay.iso_chip_r[i], pt) {
-                if let Some(s) = self.fields.surfaces.get_mut(si) {
-                    s.iso = val;
-                }
-                self.fields.rebuild_surface(si, self.mol.origin);
+        if !self.fields.iso_locked {
+            if rect::contains(lay.iso_input_r, pt) {
+                let txt = self.fields.surfaces.get(si).map_or_else(String::new, |s| fmt_iso(s.iso));
+                let mut inp = TextInput::new_selected(txt, true, 12);
+                inp.mouse_down(pt.0, lay.iso_input_r.0, scale, true);
+                self.surf_win.active_input = Some((SurfaceTextField::Iso, inp));
                 return true;
+            }
+            if rect::contains(lay.iso_minus_r, pt) {
+                self.step_active_iso(0.8);
+                return true;
+            }
+            if rect::contains(lay.iso_plus_r, pt) {
+                self.step_active_iso(1.25);
+                return true;
+            }
+            if rect::contains(lay.iso_slider_r, pt) {
+                self.surf_win.drag = Some(SurfaceDrag::Iso);
+                self.apply_surface_slider(SurfaceDrag::Iso, &lay, pt.0);
+                return true;
+            }
+            let kind = self.fields.surfaces.get(si).and_then(|s| self.fields.grids.get(s.field_idx)).map_or(FieldKind::Orbital, |g| g.kind);
+            for (i, &val) in kind.iso_presets().iter().take(4).enumerate() {
+                if rect::contains(lay.iso_chip_r[i], pt) {
+                    if let Some(s) = self.fields.surfaces.get_mut(si) {
+                        s.iso = val;
+                    }
+                    self.fields.rebuild_surface(si, self.mol.origin);
+                    return true;
+                }
             }
         }
 
@@ -1702,6 +1742,9 @@ impl App {
         let txt = inp.text.trim();
         match kind {
             SurfaceTextField::Iso => {
+                if self.fields.iso_locked {
+                    return;
+                }
                 if let Ok(v) = txt.parse::<f32>() {
                     if v.is_finite() && v > 1e-6 {
                         if let Some(s) = self.fields.surfaces.get_mut(si) {
@@ -1775,6 +1818,9 @@ impl App {
         };
         match drag {
             SurfaceDrag::Iso => {
+                if self.fields.iso_locked {
+                    return;
+                }
                 let t = slider_t(lay.iso_slider_r);
                 let max_abs = self.fields.surfaces.get(si).and_then(|s| self.fields.grids.get(s.field_idx)).map_or(1.0, |g| g.max_abs());
                 let new_iso = slider_to_iso(t, max_abs);
@@ -1804,7 +1850,24 @@ impl App {
         }
     }
 
+    pub(crate) fn active_iso_slider_pos(&self) -> f32 {
+        self.fields.active_surface().map_or(0.5, |s| {
+            let max_abs = if self.fields.iso_locked {
+                self.fields
+                    .iso_lock_max_abs
+                    .or_else(|| self.fields.grids.get(s.field_idx).map(|g| g.max_abs()))
+                    .unwrap_or(1.0)
+            } else {
+                self.fields.grids.get(s.field_idx).map_or(1.0, |g| g.max_abs())
+            };
+            iso_to_slider(s.iso, max_abs)
+        })
+    }
+
     fn step_active_iso(&mut self, factor: f32) {
+        if self.fields.iso_locked {
+            return;
+        }
         let Some(si) = self.fields.selected_surface else {
             return;
         };
