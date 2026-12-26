@@ -15,6 +15,21 @@ impl App {
     pub(crate) fn export_bounds(&self) -> (f32, f32, i32, i32, f32) {
         let (lw, lh) = (self.view.last_size.0.max(300) as f32, self.view.last_size.1.max(200) as f32);
         let k = lw.min(lh) / 2.0 / self.view.size * self.view.zoom;
+        let cam_dist_opt = match self.view.projection {
+            crate::render::camera::Projection::Orthographic => None,
+            crate::render::camera::Projection::Perspective { fov_y_deg } => {
+                let half_fov = (fov_y_deg.clamp(5.0, 120.0) * 0.5).to_radians();
+                let tan_h = half_fov.tan().max(1e-4);
+                Some((self.view.size / self.view.zoom.max(1e-4)) / tan_h)
+            }
+        };
+        let k_at = |vz: f32| -> f32 {
+            if let Some(cd) = cam_dist_opt {
+                k * (cd / (cd - vz).max(0.5))
+            } else {
+                k
+            }
+        };
         let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
         let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
         let mut include = |x: f32, y: f32, r: f32| {
@@ -31,13 +46,14 @@ impl App {
             }
             let a = &self.mol.atoms[i];
             let v = self.view.rot.map(|row| dot(row, a.p));
+            let ke = k_at(v[2]);
             let (_, cov, vdw) = element(&a.s);
             let r = match self.view.style {
-                Style::BallAndStick => k * cov * 0.4,
-                Style::Sphere => k * vdw,
-                Style::Stick => (k * 0.08).max(0.5),
+                Style::BallAndStick => ke * cov * 0.4,
+                Style::Sphere => ke * vdw,
+                Style::Stick => (ke * 0.08).max(0.5),
             };
-            let (px, py) = (v[0] * k, -v[1] * k);
+            let (px, py) = (v[0] * ke, -v[1] * ke);
             include(px, py, r + 2.0);
             if (self.view.symbols || self.view.numbers) && a.s != "H" {
                 let sym = if self.view.symbols { a.s.as_str() } else { "" };
@@ -53,18 +69,16 @@ impl App {
         if self.vib.vectors {
             if let (Some(vib), Some(idx)) = (&self.vib.vibrations, self.vib.mode) {
                 if let Some(mode) = vib.modes.get(idx) {
-                    let arrow_len = (0.55 + self.vib.amp * 1.4) * k;
+                    let s_amp = 0.55 + self.vib.amp * 1.4;
                     for (i, d) in mode.disp.iter().enumerate() {
                         if i >= self.mol.atoms.len() || !self.visible(i) || len(*d) < 0.08 {
                             continue;
                         }
                         let vp = self.view.rot.map(|row| dot(row, self.mol.atoms[i].p));
                         let rv = self.view.rot.map(|row| dot(row, *d));
-                        include(
-                            (vp[0] + rv[0] * (0.55 + self.vib.amp * 1.4)) * k,
-                            -(vp[1] + rv[1] * (0.55 + self.vib.amp * 1.4)) * k,
-                            (k * 0.12).max(4.0) + arrow_len * 0.0,
-                        );
+                        let vt = [vp[0] + rv[0] * s_amp, vp[1] + rv[1] * s_amp, vp[2] + rv[2] * s_amp];
+                        let ke = k_at(vt[2]);
+                        include(vt[0] * ke, -vt[1] * ke, (ke * 0.12).max(4.0));
                     }
                 }
             }
@@ -74,7 +88,8 @@ impl App {
             if let Some(vecs) = self.mol.cell.and_then(formats::cell_vectors) {
                 for c in cell_corners(vecs, self.mol.origin) {
                     let v = self.view.rot.map(|row| dot(row, c));
-                    include(v[0] * k, -v[1] * k, 3.0);
+                    let ke = k_at(v[2]);
+                    include(v[0] * ke, -v[1] * ke, 3.0);
                 }
             }
         }
@@ -87,7 +102,8 @@ impl App {
                 for mesh in &surf.meshes {
                     for p in &mesh.pos {
                         let v = self.view.rot.map(|row| dot(row, *p));
-                        include(v[0] * k, -v[1] * k, 2.0);
+                        let ke = k_at(v[2]);
+                        include(v[0] * ke, -v[1] * ke, 2.0);
                     }
                 }
             }

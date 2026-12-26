@@ -611,8 +611,8 @@ impl App {
         use crate::render::scene::{AtomRadiusStyle, BondKind};
 
         self.sync_scene_cache(true);
-        let (w, h) = (self.view.last_size.0.max(300), self.view.last_size.1.max(200));
-        let cam = self.make_camera(w, h, 1.0, None);
+        let (cx_rel, cy_rel, w, h, k_screen) = self.export_bounds();
+        let cam = self.make_camera(w, h, 1.0, Some((k_screen, -cx_rel, -cy_rel)));
         let (k, pan_x, pan_y) = cam.ortho_params();
         let perspective = match cam.projection {
             Projection::Orthographic => None,
@@ -769,12 +769,12 @@ impl App {
         }
     }
 
-    /// Capture the exact live screen pixels (without running the publication render engine).
+    /// Capture the exact live screen pixels cropped tightly to visible objects (no blank margins).
     pub(crate) fn capture_live_png_pixels(&mut self) -> (u32, u32, Vec<u32>) {
         self.sync_scene_cache(true);
-        let (w, h) = (self.view.last_size.0.max(300), self.view.last_size.1.max(200));
+        let (cx_rel, cy_rel, w, h, k_screen) = self.export_bounds();
         let scale = self.scale();
-        let camera = self.make_camera(w, h, 1.0, None);
+        let camera = self.make_camera(w, h, 1.0, Some((k_screen, -cx_rel, -cy_rel)));
         let show_surfaces = self
             .fields
             .surfaces

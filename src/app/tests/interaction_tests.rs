@@ -751,22 +751,25 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     let tmp = std::env::temp_dir().join(format!("cmdview_vis_export_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
 
-    // 1. SVG vector export
+    let (_, _, exp_w, exp_h, _) = app.export_bounds();
+    assert!(exp_w < 640 && exp_h < 480, "export bounds should crop blank window margins: {exp_w}x{exp_h}");
+
+    // 1. SVG vector export (tightly cropped to visible objects)
     let svg_path = tmp.join("c2h4.svg");
     let msg_svg = app.export_visualization_to_path(&svg_path).expect("SVG export failed");
     assert!(msg_svg.contains("SVG"));
     let svg = std::fs::read_to_string(&svg_path).unwrap();
-    assert!(svg.starts_with("<?xml") && svg.contains("<svg ") && svg.contains("</svg>"));
+    assert!(svg.starts_with("<?xml") && svg.contains(&format!("viewBox=\"0 0 {exp_w} {exp_h}\"")) && svg.contains("</svg>"));
     assert!(svg.contains("<radialGradient") && svg.contains("<circle") && svg.contains("<line"));
     assert!(svg.contains(">C</text>"));
 
-    // 2. EPS vector export
+    // 2. EPS vector export (tightly cropped to visible objects)
     let eps_path = tmp.join("c2h4.eps");
     let msg_eps = app.export_visualization_to_path(&eps_path).expect("EPS export failed");
     assert!(msg_eps.contains("EPS"));
     let eps = std::fs::read_to_string(&eps_path).unwrap();
     assert!(eps.starts_with("%!PS-Adobe-3.0 EPSF-3.0"));
-    assert!(eps.contains("%%BoundingBox: 0 0 640 480"));
+    assert!(eps.contains(&format!("%%BoundingBox: 0 0 {exp_w} {exp_h}")));
     assert!(eps.contains("ball") && eps.contains("seg") && eps.contains("showpage") && eps.contains("%%EOF"));
 
     // 3. Binary glTF 2.0 (.glb) 3D export (with per-vertex colored surface too)
@@ -799,14 +802,14 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     let glb_disk = std::fs::read(&glb_path).unwrap();
     assert_eq!(&glb_disk[0..4], b"glTF");
 
-    // 4. Live screen PNG export (exact live viewport size, no publication render engine)
+    // 4. Live screen PNG export (tightly cropped to visible objects, no blank window margins)
     let png_path = tmp.join("c2h4.png");
     let msg_png = app.export_visualization_to_path(&png_path).expect("Live PNG export failed");
-    assert!(msg_png.contains("640x480"));
+    assert!(msg_png.contains(&format!("{exp_w}x{exp_h}")));
     let png = std::fs::read(&png_path).unwrap();
     assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 640);
-    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 480);
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), exp_w as u32);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), exp_h as u32);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
