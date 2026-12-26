@@ -603,6 +603,136 @@ impl App {
         self.message = msg;
     }
 
+    /// Compute the tight crop rectangle `(x0, y0, crop_w, crop_h)` inside the live `(w_win, h_win)`
+    /// main viewport covering all visible objects — including the axes triad at its exact live
+    /// main-window position when `self.view.axes` is enabled — without moving any object.
+    pub(crate) fn live_crop_rect(&self, w_win: i32, h_win: i32, scale: f32) -> (i32, i32, i32, i32) {
+        use crate::chem::{dot, element, len};
+        use crate::io::formats;
+        use crate::render::camera::Projection;
+
+        let cam = self.make_camera(w_win, h_win, 1.0, None);
+        let (k, pan_x, pan_y) = cam.ortho_params();
+        let half_w = w_win as f32 * 0.5 + pan_x;
+        let half_h = h_win as f32 * 0.5 + pan_y;
+        let cam_dist_opt = match cam.projection {
+            Projection::Orthographic => None,
+            Projection::Perspective { fov_y_deg } => {
+                let half_fov = (fov_y_deg.clamp(5.0, 120.0) * 0.5).to_radians();
+                let tan_h = half_fov.tan().max(1e-4);
+                Some((cam.size / cam.zoom.max(1e-4)) / tan_h)
+            }
+        };
+        let k_at = |vz: f32| -> f32 {
+            if let Some(cd) = cam_dist_opt {
+                k * (cd / (cd - vz).max(0.5))
+            } else {
+                k
+            }
+        };
+
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut include = |sx: f32, sy: f32, r: f32| {
+            min_x = min_x.min(sx - r);
+            max_x = max_x.max(sx + r);
+            min_y = min_y.min(sy - r);
+            max_y = max_y.max(sy + r);
+        };
+
+        for i in 0..self.mol.atoms.len() {
+            if !self.visible(i) {
+                continue;
+            }
+            let a = &self.mol.atoms[i];
+            let v = self.view.rot.map(|row| dot(row, a.p));
+            let ke = k_at(v[2]);
+            let (_, cov, vdw) = element(&a.s);
+            let r = match self.view.style {
+                super::Style::BallAndStick => ke * cov * 0.4,
+                super::Style::Sphere => ke * vdw,
+                super::Style::Stick => (ke * 0.08).max(0.5),
+            };
+            let (sx, sy) = (half_w + v[0] * ke, half_h - v[1] * ke);
+            include(sx, sy, r + 2.0);
+            if (self.view.symbols || self.view.numbers) && a.s != "H" {
+                let sym = if self.view.symbols { a.s.as_str() } else { "" };
+                let num = if self.view.numbers { (i + 1).to_string() } else { String::new() };
+                let lbl_chars = sym.chars().count() + num.chars().count();
+                let hw = (lbl_chars as f32 * 8.0 - 1.0).max(0.0) * scale * 0.5 + 2.0;
+                let hh = 7.0 * scale * 0.5 + 2.0;
+                include(sx - hw, sy - hh, 0.0);
+                include(sx + hw, sy + hh, 0.0);
+            }
+        }
+
+        if self.vib.vectors {
+            if let (Some(vib), Some(idx)) = (&self.vib.vibrations, self.vib.mode) {
+                if let Some(mode) = vib.modes.get(idx) {
+                    let s_amp = 0.55 + self.vib.amp * 1.4;
+                    for (i, d) in mode.disp.iter().enumerate() {
+                        if i >= self.mol.atoms.len() || !self.visible(i) || len(*d) < 0.08 {
+                            continue;
+                        }
+                        let vp = self.view.rot.map(|row| dot(row, self.mol.atoms[i].p));
+                        let rv = self.view.rot.map(|row| dot(row, *d));
+                        let vt = [vp[0] + rv[0] * s_amp, vp[1] + rv[1] * s_amp, vp[2] + rv[2] * s_amp];
+                        let ke = k_at(vt[2]);
+                        include(half_w + vt[0] * ke, half_h - vt[1] * ke, (ke * 0.12).max(4.0));
+                    }
+                }
+            }
+        }
+
+        if self.view.show_cell {
+            if let Some(vecs) = self.mol.cell.and_then(formats::cell_vectors) {
+                for c in super::cell_corners(vecs, self.mol.origin) {
+                    let v = self.view.rot.map(|row| dot(row, c));
+                    let ke = k_at(v[2]);
+                    include(half_w + v[0] * ke, half_h - v[1] * ke, 3.0);
+                }
+            }
+        }
+
+        if !self.surfaces_hidden_by_motion() {
+            for surf in &self.fields.surfaces {
+                if !surf.visible {
+                    continue;
+                }
+                for mesh in &surf.meshes {
+                    for p in &mesh.pos {
+                        let v = self.view.rot.map(|row| dot(row, *p));
+                        let ke = k_at(v[2]);
+                        include(half_w + v[0] * ke, half_h - v[1] * ke, 2.0);
+                    }
+                }
+            }
+        }
+
+        // Include axes triad at its exact live main-window position when visible
+        if self.view.axes {
+            let u = scale.max(1.0);
+            let ox = 60.0 * u;
+            let oy = h_win as f32 - 60.0 * u;
+            include(ox, oy, 4.0 * u);
+            for col in 0..3 {
+                let dx = self.view.rot[0][col];
+                let dy = -self.view.rot[1][col];
+                include(ox + dx * 51.0 * u, oy + dy * 51.0 * u, 9.0 * u);
+            }
+        }
+
+        if !min_x.is_finite() {
+            return (0, 0, w_win, h_win);
+        }
+        let pad = 12.0 * scale.max(1.0);
+        let x0 = (min_x - pad).floor().clamp(0.0, (w_win - 1).max(0) as f32) as i32;
+        let y0 = (min_y - pad).floor().clamp(0.0, (h_win - 1).max(0) as f32) as i32;
+        let x1 = (max_x + pad).ceil().clamp((x0 + 1) as f32, w_win as f32) as i32;
+        let y1 = (max_y + pad).ceil().clamp((y0 + 1) as f32, h_win as f32) as i32;
+        (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+    }
+
     /// Build a backend-agnostic `ExportScene` snapshot of the current live visualization (for SVG, EPS, GLB).
     pub(crate) fn build_export_scene(&mut self) -> export::ExportScene {
         use crate::chem::{len, sub};
@@ -611,9 +741,15 @@ impl App {
         use crate::render::scene::{AtomRadiusStyle, BondKind};
 
         self.sync_scene_cache(true);
-        let (cx_rel, cy_rel, w, h, k_screen) = self.export_bounds();
-        let cam = self.make_camera(w, h, 1.0, Some((k_screen, -cx_rel, -cy_rel)));
-        let (k, pan_x, pan_y) = cam.ortho_params();
+        let (w_win, h_win) = (self.view.last_size.0.max(300), self.view.last_size.1.max(200));
+        let scale = self.scale();
+        let (x0, y0, crop_w, crop_h) = self.live_crop_rect(w_win, h_win, scale);
+        let live_cam = self.make_camera(w_win, h_win, 1.0, None);
+        let (k, live_pan_x, live_pan_y) = live_cam.ortho_params();
+        // Shift origin by (-x0, -y0) so every object & the axes stay in their exact main-window relative positions
+        let pan_x = live_pan_x + (w_win as f32 - crop_w as f32) * 0.5 - x0 as f32;
+        let pan_y = live_pan_y + (h_win as f32 - crop_h as f32) * 0.5 - y0 as f32;
+        let cam = self.make_camera(crop_w, crop_h, 1.0, Some((k, pan_x, pan_y)));
         let perspective = match cam.projection {
             Projection::Orthographic => None,
             Projection::Perspective { fov_y_deg } => {
@@ -751,9 +887,14 @@ impl App {
             BackgroundStyle::Transparent => export::ExportBg::Transparent,
         };
 
+        let axes_origin = frame.show_axes.then(|| {
+            let u = scale.max(1.0);
+            (60.0 * u - x0 as f32, (h_win as f32 - 60.0 * u) - y0 as f32)
+        });
+
         export::ExportScene {
-            width: w,
-            height: h,
+            width: crop_w,
+            height: crop_h,
             rot: cam.rot,
             k,
             pan_x,
@@ -761,6 +902,8 @@ impl App {
             perspective,
             background,
             show_axes: frame.show_axes,
+            axes_origin,
+            axes_scale: scale,
             atoms,
             bonds,
             arrows,
@@ -769,27 +912,75 @@ impl App {
         }
     }
 
-    /// Capture the exact live screen pixels cropped tightly to visible objects (no blank margins).
+    /// Capture the exact live main-window view and crop away only the blank outer margins
+    /// (keeping all visible objects and the axes triad in their exact main-window positions).
     pub(crate) fn capture_live_png_pixels(&mut self) -> (u32, u32, Vec<u32>) {
+        use crate::render::material::BackgroundStyle;
+
         self.sync_scene_cache(true);
-        let (cx_rel, cy_rel, w, h, k_screen) = self.export_bounds();
+        let (w_win, h_win) = (self.view.last_size.0.max(300), self.view.last_size.1.max(200));
         let scale = self.scale();
-        let camera = self.make_camera(w, h, 1.0, Some((k_screen, -cx_rel, -cy_rel)));
+        let camera = self.make_camera(w_win, h_win, 1.0, None);
         let show_surfaces = self
             .fields
             .surfaces
             .iter()
             .any(|s| s.visible && !s.meshes.is_empty());
         let mut backend = std::mem::take(&mut self.backend);
-        let px = {
+        let full_px = {
             let surface_draws = self.build_surface_draws(show_surfaces);
             let frame = self.build_frame(camera, &surface_draws, None);
-            backend.capture_live_rgb(w, h, &frame, |canvas| {
+            backend.capture_live_rgb(w_win, h_win, &frame, |canvas| {
                 self.paint_scene_overlay(canvas, scale, true, show_surfaces, true);
             })
         };
         self.backend = backend;
-        (w as u32, h as u32, px)
+
+        let pad = (12.0 * scale.max(1.0)).round() as i32;
+        let (x0, y0, cw, ch) = match self.render_settings.background {
+            BackgroundStyle::Solid(bg_rgb) => {
+                // Pixel-exact tight crop around every visible object (atoms, bonds, shadows, outlines, surfaces, axes)
+                let (br, bg, bb) = (
+                    ((bg_rgb >> 16) & 255) as i32,
+                    ((bg_rgb >> 8) & 255) as i32,
+                    (bg_rgb & 255) as i32,
+                );
+                let (mut min_x, mut max_x) = (w_win, -1i32);
+                let (mut min_y, mut max_y) = (h_win, -1i32);
+                for y in 0..h_win {
+                    let row = (y * w_win) as usize;
+                    for x in 0..w_win {
+                        let c = full_px[row + x as usize];
+                        let dr = (((c >> 16) & 255) as i32 - br).abs();
+                        let dg = (((c >> 8) & 255) as i32 - bg).abs();
+                        let db = ((c & 255) as i32 - bb).abs();
+                        if dr > 2 || dg > 2 || db > 2 {
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                if min_x <= max_x && min_y <= max_y {
+                    let cx0 = (min_x - pad).max(0);
+                    let cy0 = (min_y - pad).max(0);
+                    let cx1 = (max_x + 1 + pad).min(w_win);
+                    let cy1 = (max_y + 1 + pad).min(h_win);
+                    (cx0, cy0, (cx1 - cx0).max(1), (cy1 - cy0).max(1))
+                } else {
+                    (0, 0, w_win, h_win)
+                }
+            }
+            _ => self.live_crop_rect(w_win, h_win, scale),
+        };
+
+        let mut cropped = Vec::with_capacity((cw * ch) as usize);
+        for y in y0..(y0 + ch) {
+            let start = (y * w_win + x0) as usize;
+            cropped.extend_from_slice(&full_px[start..start + cw as usize]);
+        }
+        (cw as u32, ch as u32, cropped)
     }
 
     /// Open native save dialog to export the current live visualization as PNG, SVG, EPS, or GLB.

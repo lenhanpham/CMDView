@@ -67,6 +67,8 @@ pub(crate) struct ExportScene {
     pub(crate) perspective: Option<f32>,
     pub(crate) background: ExportBg,
     pub(crate) show_axes: bool,
+    pub(crate) axes_origin: Option<(f32, f32)>,
+    pub(crate) axes_scale: f32,
     pub(crate) atoms: Vec<ExportAtom>,
     pub(crate) bonds: Vec<ExportBond>,
     pub(crate) arrows: Vec<ExportArrow>,
@@ -532,8 +534,8 @@ pub(crate) fn format_svg(scene: &ExportScene) -> String {
     }
 
     if scene.show_axes {
-        let ox = 60.0f32;
-        let oy = h as f32 - 60.0;
+        let u = scene.axes_scale.max(1.0);
+        let (ox, oy) = scene.axes_origin.unwrap_or((60.0 * u, h as f32 - 60.0 * u));
         let mut axes = [
             (0usize, "X", 0xdc2626u32, [scene.rot[0][0], -scene.rot[1][0], scene.rot[2][0]]),
             (1usize, "Y", 0x16a34au32, [scene.rot[0][1], -scene.rot[1][1], scene.rot[2][1]]),
@@ -541,17 +543,19 @@ pub(crate) fn format_svg(scene: &ExportScene) -> String {
         ];
         axes.sort_by(|a, b| a.3[2].total_cmp(&b.3[2]));
         for &(_, name, col, d) in &axes {
-            let ex = ox + d[0] * 38.0;
-            let ey = oy + d[1] * 38.0;
-            let lx = ox + d[0] * 50.0;
-            let ly = oy + d[1] * 50.0;
+            let ex = ox + d[0] * 38.0 * u;
+            let ey = oy + d[1] * 38.0 * u;
+            let lx = ox + d[0] * 50.0 * u;
+            let ly = oy + d[1] * 50.0 * u;
             let _ = writeln!(
                 out,
-                "  <line x1=\"{ox:.1}\" y1=\"{oy:.1}\" x2=\"{ex:.1}\" y2=\"{ey:.1}\" stroke=\"#{col:06x}\" stroke-width=\"2.4\" stroke-linecap=\"round\"/>"
+                "  <line x1=\"{ox:.1}\" y1=\"{oy:.1}\" x2=\"{ex:.1}\" y2=\"{ey:.1}\" stroke=\"#{col:06x}\" stroke-width=\"{:.1}\" stroke-linecap=\"round\"/>",
+                2.4 * u
             );
             let _ = writeln!(
                 out,
-                "  <text x=\"{lx:.1}\" y=\"{ly:.1}\" fill=\"#{col:06x}\" font-family=\"sans-serif\" font-weight=\"bold\" font-size=\"11\" text-anchor=\"middle\" dominant-baseline=\"central\">{name}</text>"
+                "  <text x=\"{lx:.1}\" y=\"{ly:.1}\" fill=\"#{col:06x}\" font-family=\"sans-serif\" font-weight=\"bold\" font-size=\"{:.1}\" text-anchor=\"middle\" dominant-baseline=\"central\">{name}</text>",
+                11.0 * u
             );
         }
     }
@@ -725,8 +729,10 @@ pub(crate) fn format_eps(scene: &ExportScene) -> String {
     }
 
     if scene.show_axes {
-        let ox = 60.0f32;
-        let oy = 60.0f32; // PS Y-up: 60 from bottom
+        let u = scene.axes_scale.max(1.0);
+        let (ox_s, oy_s) = scene.axes_origin.unwrap_or((60.0 * u, hf - 60.0 * u));
+        let ox = ox_s;
+        let oy = hf - oy_s;
         let mut axes = [
             ("X", 0xdc2626u32, [scene.rot[0][0], scene.rot[1][0], scene.rot[2][0]]),
             ("Y", 0x16a34au32, [scene.rot[0][1], scene.rot[1][1], scene.rot[2][1]]),
@@ -735,15 +741,16 @@ pub(crate) fn format_eps(scene: &ExportScene) -> String {
         axes.sort_by(|a, b| a.2[2].total_cmp(&b.2[2]));
         for &(name, col, d) in &axes {
             let (r, g, b) = rgb_f(col);
-            let ex = ox + d[0] * 38.0;
-            let ey = oy + d[1] * 38.0;
-            let lx = ox + d[0] * 50.0;
-            let ly = oy + d[1] * 50.0;
-            let _ = writeln!(out, "{ex:.1} {ey:.1} {ox:.1} {oy:.1} 2.4 {r:.4} {g:.4} {b:.4} seg");
+            let ex = ox + d[0] * 38.0 * u;
+            let ey = oy + d[1] * 38.0 * u;
+            let lx = ox + d[0] * 50.0 * u;
+            let ly = oy + d[1] * 50.0 * u;
+            let _ = writeln!(out, "{ex:.1} {ey:.1} {ox:.1} {oy:.1} {:.1} {r:.4} {g:.4} {b:.4} seg", 2.4 * u);
             let _ = writeln!(
                 out,
-                "/Helvetica-Bold findfont 11 scalefont setfont {r:.4} {g:.4} {b:.4} setrgbcolor ({name}) dup stringwidth pop 2 div {lx:.1} exch sub {:.1} moveto show",
-                ly - 3.8
+                "/Helvetica-Bold findfont {:.1} scalefont setfont {r:.4} {g:.4} {b:.4} setrgbcolor ({name}) dup stringwidth pop 2 div {lx:.1} exch sub {:.1} moveto show",
+                11.0 * u,
+                ly - 3.8 * u
             );
         }
     }

@@ -165,23 +165,22 @@ pub(crate) struct Appearance {
 
 impl Appearance {
     pub(crate) fn for_field(kind: FieldKind, min_val: f32, max_val: f32) -> Self {
-        let mut app = Self::from_preset(match kind {
-            FieldKind::Orbital | FieldKind::SpinDensity | FieldKind::DensityDiff => {
-                SurfacePreset::SoftOutline
-            }
-            FieldKind::Density | FieldKind::Elf | FieldKind::Potential | FieldKind::Other => {
-                SurfacePreset::Satin
-            }
-        });
+        let mut app = Self::from_preset(SurfacePreset::Satin);
         app.lobe_mode = if kind.default_signed(min_val, max_val) {
             LobeMode::Both
         } else {
             LobeMode::PositiveOnly
         };
-        if matches!(kind, FieldKind::Density | FieldKind::Elf) {
+        if matches!(kind, FieldKind::Orbital | FieldKind::SpinDensity | FieldKind::DensityDiff) {
+            app.pos_color = 0x2563eb;
+            app.neg_color = 0xdc2626;
+            app.opacity = 0.85;
+        } else if matches!(kind, FieldKind::Density | FieldKind::Elf) {
             app.pos_color = 0x3b82f6;
             app.opacity = 0.72;
         }
+        // Keep border lines consistently OFF by default across all surface types
+        app.outline = false;
         app
     }
 
@@ -198,7 +197,7 @@ impl Appearance {
             shininess: 36.0,
             rim_strength: 0.0,
             outline: false,
-            outline_width: 1.2,
+            outline_width: 1.5,
             outline_color: 0x1e293b,
             cel_bands: 0,
             wireframe: false,

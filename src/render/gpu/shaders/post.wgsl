@@ -188,31 +188,57 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
                 rgb = mix(rgb, bg.rgb, fog_f);
             }
 
-            // 3. Silhouette & depth-discontinuity outlines
+            // 3. Smooth slope-aware silhouette & depth-discontinuity outlines
             if (use_outlines) {
-                let ow = max(i32(round(u_post.outline.w)), 1);
+                let width = clamp(u_post.outline.w, 0.5, 4.5);
+                let rad = clamp(i32(ceil(width + 0.5)), 1, 5);
+                let max_d = width + 0.75;
                 let thresh_ang = max(0.45, 7.5 / k);
-                var edge = 0.0;
-                var dirs = array<vec2<i32>, 8>(
-                    vec2<i32>( 1,  0), vec2<i32>(-1,  0),
-                    vec2<i32>( 0,  1), vec2<i32>( 0, -1),
-                    vec2<i32>( 1,  1), vec2<i32>(-1,  1),
-                    vec2<i32>( 1, -1), vec2<i32>(-1, -1),
-                );
-                for (var i = 0; i < 8; i = i + 1) {
-                    let ds = load_depth_clamped(px + dirs[i] * ow, dims);
-                    if (ds >= 0.9999) {
-                        edge = 1.0;
-                    } else {
-                        let dz = vz0 - depth_to_vz(ds);
-                        if (dz > thresh_ang) {
-                            edge = max(edge, smoothstep(thresh_ang, thresh_ang * 1.8, dz));
+
+                let dl = load_depth_clamped(px + vec2<i32>(-1,  0), dims);
+                let dr = load_depth_clamped(px + vec2<i32>( 1,  0), dims);
+                let du = load_depth_clamped(px + vec2<i32>( 0, -1), dims);
+                let dd = load_depth_clamped(px + vec2<i32>( 0,  1), dims);
+                var sx = 0.0;
+                var sy = 0.0;
+                if (dl < 0.9999 && dr < 0.9999) {
+                    sx = min(abs(vz0 - depth_to_vz(dl)), abs(depth_to_vz(dr) - vz0));
+                }
+                if (du < 0.9999 && dd < 0.9999) {
+                    sy = min(abs(vz0 - depth_to_vz(du)), abs(depth_to_vz(dd) - vz0));
+                }
+                let slope_ang = sqrt(sx * sx + sy * sy);
+
+                var min_d = 100.0;
+                for (var dy = -5; dy <= 5; dy = dy + 1) {
+                    if (abs(dy) > rad) {
+                        continue;
+                    }
+                    for (var dx = -5; dx <= 5; dx = dx + 1) {
+                        if (abs(dx) > rad || (dx == 0 && dy == 0)) {
+                            continue;
+                        }
+                        let dist = sqrt(f32(dx * dx + dy * dy));
+                        if (dist > max_d || dist >= min_d) {
+                            continue;
+                        }
+                        let ds = load_depth_clamped(px + vec2<i32>(dx, dy), dims);
+                        if (ds >= 0.9999) {
+                            min_d = dist;
+                        } else {
+                            let dz = vz0 - depth_to_vz(ds);
+                            let slope_thresh = max(thresh_ang, dist * slope_ang * 1.85 + thresh_ang * 0.5);
+                            if (dz > slope_thresh) {
+                                min_d = dist;
+                            }
                         }
                     }
                 }
+                let cov = clamp(width + 0.5 - min_d, 0.0, 1.0);
+                let edge = cov * cov * (3.0 - 2.0 * cov);
                 if (edge > 0.01) {
                     let oc = srgb_to_linear_vec(u_post.outline.rgb);
-                    rgb = mix(rgb, oc, clamp(edge * 0.88, 0.0, 1.0));
+                    rgb = mix(rgb, oc, clamp(edge * 0.85, 0.0, 1.0));
                 }
             }
         }

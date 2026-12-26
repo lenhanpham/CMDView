@@ -751,10 +751,10 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     let tmp = std::env::temp_dir().join(format!("cmdview_vis_export_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
 
-    let (_, _, exp_w, exp_h, _) = app.export_bounds();
-    assert!(exp_w < 640 && exp_h < 480, "export bounds should crop blank window margins: {exp_w}x{exp_h}");
+    let (_, _, exp_w, exp_h) = app.live_crop_rect(640, 480, 1.0);
+    assert!(exp_w < 640 && exp_h < 480, "live crop should trim blank margins: {exp_w}x{exp_h}");
 
-    // 1. SVG vector export (tightly cropped to visible objects)
+    // 1. SVG vector export (tightly cropped, keeping axes in their exact main-window position)
     let svg_path = tmp.join("c2h4.svg");
     let msg_svg = app.export_visualization_to_path(&svg_path).expect("SVG export failed");
     assert!(msg_svg.contains("SVG"));
@@ -763,7 +763,7 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     assert!(svg.contains("<radialGradient") && svg.contains("<circle") && svg.contains("<line"));
     assert!(svg.contains(">C</text>"));
 
-    // 2. EPS vector export (tightly cropped to visible objects)
+    // 2. EPS vector export (tightly cropped, keeping axes in their exact main-window position)
     let eps_path = tmp.join("c2h4.eps");
     let msg_eps = app.export_visualization_to_path(&eps_path).expect("EPS export failed");
     assert!(msg_eps.contains("EPS"));
@@ -802,14 +802,28 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     let glb_disk = std::fs::read(&glb_path).unwrap();
     assert_eq!(&glb_disk[0..4], b"glTF");
 
-    // 4. Live screen PNG export (tightly cropped to visible objects, no blank window margins)
-    let png_path = tmp.join("c2h4.png");
-    let msg_png = app.export_visualization_to_path(&png_path).expect("Live PNG export failed");
-    assert!(msg_png.contains(&format!("{exp_w}x{exp_h}")));
-    let png = std::fs::read(&png_path).unwrap();
-    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), exp_w as u32);
-    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), exp_h as u32);
+    // 4. Live screen PNG export:
+    //    - With axes ON: includes both molecule & axes in their exact main-window positions, trimming outer blank margins
+    let png_axes_path = tmp.join("c2h4_axes.png");
+    let msg_png_axes = app.export_visualization_to_path(&png_axes_path).expect("Live PNG (axes on) failed");
+    assert!(msg_png_axes.contains("Exported live PNG"));
+    let png_axes = std::fs::read(&png_axes_path).unwrap();
+    assert_eq!(&png_axes[0..8], b"\x89PNG\r\n\x1a\n");
+    let w_axes = u32::from_be_bytes(png_axes[16..20].try_into().unwrap());
+    let h_axes = u32::from_be_bytes(png_axes[20..24].try_into().unwrap());
+    assert!(w_axes < 640 && h_axes < 480, "PNG with axes should still crop outer blank margins: {w_axes}x{h_axes}");
+
+    //    - With axes OFF: crops tightly around the molecule alone (strictly smaller than when axes are included)
+    app.view.axes = false;
+    let png_no_axes_path = tmp.join("c2h4_no_axes.png");
+    app.export_visualization_to_path(&png_no_axes_path).expect("Live PNG (axes off) failed");
+    let png_no_axes = std::fs::read(&png_no_axes_path).unwrap();
+    let w_no_axes = u32::from_be_bytes(png_no_axes[16..20].try_into().unwrap());
+    let h_no_axes = u32::from_be_bytes(png_no_axes[20..24].try_into().unwrap());
+    assert!(
+        w_no_axes < w_axes && h_no_axes < h_axes,
+        "PNG without axes ({w_no_axes}x{h_no_axes}) should crop tighter than PNG with axes ({w_axes}x{h_axes})"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

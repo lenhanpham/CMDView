@@ -977,3 +977,25 @@ fn vasp_chgcar_plus_locpot_attach_and_ev_mapping_workflow() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn surface_border_lines_are_consistently_off_by_default_across_all_field_kinds() {
+    use crate::chem::grid::FieldKind;
+    use crate::surface::Appearance;
+
+    for kind in [
+        FieldKind::Orbital,
+        FieldKind::SpinDensity,
+        FieldKind::DensityDiff,
+        FieldKind::Density,
+        FieldKind::Elf,
+        FieldKind::Potential,
+        FieldKind::Other,
+    ] {
+        let app = Appearance::for_field(kind, -0.5, 0.5);
+        assert!(
+            !app.outline,
+            "border lines should be OFF by default for {kind:?}"
+        );
+    }
+}
