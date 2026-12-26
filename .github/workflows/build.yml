@@ -78,6 +78,14 @@ jobs:
         shell: pwsh
         run: Get-Item target/release/CMDView.exe | Select-Object Name, Length
 
+      - name: Upload GPU+CPU binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: CMDView-GPU-CPU-${{ matrix.os }}
+          path: target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}
+          retention-days: 2
+          if-no-files-found: error
+
   build-cpu-only:
     name: Build CPU-Only (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -112,3 +120,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Get-Item target/release/CMDView.exe | Select-Object Name, Length
+
+      - name: Upload CPU-only binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: CMDView-CPU-only-${{ matrix.os }}
+          path: target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}
+          retention-days: 2
+          if-no-files-found: error
