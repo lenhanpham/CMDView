@@ -83,7 +83,7 @@ jobs:
         with:
           name: CMDView-GPU-CPU-${{ matrix.os }}
           path: target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}
-          retention-days: 2
+          retention-days: 1
           if-no-files-found: error
 
   build-cpu-only:
