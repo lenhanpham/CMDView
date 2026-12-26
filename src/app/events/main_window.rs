@@ -14,12 +14,17 @@ impl App {
                 self.uvvis.win.close();
                 self.surf_win.win.close();
                 self.render_win.win.close();
+                self.export_win.win.close();
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.cancel_dynamic_res();
                 self.reset_gpu_refinement();
+                if self.dialogs.export_prompt.is_some() {
+                    self.export_win.cached_bounds = None;
+                    self.export_win.win.request_redraw();
+                }
                 self.request_main_redraw_immediate();
                 return;
             }
@@ -32,13 +37,12 @@ impl App {
                 let (x, y) = (position.x as f32, position.y as f32);
                 let (dx, dy) = (x - self.input.mouse.0, y - self.input.mouse.1);
                 self.input.mouse = (x, y);
-                if self.traj_mouse_move() || self.export_mouse_move() {
+                if self.traj_mouse_move() {
                     self.request_main_redraw_immediate();
                     return;
                 }
                 let Some(button) = self.input.drag else {
-                    let modal_open = self.dialogs.export_prompt.is_some()
-                        || self.dialogs.traj_prompt.is_some()
+                    let modal_open = self.dialogs.traj_prompt.is_some()
                         || self.dialogs.error_prompt.is_some();
                     if self.update_menu_hover() || modal_open {
                         self.request_main_redraw_immediate();
@@ -80,11 +84,11 @@ impl App {
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
                     let focus_cleared = self.view.menu_focus.take().is_some();
-                    if button == MouseButton::Left && (self.traj_mouse_down() || self.export_mouse_down()) {
+                    if button == MouseButton::Left && self.traj_mouse_down() {
                         self.request_main_redraw_immediate();
                         return;
                     }
-                    if self.dialogs.traj_prompt.is_none() && self.dialogs.export_prompt.is_none() {
+                    if self.dialogs.traj_prompt.is_none() {
                         self.input.drag = Some(button);
                     }
                     self.input.moved = 0.0;
@@ -93,7 +97,7 @@ impl App {
                     }
                     return;
                 } else {
-                    if button == MouseButton::Left && (self.traj_mouse_up() || self.export_mouse_up()) {
+                    if button == MouseButton::Left && self.traj_mouse_up() {
                         self.request_main_redraw_immediate();
                         return;
                     }
@@ -106,6 +110,10 @@ impl App {
                             self.right_click();
                         }
                     } else {
+                        if self.dialogs.export_prompt.is_some() {
+                            self.export_win.cached_bounds = None;
+                            self.export_win.win.request_redraw();
+                        }
                         let now = std::time::Instant::now();
                         self.schedule_full_res_restore(now);
                         self.schedule_gpu_refinement_idle(now);
@@ -121,6 +129,10 @@ impl App {
                 // Giới hạn mức thu phóng
                 self.view.zoom = (self.view.zoom * (steps * 0.1).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
                 self.reset_gpu_refinement();
+                if self.dialogs.export_prompt.is_some() {
+                    self.export_win.cached_bounds = None;
+                    self.export_win.win.request_redraw();
+                }
                 let now = std::time::Instant::now();
                 self.begin_interactive_camera_motion(now);
                 self.request_main_redraw_paced(now);
@@ -133,12 +145,6 @@ impl App {
                 if self.handle_traj_prompt_key(&event.logical_key) {
                     self.sync_subwindows(el);
                     self.request_redraw_all();
-                    return;
-                }
-                if self.handle_export_prompt_key(&event.logical_key) {
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
                     return;
                 }
                 if !self.handle_main_key(&event.logical_key) {

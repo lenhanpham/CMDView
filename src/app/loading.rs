@@ -202,7 +202,7 @@ impl App {
             _ => "Trajectory",
         };
         self.view.show_info = false;
-        self.dialogs.export_prompt = None;
+        self.close_export_prompt();
         self.dialogs.traj_prompt = Some(TrajPrompt {
             program,
             path: path.to_path_buf(),
@@ -240,7 +240,7 @@ impl App {
             }
         };
         self.view.show_info = false;
-        self.dialogs.export_prompt = None;
+        self.close_export_prompt();
         self.dialogs.traj_prompt = Some(TrajPrompt {
             program: Program::Dcd,
             path: path.to_path_buf(),
@@ -281,7 +281,7 @@ impl App {
         let natom = reader.hdr.natom;
         let total_frames = reader.hdr.n_frames;
         self.view.show_info = false;
-        self.dialogs.export_prompt = None;
+        self.close_export_prompt();
         self.dialogs.traj_prompt = Some(TrajPrompt {
             program: Program::Xtc,
             path: path.to_path_buf(),

@@ -21,18 +21,6 @@ impl App {
             }
             return;
         }
-        if self.dialogs.export_prompt.is_some() {
-            self.input.last_bond_click = None;
-            let lay = self.export_box();
-            if rect::contains(lay.ok_r, self.input.mouse) {
-                self.confirm_export_prompt();
-            } else if rect::contains(lay.cancel_r, self.input.mouse) || !rect::contains(lay.box_r, self.input.mouse) {
-                self.dialogs.export_prompt = None;
-            } else {
-                self.export_click_options();
-            }
-            return;
-        }
         if self.dialogs.pub_job.is_some() {
             let (card_r, cancel_r) = self.export_progress_card();
             if rect::contains(cancel_r, self.input.mouse) {
@@ -112,12 +100,6 @@ impl App {
         if self.dialogs.traj_prompt.is_some() {
             if !rect::contains(self.traj_box().box_r, self.input.mouse) {
                 self.dialogs.traj_prompt = None;
-            }
-            return;
-        }
-        if self.dialogs.export_prompt.is_some() {
-            if !rect::contains(self.export_box().box_r, self.input.mouse) {
-                self.dialogs.export_prompt = None;
             }
             return;
         }

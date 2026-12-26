@@ -303,6 +303,11 @@ struct RenderWin {
     drag: Option<RenderDrag>,
 }
 
+struct ExportWin {
+    win: SubWindow,
+    cached_bounds: Option<(f32, f32, i32, i32, f32)>,
+}
+
 struct VibState {
     vibrations: Option<Vibrations>,
     mode: Option<usize>,
@@ -389,6 +394,7 @@ pub(crate) struct App {
     uvvis: UvVisWin,
     surf_win: SurfaceWin,
     render_win: RenderWin,
+    export_win: ExportWin,
     fields: fields::FieldState,
     vib: VibState,
     dialogs: Dialogs,
@@ -564,6 +570,10 @@ impl App {
                 mat_scope: MaterialScope::All,
                 save_slot_mode: false,
                 drag: None,
+            },
+            export_win: ExportWin {
+                win: SubWindow::new((460, 276)),
+                cached_bounds: None,
             },
             fields: fields::FieldState::default(),
             vib: VibState {

@@ -913,30 +913,31 @@ fn publication_export_modal_options_and_size_presets_work() {
     assert!(app.dialogs.export_prompt.is_some());
 
     let lay = app.export_box();
-    // Click Path Traced mode button
-    app.input.mouse = ((lay.mode_r[2].0 + 4) as f32, (lay.mode_r[2].1 + 4) as f32);
+    // Click Path Traced mode button in the dedicated subwindow
+    app.export_win.win.mouse = ((lay.mode_r[2].0 + 4) as f32, (lay.mode_r[2].1 + 4) as f32);
     assert!(app.export_click_options());
     assert_eq!(app.dialogs.export_mode, PubRenderMode::PathTraced);
 
     // Click Slide 16:9 preset
-    app.input.mouse = ((lay.size_r[4].0 + 4) as f32, (lay.size_r[4].1 + 4) as f32);
+    app.export_win.win.mouse = ((lay.size_r[4].0 + 4) as f32, (lay.size_r[4].1 + 4) as f32);
     assert!(app.export_click_options());
     assert_eq!(app.dialogs.export_size_preset, PubSizePreset::Slide16x9);
     let (sw, sh, _, _) = app.export_dims_for_preset(300, PubSizePreset::Slide16x9);
     assert_eq!((sw, sh), (3840, 2160));
 
     // Toggle Transparent BG and 16-bit
-    app.input.mouse = ((lay.transparent_r.0 + 4) as f32, (lay.transparent_r.1 + 4) as f32);
+    app.export_win.win.mouse = ((lay.transparent_r.0 + 4) as f32, (lay.transparent_r.1 + 4) as f32);
     assert!(app.export_click_options());
     assert!(app.dialogs.export_transparent);
-    app.input.mouse = ((lay.bit16_r.0 + 4) as f32, (lay.bit16_r.1 + 4) as f32);
+    app.export_win.win.mouse = ((lay.bit16_r.0 + 4) as f32, (lay.bit16_r.1 + 4) as f32);
     assert!(app.export_click_options());
     assert!(app.dialogs.export_bit16);
 
-    // Paint main scene with upgraded export modal open
-    let (w, h) = (900i32, 700i32);
+    // Paint the Render Publication Image subwindow directly
+    let (w, h) = app.export_win.win.size;
     let mut px = vec![0xffffffu32; (w * h) as usize];
     let mut buf = Buffers::default();
     let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
-    app.paint(&mut canvas);
+    app.paint_export_window(&mut canvas, 1.0);
+    assert!(px.iter().any(|&c| c == 0x2563eb));
 }

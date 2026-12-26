@@ -1,5 +1,6 @@
 //! Định tuyến sự kiện `winit::ApplicationHandler` tới từng cửa sổ và vòng lặp hoạt ảnh `about_to_wait`.
 
+mod export_window;
 mod keymap;
 mod main_window;
 mod plot_window;
@@ -79,6 +80,10 @@ impl ApplicationHandler for App {
         }
         if self.render_win.win.is(wid) {
             self.handle_render_event(el, event);
+            return;
+        }
+        if self.export_win.win.is(wid) {
+            self.handle_export_event(el, event);
             return;
         }
         self.handle_main_event(el, event);
@@ -168,6 +173,12 @@ impl ApplicationHandler for App {
             self.render_win.win.request_redraw();
         }
         if let Some(t) = self.render_win.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
+        if self.export_win.win.tooltip.tick_at(now) {
+            self.export_win.win.request_redraw();
+        }
+        if let Some(t) = self.export_win.win.tooltip.next_wake(now) {
             schedule(t);
         }
         if self.fields.active_job.is_some() {

@@ -235,37 +235,52 @@ fn export_publication_png_has_high_resolution_and_valid_chunks() {
     assert_eq!(app.dialogs.export_prompt.as_ref().map(|i| i.text.as_str()), Some("300"));
     assert_eq!(app.dialogs.export_prompt.as_ref().map(|i| i.sel_range()), Some((0, 3)));
     assert_eq!(app.parsed_prompt_dpi(), 300);
-    let modal_px = render(&mut app, 900, 700);
-    assert!(modal_px.iter().any(|&c| c == 0x2563eb), "Export button should be rendered");
+    assert!(app.export_win.cached_bounds.is_some(), "export bounds should be cached on open");
 
-    // Bấm Delete xóa toàn bộ giá trị đang bôi đen, nhập 600, rồi dùng phím mũi tên sửa chữ số ở giữa -> 650
+    // Paint the dedicated Render Publication Image subwindow
+    {
+        use crate::render::{Buffers, Canvas};
+        let (ew, eh) = app.export_win.win.size;
+        let mut epx = vec![0xffffffu32; (ew * eh) as usize];
+        let mut ebuf = Buffers::default();
+        let mut ecan = Canvas { px: &mut epx, buf: &mut ebuf, w: ew, h: eh };
+        app.paint_export_window(&mut ecan, 1.0);
+        assert!(epx.iter().any(|&c| c == 0x2563eb), "Render button should be rendered in subwindow");
+    }
+
+    // Delete selected text, type 600, edit middle digit -> 650
     assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::Delete)));
     assert_eq!(app.dialogs.export_prompt.as_ref().map(|i| i.text.as_str()), Some(""));
     for ch in ["6", "0", "0"] {
         assert!(app.handle_export_prompt_key(&Key::Character(ch.into())));
     }
     assert_eq!(app.parsed_prompt_dpi(), 600);
-    // Di chuyển con trỏ sang trái 2 ký tự (giữa '6' và '0'), bấm Delete rồi gõ '5' -> "650"
+    // Pressing Enter in the DPI box commits DPI without closing the window or triggering a render
+    assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.dialogs.export_prompt.is_some(), "Enter in DPI input must not start rendering");
+    assert_eq!(app.dialogs.export_dpi, 600);
+
+    // Move cursor left 2 chars (between '6' and '0'), Delete, type '5' -> "650"
     assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::ArrowLeft)));
     assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::ArrowLeft)));
     assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::Delete)));
     assert!(app.handle_export_prompt_key(&Key::Character("5".into())));
     assert_eq!(app.dialogs.export_prompt.as_ref().map(|i| i.text.as_str()), Some("650"));
 
-    // Kéo chuột chọn toàn bộ văn bản trong ô DPI rồi bấm Delete -> trống
+    // Drag-select text in the subwindow DPI box and Delete -> empty
     let ex_lay = app.export_box();
-    app.input.mouse = ((ex_lay.field_r.0 + 4) as f32, (ex_lay.field_r.1 + 8) as f32);
+    app.export_win.win.mouse = ((ex_lay.field_r.0 + 4) as f32, (ex_lay.field_r.1 + 8) as f32);
     assert!(app.export_mouse_down());
-    app.input.mouse = ((ex_lay.field_r.0 + 60) as f32, (ex_lay.field_r.1 + 8) as f32);
+    app.export_win.win.mouse = ((ex_lay.field_r.0 + 60) as f32, (ex_lay.field_r.1 + 8) as f32);
     assert!(app.export_mouse_move());
     assert!(app.export_mouse_up());
     assert_eq!(app.dialogs.export_prompt.as_ref().map(|i| i.sel_range()), Some((0, 3)));
     assert!(app.handle_export_prompt_key(&Key::Named(NamedKey::Delete)));
     assert_eq!(app.dialogs.export_prompt.as_ref().map(|i| i.text.as_str()), Some(""));
 
-    // Nhấp ngoài hộp thoại sẽ đóng hộp thoại
-    app.input.mouse = (10.0, 690.0);
-    app.click();
+    // Clicking Cancel or pressing Esc closes the Render Publication Image subwindow
+    app.export_win.win.mouse = ((ex_lay.cancel_r.0 + 6) as f32, (ex_lay.cancel_r.1 + 6) as f32);
+    assert!(app.export_mouse_down());
     assert!(app.dialogs.export_prompt.is_none());
 
     if let Ok(path) = std::env::var("CMDVIEW_TEST_PNG") {

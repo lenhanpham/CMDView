@@ -153,7 +153,6 @@ impl App {
             _ => {}
         }
         if self.view.show_info
-            || self.dialogs.export_prompt.is_some()
             || self.dialogs.traj_prompt.is_some()
             || self.dialogs.error_prompt.is_some()
         {
@@ -502,7 +501,6 @@ impl App {
         if !self.view.show_menu
             || self.dialogs.error_prompt.is_some()
             || self.dialogs.traj_prompt.is_some()
-            || self.dialogs.export_prompt.is_some()
             || self.view.show_info
         {
             return None;
@@ -618,7 +616,6 @@ impl App {
         if !self.view.show_menu
             || self.dialogs.error_prompt.is_some()
             || self.dialogs.traj_prompt.is_some()
-            || self.dialogs.export_prompt.is_some()
             || self.view.show_info
         {
             return None;
@@ -688,7 +685,6 @@ impl App {
             if !self.view.show_menu
                 || self.dialogs.error_prompt.is_some()
                 || self.dialogs.traj_prompt.is_some()
-                || self.dialogs.export_prompt.is_some()
                 || self.view.show_info
             {
                 return None;
@@ -744,7 +740,6 @@ impl App {
         if !self.view.show_menu
             || self.dialogs.error_prompt.is_some()
             || self.dialogs.traj_prompt.is_some()
-            || self.dialogs.export_prompt.is_some()
             || self.view.show_info
         {
             return false;

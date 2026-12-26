@@ -688,7 +688,6 @@ impl App {
                     }
                 }
                 let modal_clear = !self.view.show_info
-                    && self.dialogs.export_prompt.is_none()
                     && self.dialogs.traj_prompt.is_none()
                     && self.dialogs.error_prompt.is_none();
                 if modal_clear {
@@ -768,108 +767,6 @@ impl App {
             }
         }
         if !for_export {
-            if let Some(input) = &self.dialogs.export_prompt {
-                use crate::app::dialogs::export_png::EXPORT_SAMPLE_CHOICES;
-                use crate::render::raytrace::{PubRenderMode, PubSizePreset};
-                let lay = self.export_box();
-                let (bx, by, box_w, box_h) = lay.box_r;
-                let dpi = self.parsed_prompt_dpi();
-                let (pw, ph, _, _) = self.export_dims_for_preset(dpi, self.dialogs.export_size_preset);
-                let pad = px(14, scale);
-                let m = self.input.mouse;
-
-                // Soft shadow + rounded publication export modal card
-                canvas.rounded_rect(bx + px(2, scale), by + px(3, scale), box_w, box_h, 8.0 * scale, 0x0f172a, 0x0f172a, 0.14);
-                canvas.rounded_rect(bx, by, box_w, box_h, 8.0 * scale, 0xf8fafc, 0x94a3b8, 0.98);
-                canvas.text_ui(bx + pad, by + px(18, scale), "Render Publication Image", 0x0f172a, 13.5 * scale, true, 1.0);
-
-                // Row 1: Render Mode
-                canvas.text_ui(bx + pad, by + px(39, scale), "Render Mode", 0x334155, 11.5 * scale, true, 1.0);
-                for (i, &mode) in PubRenderMode::ALL.iter().enumerate() {
-                    let r = lay.mode_r[i];
-                    crate::ui::widgets::draw_button_ex(
-                        canvas,
-                        r,
-                        mode.label(),
-                        self.dialogs.export_mode == mode,
-                        crate::ui::rect::contains(r, m),
-                        scale,
-                    );
-                }
-
-                // Row 2: Size Preset
-                canvas.text_ui(bx + pad, by + px(83, scale), "Size Preset", 0x334155, 11.5 * scale, true, 1.0);
-                for (i, &preset) in PubSizePreset::ALL.iter().enumerate() {
-                    let r = lay.size_r[i];
-                    crate::ui::widgets::draw_button_ex(
-                        canvas,
-                        r,
-                        preset.label(),
-                        self.dialogs.export_size_preset == preset,
-                        crate::ui::rect::contains(r, m),
-                        scale,
-                    );
-                }
-
-                // Row 3: DPI input + Samples
-                canvas.text_ui(bx + pad, lay.field_r.1 + lay.field_r.3 / 2, "DPI:", 0x334155, 11.5 * scale, true, 1.0);
-                input.paint(canvas, lay.field_r, scale);
-                let samp_enabled = self.dialogs.export_mode != PubRenderMode::FastRaster;
-                canvas.text_ui(
-                    bx + pad + px(138, scale),
-                    lay.field_r.1 + lay.field_r.3 / 2,
-                    "Samples:",
-                    if samp_enabled { 0x334155 } else { 0x94a3b8 },
-                    11.5 * scale,
-                    true,
-                    1.0,
-                );
-                const SAMP_LABELS: [&str; 4] = ["16", "64", "128", "256"];
-                for (i, &spp) in EXPORT_SAMPLE_CHOICES.iter().enumerate() {
-                    let r = lay.samples_r[i];
-                    crate::ui::widgets::draw_button_state(
-                        canvas,
-                        r,
-                        SAMP_LABELS[i],
-                        self.dialogs.export_samples == spp,
-                        samp_enabled && crate::ui::rect::contains(r, m),
-                        samp_enabled,
-                        scale,
-                    );
-                }
-
-                // Row 4: Transparent BG & 16-bit PNG toggles
-                crate::ui::widgets::draw_button_ex(
-                    canvas,
-                    lay.transparent_r,
-                    "Transparent BG (RGBA)",
-                    self.dialogs.export_transparent,
-                    crate::ui::rect::contains(lay.transparent_r, m),
-                    scale,
-                );
-                crate::ui::widgets::draw_button_ex(
-                    canvas,
-                    lay.bit16_r,
-                    "16-bit Precision PNG",
-                    self.dialogs.export_bit16,
-                    crate::ui::rect::contains(lay.bit16_r, m),
-                    scale,
-                );
-
-                // Output summary & engine note
-                let engine_note = match self.dialogs.export_mode {
-                    PubRenderMode::FastRaster => "Fast",
-                    PubRenderMode::HqRaster => if self.backend.is_gpu() { "GPU Tiled HQ" } else { "CPU 2x SSAA" },
-                    PubRenderMode::PathTraced => if self.backend.is_tier_a() { "GPU Compute Path Tracer" } else { "CPU Path Tracer" },
-                };
-                let size_text = format!(
-                    "Output: {pw} x {ph} px ({dpi} DPI)  |  {engine_note}"
-                );
-                canvas.text_ui(bx + pad, by + px(216, scale), &size_text, 0x475569, 11.5 * scale, false, 1.0);
-
-                crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Render", true, crate::ui::rect::contains(lay.ok_r, m), scale);
-                crate::ui::widgets::draw_button_ex(canvas, lay.cancel_r, "Cancel", false, crate::ui::rect::contains(lay.cancel_r, m), scale);
-            }
             if let Some((done, total, label)) = self.pub_export_progress() {
                 let (card_r, cancel_r) = self.export_progress_card();
                 canvas.rounded_rect(card_r.0, card_r.1, card_r.2, card_r.3, 8.0 * scale, 0xf8fafc, 0x94a3b8, 0.96);

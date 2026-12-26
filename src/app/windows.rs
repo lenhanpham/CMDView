@@ -684,6 +684,14 @@ impl App {
         } else {
             self.render_win.win.close();
         }
+
+        if self.dialogs.export_prompt.is_some() {
+            self.export_win
+                .win
+                .ensure_open(el, "CMDView — Render Publication Image", (460, 276));
+        } else {
+            self.export_win.win.close();
+        }
     }
 
     #[cfg(feature = "gpu")]
@@ -726,6 +734,10 @@ impl App {
         self.uvvis.win.request_redraw();
         self.surf_win.win.request_redraw();
         self.render_win.win.request_redraw();
+        if self.dialogs.export_prompt.is_some() {
+            self.export_win.cached_bounds = None;
+            self.export_win.win.request_redraw();
+        }
     }
 }
 
