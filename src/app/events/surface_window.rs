@@ -152,6 +152,16 @@ impl App {
                             return;
                         }
                     }
+                    Key::Character("k" | "K") => {
+                        if !self.trigger_surface_toolbar(6) {
+                            return;
+                        }
+                    }
+                    Key::Character("s" | "S") => {
+                        if !self.trigger_surface_toolbar(7) {
+                            return;
+                        }
+                    }
                     Key::Character("f" | "F") | Key::Named(NamedKey::Escape) => {
                         if self.surf_win.win.btn_focus.take().is_some() {
                             self.surf_win.win.tooltip.clear();
@@ -205,10 +215,7 @@ impl App {
                     self.surf_win.field_scroll = next + 1 - vis;
                 }
                 if let Some(si) = self.fields.selected_surface {
-                    if let Some(s) = self.fields.surfaces.get_mut(si) {
-                        s.field_idx = next;
-                    }
-                    self.fields.rebuild_surface(si, self.mol.origin);
+                    self.fields.switch_surface_to_field(si, next, self.mol.origin);
                 }
             }
         }

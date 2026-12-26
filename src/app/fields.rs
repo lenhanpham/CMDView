@@ -69,6 +69,8 @@ pub(crate) struct FieldState {
     pub(crate) dens_diff_a: usize,
     pub(crate) dens_diff_b: usize,
     pub(crate) grid_quality: GridQuality,
+    /// When true, switching between orbitals or fields preserves the active isovalue for visual comparison.
+    pub(crate) iso_locked: bool,
     /// LRU cache of computed grids keyed by `(descriptor, quality)` capped at 256 MB.
     grid_cache: Vec<(String, ScalarGrid)>,
     pub(crate) active_job: Option<ActiveJob>,
@@ -93,6 +95,7 @@ impl Default for FieldState {
             dens_diff_a: 0,
             dens_diff_b: 1,
             grid_quality: GridQuality::Medium,
+            iso_locked: false,
             grid_cache: Vec::new(),
             active_job: None,
             surface_rev: 1,
@@ -123,6 +126,7 @@ impl FieldState {
         self.diff_scale_b = -1.0;
         self.dens_diff_a = 0;
         self.dens_diff_b = 1;
+        self.iso_locked = false;
         self.bump_surface_rev();
     }
 
@@ -209,22 +213,53 @@ impl FieldState {
         if add_surface || self.surfaces.is_empty() {
             let _ = self.create_surface_for_field(fi, mol_origin_ang);
         } else if let Some(si) = self.selected_surface {
-            if let Some(g) = self.grids.get(fi) {
-                let iso = g.kind.default_iso(g.max_abs());
-                let def_app = Appearance::for_field(g.kind, g.min_val, g.max_val);
-                if let Some(s) = self.surfaces.get_mut(si) {
-                    s.field_idx = fi;
-                    s.iso = iso;
-                    s.appearance.lobe_mode = def_app.lobe_mode;
-                    s.mapped_computed_esp = false;
-                    if s.mapped_field == Some(fi) {
-                        s.mapped_field = None;
-                    }
-                }
-                self.rebuild_surface(si, mol_origin_ang);
-            }
+            self.switch_surface_to_field(si, fi, mol_origin_ang);
         }
         fi
+    }
+
+    /// Retarget an existing surface to `field_idx`, preserving its isovalue when `iso_locked` is on
+    /// and otherwise adopting the field-aware suggested isovalue.
+    pub(crate) fn switch_surface_to_field(
+        &mut self,
+        surf_idx: usize,
+        field_idx: usize,
+        mol_origin_ang: [f32; 3],
+    ) {
+        let Some(g) = self.grids.get(field_idx) else {
+            return;
+        };
+        let def_app = Appearance::for_field(g.kind, g.min_val, g.max_val);
+        let next_iso = if self.iso_locked {
+            self.surfaces
+                .get(surf_idx)
+                .map_or_else(|| g.suggest_isovalue().iso, |s| s.iso)
+        } else {
+            g.suggest_isovalue().iso
+        };
+        if let Some(s) = self.surfaces.get_mut(surf_idx) {
+            s.field_idx = field_idx;
+            s.iso = next_iso;
+            s.appearance.lobe_mode = def_app.lobe_mode;
+            s.mapped_computed_esp = false;
+            if s.mapped_field == Some(field_idx) {
+                s.mapped_field = None;
+            }
+        }
+        self.rebuild_surface(surf_idx, mol_origin_ang);
+    }
+
+    /// Compute and apply the optimal suggested isovalue for the active surface, returning
+    /// `(iso, explanation_note)` when a surface is selected.
+    pub(crate) fn suggest_active_iso(&mut self, mol_origin_ang: [f32; 3]) -> Option<(f32, String)> {
+        let si = self.selected_surface?;
+        let fi = self.surfaces.get(si)?.field_idx;
+        let sugg = self.grids.get(fi)?.suggest_isovalue();
+        if let Some(s) = self.surfaces.get_mut(si) {
+            s.iso = sugg.iso;
+        }
+        self.rebuild_surface(si, mol_origin_ang);
+        Some((sugg.iso, sugg.note))
     }
 
     /// Launch (or fulfill from cache) an orbital evaluation job.
@@ -667,7 +702,7 @@ impl FieldState {
                         surf.appearance.colormap_reverse = false;
                         surf.appearance.map_auto = true;
                         if let Some((mn, mx)) =
-                            compute_auto_map_range(&surf.meshes, FieldKind::Potential)
+                            compute_auto_map_range(&surf.meshes, FieldKind::Potential, false)
                         {
                             surf.appearance.map_min = mn;
                             surf.appearance.map_max = mx;
@@ -686,8 +721,13 @@ impl FieldState {
         field_idx: usize,
         mol_origin_ang: [f32; 3],
     ) -> Option<usize> {
+        let locked_iso = if self.iso_locked {
+            self.active_surface().map(|s| s.iso)
+        } else {
+            None
+        };
         let grid = self.grids.get(field_idx)?;
-        let iso = grid.kind.default_iso(grid.max_abs());
+        let iso = locked_iso.unwrap_or_else(|| grid.suggest_isovalue().iso);
         let appearance = Appearance::for_field(grid.kind, grid.min_val, grid.max_val);
         let meshes = extract_surface_meshes(grid, iso, appearance.lobe_mode, mol_origin_ang);
         let id = self.next_surface_id;
@@ -728,7 +768,7 @@ impl FieldState {
             if let Some(m_grid) = self.grids.get(m_idx) {
                 sample_mapped_field(&mut meshes, m_grid, mol_origin_ang);
                 if map_auto {
-                    auto_range = compute_auto_map_range(&meshes, m_grid.kind);
+                    auto_range = compute_auto_map_range(&meshes, m_grid.kind, m_grid.native_ev);
                 }
             }
         }
@@ -768,7 +808,9 @@ impl FieldState {
                     if m_grid.native_ev {
                         surf.appearance.map_units = crate::surface::DisplayUnits::Ev;
                     }
-                    if let Some((mn, mx)) = compute_auto_map_range(&surf.meshes, m_grid.kind) {
+                    if let Some((mn, mx)) =
+                        compute_auto_map_range(&surf.meshes, m_grid.kind, m_grid.native_ev)
+                    {
                         surf.appearance.map_min = mn;
                         surf.appearance.map_max = mx;
                     }
@@ -785,14 +827,14 @@ impl FieldState {
         if !surf.is_mapped() {
             return;
         }
-        let kind = if surf.mapped_computed_esp {
-            FieldKind::Potential
+        let (kind, native_ev) = if surf.mapped_computed_esp {
+            (FieldKind::Potential, false)
         } else {
             surf.mapped_field
                 .and_then(|m| self.grids.get(m))
-                .map_or(FieldKind::Other, |g| g.kind)
+                .map_or((FieldKind::Other, false), |g| (g.kind, g.native_ev))
         };
-        if let Some((mn, mx)) = compute_auto_map_range(&surf.meshes, kind) {
+        if let Some((mn, mx)) = compute_auto_map_range(&surf.meshes, kind, native_ev) {
             if let Some(s) = self.surfaces.get_mut(surf_idx) {
                 s.appearance.map_min = mn;
                 s.appearance.map_max = mx;
@@ -914,11 +956,16 @@ fn short_name(s: &str) -> String {
     s.chars().take(18).collect()
 }
 
-/// Compute a visually well-contrasted scalar mapping range (using 98th percentile for signed fields
-/// like ESP so rare nuclear cusps don't compress the entire color gradient).
+/// Compute a visually well-contrasted scalar mapping range using the 5th and 95th percentiles so
+/// nuclear cusps do not compress the color gradient.
+///
+/// For molecular ESP (`FieldKind::Potential` with `!native_ev`) and signed fields, returns symmetric
+/// `±max(|p5|, |p95|)` so the neutral midpoint represents zero. For periodic local potentials
+/// (`native_ev`, e.g. eV with an arbitrary vacuum reference), preserves asymmetric `(p5, p95)`.
 fn compute_auto_map_range(
     meshes: &[crate::surface::SurfaceMesh],
     kind: FieldKind,
+    native_ev: bool,
 ) -> Option<(f32, f32)> {
     let mut vals: Vec<f32> = Vec::new();
     for m in meshes {
@@ -933,18 +980,22 @@ fn compute_auto_map_range(
     }
     vals.sort_by(|a, b| a.total_cmp(b));
     let n = vals.len();
-    let p02 = vals[(n as f32 * 0.02) as usize];
-    let p98 = vals[((n as f32 * 0.98) as usize).min(n - 1)];
-    if matches!(
-        kind,
-        FieldKind::Potential | FieldKind::SpinDensity | FieldKind::DensityDiff | FieldKind::Orbital
-    ) || (p02 < 0.0 && p98 > 0.0)
-    {
-        let m = p02.abs().max(p98.abs()).max(1e-4);
+    let p05 = vals[((n as f64 * 0.05) as usize).min(n - 1)];
+    let p95 = vals[((n as f64 * 0.95) as usize).min(n - 1)];
+    let symmetric = !native_ev
+        && (matches!(
+            kind,
+            FieldKind::Potential
+                | FieldKind::SpinDensity
+                | FieldKind::DensityDiff
+                | FieldKind::Orbital
+        ) || (p05 < 0.0 && p95 > 0.0));
+    if symmetric {
+        let m = p05.abs().max(p95.abs()).max(1e-4);
         Some((-m, m))
-    } else if (p98 - p02).abs() < 1e-6 {
-        Some((p02 - 1e-3, p98 + 1e-3))
+    } else if (p95 - p05).abs() < 1e-6 {
+        Some((p05 - 1e-3, p95 + 1e-3))
     } else {
-        Some((p02, p98))
+        Some((p05, p95))
     }
 }

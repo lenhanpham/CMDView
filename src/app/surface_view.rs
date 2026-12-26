@@ -61,6 +61,8 @@ pub(crate) struct SurfaceLayout {
     pub(crate) iso_minus_r: Rect,
     pub(crate) iso_plus_r: Rect,
     pub(crate) iso_slider_r: Rect,
+    pub(crate) iso_lock_r: Rect,
+    pub(crate) iso_suggest_r: Rect,
     pub(crate) iso_chip_r: [Rect; 4],
     pub(crate) lobe_r: [Rect; 3],
     pub(crate) layer_r: [Rect; 2],
@@ -217,14 +219,19 @@ impl App {
         }
         y += px(4, scale);
 
-        // Isovalue row
+        // Isovalue row: [input] [-] [+] [slider ... ] [Lock] [Suggest]
         let iso_in_w = px(68, scale);
         let step_w = px(22, scale);
         let iso_input_r = (cx, y, iso_in_w, bh);
         let iso_minus_r = (iso_input_r.0 + iso_input_r.2 + px(4, scale), y, step_w, bh);
         let iso_plus_r = (iso_minus_r.0 + iso_minus_r.2 + px(3, scale), y, step_w, bh);
+        let suggest_w = px(58, scale);
+        let lock_w = px(44, scale);
+        let iso_btn_gap = px(4, scale);
+        let iso_suggest_r = (ix + iw - suggest_w, y, suggest_w, bh);
+        let iso_lock_r = (iso_suggest_r.0 - iso_btn_gap - lock_w, y, lock_w, bh);
         let sl_x = iso_plus_r.0 + iso_plus_r.2 + gap;
-        let iso_slider_r = (sl_x, y, (ix + iw - sl_x).max(px(60, scale)), bh);
+        let iso_slider_r = (sl_x, y, (iso_lock_r.0 - gap - sl_x).max(px(48, scale)), bh);
         y += bh + px(4, scale);
 
         // Iso preset chips
@@ -358,6 +365,8 @@ impl App {
             iso_minus_r,
             iso_plus_r,
             iso_slider_r,
+            iso_lock_r,
+            iso_suggest_r,
             iso_chip_r,
             lobe_r,
             layer_r,
@@ -387,9 +396,10 @@ impl App {
         }
     }
 
-    pub(crate) fn surface_toolbar_buttons(&self, lay: &SurfaceLayout) -> [ToolbarButton<'static>; 6] {
+    pub(crate) fn surface_toolbar_buttons(&self, lay: &SurfaceLayout) -> [ToolbarButton<'static>; 8] {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
+        let has_surf = self.fields.selected_surface.is_some();
         [
             ToolbarButton {
                 rect: lay.tab_orb_r,
@@ -465,13 +475,48 @@ impl App {
                     desc: "Save the selected field (computed orbital, density, or difference) as .cube.",
                 },
             },
+            ToolbarButton {
+                rect: lay.iso_lock_r,
+                label: "Lock",
+                active: self.fields.iso_locked,
+                enabled: has_surf,
+                tooltip: TooltipSpec {
+                    title: if self.fields.iso_locked {
+                        "Unlock isovalue"
+                    } else {
+                        "Lock isovalue"
+                    },
+                    shortcut: "K",
+                    desc: if has_surf {
+                        "Keep the current isovalue fixed when switching between orbitals or fields for visual comparison."
+                    } else {
+                        "Select or plot a surface first to lock its isovalue."
+                    },
+                },
+            },
+            ToolbarButton {
+                rect: lay.iso_suggest_r,
+                label: "Suggest",
+                active: false,
+                enabled: has_surf,
+                tooltip: TooltipSpec {
+                    title: "Suggest optimal isovalue",
+                    shortcut: "S",
+                    desc: if has_surf {
+                        "Auto-estimate an optimal isovalue for the active field (85% enclosed |psi|^2 for MOs, 0.001 e/bohr^3 vdW density, 60% integrated |dRho|, 0.78 ELF, or vacuum-relative potential)."
+                    } else {
+                        "Select or plot a surface first to estimate an optimal isovalue."
+                    },
+                },
+            },
         ]
     }
 
-    pub(crate) fn surface_toolbar_enabled_mask(&self) -> [bool; 6] {
+    pub(crate) fn surface_toolbar_enabled_mask(&self) -> [bool; 8] {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
-        [has_wf, has_wf, true, true, has_field, has_field]
+        let has_surf = self.fields.selected_surface.is_some();
+        [has_wf, has_wf, true, true, has_field, has_field, has_surf, has_surf]
     }
 
     pub(crate) fn trigger_surface_toolbar(&mut self, idx: usize) -> bool {
@@ -514,6 +559,27 @@ impl App {
             5 => {
                 if self.fields.selected_field.is_some() {
                     self.export_active_cube();
+                    return true;
+                }
+                false
+            }
+            6 => {
+                if self.fields.selected_surface.is_some() {
+                    self.fields.iso_locked = !self.fields.iso_locked;
+                    self.message = if self.fields.iso_locked {
+                        let iso = self.fields.active_surface().map_or(0.0, |s| s.iso);
+                        format!("Isovalue locked at {}", fmt_iso(iso))
+                    } else {
+                        "Isovalue unlocked (auto-suggest enabled when switching fields)".into()
+                    };
+                    return true;
+                }
+                false
+            }
+            7 => {
+                if let Some((_iso, note)) = self.fields.suggest_active_iso(self.mol.origin) {
+                    self.surf_win.active_input = None;
+                    self.message = note;
                     return true;
                 }
                 false
@@ -601,7 +667,6 @@ impl App {
         let btns = self.surface_toolbar_buttons(&lay);
 
         canvas.rect(0, 0, canvas.w, canvas.h, 0xf8fafc, 0xf8fafc, 1.0);
-        self.surf_win.win.paint_toolbar(canvas, &btns, scale);
 
         // Left column depends on active tab
         match self.surf_win.tab {
@@ -615,6 +680,9 @@ impl App {
 
         // Bottom active surfaces strip + job progress
         self.paint_bottom_strip(canvas, &lay, m, scale);
+
+        // Toolbar buttons (top bar + Iso Lock/Suggest) painted over panel cards
+        self.surf_win.win.paint_toolbar(canvas, &btns, scale);
 
         // Toolbar tooltips on top
         self.surf_win.win.paint_toolbar_tooltip(canvas, &btns, scale);
@@ -1275,20 +1343,7 @@ impl App {
                         if self.input.mods.control_key() || self.fields.surfaces.is_empty() {
                             let _ = self.fields.create_surface_for_field(idx, self.mol.origin);
                         } else if let Some(si) = self.fields.selected_surface {
-                            if let Some(g) = self.fields.grids.get(idx) {
-                                let iso = g.kind.default_iso(g.max_abs());
-                                let def_app = crate::surface::Appearance::for_field(g.kind, g.min_val, g.max_val);
-                                if let Some(s) = self.fields.surfaces.get_mut(si) {
-                                    s.field_idx = idx;
-                                    s.iso = iso;
-                                    s.appearance.lobe_mode = def_app.lobe_mode;
-                                    s.mapped_computed_esp = false;
-                                    if s.mapped_field == Some(idx) {
-                                        s.mapped_field = None;
-                                    }
-                                }
-                                self.fields.rebuild_surface(si, self.mol.origin);
-                            }
+                            self.fields.switch_surface_to_field(si, idx, self.mol.origin);
                         }
                         return true;
                     }

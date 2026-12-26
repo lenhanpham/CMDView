@@ -999,3 +999,340 @@ fn surface_border_lines_are_consistently_off_by_default_across_all_field_kinds()
         );
     }
 }
+
+#[test]
+fn suggest_isovalue_float_histogram_covers_all_field_types_and_invariants() {
+    use crate::chem::grid::iso_for_fraction;
+
+    // 1. Direct verification of O(N) IEEE-754 float-histogram quantile accuracy (<1% bin width)
+    let mut ramp = Vec::with_capacity(10_000);
+    for i in 1..=10_000 {
+        ramp.push(i as f32 * 0.0001);
+    }
+    // For uniform linear weight on (0, 1], top 75% of integral lies above x = 0.5 (since 1 - 0.5^2 = 0.75)
+    let q_lin = iso_for_fraction(&ramp, 0.75, |a| a).unwrap();
+    assert!((q_lin - 0.5).abs() < 0.01, "expected ~0.50, got {q_lin}");
+
+    // 2. Normalized molecular orbital (hydrogen 1s ψ = pi^-0.5 * exp(-r) in Bohr):
+    //    ∫ |ψ|^2 dV = 1, and 85% of probability lies inside r ≈ 2.66 Bohr where ψ ≈ 0.0394 bohr^-3/2.
+    let n = 41usize;
+    let step = 0.4f64;
+    let half = (n as f64 - 1.0) * 0.5 * step;
+    let mut psi = Vec::with_capacity(n * n * n);
+    let inv_sqrt_pi = 1.0 / std::f64::consts::PI.sqrt();
+    for i in 0..n {
+        let x = -half + i as f64 * step;
+        for j in 0..n {
+            let y = -half + j as f64 * step;
+            for k in 0..n {
+                let z = -half + k as f64 * step;
+                let r = (x * x + y * y + z * z).sqrt();
+                psi.push((inv_sqrt_pi * (-r).exp()) as f32);
+            }
+        }
+    }
+    let mo_grid = ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        psi,
+        FieldKind::Orbital,
+        "MO 1 (1s)".into(),
+        false,
+    );
+    let mo_sugg = mo_grid.suggest_isovalue();
+    assert!(
+        mo_sugg.iso > 0.025 && mo_sugg.iso < 0.055,
+        "1s MO 85% iso out of range: {} ({})",
+        mo_sugg.iso,
+        mo_sugg.note
+    );
+    assert!(
+        !mo_sugg.note.contains("clip"),
+        "well-contained 1s orbital should not trigger box-clipping warning: {}",
+        mo_sugg.note
+    );
+
+    // 2b. Truncated MO box (∫|ψ|^2 dV << 0.80) warns user about clipping
+    let clipped_mo = ScalarGrid::new(
+        [-1.0, -1.0, -1.0],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        vec![0.1f32; 1000],
+        FieldKind::Orbital,
+        "Clipped MO".into(),
+        false,
+    );
+    let clip_sugg = clipped_mo.suggest_isovalue();
+    assert!(
+        clip_sugg.note.contains("clip"),
+        "under-normalized MO should warn about box clipping: {}",
+        clip_sugg.note
+    );
+
+    // 2c. PARCHG partial charge density is NOT squared
+    let parchg = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        (0..1000).map(|i| (i as f32 + 1.0) * 1e-4).collect(),
+        FieldKind::Density,
+        "PARCHG band 12".into(),
+        false,
+    );
+    let parchg_sugg = parchg.suggest_isovalue();
+    let expected_parchg = iso_for_fraction(&parchg.data, 0.80, |a| a).unwrap();
+    assert!((parchg_sugg.iso - expected_parchg).abs() < 1e-5);
+    assert!(parchg_sugg.note.contains("PARCHG"));
+
+    // 3. Total electron density: isolated molecule -> 0.001 e/bohr^3; dense crystal (min >= 0.001) -> non-empty fallback
+    let mol_dens = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        (0..1000).map(|i| if i < 200 { 0.0 } else { (i as f32) * 1e-4 }).collect(),
+        FieldKind::Density,
+        "SCF Density".into(),
+        false,
+    );
+    assert!((mol_dens.suggest_isovalue().iso - 0.001).abs() < 1e-6);
+
+    let dense_crystal = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        (0..1000).map(|i| 0.02 + (i as f32) * 0.001).collect(),
+        FieldKind::Density,
+        "CHGCAR (dense)".into(),
+        false,
+    );
+    let crys_sugg = dense_crystal.suggest_isovalue();
+    assert!(
+        crys_sugg.iso > dense_crystal.min_val && crys_sugg.iso < dense_crystal.max_val,
+        "dense crystal fallback iso {} must stay inside ({}, {})",
+        crys_sugg.iso,
+        dense_crystal.min_val,
+        dense_crystal.max_val
+    );
+
+    // 4. Density difference vacuum invariance: padding box with 8x zeros gives identical iso
+    let mut small_diff = Vec::with_capacity(1000);
+    for i in 0..1000 {
+        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+        small_diff.push(sign * ((i as f32 + 1.0) / 1000.0).powi(2) * 0.05);
+    }
+    let mut padded_diff = small_diff.clone();
+    padded_diff.resize(8000, 0.0);
+    let g_small = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        small_diff,
+        FieldKind::DensityDiff,
+        "diff small".into(),
+        false,
+    );
+    let g_padded = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [20, 20, 20],
+        padded_diff,
+        FieldKind::DensityDiff,
+        "diff padded".into(),
+        false,
+    );
+    let iso_small = g_small.suggest_isovalue().iso;
+    let iso_padded = g_padded.suggest_isovalue().iso;
+    assert!(
+        (iso_small - iso_padded).abs() / iso_small.max(1e-6) < 0.01,
+        "density-diff iso should be vacuum-invariant: small={iso_small}, padded={iso_padded}"
+    );
+
+    // 5. Covalent ELF -> 0.78; delocalized metallic ELF (max 0.55) -> fallback inside (min, max)
+    let cov_elf = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        (0..1000).map(|i| i as f32 / 1000.0).collect(),
+        FieldKind::Elf,
+        "ELFCAR covalent".into(),
+        false,
+    );
+    assert!((cov_elf.suggest_isovalue().iso - 0.78).abs() < 1e-6);
+
+    let metal_elf = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        (0..1000).map(|i| 0.20 + (i as f32 / 1000.0) * 0.35).collect(),
+        FieldKind::Elf,
+        "ELFCAR metal".into(),
+        false,
+    );
+    let metal_iso = metal_elf.suggest_isovalue().iso;
+    assert!(
+        metal_iso > metal_elf.min_val && metal_iso < metal_elf.max_val,
+        "metallic ELF fallback {metal_iso} should lie within ({}, {})",
+        metal_elf.min_val,
+        metal_elf.max_val
+    );
+
+    // 6. LOCPOT (eV, vacuum plateau at ~5.0 eV) places standalone iso slightly below vacuum plateau
+    let mut locpot_data = Vec::with_capacity(1000);
+    for i in 0..1000 {
+        if i < 600 {
+            locpot_data.push(-10.0 + (i as f32 / 600.0) * 14.0);
+        } else {
+            locpot_data.push(5.0);
+        }
+    }
+    let locpot = ScalarGrid::new(
+        [0.0; 3],
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2]],
+        [10, 10, 10],
+        locpot_data,
+        FieldKind::Potential,
+        "LOCPOT".into(),
+        true,
+    )
+    .with_native_ev(true);
+    let loc_sugg = locpot.suggest_isovalue();
+    assert!(
+        loc_sugg.iso > 2.5 && loc_sugg.iso < 5.0,
+        "LOCPOT iso should sit slightly below 5.0 eV vacuum plateau: {} ({})",
+        loc_sugg.iso,
+        loc_sugg.note
+    );
+}
+
+#[test]
+fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
+    let mut app = load_xyz("3\n\nO 0.0 0.0 0.0\nH 0.76 0.59 0.0\nH -0.76 0.59 0.0\n");
+
+    let mk_orb = |scale: f32, label: &str| {
+        let n = 12usize;
+        let step = 0.5f64;
+        let half = (n as f64 - 1.0) * 0.5 * step;
+        let mut data = Vec::with_capacity(n * n * n);
+        for i in 0..n {
+            let x = -half + i as f64 * step;
+            for j in 0..n {
+                let y = -half + j as f64 * step;
+                for k in 0..n {
+                    let z = -half + k as f64 * step;
+                    let r2 = x * x + y * y + z * z;
+                    data.push((scale * (x as f32) * (-0.5 * r2 as f32).exp()) as f32);
+                }
+            }
+        }
+        ScalarGrid::new(
+            [-half, -half, -half],
+            [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+            [n, n, n],
+            data,
+            FieldKind::Orbital,
+            label.into(),
+            false,
+        )
+    };
+
+    let g0 = mk_orb(0.5, "MO 1");
+    let g1 = mk_orb(2.0, "MO 2");
+    let s0_expected = g0.suggest_isovalue().iso;
+    let s1_expected = g1.suggest_isovalue().iso;
+    assert!(s1_expected > s0_expected * 2.5);
+
+    app.fields.add_grids(vec![g0, g1]);
+    let si = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    assert!((app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6);
+
+    // Manually perturb iso, then click Suggest (toolbar index 7) -> restores optimal iso & sets message
+    app.fields.surfaces[si].iso = 0.001;
+    assert!(app.trigger_surface_toolbar(7));
+    assert!((app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6);
+    assert!(app.message.contains("Suggested MO iso"));
+
+    // Lock iso (toolbar index 6) and switch to MO 2 -> preserves MO 1's locked isovalue for comparison
+    assert!(app.trigger_surface_toolbar(6));
+    assert!(app.fields.iso_locked);
+    app.fields.switch_surface_to_field(si, 1, app.mol.origin);
+    assert!(
+        (app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6,
+        "locked iso should remain {} when switching fields, got {}",
+        s0_expected,
+        app.fields.surfaces[si].iso
+    );
+
+    // Unlock iso and switch back -> adopts suggested iso automatically
+    assert!(app.trigger_surface_toolbar(6));
+    assert!(!app.fields.iso_locked);
+    app.fields.switch_surface_to_field(si, 1, app.mol.origin);
+    assert!((app.fields.surfaces[si].iso - s1_expected).abs() < 1e-6);
+
+    // Verify toolbar layout includes Lock & Suggest within window bounds with no overlap
+    let lay = app.surface_layout(840, 620, 1.0);
+    let btns = app.surface_toolbar_buttons(&lay);
+    assert_eq!(btns.len(), 8);
+    assert_eq!(btns[6].label, "Lock");
+    assert_eq!(btns[7].label, "Suggest");
+    assert!(lay.iso_slider_r.0 + lay.iso_slider_r.2 < lay.iso_lock_r.0);
+    assert!(lay.iso_lock_r.0 + lay.iso_lock_r.2 < lay.iso_suggest_r.0);
+    assert!(lay.iso_suggest_r.0 + lay.iso_suggest_r.2 <= lay.right_r.0 + lay.right_r.2);
+
+    // Verify ESP auto color mapping uses symmetric +-max(|p5|, |p95|) for molecular ESP,
+    // and asymmetric (p5, p95) for native_ev LOCPOT
+    let n = 12usize;
+    let step = 0.5f64;
+    let half = (n as f64 - 1.0) * 0.5 * step;
+    let mut esp_data = Vec::with_capacity(n * n * n);
+    let mut loc_data = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        for _j in 0..n {
+            for _k in 0..n {
+                let t = i as f32 / (n - 1) as f32;
+                // Asymmetric molecular ESP (-0.02..+0.08) -> symmetric bounds +-max(|p5|, |p95|)
+                esp_data.push(-0.02 + 0.10 * t);
+                // Positive-shifted LOCPOT (2.0..6.0 eV) -> asymmetric bounds (p5, p95)
+                loc_data.push(2.0 + 4.0 * t);
+            }
+        }
+    }
+    let esp_grid = ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        esp_data,
+        FieldKind::Potential,
+        "Molecular ESP".into(),
+        false,
+    );
+    let loc_grid = ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        loc_data,
+        FieldKind::Potential,
+        "LOCPOT".into(),
+        true,
+    )
+    .with_native_ev(true);
+    let range = app.fields.add_grids(vec![esp_grid, loc_grid]);
+    let esp_idx = range.start;
+    let loc_idx = range.start + 1;
+
+    app.fields.set_surface_mapping(si, Some(esp_idx), app.mol.origin);
+    let mn_esp = app.fields.surfaces[si].appearance.map_min;
+    let mx_esp = app.fields.surfaces[si].appearance.map_max;
+    assert!(
+        (mn_esp + mx_esp).abs() < 1e-6 && mx_esp > 0.0,
+        "molecular ESP range should be symmetric around 0: ({mn_esp}, {mx_esp})"
+    );
+
+    app.fields.set_surface_mapping(si, Some(loc_idx), app.mol.origin);
+    let mn_loc = app.fields.surfaces[si].appearance.map_min;
+    let mx_loc = app.fields.surfaces[si].appearance.map_max;
+    assert!(
+        mn_loc > 1.5 && mx_loc > mn_loc,
+        "LOCPOT eV range should stay asymmetric (not forced symmetric around 0): ({mn_loc}, {mx_loc})"
+    );
+}

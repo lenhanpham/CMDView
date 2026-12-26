@@ -150,7 +150,294 @@ pub(crate) struct ScalarGrid {
     pub(crate) max_val: f32,
 }
 
+/// Result of automatic field-aware optimal isovalue estimation.
+#[derive(Clone, Debug)]
+pub(crate) struct IsoSuggestion {
+    pub(crate) iso: f32,
+    pub(crate) note: String,
+}
+
+/// O(N) IEEE-754 float-histogram quantile on `|v|` enclosing `frac` of total weight.
+/// Uses the top 15 bits of `|v|: f32` (8-bit exponent + top 7 mantissa bits = 32,768 bins,
+/// < 0.78% relative bin width across the full dynamic range, zero sorting or subsampling).
+/// - Orbitals (`ψ` in bohr^-3/2): `weight = |a| a * a` (probability density `|ψ|²`).
+/// - Density differences (`Δρ`), spin density, or partial densities (`PARCHG`): `weight = |a| a`.
+pub(crate) fn iso_for_fraction(
+    data: &[f32],
+    frac: f64,
+    weight: impl Fn(f64) -> f64,
+) -> Option<f32> {
+    let mut hist = vec![0.0f64; 1 << 15];
+    let mut total = 0.0f64;
+    for &v in data {
+        if !v.is_finite() {
+            continue;
+        }
+        let a = v.abs();
+        if a <= 0.0 {
+            continue;
+        }
+        let w = weight(a as f64);
+        if w > 0.0 && w.is_finite() {
+            let bin = ((a.to_bits() >> 16) as usize).min((1 << 15) - 1);
+            hist[bin] += w;
+            total += w;
+        }
+    }
+    if total <= 0.0 {
+        return None;
+    }
+    let target = frac.clamp(0.01, 0.999) * total;
+    let mut acc = 0.0f64;
+    for (i, &w) in hist.iter().enumerate().rev() {
+        acc += w;
+        if acc >= target {
+            return Some(f32::from_bits((i as u32) << 16));
+        }
+    }
+    None
+}
+
+/// Estimate signed value percentiles `(p50, p95)` in O(N) using a 4096-bin linear histogram over `[min_val, max_val]`.
+fn signed_percentiles_50_95(data: &[f32], min_val: f32, max_val: f32) -> (f32, f32) {
+    let span = (max_val - min_val) as f64;
+    if !span.is_finite() || span <= 1e-12 {
+        return (min_val, max_val);
+    }
+    const BINS: usize = 4096;
+    let mut counts = [0u64; BINS];
+    let mut total = 0u64;
+    let inv_span = (BINS - 1) as f64 / span;
+    for &v in data {
+        if v.is_finite() {
+            let idx = (((v - min_val) as f64) * inv_span).clamp(0.0, (BINS - 1) as f64) as usize;
+            counts[idx] += 1;
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return (min_val, max_val);
+    }
+    let q_val = |q: f64| -> f32 {
+        let target = (total as f64 * q).ceil() as u64;
+        let mut acc = 0u64;
+        for (i, &c) in counts.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                return min_val + ((i as f64 + 0.5) / BINS as f64 * span) as f32;
+            }
+        }
+        max_val
+    };
+    (q_val(0.50), q_val(0.95))
+}
+
+fn fmt_iso_short(v: f32) -> String {
+    let a = v.abs();
+    if a == 0.0 {
+        "0".into()
+    } else if a >= 0.1 {
+        format!("{a:.3}")
+    } else if a >= 0.001 {
+        format!("{a:.4}")
+    } else {
+        format!("{a:.2e}")
+    }
+}
+
 impl ScalarGrid {
+    /// Suggest an optimal isovalue tailored to this scalar field's physical kind, units, and distribution.
+    pub(crate) fn suggest_isovalue(&self) -> IsoSuggestion {
+        let max_abs = self.max_abs();
+        if max_abs <= 1e-12 || self.data.is_empty() {
+            return IsoSuggestion {
+                iso: self.kind.default_iso(max_abs),
+                note: "Empty or zero scalar field".into(),
+            };
+        }
+        let clamp_visible = |v: f32| -> f32 {
+            if v > 0.0 && v < max_abs * 0.98 {
+                v
+            } else {
+                (max_abs * 0.25).max(1e-6)
+            }
+        };
+        let lower_lbl = self.label.to_ascii_lowercase();
+        let is_parchg = lower_lbl.contains("parchg");
+
+        match self.kind {
+            FieldKind::Orbital => {
+                if is_parchg {
+                    // Partial charge density (already |ψ|², do not square)
+                    let iso = clamp_visible(
+                        iso_for_fraction(&self.data, 0.80, |a| a)
+                            .unwrap_or_else(|| self.kind.default_iso(max_abs)),
+                    );
+                    IsoSuggestion {
+                        iso,
+                        note: format!("Suggested PARCHG iso = {} (80% enclosed density)", fmt_iso_short(iso)),
+                    }
+                } else {
+                    // Molecular orbital ψ (bohr^-3/2): enclose 85% of |ψ|² and check normalization ∫|ψ|² dV
+                    let sum_sq: f64 = self
+                        .data
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .map(|&v| {
+                            let d = v as f64;
+                            d * d
+                        })
+                        .sum();
+                    let norm = sum_sq * self.voxel_volume();
+                    let iso = clamp_visible(
+                        iso_for_fraction(&self.data, 0.85, |a| a * a).unwrap_or(0.03),
+                    );
+                    let note = if norm > 1e-4 && norm < 0.80 {
+                        format!(
+                            "Suggested MO iso = {} bohr^-3/2 (85% |psi|^2; int |psi|^2 dV = {norm:.2} < 1 — box may clip tail)",
+                            fmt_iso_short(iso)
+                        )
+                    } else {
+                        format!(
+                            "Suggested MO iso = {} bohr^-3/2 (85% |psi|^2, int |psi|^2 dV = {norm:.2})",
+                            fmt_iso_short(iso)
+                        )
+                    };
+                    IsoSuggestion { iso, note }
+                }
+            }
+
+            FieldKind::Density => {
+                if is_parchg {
+                    let iso = clamp_visible(
+                        iso_for_fraction(&self.data, 0.80, |a| a).unwrap_or(0.002),
+                    );
+                    return IsoSuggestion {
+                        iso,
+                        note: format!(
+                            "Suggested PARCHG iso = {} e/bohr^3 (80% enclosed charge)",
+                            fmt_iso_short(iso)
+                        ),
+                    };
+                }
+                // Universal Bader/vdW envelope (0.001 e/bohr³) when the grid spans 0.001 (molecules / slabs);
+                // dense periodic crystals whose minimum density stays above 0.001 fall back to 70% enclosed density.
+                let vdw = 0.001f32;
+                if self.min_val < vdw && self.max_val > vdw * 1.15 {
+                    IsoSuggestion {
+                        iso: vdw,
+                        note: "Suggested vdW density iso = 0.001 e/bohr^3".into(),
+                    }
+                } else {
+                    let span = (self.max_val - self.min_val).max(1e-6);
+                    let lo = (self.min_val + span * 0.05).max(1e-6);
+                    let hi = (self.max_val - span * 0.05).max(lo);
+                    let iso = iso_for_fraction(&self.data, 0.70, |a| a)
+                        .unwrap_or(self.min_val + span * 0.25)
+                        .clamp(lo, hi);
+                    IsoSuggestion {
+                        iso,
+                        note: format!(
+                            "Suggested crystal density iso = {} e/bohr^3 (dense cell: min rho >= 0.001)",
+                            fmt_iso_short(iso)
+                        ),
+                    }
+                }
+            }
+
+            FieldKind::DensityDiff | FieldKind::SpinDensity => {
+                // Vacuum-invariant 60% integrated |Δρ| (insensitive to box padding)
+                let iso = clamp_visible(
+                    iso_for_fraction(&self.data, 0.60, |a| a)
+                        .unwrap_or_else(|| self.kind.default_iso(max_abs)),
+                );
+                let tag = if self.kind == FieldKind::SpinDensity {
+                    "spin density"
+                } else {
+                    "density diff"
+                };
+                IsoSuggestion {
+                    iso,
+                    note: format!(
+                        "Suggested {tag} iso = {} e/bohr^3 (60% integrated |value|)",
+                        fmt_iso_short(iso)
+                    ),
+                }
+            }
+
+            FieldKind::Elf => {
+                // Covalent bonds & lone pairs: 0.78; fall back cleanly for delocalized metallic ELF
+                let above_covalent = self.data.iter().filter(|&&v| v.is_finite() && v >= 0.75).count();
+                let frac_covalent = above_covalent as f64 / self.data.len().max(1) as f64;
+                if self.max_val >= 0.78 && frac_covalent >= 0.005 {
+                    IsoSuggestion {
+                        iso: 0.78,
+                        note: "Suggested ELF iso = 0.78 (localized bonds & lone pairs)".into(),
+                    }
+                } else {
+                    let span = (self.max_val - self.min_val).max(1e-4);
+                    let raw = iso_for_fraction(&self.data, 0.35, |a| a)
+                        .unwrap_or(self.min_val + span * 0.65);
+                    let iso = raw.clamp(
+                        (self.min_val + span * 0.20).max(0.05),
+                        (self.max_val - span * 0.05).max(0.05),
+                    );
+                    IsoSuggestion {
+                        iso,
+                        note: format!(
+                            "Suggested metallic/delocalized ELF iso = {} (low high-ELF fraction)",
+                            fmt_iso_short(iso)
+                        ),
+                    }
+                }
+            }
+
+            FieldKind::Potential => {
+                if self.native_ev {
+                    // VASP LOCPOT (eV, arbitrary zero): place slightly below the 95th-percentile vacuum plateau
+                    let (p50, p95) = signed_percentiles_50_95(&self.data, self.min_val, self.max_val);
+                    let candidate = if p95 > 0.0 {
+                        let drop = (p95 - p50).abs() * 0.15;
+                        let v = p95 - drop;
+                        if v > 1e-4 { v } else { p95 * 0.85 }
+                    } else {
+                        iso_for_fraction(&self.data, 0.50, |a| a).unwrap_or(max_abs * 0.25)
+                    };
+                    let iso = clamp_visible(candidate.abs());
+                    IsoSuggestion {
+                        iso,
+                        note: format!(
+                            "Suggested LOCPOT iso = {} eV (below vacuum plateau; tip: map onto density)",
+                            fmt_iso_short(iso)
+                        ),
+                    }
+                } else {
+                    let iso = clamp_visible(
+                        iso_for_fraction(&self.data, 0.50, |a| a).unwrap_or(0.03),
+                    );
+                    IsoSuggestion {
+                        iso,
+                        note: format!(
+                            "Suggested ESP iso = {} a.u. (tip: map onto 0.001 e/bohr^3 density)",
+                            fmt_iso_short(iso)
+                        ),
+                    }
+                }
+            }
+
+            FieldKind::Other => {
+                let iso = clamp_visible(
+                    iso_for_fraction(&self.data, 0.60, |a| a)
+                        .unwrap_or_else(|| (max_abs * 0.15).max(1e-4)),
+                );
+                IsoSuggestion {
+                    iso,
+                    note: format!("Suggested iso = {} (60% integrated weight)", fmt_iso_short(iso)),
+                }
+            }
+        }
+    }
+
     pub(crate) fn new(
         origin: [f64; 3],
         axes: [[f64; 3]; 3],
