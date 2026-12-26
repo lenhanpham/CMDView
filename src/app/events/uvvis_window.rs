@@ -45,10 +45,9 @@ impl App {
                 };
                 let n = self.uvvis_filtered_indices().len();
                 let visible = self.uvvis_visible_rows();
-                let max_scroll = n.saturating_sub(visible);
-                self.uvvis.scroll =
-                    (self.uvvis.scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
-                self.uvvis.win.request_redraw();
+                if crate::ui::VerticalScrollbar::apply_wheel(&mut self.uvvis.scroll, steps, n, visible) {
+                    self.uvvis.win.request_redraw();
+                }
                 return;
             }
             WindowEvent::MouseInput {
@@ -66,7 +65,12 @@ impl App {
                 button: MouseButton::Left,
                 ..
             } => {
+                let was_scroll = self.uvvis.scrollbar.dragging;
                 if !self.uvvis_mouse_up() {
+                    return;
+                }
+                if was_scroll {
+                    self.uvvis.win.request_redraw();
                     return;
                 }
             }

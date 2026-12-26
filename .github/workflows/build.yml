@@ -78,11 +78,15 @@ jobs:
         shell: pwsh
         run: Get-Item target/release/CMDView.exe | Select-Object Name, Length
 
+      - name: Rename binary for artifact
+        shell: pwsh
+        run: Rename-Item -Path "target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}" -NewName "CMDView-dev${{ runner.os == 'Windows' && '.exe' || '' }}"
+
       - name: Upload GPU+CPU binary
         uses: actions/upload-artifact@v6
         with:
           name: CMDView-GPU-CPU-${{ matrix.os }}
-          path: target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: target/release/CMDView-dev${{ runner.os == 'Windows' && '.exe' || '' }}
           retention-days: 1
           if-no-files-found: error
 
@@ -121,10 +125,14 @@ jobs:
         shell: pwsh
         run: Get-Item target/release/CMDView.exe | Select-Object Name, Length
 
+      - name: Rename binary for artifact
+        shell: pwsh
+        run: Rename-Item -Path "target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}" -NewName "CMDView-dev${{ runner.os == 'Windows' && '.exe' || '' }}"
+
       - name: Upload CPU-only binary
         uses: actions/upload-artifact@v6
         with:
           name: CMDView-CPU-only-${{ matrix.os }}
-          path: target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: target/release/CMDView-dev${{ runner.os == 'Windows' && '.exe' || '' }}
           retention-days: 2
           if-no-files-found: error

@@ -10,6 +10,7 @@ impl App {
         match event {
             WindowEvent::CloseRequested => {
                 self.surf_win.want = false;
+                self.close_color_picker();
             }
             WindowEvent::RedrawRequested => return self.draw_surfaces(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -28,9 +29,17 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.surf_win.win.mouse = (position.x as f32, position.y as f32);
-                let dragging = self.surf_win.drag.is_some();
+                let dragging_3d = matches!(
+                    self.surf_win.drag,
+                    Some(
+                        crate::app::SurfaceDrag::Iso
+                            | crate::app::SurfaceDrag::Opacity
+                            | crate::app::SurfaceDrag::Gloss
+                            | crate::app::SurfaceDrag::OutlineWidth
+                    )
+                );
                 if self.surface_mouse_move() {
-                    if dragging {
+                    if dragging_3d {
                         self.request_redraw_all();
                     } else {
                         self.surf_win.win.request_redraw();
@@ -60,21 +69,30 @@ impl App {
                 match self.surf_win.tab {
                     SurfaceTab::Orbitals => {
                         let n = self.fields.filtered_mo_indices(self.surf_win.spin_filter).len();
-                        let max_scroll = n.saturating_sub(visible);
-                        self.surf_win.mo_scroll =
-                            (self.surf_win.mo_scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
+                        let _ = crate::ui::VerticalScrollbar::apply_wheel(
+                            &mut self.surf_win.mo_scroll,
+                            steps,
+                            n,
+                            visible,
+                        );
                     }
                     SurfaceTab::Densities => {
                         let n = self.fields.density_options().len();
-                        let max_scroll = n.saturating_sub(visible);
-                        self.surf_win.dens_scroll =
-                            (self.surf_win.dens_scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
+                        let _ = crate::ui::VerticalScrollbar::apply_wheel(
+                            &mut self.surf_win.dens_scroll,
+                            steps,
+                            n,
+                            visible,
+                        );
                     }
                     SurfaceTab::Fields => {
                         let n = self.fields.grids.len();
-                        let max_scroll = n.saturating_sub(visible);
-                        self.surf_win.field_scroll =
-                            (self.surf_win.field_scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
+                        let _ = crate::ui::VerticalScrollbar::apply_wheel(
+                            &mut self.surf_win.field_scroll,
+                            steps,
+                            n,
+                            visible,
+                        );
                     }
                 }
                 self.surf_win.win.request_redraw();
@@ -88,13 +106,22 @@ impl App {
                 if !self.surface_mouse_down() {
                     return;
                 }
+                if self.surf_win.drag == Some(crate::app::SurfaceDrag::ListScroll) {
+                    self.surf_win.win.request_redraw();
+                    return;
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } => {
+                let was_scroll = self.surf_win.drag == Some(crate::app::SurfaceDrag::ListScroll);
                 if !self.surface_mouse_up() {
+                    return;
+                }
+                if was_scroll {
+                    self.surf_win.win.request_redraw();
                     return;
                 }
             }
@@ -159,6 +186,16 @@ impl App {
                     }
                     Key::Character("s" | "S") => {
                         if !self.trigger_surface_toolbar(7) {
+                            return;
+                        }
+                    }
+                    Key::Named(NamedKey::Delete | NamedKey::Backspace)
+                        if self.surf_win.tab == SurfaceTab::Fields =>
+                    {
+                        let Some(fi) = self.fields.selected_field else {
+                            return;
+                        };
+                        if !self.remove_loaded_field(fi) {
                             return;
                         }
                     }

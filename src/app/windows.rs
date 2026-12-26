@@ -670,7 +670,7 @@ impl App {
             self.uvvis.win.close();
         }
 
-        if self.surf_win.want && self.fields.has_any() {
+        if self.surf_win.want {
             let title = self.surface_window_title();
             self.surf_win.win.ensure_open(el, &title, (840, 620));
         } else {
@@ -691,6 +691,16 @@ impl App {
                 .ensure_open(el, "CMDView — Render Publication Image", (460, 276));
         } else {
             self.export_win.win.close();
+        }
+
+        if self.color_win.target.is_some() && self.surf_win.want && self.fields.has_any() {
+            let title = self.color_picker_title();
+            self.color_win.win.ensure_open(el, title, (280, 326));
+        } else {
+            self.color_win.win.close();
+            if !self.surf_win.want || !self.fields.has_any() {
+                self.color_win.target = None;
+            }
         }
     }
 
@@ -738,6 +748,7 @@ impl App {
             self.export_win.cached_bounds = None;
             self.export_win.win.request_redraw();
         }
+        self.color_win.win.request_redraw();
     }
 }
 

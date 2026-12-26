@@ -46,9 +46,10 @@ impl App {
                 };
                 if let Some(vib) = &self.vib.vibrations {
                     let visible = self.vib_visible_rows();
-                    let max_scroll = vib.modes.len().saturating_sub(visible);
-                    self.vib_win.scroll = (self.vib_win.scroll as isize + steps).clamp(0, max_scroll as isize) as usize;
-                    self.vib_win.win.request_redraw();
+                    let total = vib.modes.len();
+                    if crate::ui::VerticalScrollbar::apply_wheel(&mut self.vib_win.scroll, steps, total, visible) {
+                        self.vib_win.win.request_redraw();
+                    }
                 }
                 return;
             }
@@ -67,7 +68,12 @@ impl App {
                 button: MouseButton::Left,
                 ..
             } => {
+                let was_scroll = self.vib_win.scrollbar.dragging;
                 if !self.vib_mouse_up() {
+                    return;
+                }
+                if was_scroll {
+                    self.vib_win.win.request_redraw();
                     return;
                 }
             }

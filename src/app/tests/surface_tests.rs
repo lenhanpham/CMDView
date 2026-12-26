@@ -1277,13 +1277,14 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
     app.fields.switch_surface_to_field(si, 1, app.mol.origin);
     assert!((app.fields.surfaces[si].iso - s1_expected).abs() < 1e-6);
 
-    // Verify toolbar layout includes Lock & Suggest within window bounds with no overlap
+    // Verify toolbar layout includes Lock, Suggest, and (+)/(-) Color Pick buttons within bounds
     let lay = app.surface_layout(840, 620, 1.0);
     let btns = app.surface_toolbar_buttons(&lay);
-    assert_eq!(btns.len(), 8);
+    assert_eq!(btns.len(), 10);
     assert_eq!(btns[6].label, "Lock");
     assert_eq!(btns[7].label, "Suggest");
     assert!(btns[7].enabled);
+    assert!(btns[8].enabled && btns[9].enabled);
     assert!(lay.iso_slider_r.0 + lay.iso_slider_r.2 < lay.iso_lock_r.0);
     assert!(lay.iso_lock_r.0 + lay.iso_lock_r.2 < lay.iso_suggest_r.0);
     assert!(lay.iso_suggest_r.0 + lay.iso_suggest_r.2 <= lay.right_r.0 + lay.right_r.2);
@@ -1344,4 +1345,339 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
         mn_loc > 1.5 && mx_loc > mn_loc,
         "LOCPOT eV range should stay asymmetric (not forced symmetric around 0): ({mn_loc}, {mx_loc})"
     );
+}
+
+#[test]
+fn surface_orbital_list_scrollbar_appears_and_supports_thumb_drag_and_track_jump() {
+    use crate::app::{SurfaceDrag, SurfaceTab};
+    use crate::chem::basis::{Orbital, Spin, Wavefunction};
+    use std::sync::Arc;
+
+    let mut app = load_xyz("2\n\nH 0 0 0\nH 0.74 0 0\n");
+    app.surf_win.win.size = (840, 620);
+    app.surf_win.tab = SurfaceTab::Orbitals;
+
+    // 1. Short orbital list (5 MOs) fits inside the visible area -> no scrollbar
+    let make_wf = |n_mo: usize| {
+        let orbitals = (0..n_mo)
+            .map(|i| Orbital {
+                index_1based: i + 1,
+                spin: Spin::Alpha,
+                energy_eh: -0.5 + i as f64 * 0.05,
+                occ: if i < n_mo / 2 { 2.0 } else { 0.0 },
+                sym: "A".into(),
+                coefs: Vec::new(),
+            })
+            .collect();
+        Arc::new(Wavefunction {
+            atoms: app.mol.atoms.clone(),
+            coords_bohr: vec![[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]],
+            nuclear_charges: vec![1.0, 1.0],
+            shells: Vec::new(),
+            nbf: n_mo,
+            n_alpha: n_mo / 2,
+            n_beta: n_mo / 2,
+            unrestricted: false,
+            orbitals,
+            densities: Vec::new(),
+        })
+    };
+
+    app.fields.wavefunction = Some(make_wf(5));
+    let lay = app.surface_layout(840, 620, 1.0);
+    assert!(
+        app.active_list_scrollbar(&lay, 1.0).is_none(),
+        "short orbital list should not display a scrollbar"
+    );
+
+    // 2. Long orbital list (80 MOs) exceeds visible rows -> scrollbar track & thumb appear on right
+    app.fields.wavefunction = Some(make_wf(80));
+    app.surf_win.mo_scroll = 0;
+    let sb = app
+        .active_list_scrollbar(&lay, 1.0)
+        .expect("long orbital list must show a scrollbar");
+    let (track_r, thumb_r, max_scroll) = (sb.track_r, sb.thumb_r, sb.max_scroll);
+    assert!(max_scroll > 50);
+    assert!(track_r.0 + track_r.2 <= lay.fields_r.0 + lay.fields_r.2);
+    assert!(thumb_r.1 >= track_r.1 && thumb_r.1 + thumb_r.3 <= track_r.1 + track_r.3);
+
+    // 3. Grab thumb and drag to bottom -> scrolls to max_scroll without selecting an orbital
+    app.surf_win.win.mouse = (
+        (thumb_r.0 + thumb_r.2 / 2) as f32,
+        (thumb_r.1 + thumb_r.3 / 2) as f32,
+    );
+    assert!(app.surface_mouse_down());
+    assert_eq!(app.surf_win.drag, Some(SurfaceDrag::ListScroll));
+    assert!(app.surf_win.selected_mo.is_none());
+
+    app.surf_win.win.mouse = (
+        (thumb_r.0 + thumb_r.2 / 2) as f32,
+        (track_r.1 + track_r.3) as f32,
+    );
+    assert!(app.surface_mouse_move());
+    assert_eq!(app.surf_win.mo_scroll, max_scroll);
+
+    // Drag back to top -> scrolls back to 0
+    app.surf_win.win.mouse = ((thumb_r.0 + thumb_r.2 / 2) as f32, track_r.1 as f32);
+    assert!(app.surface_mouse_move());
+    assert_eq!(app.surf_win.mo_scroll, 0);
+    assert!(app.surface_mouse_up());
+    assert!(app.surf_win.drag.is_none());
+
+    // 4. Click on lower half of track outside thumb -> jumps scroll down immediately
+    app.surf_win.win.mouse = (
+        (track_r.0 + track_r.2 / 2) as f32,
+        (track_r.1 + track_r.3 * 3 / 4) as f32,
+    );
+    assert!(app.surface_mouse_down());
+    assert!(app.surf_win.mo_scroll > max_scroll / 2);
+    assert!(app.surface_mouse_up());
+
+    // 5. Paint Surfaces window with scrollbar visible and verify thumb pixels are rendered
+    let (w, h) = (840i32, 620i32);
+    let mut px = vec![0xffffffu32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+    app.paint_surfaces(&mut canvas, 1.0);
+    let cur_thumb = app.active_list_scrollbar(&lay, 1.0).unwrap().thumb_r;
+    let cx = (cur_thumb.0 + cur_thumb.2 / 2) as usize;
+    let cy = (cur_thumb.1 + cur_thumb.3 / 2) as usize;
+    assert_ne!(px[cy * w as usize + cx], 0xffffff, "scrollbar thumb must be painted");
+}
+
+#[test]
+fn surface_color_wheel_picker_selects_live_cancels_and_commits() {
+    use crate::app::ColorTarget;
+    use crate::ui::color_wheel::{hsv_to_rgb, rgb_to_hsv};
+    use winit::keyboard::{Key, NamedKey};
+
+    // 1. HSV <-> RGB round-trip across saturated, pastel, and grayscale colors
+    for &rgb in &[0xff0000u32, 0x00ff00, 0x0000ff, 0x2563eb, 0xdc2626, 0x10b981, 0xf59e0b, 0x808080, 0xffffff, 0x000000] {
+        let (h, s, v) = rgb_to_hsv(rgb);
+        let back = hsv_to_rgb(h, s, v);
+        let dr = (((rgb >> 16) & 0xff) as i32 - ((back >> 16) & 0xff) as i32).abs();
+        let dg = (((rgb >> 8) & 0xff) as i32 - ((back >> 8) & 0xff) as i32).abs();
+        let db = ((rgb & 0xff) as i32 - (back & 0xff) as i32).abs();
+        assert!(dr <= 1 && dg <= 1 && db <= 1, "HSV round-trip drifted: {rgb:#08x} -> {back:#08x}");
+    }
+
+    // 2. Open (+) color wheel picker from Surfaces toolbar button (index 8)
+    let mut app = load_xyz("2\n\nH 0 0 0\nH 0.74 0 0\n");
+    let grid = ScalarGrid::new(
+        [-2.0; 3],
+        [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]],
+        [9, 9, 9],
+        (0..729).map(|i| (i as f32 - 364.0) * 1e-3).collect(),
+        FieldKind::Orbital,
+        "test_mo".into(),
+        false,
+    );
+    app.fields.add_grids(vec![grid]);
+    let si = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    let orig_pos = app.fields.surfaces[si].appearance.pos_color;
+
+    assert!(app.trigger_surface_toolbar(8));
+    assert_eq!(app.color_win.target, Some(ColorTarget::SurfacePos));
+    assert_eq!(app.color_win.original_rgb, orig_pos);
+
+    // 3. Click on the green sector of the continuous color wheel (120 deg, rim) -> updates live
+    let (cw, ch) = app.color_win.win.size;
+    let clay = app.color_picker_layout(cw, ch, 1.0);
+    let ang = 120.0f32.to_radians();
+    app.color_win.win.mouse = (
+        clay.wheel_cx + clay.wheel_r * 0.9 * ang.cos(),
+        clay.wheel_cy + clay.wheel_r * 0.9 * ang.sin(),
+    );
+    assert!(app.color_picker_mouse_down());
+    let picked_pos = app.fields.surfaces[si].appearance.pos_color;
+    assert_ne!(picked_pos, orig_pos, "wheel click must update surface pos_color live");
+    assert!(
+        ((picked_pos >> 8) & 0xff) > ((picked_pos >> 16) & 0xff) + 40,
+        "120 deg sector should pick green-dominant color: {picked_pos:#08x}"
+    );
+    assert!(app.color_picker_mouse_up());
+
+    // Paint the color picker window and verify wheel + brightness bar render cleanly
+    let mut px = vec![0xffffffu32; (cw * ch) as usize];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: cw, h: ch };
+    app.paint_color_picker(&mut canvas, 1.0);
+    let wcx = (clay.wheel_cx + clay.wheel_r * 0.5) as usize;
+    let wcy = clay.wheel_cy as usize;
+    assert_ne!(px[wcy * cw as usize + wcx], 0xf8fafc, "color wheel disc should be painted");
+
+    // 4. Press Escape -> reverts pos_color back to original and closes picker
+    assert!(app.handle_color_picker_key(&Key::Named(NamedKey::Escape)));
+    assert!(app.color_win.target.is_none());
+    assert_eq!(app.fields.surfaces[si].appearance.pos_color, orig_pos);
+
+    // 5. Open (-) color picker (index 9), pick via wheel + brightness bar, press OK (Enter) -> keeps color
+    let orig_neg = app.fields.surfaces[si].appearance.neg_color;
+    assert!(app.trigger_surface_toolbar(9));
+    assert_eq!(app.color_win.target, Some(ColorTarget::SurfaceNeg));
+    app.color_win.win.mouse = (clay.wheel_cx + clay.wheel_r * 0.8, clay.wheel_cy);
+    assert!(app.color_picker_mouse_down());
+    assert!(app.color_picker_mouse_up());
+    app.color_win.win.mouse = (
+        (clay.val_bar_r.0 + clay.val_bar_r.2 * 3 / 4) as f32,
+        (clay.val_bar_r.1 + clay.val_bar_r.3 / 2) as f32,
+    );
+    assert!(app.color_picker_mouse_down());
+    assert!(app.color_picker_mouse_up());
+    let chosen_neg = app.fields.surfaces[si].appearance.neg_color;
+    assert_ne!(chosen_neg, orig_neg);
+    assert!(app.handle_color_picker_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.color_win.target.is_none());
+    assert_eq!(app.fields.surfaces[si].appearance.neg_color, chosen_neg);
+}
+
+#[test]
+fn shared_vertical_scrollbar_works_in_vibrations_and_uvvis_windows() {
+    use crate::io::trajectory::Program;
+    use crate::io::uvvis::{ExcitedState, SpinKind, UvVisData, UvVisSpectrum};
+    use crate::io::vibrations::{VibMode, Vibrations};
+
+    // 1. Vibrations window draggable scrollbar
+    let mut app = load_xyz("2\n\nH 0 0 0\nH 0.74 0 0\n");
+    app.vib_win.win.size = (540, 520);
+    let modes: Vec<VibMode> = (0..60)
+        .map(|i| VibMode {
+            index: i + 1,
+            freq_cm1: 100.0 + i as f32 * 40.0,
+            symmetry: "A".into(),
+            ir_intensity: Some(10.0),
+            raman_activity: None,
+            disp: vec![[0.0; 3]; 2],
+        })
+        .collect();
+    app.vib.vibrations = Some(Vibrations {
+        program: Program::Gaussian,
+        base_atoms: app.mol.atoms.clone(),
+        modes,
+    });
+    let vsb = app
+        .vib_scrollbar(540, 520, 1.0)
+        .expect("60 modes should show scrollbar in Vibrations");
+    app.vib_win.win.mouse = (
+        (vsb.thumb_r.0 + vsb.thumb_r.2 / 2) as f32,
+        (vsb.thumb_r.1 + vsb.thumb_r.3 / 2) as f32,
+    );
+    assert!(app.vib_mouse_down());
+    assert!(app.vib_win.scrollbar.dragging);
+    app.vib_win.win.mouse = (
+        (vsb.thumb_r.0 + vsb.thumb_r.2 / 2) as f32,
+        (vsb.track_r.1 + vsb.track_r.3) as f32,
+    );
+    assert!(app.vib_mouse_move());
+    assert_eq!(app.vib_win.scroll, vsb.max_scroll);
+    assert!(app.vib_mouse_up());
+    assert!(!app.vib_win.scrollbar.dragging);
+
+    // 2. UV-Vis window draggable scrollbar
+    app.uvvis.win.size = (780, 560);
+    let states: Vec<ExcitedState> = (0..50)
+        .map(|i| ExcitedState {
+            index: i + 1,
+            energy_ev: 2.0 + i as f32 * 0.1,
+            wavelength_nm: 620.0 - i as f32 * 5.0,
+            f_osc: 0.1,
+            multiplicity: SpinKind::Singlet,
+            symmetry: "A".into(),
+            s2: None,
+            rotatory: None,
+            transitions: Vec::new(),
+        })
+        .collect();
+    app.uvvis.spectrum = Some(UvVisSpectrum {
+        program: Program::Gaussian,
+        data: UvVisData::Discrete {
+            states,
+            has_rotatory: false,
+        },
+    });
+    let usb = app
+        .uvvis_scrollbar(780, 560, 1.0)
+        .expect("50 states should show scrollbar in UV-Vis");
+    app.uvvis.win.mouse = (
+        (usb.thumb_r.0 + usb.thumb_r.2 / 2) as f32,
+        (usb.thumb_r.1 + usb.thumb_r.3 / 2) as f32,
+    );
+    assert!(app.uvvis_mouse_down());
+    assert!(app.uvvis.scrollbar.dragging);
+    app.uvvis.win.mouse = (
+        (usb.thumb_r.0 + usb.thumb_r.2 / 2) as f32,
+        (usb.track_r.1 + usb.track_r.3) as f32,
+    );
+    assert!(app.uvvis_mouse_move());
+    assert_eq!(app.uvvis.scroll, usb.max_scroll);
+    assert!(app.uvvis_mouse_up());
+    assert!(!app.uvvis.scrollbar.dragging);
+}
+
+#[test]
+fn remove_loaded_field_updates_surfaces_mappings_and_indices_safely() {
+    use crate::app::SurfaceTab;
+
+    let mut app = load_xyz("2\n\nH 0 0 0\nH 0.74 0 0\n");
+    app.surf_win.win.size = (840, 620);
+    app.surf_win.want = true;
+    app.surf_win.tab = SurfaceTab::Fields;
+
+    let mk_grid = |label: &str, kind: FieldKind| {
+        ScalarGrid::new(
+            [-2.0; 3],
+            [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]],
+            [9, 9, 9],
+            (0..729).map(|i| (i as f32 - 364.0) * 1e-3).collect(),
+            kind,
+            label.into(),
+            false,
+        )
+    };
+    app.fields.add_grids(vec![
+        mk_grid("field_0.cube", FieldKind::Density),
+        mk_grid("wrong_1.cube", FieldKind::Potential),
+        mk_grid("field_2.cube", FieldKind::Orbital),
+    ]);
+    let s0 = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    let s1 = app.fields.create_surface_for_field(1, app.mol.origin).unwrap();
+    let s2 = app.fields.create_surface_for_field(2, app.mol.origin).unwrap();
+    // Map wrong_1.cube (index 1) onto surface s0, and field_2.cube (index 2) onto surface s2
+    app.fields.set_surface_mapping(s0, Some(1), app.mol.origin);
+    assert!(app.fields.surfaces[s0].is_mapped());
+    assert_eq!(s1, 1);
+    assert_eq!(s2, 2);
+
+    // Click the 'x' remove button on row 1 (wrong_1.cube)
+    let lay = app.surface_layout(840, 620, 1.0);
+    let del_r = app.field_row_del_rect(&lay, 1.0, 1);
+    app.surf_win.win.mouse = ((del_r.0 + del_r.2 / 2) as f32, (del_r.1 + del_r.3 / 2) as f32);
+    assert!(app.surface_mouse_down());
+
+    assert_eq!(app.fields.grids.len(), 2);
+    assert_eq!(app.fields.grids[0].label, "field_0.cube");
+    assert_eq!(app.fields.grids[1].label, "field_2.cube");
+    // Surface s1 (from wrong_1.cube) was removed; s0 had its mapping cleared; s2 remapped field_idx 2 -> 1
+    assert_eq!(app.fields.surfaces.len(), 2);
+    assert_eq!(app.fields.surfaces[0].field_idx, 0);
+    assert!(app.fields.surfaces[0].mapped_field.is_none());
+    assert!(app.fields.surfaces[0].meshes.iter().all(|m| m.val.is_empty()));
+    assert_eq!(app.fields.surfaces[1].field_idx, 1);
+    assert!(app.message.contains("Removed field: wrong_1.cube"));
+
+    // Remove remaining fields cleanly -> empty state without panics, window stays open for Load Field...
+    assert!(app.remove_loaded_field(1));
+    assert!(app.remove_loaded_field(0));
+    assert!(app.fields.grids.is_empty());
+    assert!(app.fields.surfaces.is_empty());
+    assert!(app.fields.selected_field.is_none());
+    assert!(app.fields.selected_surface.is_none());
+    assert!(app.fields.diff_a.is_none() && app.fields.diff_b.is_none());
+    assert!(app.surf_win.want);
+
+    // Paint empty Loaded Fields list cleanly
+    let mut px = vec![0xffffffu32; (840 * 620) as usize];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 840, h: 620 };
+    app.paint_surfaces(&mut canvas, 1.0);
 }

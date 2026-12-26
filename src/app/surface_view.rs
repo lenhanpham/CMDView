@@ -2,7 +2,7 @@
 //! appearance presets, isovalue/opacity/color controls, scalar/computed ESP mapping,
 //! background job progress bar, and active surfaces strip.
 
-use super::{App, SubWindow, SurfaceDrag, SurfaceTab, SurfaceTextField};
+use super::{App, ColorTarget, SubWindow, SurfaceDrag, SurfaceTab, SurfaceTextField};
 use crate::chem::basis::Spin;
 use crate::chem::grid::{FieldKind, HARTREE_TO_EV};
 use crate::chem::orbital_eval::GridQuality;
@@ -17,7 +17,7 @@ use crate::ui::rect;
 use crate::ui::widgets::{
     draw_button_state, draw_progress, draw_slider, draw_swatch, ToolbarButton, TooltipSpec,
 };
-use crate::ui::TextInput;
+use crate::ui::{ScrollbarGeometry, TextInput, VerticalScrollbar};
 use std::time::Instant;
 use winit::keyboard::{Key, NamedKey};
 
@@ -74,9 +74,9 @@ pub(crate) struct SurfaceLayout {
     pub(crate) flat_r: Rect,
     pub(crate) palette_r: [Rect; 6],
     pub(crate) pos_swatch_r: [Rect; 10],
-    pub(crate) pos_hex_r: Rect,
+    pub(crate) pos_pick_r: Rect,
     pub(crate) neg_swatch_r: [Rect; 10],
-    pub(crate) neg_hex_r: Rect,
+    pub(crate) neg_pick_r: Rect,
 
     pub(crate) map_div_y: i32,
     pub(crate) map_field_r: Rect,
@@ -282,22 +282,22 @@ impl App {
         }
         y += px(24, scale);
 
-        // (+) and (-) Swatches + Hex input
+        // (+) and (-) Swatches + Color Wheel Picker buttons
         let sw_sz = px(16, scale);
         let sw_gap = px(5, scale);
-        let hex_w = px(72, scale);
+        let pick_w = px(76, scale);
         let mut pos_swatch_r = [(0, 0, 0, 0); 10];
         let mut neg_swatch_r = [(0, 0, 0, 0); 10];
         for i in 0..10 {
-            pos_swatch_r[i] = (cx + i as i32 * (sw_sz + sw_gap), y + px(2, scale), sw_sz, sw_sz);
+            pos_swatch_r[i] = (cx + i as i32 * (sw_sz + sw_gap), y + px(3, scale), sw_sz, sw_sz);
         }
-        let pos_hex_r = (ix + iw - hex_w, y, hex_w, px(20, scale));
-        y += px(24, scale);
+        let pos_pick_r = (ix + iw - pick_w, y, pick_w, bh);
+        y += bh + px(4, scale);
         for i in 0..10 {
-            neg_swatch_r[i] = (cx + i as i32 * (sw_sz + sw_gap), y + px(2, scale), sw_sz, sw_sz);
+            neg_swatch_r[i] = (cx + i as i32 * (sw_sz + sw_gap), y + px(3, scale), sw_sz, sw_sz);
         }
-        let neg_hex_r = (ix + iw - hex_w, y, hex_w, px(20, scale));
-        y += px(28, scale);
+        let neg_pick_r = (ix + iw - pick_w, y, pick_w, bh);
+        y += bh + px(6, scale);
 
         // Scalar Mapping section
         let map_div_y = y;
@@ -378,9 +378,9 @@ impl App {
             flat_r,
             palette_r,
             pos_swatch_r,
-            pos_hex_r,
+            pos_pick_r,
             neg_swatch_r,
-            neg_hex_r,
+            neg_pick_r,
             map_div_y,
             map_field_r,
             auto_esp_r,
@@ -396,7 +396,7 @@ impl App {
         }
     }
 
-    pub(crate) fn surface_toolbar_buttons(&self, lay: &SurfaceLayout) -> [ToolbarButton<'static>; 8] {
+    pub(crate) fn surface_toolbar_buttons(&self, lay: &SurfaceLayout) -> [ToolbarButton<'static>; 10] {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
         let has_surf = self.fields.selected_surface.is_some();
@@ -511,10 +511,40 @@ impl App {
                     },
                 },
             },
+            ToolbarButton {
+                rect: lay.pos_pick_r,
+                label: "   Pick",
+                active: self.color_win.target == Some(ColorTarget::SurfacePos),
+                enabled: has_surf,
+                tooltip: TooltipSpec {
+                    title: "Pick (+) lobe color",
+                    shortcut: "",
+                    desc: if has_surf {
+                        "Open the continuous color wheel picker to choose any positive lobe color with live preview."
+                    } else {
+                        "Select or plot a surface first to customize its (+) lobe color."
+                    },
+                },
+            },
+            ToolbarButton {
+                rect: lay.neg_pick_r,
+                label: "   Pick",
+                active: self.color_win.target == Some(ColorTarget::SurfaceNeg),
+                enabled: has_surf,
+                tooltip: TooltipSpec {
+                    title: "Pick (-) lobe color",
+                    shortcut: "",
+                    desc: if has_surf {
+                        "Open the continuous color wheel picker to choose any negative lobe color with live preview."
+                    } else {
+                        "Select or plot a surface first to customize its (-) lobe color."
+                    },
+                },
+            },
         ]
     }
 
-    pub(crate) fn surface_toolbar_enabled_mask(&self) -> [bool; 8] {
+    pub(crate) fn surface_toolbar_enabled_mask(&self) -> [bool; 10] {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
         let has_surf = self.fields.selected_surface.is_some();
@@ -527,6 +557,8 @@ impl App {
             has_field,
             has_surf,
             has_surf && !self.fields.iso_locked,
+            has_surf,
+            has_surf,
         ]
     }
 
@@ -604,6 +636,8 @@ impl App {
                 }
                 false
             }
+            8 => self.open_surface_color_picker(ColorTarget::SurfacePos),
+            9 => self.open_surface_color_picker(ColorTarget::SurfaceNeg),
             _ => false,
         }
     }
@@ -701,8 +735,16 @@ impl App {
         // Bottom active surfaces strip + job progress
         self.paint_bottom_strip(canvas, &lay, m, scale);
 
-        // Toolbar buttons (top bar + Iso Lock/Suggest) painted over panel cards
+        // Toolbar buttons (top bar + Iso Lock/Suggest + Color Wheel Pick buttons) painted over panel cards
         self.surf_win.win.paint_toolbar(canvas, &btns, scale);
+
+        // Live color chips inside the (+) and (-) color picker buttons
+        let surf_opt = self.fields.active_surface();
+        let has_surf = surf_opt.is_some();
+        let cur_pos = surf_opt.map_or(0x2563eb, |s| s.appearance.pos_color);
+        let cur_neg = surf_opt.map_or(0xdc2626, |s| s.appearance.neg_color);
+        draw_picker_chip(canvas, lay.pos_pick_r, cur_pos, has_surf, scale);
+        draw_picker_chip(canvas, lay.neg_pick_r, cur_neg, has_surf, scale);
 
         // Toolbar tooltips on top
         self.surf_win.win.paint_toolbar_tooltip(canvas, &btns, scale);
@@ -739,12 +781,26 @@ impl App {
 
         let vis_rows = ((lay.fields_r.1 + lay.fields_r.3 - lay.mo_list_top - px(4, scale)).max(0)
             / lay.mo_row_h.max(1)) as usize;
-        let start = self.surf_win.mo_scroll.min(filtered.len());
+        let sb = VerticalScrollbar::layout_in_card(
+            lay.fields_r,
+            lay.mo_list_top,
+            scale,
+            filtered.len(),
+            vis_rows,
+            self.surf_win.mo_scroll,
+        );
+        let row_w = if let Some(g) = sb {
+            (g.track_r.0 - lay.fields_r.0 - px(8, scale)).max(px(60, scale))
+        } else {
+            lay.fields_r.2 - px(8, scale)
+        };
+        let max_scroll = filtered.len().saturating_sub(vis_rows);
+        let start = self.surf_win.mo_scroll.min(max_scroll);
         let end = (start + vis_rows).min(filtered.len());
         for (row_i, &mo_idx) in filtered[start..end].iter().enumerate() {
             let mo = &wf.orbitals[mo_idx];
             let ry = lay.mo_list_top + row_i as i32 * lay.mo_row_h;
-            let rr = (lay.fields_r.0 + px(4, scale), ry, lay.fields_r.2 - px(8, scale), lay.mo_row_h - px(2, scale));
+            let rr = (lay.fields_r.0 + px(4, scale), ry, row_w, lay.mo_row_h - px(2, scale));
             let selected = self.surf_win.selected_mo == Some(mo_idx);
             let hovered = self.surf_win.hover_mo == Some(mo_idx);
             let (bg, bd, fg) = if selected {
@@ -789,6 +845,15 @@ impl App {
                 canvas.text_ui(x0 + px(214, scale), cy, tag, tag_col, 10.0 * scale, true, 1.0);
             }
         }
+        if let Some(geom) = sb {
+            VerticalScrollbar::paint(
+                canvas,
+                geom,
+                m,
+                self.surf_win.drag == Some(SurfaceDrag::ListScroll),
+                scale,
+            );
+        }
 
         // Bottom-left card: Grid Quality, Spin Filter, Quick HOMO/LUMO buttons
         canvas.rounded_rect(lay.arith_r.0, lay.arith_r.1, lay.arith_r.2, lay.arith_r.3, 6.0 * scale, 0xffffff, 0xcbd5e1, 1.0);
@@ -818,11 +883,25 @@ impl App {
 
         let vis_rows = ((lay.fields_r.1 + lay.fields_r.3 - lay.fields_list_top - px(4, scale)).max(0)
             / lay.field_row_h.max(1)) as usize;
-        let start = self.surf_win.dens_scroll.min(opts.len());
+        let sb = VerticalScrollbar::layout_in_card(
+            lay.fields_r,
+            lay.fields_list_top,
+            scale,
+            opts.len(),
+            vis_rows,
+            self.surf_win.dens_scroll,
+        );
+        let row_w = if let Some(g) = sb {
+            (g.track_r.0 - lay.fields_r.0 - px(9, scale)).max(px(60, scale))
+        } else {
+            lay.fields_r.2 - px(10, scale)
+        };
+        let max_scroll = opts.len().saturating_sub(vis_rows);
+        let start = self.surf_win.dens_scroll.min(max_scroll);
         let end = (start + vis_rows).min(opts.len());
         for (row_i, (opt_idx, (_, lbl))) in opts.iter().enumerate().skip(start).take(end - start).enumerate() {
             let ry = lay.fields_list_top + row_i as i32 * lay.field_row_h;
-            let rr = (lay.fields_r.0 + px(5, scale), ry, lay.fields_r.2 - px(10, scale), lay.field_row_h - px(3, scale));
+            let rr = (lay.fields_r.0 + px(5, scale), ry, row_w, lay.field_row_h - px(3, scale));
             let hovered = self.surf_win.hover_dens == Some(opt_idx);
             let (bg, bd, fg) = if hovered {
                 (0xdbeafe, 0x93c5fd, 0x1e40af)
@@ -832,6 +911,15 @@ impl App {
             canvas.rounded_rect(rr.0, rr.1, rr.2, rr.3, 4.0 * scale, bg, bd, 1.0);
             let fit = truncate_ui(lbl, rr.2 - px(16, scale), 11.5 * scale, true);
             canvas.text_ui(rr.0 + px(8, scale), rr.1 + rr.3 / 2, &fit, fg, 11.5 * scale, true, 1.0);
+        }
+        if let Some(geom) = sb {
+            VerticalScrollbar::paint(
+                canvas,
+                geom,
+                m,
+                self.surf_win.drag == Some(SurfaceDrag::ListScroll),
+                scale,
+            );
         }
 
         // Bottom-left card: Grid Quality + Density Matrix Difference (when >= 2 matrices in fchk)
@@ -861,38 +949,76 @@ impl App {
 
         let vis_rows = ((lay.fields_r.1 + lay.fields_r.3 - lay.fields_list_top - px(4, scale)).max(0)
             / lay.field_row_h.max(1)) as usize;
-        let start = self.surf_win.field_scroll.min(self.fields.grids.len());
-        let end = (start + vis_rows).min(self.fields.grids.len());
-        for (row_i, fi) in (start..end).enumerate() {
-            let g = &self.fields.grids[fi];
-            let ry = lay.fields_list_top + row_i as i32 * lay.field_row_h;
-            let rr = (lay.fields_r.0 + px(5, scale), ry, lay.fields_r.2 - px(10, scale), lay.field_row_h - px(3, scale));
-            let selected = self.fields.selected_field == Some(fi);
-            let hovered = self.surf_win.hover_field == Some(fi);
-            let (bg, bd, fg, sub_fg) = if selected {
-                (0x2563eb, 0x2563eb, 0xffffff, 0xdbeafe)
-            } else if hovered {
-                (0xdbeafe, 0x93c5fd, 0x1e40af, 0x3b82f6)
-            } else {
-                (0xf8fafc, 0xe2e8f0, 0x1f2937, 0x64748b)
-            };
-            canvas.rounded_rect(rr.0, rr.1, rr.2, rr.3, 4.0 * scale, bg, bd, 1.0);
+        let sb = VerticalScrollbar::layout_in_card(
+            lay.fields_r,
+            lay.fields_list_top,
+            scale,
+            self.fields.grids.len(),
+            vis_rows,
+            self.surf_win.field_scroll,
+        );
+        let row_w = if let Some(g) = sb {
+            (g.track_r.0 - lay.fields_r.0 - px(9, scale)).max(px(60, scale))
+        } else {
+            lay.fields_r.2 - px(10, scale)
+        };
+        if self.fields.grids.is_empty() {
+            canvas.text_ui(
+                lay.fields_r.0 + px(10, scale),
+                lay.fields_list_top + px(10, scale),
+                "No loaded fields. Click Load Field... to open a file.",
+                0x64748b,
+                11.0 * scale,
+                false,
+                1.0,
+            );
+        } else {
+            let max_scroll = self.fields.grids.len().saturating_sub(vis_rows);
+            let start = self.surf_win.field_scroll.min(max_scroll);
+            let end = (start + vis_rows).min(self.fields.grids.len());
+            for (row_i, fi) in (start..end).enumerate() {
+                let g = &self.fields.grids[fi];
+                let ry = lay.fields_list_top + row_i as i32 * lay.field_row_h;
+                let rr = (lay.fields_r.0 + px(5, scale), ry, row_w, lay.field_row_h - px(3, scale));
+                let del_r = field_row_delete_rect(rr, scale);
+                let selected = self.fields.selected_field == Some(fi);
+                let hovered = self.surf_win.hover_field == Some(fi);
+                let (bg, bd, fg, sub_fg) = if selected {
+                    (0x2563eb, 0x2563eb, 0xffffff, 0xdbeafe)
+                } else if hovered {
+                    (0xdbeafe, 0x93c5fd, 0x1e40af, 0x3b82f6)
+                } else {
+                    (0xf8fafc, 0xe2e8f0, 0x1f2937, 0x64748b)
+                };
+                canvas.rounded_rect(rr.0, rr.1, rr.2, rr.3, 4.0 * scale, bg, bd, 1.0);
 
-            let tag = g.kind.short_tag();
-            let tag_w = px(32, scale);
-            let tag_bg = if selected { 0x1d4ed8 } else { 0xe2e8f0 };
-            let tag_fg = if selected { 0xffffff } else { 0x334155 };
-            canvas.rounded_rect(rr.0 + px(5, scale), rr.1 + px(5, scale), tag_w, px(18, scale), 3.0 * scale, tag_bg, tag_bg, 1.0);
-            let tw = Canvas::measure_text_ui(tag, 10.0 * scale, true);
-            canvas.text_ui(rr.0 + px(5, scale) + (tag_w - tw) / 2, rr.1 + px(14, scale), tag, tag_fg, 10.0 * scale, true, 1.0);
+                let tag = g.kind.short_tag();
+                let tag_w = px(32, scale);
+                let tag_bg = if selected { 0x1d4ed8 } else { 0xe2e8f0 };
+                let tag_fg = if selected { 0xffffff } else { 0x334155 };
+                canvas.rounded_rect(rr.0 + px(5, scale), rr.1 + px(5, scale), tag_w, px(18, scale), 3.0 * scale, tag_bg, tag_bg, 1.0);
+                let tw = Canvas::measure_text_ui(tag, 10.0 * scale, true);
+                canvas.text_ui(rr.0 + px(5, scale) + (tag_w - tw) / 2, rr.1 + px(14, scale), tag, tag_fg, 10.0 * scale, true, 1.0);
 
-            let tx = rr.0 + px(42, scale);
-            let max_lbl_w = rr.2 - px(48, scale);
-            let name = truncate_ui(&g.label, max_lbl_w, 11.5 * scale, true);
-            canvas.text_ui(tx, rr.1 + px(9, scale), &name, fg, 11.5 * scale, true, 1.0);
-            let meta = format!("{}x{}x{}  [{:.3} .. {:.3}]", g.dims[0], g.dims[1], g.dims[2], g.min_val, g.max_val);
-            let meta_s = truncate_ui(&meta, max_lbl_w, 9.8 * scale, false);
-            canvas.text_ui(tx, rr.1 + px(21, scale), &meta_s, sub_fg, 9.8 * scale, false, 1.0);
+                let tx = rr.0 + px(42, scale);
+                let max_lbl_w = (del_r.0 - tx - px(6, scale)).max(px(40, scale));
+                let name = truncate_ui(&g.label, max_lbl_w, 11.5 * scale, true);
+                canvas.text_ui(tx, rr.1 + px(9, scale), &name, fg, 11.5 * scale, true, 1.0);
+                let meta = format!("{}x{}x{}  [{:.3} .. {:.3}]", g.dims[0], g.dims[1], g.dims[2], g.min_val, g.max_val);
+                let meta_s = truncate_ui(&meta, max_lbl_w, 9.8 * scale, false);
+                canvas.text_ui(tx, rr.1 + px(21, scale), &meta_s, sub_fg, 9.8 * scale, false, 1.0);
+
+                draw_button_state(canvas, del_r, "x", false, rect::contains(del_r, m), true, scale);
+            }
+        }
+        if let Some(geom) = sb {
+            VerticalScrollbar::paint(
+                canvas,
+                geom,
+                m,
+                self.surf_win.drag == Some(SurfaceDrag::ListScroll),
+                scale,
+            );
         }
 
         // Field Arithmetic card
@@ -1028,24 +1154,14 @@ impl App {
             canvas.rounded_rect(r.0 + hw, r.1, r.2 - hw, r.3, 3.0 * scale, nc, 0x64748b, 1.0);
         }
 
-        canvas.text_ui(lbl_x, lay.pos_hex_r.1 + lay.pos_hex_r.3 / 2, "(+) Color:", 0x334155, 11.0 * scale, true, 1.0);
+        canvas.text_ui(lbl_x, lay.pos_pick_r.1 + lay.pos_pick_r.3 / 2, "(+) Color:", 0x334155, 11.0 * scale, true, 1.0);
         for (i, &col) in SWATCH_COLORS.iter().take(10).enumerate() {
             draw_swatch(canvas, lay.pos_swatch_r[i], col, has_surf && cur_pos == col, rect::contains(lay.pos_swatch_r[i], m), scale);
         }
-        if let Some((SurfaceTextField::PosHex, inp)) = &self.surf_win.active_input {
-            inp.paint(canvas, lay.pos_hex_r, scale);
-        } else {
-            draw_input_box(canvas, lay.pos_hex_r, &format!("#{cur_pos:06X}"), has_surf, scale);
-        }
 
-        canvas.text_ui(lbl_x, lay.neg_hex_r.1 + lay.neg_hex_r.3 / 2, "(-) Color:", 0x334155, 11.0 * scale, true, 1.0);
+        canvas.text_ui(lbl_x, lay.neg_pick_r.1 + lay.neg_pick_r.3 / 2, "(-) Color:", 0x334155, 11.0 * scale, true, 1.0);
         for (i, &col) in SWATCH_COLORS.iter().take(10).enumerate() {
             draw_swatch(canvas, lay.neg_swatch_r[i], col, has_surf && cur_neg == col, rect::contains(lay.neg_swatch_r[i], m), scale);
-        }
-        if let Some((SurfaceTextField::NegHex, inp)) = &self.surf_win.active_input {
-            inp.paint(canvas, lay.neg_hex_r, scale);
-        } else {
-            draw_input_box(canvas, lay.neg_hex_r, &format!("#{cur_neg:06X}"), has_surf, scale);
         }
 
         // Scalar Mapping section
@@ -1197,7 +1313,11 @@ impl App {
         let pt = self.surf_win.win.mouse;
 
         if let Some(drag) = self.surf_win.drag {
-            self.apply_surface_slider(drag, &lay, pt.0);
+            if drag == SurfaceDrag::ListScroll {
+                self.apply_surface_list_scroll_drag(&lay, scale, pt.1);
+            } else {
+                self.apply_surface_slider(drag, &lay, pt.0);
+            }
             return true;
         }
 
@@ -1213,10 +1333,13 @@ impl App {
         let btns = self.surface_toolbar_buttons(&lay);
         let mut changed = self.surf_win.win.update_toolbar_hover_at(&btns, Instant::now());
 
+        let active_sb = self.active_list_scrollbar(&lay, scale);
+        let over_sb = active_sb.is_some_and(|g| rect::contains(g.track_r, pt));
+
         match self.surf_win.tab {
             SurfaceTab::Orbitals => {
                 let filtered = self.fields.filtered_mo_indices(self.surf_win.spin_filter);
-                let new_hov = if rect::contains(lay.fields_r, pt) && pt.1 >= lay.mo_list_top as f32 {
+                let new_hov = if !over_sb && rect::contains(lay.fields_r, pt) && pt.1 >= lay.mo_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.mo_list_top) / lay.mo_row_h.max(1)) as usize;
                     filtered.get(self.surf_win.mo_scroll + row).copied()
                 } else {
@@ -1229,7 +1352,7 @@ impl App {
             }
             SurfaceTab::Densities => {
                 let n = self.fields.density_options().len();
-                let new_hov = if rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
+                let new_hov = if !over_sb && rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.fields_list_top) / lay.field_row_h.max(1)) as usize;
                     let idx = self.surf_win.dens_scroll + row;
                     (idx < n).then_some(idx)
@@ -1242,7 +1365,7 @@ impl App {
                 }
             }
             SurfaceTab::Fields => {
-                let new_hov = if rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
+                let new_hov = if !over_sb && rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.fields_list_top) / lay.field_row_h.max(1)) as usize;
                     let idx = self.surf_win.field_scroll + row;
                     (idx < self.fields.grids.len()).then_some(idx)
@@ -1255,7 +1378,7 @@ impl App {
                 }
             }
         }
-        changed || rect::contains(lay.right_r, pt) || rect::contains(lay.arith_r, pt) || rect::contains(lay.strip_r, pt)
+        changed || over_sb || rect::contains(lay.right_r, pt) || rect::contains(lay.arith_r, pt) || rect::contains(lay.strip_r, pt)
     }
 
     pub(crate) fn surface_mouse_down(&mut self) -> bool {
@@ -1292,6 +1415,21 @@ impl App {
             self.fields.cancel_job();
             self.message = "Cancelled surface computation".into();
             return true;
+        }
+
+        // Left list scrollbar thumb drag or track jump (checked before row selection)
+        if let Some(geom) = self.active_list_scrollbar(&lay, scale) {
+            let mut sb_state = self.surf_win.scrollbar;
+            let scroll = match self.surf_win.tab {
+                SurfaceTab::Orbitals => &mut self.surf_win.mo_scroll,
+                SurfaceTab::Densities => &mut self.surf_win.dens_scroll,
+                SurfaceTab::Fields => &mut self.surf_win.field_scroll,
+            };
+            if VerticalScrollbar::mouse_down(geom, pt, &mut sb_state, scroll) {
+                self.surf_win.scrollbar = sb_state;
+                self.surf_win.drag = Some(SurfaceDrag::ListScroll);
+                return true;
+            }
         }
 
         // Left column interaction by tab
@@ -1375,8 +1513,15 @@ impl App {
             SurfaceTab::Fields => {
                 if rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.fields_list_top) / lay.field_row_h.max(1)) as usize;
-                    let idx = self.surf_win.field_scroll + row;
+                    let vis_rows = self.surface_visible_list_rows();
+                    let max_scroll = self.fields.grids.len().saturating_sub(vis_rows);
+                    let start = self.surf_win.field_scroll.min(max_scroll);
+                    let idx = start + row;
                     if idx < self.fields.grids.len() {
+                        let del_r = self.field_row_del_rect(&lay, scale, row);
+                        if rect::contains(del_r, pt) {
+                            return self.remove_loaded_field(idx);
+                        }
                         self.fields.selected_field = Some(idx);
                         if self.input.mods.control_key() || self.fields.surfaces.is_empty() {
                             let _ = self.fields.create_surface_for_field(idx, self.mol.origin);
@@ -1573,20 +1718,6 @@ impl App {
                 return true;
             }
         }
-        if rect::contains(lay.pos_hex_r, pt) {
-            let c = self.fields.surfaces.get(si).map_or(0x2563eb, |s| s.appearance.pos_color);
-            let mut inp = TextInput::new_selected(format!("#{c:06X}"), false, 8);
-            inp.mouse_down(pt.0, lay.pos_hex_r.0, scale, true);
-            self.surf_win.active_input = Some((SurfaceTextField::PosHex, inp));
-            return true;
-        }
-        if rect::contains(lay.neg_hex_r, pt) {
-            let c = self.fields.surfaces.get(si).map_or(0xdc2626, |s| s.appearance.neg_color);
-            let mut inp = TextInput::new_selected(format!("#{c:06X}"), false, 8);
-            inp.mouse_down(pt.0, lay.neg_hex_r.0, scale, true);
-            self.surf_win.active_input = Some((SurfaceTextField::NegHex, inp));
-            return true;
-        }
 
         // Mapping controls
         if rect::contains(lay.map_field_r, pt) && (self.fields.grids.len() >= 2 || self.fields.wavefunction.is_some()) {
@@ -1684,6 +1815,8 @@ impl App {
                 if let Some(si) = self.fields.selected_surface {
                     self.fields.rebuild_surface(si, self.mol.origin);
                 }
+            } else if drag == SurfaceDrag::ListScroll {
+                VerticalScrollbar::mouse_up(&mut self.surf_win.scrollbar);
             }
             changed = true;
         }
@@ -1694,7 +1827,6 @@ impl App {
         let Some((kind, mut inp)) = self.surf_win.active_input.take() else {
             return false;
         };
-        let is_hex = matches!(kind, SurfaceTextField::PosHex | SurfaceTextField::NegHex);
         let is_signed = matches!(kind, SurfaceTextField::MapMin | SurfaceTextField::MapMax);
         match key.as_ref() {
             Key::Named(NamedKey::Escape) => return true,
@@ -1706,11 +1838,7 @@ impl App {
             Key::Character(s) if !self.input.mods.control_key() && !self.input.mods.super_key() => {
                 let mut filtered = String::new();
                 for ch in s.chars() {
-                    if is_hex {
-                        if ch.is_ascii_hexdigit() || ch == '#' {
-                            filtered.push(ch);
-                        }
-                    } else if ch.is_ascii_digit()
+                    if ch.is_ascii_digit()
                         || ch == '.'
                         || ch == 'e'
                         || ch == 'E'
@@ -1754,20 +1882,6 @@ impl App {
                     }
                 }
             }
-            SurfaceTextField::PosHex => {
-                if let Some(rgb) = parse_hex_color(txt) {
-                    if let Some(s) = self.fields.surfaces.get_mut(si) {
-                        s.appearance.pos_color = rgb;
-                    }
-                }
-            }
-            SurfaceTextField::NegHex => {
-                if let Some(rgb) = parse_hex_color(txt) {
-                    if let Some(s) = self.fields.surfaces.get_mut(si) {
-                        s.appearance.neg_color = rgb;
-                    }
-                }
-            }
             SurfaceTextField::MapMin => {
                 if let Ok(v) = txt.parse::<f32>() {
                     if v.is_finite() {
@@ -1798,8 +1912,6 @@ impl App {
     fn surface_input_rect(&self, kind: SurfaceTextField, lay: &SurfaceLayout) -> Rect {
         match kind {
             SurfaceTextField::Iso => lay.iso_input_r,
-            SurfaceTextField::PosHex => lay.pos_hex_r,
-            SurfaceTextField::NegHex => lay.neg_hex_r,
             SurfaceTextField::MapMin => lay.map_min_r,
             SurfaceTextField::MapMax => lay.map_max_r,
         }
@@ -1847,7 +1959,70 @@ impl App {
                     s.appearance.outline_width = 0.8 + t * 2.7;
                 }
             }
+            SurfaceDrag::ListScroll => {}
         }
+    }
+
+    pub(crate) fn active_list_scrollbar(&self, lay: &SurfaceLayout, scale: f32) -> Option<ScrollbarGeometry> {
+        let vis = self.surface_visible_list_rows();
+        match self.surf_win.tab {
+            SurfaceTab::Orbitals => {
+                let total = self.fields.filtered_mo_indices(self.surf_win.spin_filter).len();
+                VerticalScrollbar::layout_in_card(lay.fields_r, lay.mo_list_top, scale, total, vis, self.surf_win.mo_scroll)
+            }
+            SurfaceTab::Densities => {
+                let total = self.fields.density_options().len();
+                VerticalScrollbar::layout_in_card(lay.fields_r, lay.fields_list_top, scale, total, vis, self.surf_win.dens_scroll)
+            }
+            SurfaceTab::Fields => {
+                let total = self.fields.grids.len();
+                VerticalScrollbar::layout_in_card(lay.fields_r, lay.fields_list_top, scale, total, vis, self.surf_win.field_scroll)
+            }
+        }
+    }
+
+    fn apply_surface_list_scroll_drag(&mut self, lay: &SurfaceLayout, scale: f32, mouse_y: f32) {
+        let Some(geom) = self.active_list_scrollbar(lay, scale) else {
+            return;
+        };
+        let sb_state = self.surf_win.scrollbar;
+        let scroll = match self.surf_win.tab {
+            SurfaceTab::Orbitals => &mut self.surf_win.mo_scroll,
+            SurfaceTab::Densities => &mut self.surf_win.dens_scroll,
+            SurfaceTab::Fields => &mut self.surf_win.field_scroll,
+        };
+        let _ = VerticalScrollbar::mouse_move(geom, mouse_y, &sb_state, scroll);
+    }
+
+    pub(crate) fn remove_loaded_field(&mut self, idx: usize) -> bool {
+        let Some(label) = self.fields.remove_field(idx) else {
+            return false;
+        };
+        let vis = self.surface_visible_list_rows();
+        let max_scroll = self.fields.grids.len().saturating_sub(vis);
+        self.surf_win.field_scroll = self.surf_win.field_scroll.min(max_scroll);
+        if self.surf_win.hover_field.is_some_and(|h| h >= self.fields.grids.len()) {
+            self.surf_win.hover_field = None;
+        }
+        if let Some(sid) = self.color_win.surface_id {
+            if !self.fields.surfaces.iter().any(|s| s.id == sid) {
+                self.close_color_picker();
+            }
+        }
+        self.message = format!("Removed field: {label}");
+        true
+    }
+
+    pub(crate) fn field_row_del_rect(&self, lay: &SurfaceLayout, scale: f32, visible_row: usize) -> Rect {
+        let sb = self.active_list_scrollbar(lay, scale);
+        let row_w = if let Some(g) = sb {
+            (g.track_r.0 - lay.fields_r.0 - px(9, scale)).max(px(60, scale))
+        } else {
+            lay.fields_r.2 - px(10, scale)
+        };
+        let ry = lay.fields_list_top + visible_row as i32 * lay.field_row_h;
+        let rr = (lay.fields_r.0 + px(5, scale), ry, row_w, lay.field_row_h - px(3, scale));
+        field_row_delete_rect(rr, scale)
     }
 
     pub(crate) fn active_iso_slider_pos(&self) -> f32 {
@@ -1877,6 +2052,25 @@ impl App {
         }
         self.fields.rebuild_surface(si, self.mol.origin);
     }
+}
+
+fn field_row_delete_rect(rr: Rect, scale: f32) -> Rect {
+    let del_sz = px(20, scale);
+    (
+        rr.0 + rr.2 - del_sz - px(4, scale),
+        rr.1 + (rr.3 - del_sz) / 2,
+        del_sz,
+        del_sz,
+    )
+}
+
+fn draw_picker_chip(canvas: &mut Canvas, r: Rect, color: u32, enabled: bool, scale: f32) {
+    let chip = px(12, scale).max(8);
+    let cx = r.0 + px(7, scale);
+    let cy = r.1 + (r.3 - chip) / 2;
+    let fill = if enabled { color } else { 0xe2e8f0 };
+    let border = if enabled { 0x475569 } else { 0xcbd5e1 };
+    canvas.rounded_rect(cx, cy, chip, chip, 3.0 * scale, fill, border, 1.0);
 }
 
 fn draw_input_box(canvas: &mut Canvas, r: Rect, text: &str, enabled: bool, scale: f32) {
@@ -1928,12 +2122,4 @@ fn slider_to_iso(t: f32, max_abs: f32) -> f32 {
     let lo = 1e-4_f32.ln();
     let hi = (max_abs.max(0.05) * 0.95).ln();
     (lo + t.clamp(0.0, 1.0) * (hi - lo)).exp()
-}
-
-fn parse_hex_color(s: &str) -> Option<u32> {
-    let hex = s.trim().trim_start_matches('#');
-    if hex.len() != 6 {
-        return None;
-    }
-    u32::from_str_radix(hex, 16).ok()
 }

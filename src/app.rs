@@ -1,6 +1,7 @@
 //! Trạng thái ứng dụng `App` (đã gom thành các nhóm cấu trúc con gọn gàng) và các module chức năng.
 
 mod camera_views;
+mod color_picker;
 pub(crate) mod dialogs;
 mod events;
 mod export_actions;
@@ -195,6 +196,7 @@ struct VibWin {
     win: SubWindow,
     hover: Option<usize>,
     scroll: usize,
+    scrollbar: crate::ui::ScrollbarState,
     want: bool,
 }
 
@@ -223,6 +225,7 @@ struct UvVisWin {
     selected: Option<usize>,
     hover_row: Option<usize>,
     scroll: usize,
+    scrollbar: crate::ui::ScrollbarState,
     want: bool,
 }
 
@@ -239,15 +242,37 @@ pub(crate) enum SurfaceDrag {
     Opacity,
     Gloss,
     OutlineWidth,
+    ListScroll,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SurfaceTextField {
     Iso,
-    PosHex,
-    NegHex,
     MapMin,
     MapMax,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ColorTarget {
+    SurfacePos,
+    SurfaceNeg,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ColorDrag {
+    Wheel,
+    Value,
+}
+
+struct ColorPickerWin {
+    win: SubWindow,
+    target: Option<ColorTarget>,
+    surface_id: Option<usize>,
+    original_rgb: u32,
+    hue: f32,
+    sat: f32,
+    val: f32,
+    drag: Option<ColorDrag>,
 }
 
 struct SurfaceWin {
@@ -263,6 +288,7 @@ struct SurfaceWin {
     field_scroll: usize,
     hover_field: Option<usize>,
     drag: Option<SurfaceDrag>,
+    scrollbar: crate::ui::ScrollbarState,
     active_input: Option<(SurfaceTextField, TextInput)>,
 }
 
@@ -395,6 +421,7 @@ pub(crate) struct App {
     surf_win: SurfaceWin,
     render_win: RenderWin,
     export_win: ExportWin,
+    color_win: ColorPickerWin,
     fields: fields::FieldState,
     vib: VibState,
     dialogs: Dialogs,
@@ -520,6 +547,7 @@ impl App {
                 win: SubWindow::new((540, 520)),
                 hover: None,
                 scroll: 0,
+                scrollbar: crate::ui::ScrollbarState::default(),
                 want: false,
             },
             spectra: SpectraWin {
@@ -546,6 +574,7 @@ impl App {
                 selected: None,
                 hover_row: None,
                 scroll: 0,
+                scrollbar: crate::ui::ScrollbarState::default(),
                 want: false,
             },
             surf_win: SurfaceWin {
@@ -561,6 +590,7 @@ impl App {
                 field_scroll: 0,
                 hover_field: None,
                 drag: None,
+                scrollbar: crate::ui::ScrollbarState::default(),
                 active_input: None,
             },
             render_win: RenderWin {
@@ -574,6 +604,16 @@ impl App {
             export_win: ExportWin {
                 win: SubWindow::new((460, 276)),
                 cached_bounds: None,
+            },
+            color_win: ColorPickerWin {
+                win: SubWindow::new((280, 326)),
+                target: None,
+                surface_id: None,
+                original_rgb: 0x2563eb,
+                hue: 221.0,
+                sat: 0.84,
+                val: 0.92,
+                drag: None,
             },
             fields: fields::FieldState::default(),
             vib: VibState {

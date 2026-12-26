@@ -8,7 +8,7 @@ use crate::render::Canvas;
 use crate::ui::{
     px, rect,
     widgets::{ToolbarButton, TooltipSpec},
-    TextInput, VibLayout,
+    ScrollbarGeometry, TextInput, VerticalScrollbar, VibLayout,
 };
 use std::time::Instant;
 use winit::keyboard::{Key, NamedKey};
@@ -319,13 +319,23 @@ impl App {
             }
         }
 
-        // Thanh cuộn dọc mảnh bên phải nếu danh sách dài hơn khung hiển thị
-        if vib.modes.len() > visible && visible > 0 {
-            let track_h = (h - lay.table_top).max(1);
-            let thumb_h = ((visible as f32 / vib.modes.len() as f32) * track_h as f32).max(20.0 * scale) as i32;
-            let thumb_y = lay.table_top + ((scroll as f32 / max_scroll.max(1) as f32) * (track_h - thumb_h) as f32) as i32;
-            canvas.rect(w - px(8, scale), lay.table_top, px(8, scale), track_h, 0xf1f5f9, 0xe2e8f0, 1.0);
-            canvas.rect(w - px(7, scale), thumb_y, px(6, scale), thumb_h, 0x94a3b8, 0x64748b, 1.0);
+        // Reusable interactive vertical scrollbar when list exceeds visible rows
+        if let Some(sb) = VerticalScrollbar::layout_edge(
+            w,
+            h,
+            lay.table_top,
+            scale,
+            vib.modes.len(),
+            visible,
+            scroll,
+        ) {
+            VerticalScrollbar::paint(
+                canvas,
+                sb,
+                self.vib_win.win.mouse,
+                self.vib_win.scrollbar.dragging,
+                scale,
+            );
         }
         self.vib_win.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
     }
@@ -471,9 +481,22 @@ impl App {
         }
     }
 
+    pub(crate) fn vib_scrollbar(&self, w: i32, h: i32, scale: f32) -> Option<ScrollbarGeometry> {
+        let total = self.vib.vibrations.as_ref()?.modes.len();
+        let lay = self.vib_layout(w, h, scale);
+        let visible = ((h - lay.table_top).max(0) / lay.row_h.max(1)) as usize;
+        VerticalScrollbar::layout_edge(w, h, lay.table_top, scale, total, visible, self.vib_win.scroll)
+    }
+
     pub(crate) fn vib_mouse_down(&mut self) -> bool {
+        let (w, h) = self.vib_win.win.size;
         let scale = self.vib_scale();
-        let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
+        let lay = self.vib_layout(w, h, scale);
+        if let Some(sb) = self.vib_scrollbar(w, h, scale) {
+            if VerticalScrollbar::mouse_down(sb, self.vib_win.win.mouse, &mut self.vib_win.scrollbar, &mut self.vib_win.scroll) {
+                return true;
+            }
+        }
         if rect::contains(lay.amp_r, self.vib_win.win.mouse) {
             if self.vib.scale_input.is_some() {
                 self.commit_vib_scale();
@@ -504,8 +527,19 @@ impl App {
     }
 
     pub(crate) fn vib_mouse_move_at(&mut self, now: Instant) -> bool {
+        let (w, h) = self.vib_win.win.size;
         let scale = self.vib_scale();
-        let lay = self.vib_layout(self.vib_win.win.size.0, self.vib_win.win.size.1, scale);
+        let lay = self.vib_layout(w, h, scale);
+        if self.vib_win.scrollbar.dragging {
+            if let Some(sb) = self.vib_scrollbar(w, h, scale) {
+                return VerticalScrollbar::mouse_move(
+                    sb,
+                    self.vib_win.win.mouse.1,
+                    &self.vib_win.scrollbar,
+                    &mut self.vib_win.scroll,
+                );
+            }
+        }
         if let Some(inp) = self.vib.amp_input.as_mut() {
             if inp.dragging {
                 return inp.mouse_move(self.vib_win.win.mouse.0, lay.amp_r.0, scale);
@@ -518,7 +552,8 @@ impl App {
         }
         let btns = Self::build_vib_buttons(&lay, self.vib.playing, self.vib.vectors, self.spectra.want);
         let mut changed = self.vib_win.win.update_toolbar_hover_at(&btns, now);
-        let hover = if self.vib_win.win.mouse.1 >= lay.table_top as f32 {
+        let over_sb = self.vib_scrollbar(w, h, scale).is_some_and(|sb| rect::contains(sb.track_r, self.vib_win.win.mouse));
+        let hover = if !over_sb && self.vib_win.win.mouse.1 >= lay.table_top as f32 {
             let idx = self.vib_win.scroll + ((self.vib_win.win.mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
             self.vib.vibrations.as_ref().filter(|v| idx < v.modes.len()).map(|_| idx)
         } else {
@@ -528,10 +563,13 @@ impl App {
             self.vib_win.hover = hover;
             changed = true;
         }
-        changed
+        changed || over_sb
     }
 
     pub(crate) fn vib_mouse_up(&mut self) -> bool {
+        if VerticalScrollbar::mouse_up(&mut self.vib_win.scrollbar) {
+            return true;
+        }
         if let Some(inp) = self.vib.amp_input.as_mut() {
             if inp.dragging {
                 inp.mouse_up();

@@ -7,7 +7,7 @@ use crate::render::Canvas;
 use crate::ui::{
     px, rect,
     widgets::{ToolbarButton, TooltipSpec},
-    TextInput, UvVisLayout,
+    ScrollbarGeometry, TextInput, UvVisLayout, VerticalScrollbar,
 };
 use std::time::Instant;
 use winit::keyboard::{Key, NamedKey};
@@ -486,10 +486,23 @@ impl App {
         }
     }
 
+    pub(crate) fn uvvis_scrollbar(&self, w: i32, h: i32, scale: f32) -> Option<ScrollbarGeometry> {
+        let total = self.uvvis_filtered_indices().len();
+        let lay = self.uvvis_layout(w, h, scale);
+        let visible = ((h - lay.table_top).max(0) / lay.row_h.max(1)) as usize;
+        VerticalScrollbar::layout_edge(w, h, lay.table_top, scale, total, visible, self.uvvis.scroll)
+    }
+
     pub(crate) fn uvvis_mouse_down(&mut self) -> bool {
+        let (w, h) = self.uvvis.win.size;
         let scale = self.uvvis_scale();
-        let lay = self.uvvis_layout(self.uvvis.win.size.0, self.uvvis.win.size.1, scale);
+        let lay = self.uvvis_layout(w, h, scale);
         let mouse = self.uvvis.win.mouse;
+        if let Some(sb) = self.uvvis_scrollbar(w, h, scale) {
+            if VerticalScrollbar::mouse_down(sb, mouse, &mut self.uvvis.scrollbar, &mut self.uvvis.scroll) {
+                return true;
+            }
+        }
         let is_diel = self.uvvis.spectrum.as_ref().is_some_and(UvVisSpectrum::is_dielectric);
         if !is_diel && rect::contains(lay.fwhm_r, mouse) {
             let just_opened = self.uvvis.fwhm_input.is_none();
@@ -502,9 +515,20 @@ impl App {
     }
 
     pub(crate) fn uvvis_mouse_move(&mut self) -> bool {
+        let (w, h) = self.uvvis.win.size;
         let scale = self.uvvis_scale();
-        let lay = self.uvvis_layout(self.uvvis.win.size.0, self.uvvis.win.size.1, scale);
+        let lay = self.uvvis_layout(w, h, scale);
         let mx = self.uvvis.win.mouse.0;
+        if self.uvvis.scrollbar.dragging {
+            if let Some(sb) = self.uvvis_scrollbar(w, h, scale) {
+                return VerticalScrollbar::mouse_move(
+                    sb,
+                    self.uvvis.win.mouse.1,
+                    &self.uvvis.scrollbar,
+                    &mut self.uvvis.scroll,
+                );
+            }
+        }
         if let Some(inp) = self.uvvis.fwhm_input.as_mut() {
             if inp.dragging {
                 return inp.mouse_move(mx, lay.fwhm_r.0, scale);
@@ -512,8 +536,9 @@ impl App {
         }
         let mut redraw = self.update_uvvis_toolbar_hover();
         let my = self.uvvis.win.mouse.1 as i32;
+        let over_sb = self.uvvis_scrollbar(w, h, scale).is_some_and(|sb| rect::contains(sb.track_r, self.uvvis.win.mouse));
         let filtered = self.uvvis_filtered_indices();
-        let new_hover = if my >= lay.table_top && !filtered.is_empty() {
+        let new_hover = if !over_sb && my >= lay.table_top && !filtered.is_empty() {
             let slot = ((my - lay.table_top) / lay.row_h.max(1)) as usize;
             let idx = self.uvvis.scroll + slot;
             (idx < filtered.len()).then_some(idx)
@@ -524,10 +549,13 @@ impl App {
             self.uvvis.hover_row = new_hover;
             redraw = true;
         }
-        redraw
+        redraw || over_sb
     }
 
     pub(crate) fn uvvis_mouse_up(&mut self) -> bool {
+        if VerticalScrollbar::mouse_up(&mut self.uvvis.scrollbar) {
+            return true;
+        }
         if let Some(inp) = self.uvvis.fwhm_input.as_mut() {
             if inp.dragging {
                 inp.mouse_up();
@@ -1017,14 +1045,23 @@ impl App {
             }
         }
 
-        // Vertical scrollbar when needed
-        if filtered.len() > visible && visible > 0 {
-            let track_h = (h - lay.table_top).max(1);
-            let thumb_h = ((visible as f32 / filtered.len() as f32) * track_h as f32).max(20.0 * scale) as i32;
-            let thumb_y = lay.table_top
-                + ((scroll as f32 / max_scroll.max(1) as f32) * (track_h - thumb_h) as f32) as i32;
-            canvas.rect(w - px(8, scale), lay.table_top, px(8, scale), track_h, 0xf1f5f9, 0xe2e8f0, 1.0);
-            canvas.rect(w - px(7, scale), thumb_y, px(6, scale), thumb_h, 0x94a3b8, 0x64748b, 1.0);
+        // Reusable interactive vertical scrollbar when needed
+        if let Some(sb) = VerticalScrollbar::layout_edge(
+            w,
+            h,
+            lay.table_top,
+            scale,
+            filtered.len(),
+            visible,
+            scroll,
+        ) {
+            VerticalScrollbar::paint(
+                canvas,
+                sb,
+                self.uvvis.win.mouse,
+                self.uvvis.scrollbar.dragging,
+                scale,
+            );
         }
 
         self.uvvis.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);

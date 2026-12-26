@@ -902,6 +902,7 @@ impl FieldState {
         self.surfaces.remove(idx);
         if self.surfaces.is_empty() {
             self.selected_surface = None;
+            self.set_iso_locked(false);
         } else if let Some(sel) = self.selected_surface {
             if sel >= self.surfaces.len() {
                 self.selected_surface = Some(self.surfaces.len() - 1);
@@ -910,6 +911,66 @@ impl FieldState {
             }
         }
         self.bump_surface_rev();
+    }
+
+    /// Remove a loaded/computed field at `idx`, delete surfaces extracted from it, clear scalar
+    /// mappings that referenced it, and remap all remaining field/surface/arithmetic indices.
+    pub(crate) fn remove_field(&mut self, idx: usize) -> Option<String> {
+        if idx >= self.grids.len() {
+            return None;
+        }
+        let removed = self.grids.remove(idx);
+        let new_len = self.grids.len();
+
+        // Preserve selected surface identity across removals/remaps
+        let prev_sel_id = self.active_surface().map(|s| s.id);
+        self.surfaces.retain(|s| s.field_idx != idx);
+        for s in &mut self.surfaces {
+            if s.field_idx > idx {
+                s.field_idx -= 1;
+            }
+            if let Some(m) = s.mapped_field {
+                if m == idx {
+                    s.mapped_field = None;
+                    for mesh in &mut s.meshes {
+                        mesh.val.clear();
+                    }
+                } else if m > idx {
+                    s.mapped_field = Some(m - 1);
+                }
+            }
+        }
+        if self.surfaces.is_empty() {
+            self.selected_surface = None;
+            self.set_iso_locked(false);
+        } else {
+            self.selected_surface = prev_sel_id
+                .and_then(|id| self.surfaces.iter().position(|s| s.id == id))
+                .or_else(|| Some(self.surfaces.len() - 1));
+        }
+
+        let remap = |opt: &mut Option<usize>| {
+            if new_len == 0 {
+                *opt = None;
+            } else if let Some(k) = *opt {
+                if k == idx {
+                    *opt = Some(idx.min(new_len - 1));
+                } else if k > idx {
+                    *opt = Some(k - 1);
+                }
+            }
+        };
+        remap(&mut self.selected_field);
+        remap(&mut self.diff_a);
+        remap(&mut self.diff_b);
+        if new_len < 2 {
+            self.diff_b = None;
+        } else if self.diff_b.is_none() || self.diff_b == self.diff_a {
+            self.diff_b = Some(if self.diff_a == Some(0) { 1 } else { 0 });
+        }
+
+        self.bump_surface_rev();
+        Some(removed.label)
     }
 
     /// Ensure at least one surface exists if grids are loaded.

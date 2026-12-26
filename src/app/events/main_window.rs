@@ -15,6 +15,7 @@ impl App {
                 self.surf_win.win.close();
                 self.render_win.win.close();
                 self.export_win.win.close();
+                self.color_win.win.close();
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),
