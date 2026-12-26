@@ -1,12 +1,13 @@
 //! Split-pane UV-Vis / ECD spectrum chart and scrollable excited-state transitions window.
 
 use super::{App, SubWindow};
+use crate::io::export::{PlotDoc, PlotLine, PlotText, PlotTextAnchor};
 use crate::io::trajectory::Program;
 use crate::io::uvvis::{OpticalAxis, OpticalKind, SpinFilter, UvVisSpectrum, EV_TO_NM};
 use crate::render::Canvas;
 use crate::ui::{
     px, rect,
-    widgets::{ToolbarButton, TooltipSpec},
+    widgets::{draw_export_icon, ToolbarButton, TooltipSpec},
     ScrollbarGeometry, TextInput, UvVisLayout, VerticalScrollbar,
 };
 use std::time::Instant;
@@ -138,9 +139,9 @@ impl App {
         let fwhm_r = (minus_r.0 + minus_r.2 + px(2, scale), btn_y, px(44, scale), btn_h);
         let plus_r = (fwhm_r.0 + fwhm_r.2 + px(2, scale), btn_y, px(20, scale), btn_h);
 
-        // Right group: Grid | Sticks | PNG | CSV
+        // Right group: Grid | Sticks | Export icon | CSV
         let csv_w = px(38, scale);
-        let png_w = px(38, scale);
+        let png_w = px(28, scale);
         let sticks_w = px(48, scale);
         let grid_w = px(42, scale);
         let csv_r = (w - px(12, scale) - csv_w, btn_y, csv_w, btn_h);
@@ -368,13 +369,13 @@ impl App {
             },
             ToolbarButton {
                 rect: lay.png_r,
-                label: "PNG",
+                label: "",
                 active: false,
                 enabled: true,
                 tooltip: TooltipSpec {
-                    title: "Export PNG",
+                    title: "Export spectrum",
                     shortcut: "P",
-                    desc: "Save the UV-Vis / ECD spectrum chart as a PNG image.",
+                    desc: "Export the UV-Vis / ECD spectrum chart to PNG, SVG, EPS, or glTF (.glb).",
                 },
             },
             ToolbarButton {
@@ -704,6 +705,8 @@ impl App {
         let toolbar_btns = self.uvvis_toolbar_buttons(&lay);
         if !chart_only {
             self.uvvis.win.paint_toolbar(canvas, &toolbar_btns, scale);
+            let export_hov = self.uvvis.win.btn_hover == Some(9) || self.uvvis.win.btn_focus == Some(9);
+            draw_export_icon(canvas, lay.png_r, false, export_hov, true, scale);
             if !is_diel {
                 if let Some(inp) = &self.uvvis.fwhm_input {
                     inp.paint(canvas, lay.fwhm_r, scale);
@@ -1077,6 +1080,223 @@ impl App {
             self.uvvis.win.size = sz;
         }
         self.uvvis.win.surface = Some(surf);
+    }
+
+    /// Build a scalable vector `PlotDoc` for the active UV-Vis / ECD / Dielectric spectrum (SVG / EPS / GLB).
+    pub(crate) fn build_uvvis_plot_doc(&self) -> Option<PlotDoc> {
+        let spec = self.uvvis.spectrum.as_ref()?;
+        let prog = match spec.program {
+            Program::Gaussian => "Gaussian",
+            Program::Orca => "ORCA",
+            Program::Vasp => "VASP",
+            _ => "",
+        };
+        let is_diel = spec.is_dielectric();
+        let filtered = self.uvvis_filtered_indices();
+        let states = spec.states();
+
+        let title = if is_diel {
+            format!(
+                "{prog} Optical Spectrum - {} ({}, {} transitions)",
+                self.uvvis.vasp_mode.y_title(),
+                self.uvvis.pol.label(),
+                states.len()
+            )
+        } else {
+            format!(
+                "{prog} {} Spectrum ({} states, {}, FWHM {:.2} eV)",
+                self.uvvis.kind.label(),
+                filtered.len(),
+                self.uvvis.broadening.label(),
+                self.uvvis.fwhm_ev
+            )
+        };
+        let subtitle = if let Some(si) = self.uvvis.selected.filter(|&i| i < states.len()) {
+            let st = &states[si];
+            if is_diel {
+                format!("Selected #{}: {:.3} eV ({:.1} nm) | Strength = {:.2}", st.index, st.energy_ev, st.wavelength_nm, st.f_osc)
+            } else if self.uvvis.kind == OpticalKind::Ecd {
+                let r_s = st.rotatory.map(|r| format!("{r:+.2}")).unwrap_or_else(|| "-".into());
+                format!("State #{} ({}-{}): {:.3} eV ({:.1} nm) | R = {r_s} | {}", st.index, st.multiplicity.short(), st.symmetry, st.energy_ev, st.wavelength_nm, st.transition_summary())
+            } else {
+                format!("State #{} ({}-{}): {:.3} eV ({:.1} nm) | f = {:.4} | {}", st.index, st.multiplicity.short(), st.symmetry, st.energy_ev, st.wavelength_nm, st.f_osc, st.transition_summary())
+            }
+        } else {
+            String::new()
+        };
+
+        let (w, h) = (800.0f32, 480.0f32);
+        let (px0, py0, pw, ph) = (84.0f32, 72.0f32, w - 112.0, h - 118.0);
+        let (x_min, x_max) = spec.x_range(self.uvvis.axis, self.uvvis.spin);
+        let x_span = (x_max - x_min).max(1e-6);
+        let samples = 360usize;
+        let mut ys = Vec::with_capacity(samples + 1);
+        let mut y_min = 0.0f64;
+        let mut y_max = 0.0f64;
+        for k in 0..=samples {
+            let frac = k as f64 / samples as f64;
+            let x = x_min + frac * x_span;
+            let e_ev = match self.uvvis.axis {
+                OpticalAxis::Ev => x,
+                OpticalAxis::Nm => EV_TO_NM / x.max(1.0),
+            };
+            let y = if is_diel {
+                spec.eval_dielectric(e_ev, self.uvvis.vasp_mode, self.uvvis.pol)
+            } else {
+                spec.eval_discrete(e_ev, self.uvvis.kind, self.uvvis.broadening, self.uvvis.fwhm_ev as f64, self.uvvis.spin)
+            };
+            if y < y_min { y_min = y; }
+            if y > y_max { y_max = y; }
+            ys.push(y);
+        }
+
+        let signed = (!is_diel && self.uvvis.kind == OpticalKind::Ecd)
+            || (is_diel && self.uvvis.vasp_mode == crate::io::uvvis::VaspOpticalMode::EpsReal);
+        if signed {
+            let abs_max = y_max.abs().max(y_min.abs()).max(1e-3) * 1.12;
+            y_min = -abs_max;
+            y_max = abs_max;
+        } else {
+            y_min = 0.0;
+            y_max = (y_max * 1.10).max(1e-3);
+        }
+        let y_span = (y_max - y_min).max(1e-9);
+        let x_to_px = |x: f64| px0 + ((x - x_min) / x_span).clamp(0.0, 1.0) as f32 * pw;
+        let y_to_px = |y: f64| py0 + ph - ((y - y_min) / y_span).clamp(0.0, 1.0) as f32 * ph;
+
+        let mut grid_lines = Vec::new();
+        let mut texts = Vec::new();
+        for k in 0..=4 {
+            let frac = k as f64 / 4.0;
+            let y_val = y_min + frac * y_span;
+            let py = py0 + ph - frac as f32 * ph;
+            if self.uvvis.show_grid && k > 0 && k < 4 {
+                grid_lines.push(PlotLine { x0: px0, y0: py, x1: px0 + pw, y1: py, width: 0.8, color: 0xe2e8f0 });
+            }
+            texts.push(PlotText { x: px0 - 8.0, y: py + 4.0, size: 10.5, bold: false, anchor: PlotTextAnchor::End, color: 0x475569, text: format_y_tick(y_val) });
+        }
+        for t in 0..=5 {
+            let frac = t as f64 / 5.0;
+            let x_val = x_min + frac * x_span;
+            let gx = px0 + frac as f32 * pw;
+            if self.uvvis.show_grid && t > 0 && t < 5 {
+                grid_lines.push(PlotLine { x0: gx, y0: py0, x1: gx, y1: py0 + ph, width: 0.8, color: 0xe2e8f0 });
+            }
+            let lbl = match self.uvvis.axis {
+                OpticalAxis::Nm => format!("{x_val:.0}"),
+                OpticalAxis::Ev => format!("{x_val:.1}"),
+            };
+            texts.push(PlotText { x: gx, y: py0 + ph + 16.0, size: 10.5, bold: false, anchor: PlotTextAnchor::Middle, color: 0x475569, text: lbl });
+        }
+
+        let mut color_strips = Vec::new();
+        let n_strip = 120usize;
+        let sw = pw / n_strip as f32;
+        for i in 0..n_strip {
+            let frac = (i as f64 + 0.5) / n_strip as f64;
+            let x = x_min + frac * x_span;
+            let nm = match self.uvvis.axis {
+                OpticalAxis::Nm => x,
+                OpticalAxis::Ev => if x > 0.1 { EV_TO_NM / x } else { 0.0 },
+            };
+            if let Some(rgb) = visible_wavelength_rgb(nm) {
+                color_strips.push((px0 + i as f32 * sw, py0 + ph - 5.0, sw + 0.4, 4.0, rgb));
+            }
+        }
+
+        let zero_y = y_to_px(0.0);
+        if signed {
+            grid_lines.push(PlotLine { x0: px0, y0: zero_y, x1: px0 + pw, y1: zero_y, width: 1.0, color: 0x94a3b8 });
+        }
+
+        let mut sticks = Vec::new();
+        let mut marker = None;
+        if self.uvvis.show_sticks {
+            let max_stick = filtered
+                .iter()
+                .map(|&si| match self.uvvis.kind {
+                    OpticalKind::UvVis => states[si].f_osc.abs(),
+                    OpticalKind::Ecd => states[si].rotatory.unwrap_or(0.0).abs(),
+                })
+                .fold(0.0f32, f32::max);
+            if max_stick > 1e-9 {
+                let stick_scale = if signed { (y_max * 0.80) / max_stick as f64 } else { (y_max * 0.85) / max_stick as f64 };
+                for &si in &filtered {
+                    let st = &states[si];
+                    let sx_val = match self.uvvis.axis {
+                        OpticalAxis::Nm => st.wavelength_nm as f64,
+                        OpticalAxis::Ev => st.energy_ev as f64,
+                    };
+                    if sx_val < x_min || sx_val > x_max { continue; }
+                    let val = match self.uvvis.kind {
+                        OpticalKind::UvVis => st.f_osc as f64,
+                        OpticalKind::Ecd => st.rotatory.unwrap_or(0.0) as f64,
+                    };
+                    let is_sel = self.uvvis.selected == Some(si);
+                    if val.abs() < 1e-9 && !is_sel { continue; }
+                    let px_x = x_to_px(sx_val);
+                    let tip_y = y_to_px(val * stick_scale);
+                    sticks.push(PlotLine {
+                        x0: px_x,
+                        y0: zero_y,
+                        x1: px_x,
+                        y1: tip_y,
+                        width: if is_sel { 2.2 } else { 1.2 },
+                        color: if is_sel { 0xf59e0b } else { 0x93c5fd },
+                    });
+                    if is_sel {
+                        marker = Some((px_x, tip_y, 3.8, 0xf59e0b, 0xb45309));
+                    }
+                }
+            }
+        }
+        if let Some(si) = self.uvvis.selected.filter(|&i| i < states.len()) {
+            let sx_val = match self.uvvis.axis {
+                OpticalAxis::Nm => states[si].wavelength_nm as f64,
+                OpticalAxis::Ev => states[si].energy_ev as f64,
+            };
+            if sx_val >= x_min && sx_val <= x_max {
+                let px_x = x_to_px(sx_val);
+                grid_lines.push(PlotLine { x0: px_x, y0: py0, x1: px_x, y1: py0 + ph, width: 1.0, color: 0xf59e0b });
+            }
+        }
+
+        let curve: Vec<(f32, f32)> = ys
+            .iter()
+            .enumerate()
+            .map(|(k, &y)| (px0 + (k as f32 / samples as f32) * pw, y_to_px(y)))
+            .collect();
+        let curve_color = if !is_diel && self.uvvis.kind == OpticalKind::Ecd { 0x7c3aed } else { 0x2563eb };
+
+        let x_title = match self.uvvis.axis {
+            OpticalAxis::Nm => "Wavelength (nm)",
+            OpticalAxis::Ev => "Photon Energy (eV)",
+        };
+        let y_title = if is_diel {
+            self.uvvis.vasp_mode.y_title()
+        } else if self.uvvis.kind == OpticalKind::Ecd {
+            "Delta-eps (L mol-1 cm-1)"
+        } else {
+            "Molar Absorptivity eps (L mol-1 cm-1)"
+        };
+        texts.push(PlotText { x: px0 + pw * 0.5, y: h - 10.0, size: 11.5, bold: true, anchor: PlotTextAnchor::Middle, color: 0x334155, text: x_title.into() });
+        texts.push(PlotText { x: 16.0, y: py0 - 10.0, size: 11.0, bold: true, anchor: PlotTextAnchor::Start, color: 0x334155, text: y_title.into() });
+
+        Some(PlotDoc {
+            width: w,
+            height: h,
+            plot_rect: (px0, py0, pw, ph),
+            title,
+            subtitle,
+            grid_lines,
+            sticks,
+            color_strips,
+            curve,
+            curve_color,
+            curve_width: 1.8,
+            marker,
+            texts,
+        })
     }
 }
 

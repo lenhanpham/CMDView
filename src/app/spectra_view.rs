@@ -1,12 +1,13 @@
 //! Cửa sổ phổ dao động (IR & Raman, mở rộng Lorentzian, trục số sóng 0 -> 4000 cm⁻¹).
 
 use super::{App, SubWindow};
+use crate::io::export::{PlotDoc, PlotLine, PlotText, PlotTextAnchor};
 use crate::io::trajectory::Program;
 use crate::io::vibrations::SpectrumKind;
 use crate::render::Canvas;
 use crate::ui::{
     px, rect,
-    widgets::{ToolbarButton, TooltipSpec},
+    widgets::{draw_export_icon, ToolbarButton, TooltipSpec},
     SpectraLayout,
 };
 use std::time::Instant;
@@ -52,7 +53,7 @@ impl App {
 
         // Nhóm tùy chọn hiển thị & xuất dữ liệu ở bên phải
         let csv_w = px(38, scale);
-        let png_w = px(38, scale);
+        let png_w = px(28, scale);
         let mode_w = px(68, scale);
         let sticks_w = px(56, scale);
         let grid_w = px(42, scale);
@@ -106,9 +107,9 @@ impl App {
             }
         };
         let png_desc = if is_ir {
-            "Save the IR spectrum chart as a PNG image."
+            "Export the IR spectrum chart to PNG, SVG, EPS, or glTF (.glb)."
         } else {
-            "Save the Raman spectrum chart as a PNG image."
+            "Export the Raman spectrum chart to PNG, SVG, EPS, or glTF (.glb)."
         };
         let csv_desc = if has_raman {
             "Save frequencies, IR intensities, and Raman activities to CSV."
@@ -165,11 +166,11 @@ impl App {
             },
             ToolbarButton {
                 rect: lay.png_r,
-                label: "PNG",
+                label: "",
                 active: false,
                 enabled: true,
                 tooltip: TooltipSpec {
-                    title: "Export PNG",
+                    title: "Export spectrum",
                     shortcut: "P",
                     desc: png_desc,
                 },
@@ -263,10 +264,24 @@ impl App {
     }
 
     pub(crate) fn paint_spectra(&self, canvas: &mut Canvas, scale: f32) {
+        self.paint_spectra_ex(canvas, scale, false);
+    }
+
+    pub(crate) fn paint_spectra_ex(&self, canvas: &mut Canvas, scale: f32, chart_only: bool) {
         let (w, h) = (canvas.w, canvas.h);
         let lay = self.spectra_layout(w, h, scale);
-        let plot_r = lay.plot_r;
-        canvas.rect(0, 0, w, px(70, scale), 0xf8fafc, 0xcbd5e1, 1.0);
+        let plot_r = if chart_only {
+            let left = px(78, scale);
+            let right = px(26, scale);
+            let top = px(68, scale);
+            let bottom = px(44, scale);
+            (left, top, (w - left - right).max(px(80, scale)), (h - top - bottom).max(px(80, scale)))
+        } else {
+            lay.plot_r
+        };
+        if !chart_only {
+            canvas.rect(0, 0, w, px(70, scale), 0xf8fafc, 0xcbd5e1, 1.0);
+        }
 
         let Some(vib) = &self.vib.vibrations else {
             canvas.text(px(12, scale), px(16, scale), "No spectrum data", 0x475569, scale);
@@ -300,7 +315,11 @@ impl App {
         canvas.text(px(12, scale), px(24, scale), &subtitle, 0x334155, scale);
 
         let toolbar_btns = self.spectra_toolbar_buttons(&lay);
-        self.spectra.win.paint_toolbar(canvas, &toolbar_btns, scale);
+        if !chart_only {
+            self.spectra.win.paint_toolbar(canvas, &toolbar_btns, scale);
+            let export_hov = self.spectra.win.btn_hover == Some(5) || self.spectra.win.btn_focus == Some(5);
+            draw_export_icon(canvas, lay.png_r, false, export_hov, true, scale);
+        }
 
         canvas.rect(plot_r.0, plot_r.1, plot_r.2, plot_r.3, 0xffffff, 0x94a3b8, 1.0);
 
@@ -314,7 +333,7 @@ impl App {
             .fold(0.0f32, f32::max);
         for s in 0..=samples {
             let frac = s as f32 / samples as f32;
-            // Trục số sóng đồng nhất 0 -> 4000 cm⁻¹ (trái sang phải, giống GaussView)
+            // Uniform ascending wavenumber axis 0 -> max cm-1
             let nu = nu_min + frac * (nu_max - nu_min);
             let inten = vib.spectrum_intensity_at(kind, nu, fwhm, sf);
             y_max = y_max.max(inten);
@@ -437,7 +456,152 @@ impl App {
                 canvas.circle_2d(x, y, 5.0 * scale, 0xf59e0b, 0x92400e);
             }
         }
-        self.spectra.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
+        if !chart_only {
+            self.spectra.win.paint_toolbar_tooltip(canvas, &toolbar_btns, scale);
+        }
+    }
+
+    /// Build a scalable vector `PlotDoc` for the active IR or Raman spectrum (SVG / EPS / GLB).
+    pub(crate) fn build_spectra_plot_doc(&self) -> Option<PlotDoc> {
+        let vib = self.vib.vibrations.as_ref()?;
+        let kind = self.spectra.kind;
+        let is_ir = kind == SpectrumKind::Ir;
+        let use_trans = is_ir && self.spectra.transmittance;
+        let sf = self.vib.scale_factor;
+        let prog = match vib.program {
+            Program::Gaussian => "Gaussian",
+            Program::Orca => "ORCA",
+            Program::Vasp => "VASP",
+            _ => "",
+        };
+        let spec_name = kind.label();
+        let title = if (sf - 1.0).abs() > 1e-4 {
+            format!("{prog} {spec_name} Spectrum (x{sf:.4}, FWHM 24 cm-1)")
+        } else {
+            format!("{prog} {spec_name} Spectrum (FWHM 24 cm-1)")
+        };
+        let subtitle = if let Some(idx) = self.vib.mode {
+            let m = &vib.modes[idx];
+            let ir_s = m.ir_intensity.map(|v| format!(" | IR={v:.1} km/mol")).unwrap_or_default();
+            let raman_s = m.raman_activity.map(|v| format!(" | Raman={v:.1} A^4/amu")).unwrap_or_default();
+            format!("Mode #{}: {:.1} cm-1 ({}){}{}", m.index, m.freq_cm1 * sf, m.symmetry, ir_s, raman_s)
+        } else {
+            String::new()
+        };
+
+        let (w, h) = (800.0f32, 480.0f32);
+        let (px0, py0, pw, ph) = (78.0f32, 72.0f32, w - 104.0, h - 118.0);
+        let (nu_min, nu_max) = self.spectra_wavenumber_range();
+        let fwhm = 24.0f32;
+        let samples = 480usize;
+        let mut raw = Vec::with_capacity(samples + 1);
+        let mut y_max = vib
+            .modes
+            .iter()
+            .filter(|m| m.freq_cm1 * sf > 0.0)
+            .map(|m| vib.spectrum_intensity_at(kind, m.freq_cm1 * sf, fwhm, sf))
+            .fold(0.0f32, f32::max);
+        for s in 0..=samples {
+            let frac = s as f32 / samples as f32;
+            let nu = nu_min + frac * (nu_max - nu_min);
+            let inten = vib.spectrum_intensity_at(kind, nu, fwhm, sf);
+            y_max = y_max.max(inten);
+            raw.push((nu, inten));
+        }
+        let y_scale_max = (y_max * 1.12).max(1.0);
+        let nu_to_x = |nu: f32| px0 + ((nu - nu_min) / (nu_max - nu_min)).clamp(0.0, 1.0) * pw;
+        let val_to_y = |inten: f32| {
+            let frac = (inten / y_scale_max).clamp(0.0, 1.0);
+            if use_trans {
+                py0 + (0.06 + frac * 0.88) * ph
+            } else {
+                py0 + ph - frac * ph
+            }
+        };
+
+        let mut grid_lines = Vec::new();
+        let mut texts = Vec::new();
+        for k in 0..=4 {
+            let frac = k as f32 / 4.0;
+            let py = py0 + ph - frac * ph;
+            if k > 0 && k < 4 {
+                if self.spectra.show_grid {
+                    grid_lines.push(PlotLine { x0: px0, y0: py, x1: px0 + pw, y1: py, width: 0.8, color: 0xe2e8f0 });
+                } else {
+                    grid_lines.push(PlotLine { x0: px0 - 4.0, y0: py, x1: px0, y1: py, width: 1.0, color: 0x64748b });
+                }
+            }
+            let lbl = if use_trans { format!("{:.0}%", frac * 100.0) } else { format!("{:.0}", frac * y_scale_max) };
+            texts.push(PlotText { x: px0 - 8.0, y: py + 4.0, size: 10.5, bold: false, anchor: PlotTextAnchor::End, color: 0x475569, text: lbl });
+        }
+
+        let mut nu = nu_min;
+        while nu <= nu_max + 1.0 {
+            let x = nu_to_x(nu);
+            if nu > nu_min && nu < nu_max {
+                if self.spectra.show_grid {
+                    grid_lines.push(PlotLine { x0: x, y0: py0, x1: x, y1: py0 + ph, width: 0.8, color: 0xf1f5f9 });
+                } else {
+                    grid_lines.push(PlotLine { x0: x, y0: py0 + ph, x1: x, y1: py0 + ph + 4.0, width: 1.0, color: 0x64748b });
+                }
+            }
+            texts.push(PlotText { x, y: py0 + ph + 16.0, size: 10.5, bold: false, anchor: PlotTextAnchor::Middle, color: 0x475569, text: format!("{nu:.0}") });
+            nu += 500.0;
+        }
+        let x_title = match kind {
+            SpectrumKind::Ir => "Wavenumber (cm-1)",
+            SpectrumKind::Raman => "Raman Shift (cm-1)",
+        };
+        let y_title = match kind {
+            SpectrumKind::Raman => "Raman Activ (A^4/amu)",
+            SpectrumKind::Ir if use_trans => "Transmittance (%)",
+            SpectrumKind::Ir if vib.has_ir_intensities() => "IR Inten (km/mol)",
+            SpectrumKind::Ir => "Rel. Intensity",
+        };
+        texts.push(PlotText { x: px0 + pw * 0.5, y: h - 10.0, size: 11.5, bold: true, anchor: PlotTextAnchor::Middle, color: 0x334155, text: x_title.into() });
+        texts.push(PlotText { x: 16.0, y: py0 - 10.0, size: 11.0, bold: true, anchor: PlotTextAnchor::Start, color: 0x334155, text: y_title.into() });
+
+        let mut sticks = Vec::new();
+        if self.spectra.show_sticks {
+            let base_y = val_to_y(0.0);
+            for (i, m) in vib.modes.iter().enumerate() {
+                let f = m.freq_cm1 * sf;
+                if f <= 0.0 { continue; }
+                let x = nu_to_x(f);
+                let y = val_to_y(vib.mode_intensity(m, kind));
+                let sel = self.vib.mode == Some(i);
+                sticks.push(PlotLine {
+                    x0: x,
+                    y0: base_y,
+                    x1: x,
+                    y1: y,
+                    width: if sel { 2.2 } else { 1.0 },
+                    color: if sel { 0xf59e0b } else { 0x94a3b8 },
+                });
+            }
+        }
+
+        let curve = raw.iter().map(|&(nu, inten)| (nu_to_x(nu), val_to_y(inten))).collect();
+        let marker = self.vib.mode.and_then(|idx| {
+            let f = vib.modes[idx].freq_cm1 * sf;
+            (f > 0.0).then(|| (nu_to_x(f), val_to_y(vib.spectrum_intensity_at(kind, f, fwhm, sf)), 4.5, 0xf59e0b, 0x92400e))
+        });
+
+        Some(PlotDoc {
+            width: w,
+            height: h,
+            plot_rect: (px0, py0, pw, ph),
+            title,
+            subtitle,
+            grid_lines,
+            sticks,
+            color_strips: Vec::new(),
+            curve,
+            curve_color: 0x2563eb,
+            curve_width: 1.8,
+            marker,
+            texts,
+        })
     }
 
     pub(crate) fn click_spectra(&mut self) -> bool {

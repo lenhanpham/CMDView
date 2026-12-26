@@ -79,19 +79,49 @@ impl App {
         let Some(path) = export::pick_save_path(export::SaveDialog::SpectrumPng(kind), self.mol.source_path.as_deref()) else {
             return;
         };
-        let (w, h) = (1600i32, 960i32);
-        let mut px = vec![0xffffffu32; (w * h) as usize];
-        let mut buf = Buffers::default();
-        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
-        self.paint_spectra(&mut canvas, 2.0);
-        let label = kind.label();
-        let msg = match export::save_png(&path, w as u32, h as u32, &px, 300) {
-            Ok(()) => format!("Exported {label} PNG: {}", path.display()),
+        let msg = match self.export_spectrum_to_path(&path) {
+            Ok(ok) => ok,
             Err(e) => e,
         };
         let base_title = self.spectra_window_title();
         self.spectra.win.set_title(&format!("{base_title} | {msg}"));
         self.message = msg;
+    }
+
+    /// Export the active IR/Raman spectrum chart to `.png`, `.svg`, `.eps`, or `.glb` by file extension.
+    pub(crate) fn export_spectrum_to_path(&self, path: &std::path::Path) -> Result<String, String> {
+        let label = self.spectra.kind.label();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "png".to_string());
+        match ext.as_str() {
+            "svg" => {
+                let doc = self.build_spectra_plot_doc().ok_or_else(|| "No spectrum data".to_string())?;
+                export::save_plot_svg(path, &doc)?;
+                Ok(format!("Exported {label} SVG: {}", path.display()))
+            }
+            "eps" => {
+                let doc = self.build_spectra_plot_doc().ok_or_else(|| "No spectrum data".to_string())?;
+                export::save_plot_eps(path, &doc)?;
+                Ok(format!("Exported {label} EPS: {}", path.display()))
+            }
+            "glb" => {
+                let doc = self.build_spectra_plot_doc().ok_or_else(|| "No spectrum data".to_string())?;
+                export::save_plot_glb(path, &doc)?;
+                Ok(format!("Exported {label} glTF (.glb): {}", path.display()))
+            }
+            _ => {
+                let (w, h) = (1600i32, 960i32);
+                let mut px = vec![0xffffffu32; (w * h) as usize];
+                let mut buf = Buffers::default();
+                let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+                self.paint_spectra_ex(&mut canvas, 2.0, true);
+                export::save_png(path, w as u32, h as u32, &px, 300)?;
+                Ok(format!("Exported {label} PNG: {}", path.display()))
+            }
+        }
     }
 
     pub(crate) fn export_uvvis_csv(&mut self) {
@@ -115,19 +145,49 @@ impl App {
         let Some(path) = export::pick_save_path(export::SaveDialog::UvVisPng(kind), self.mol.source_path.as_deref()) else {
             return;
         };
-        let (w, h) = (1600i32, 960i32);
-        let mut px = vec![0xffffffu32; (w * h) as usize];
-        let mut buf = Buffers::default();
-        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
-        self.paint_uvvis_ex(&mut canvas, 2.0, true);
-        let label = kind.label();
-        let msg = match export::save_png(&path, w as u32, h as u32, &px, 300) {
-            Ok(()) => format!("Exported {label} PNG: {}", path.display()),
+        let msg = match self.export_uvvis_to_path(&path) {
+            Ok(ok) => ok,
             Err(e) => e,
         };
         let base_title = self.uvvis_window_title();
         self.uvvis.win.set_title(&format!("{base_title} | {msg}"));
         self.message = msg;
+    }
+
+    /// Export the active UV-Vis/ECD spectrum chart to `.png`, `.svg`, `.eps`, or `.glb` by file extension.
+    pub(crate) fn export_uvvis_to_path(&self, path: &std::path::Path) -> Result<String, String> {
+        let label = self.uvvis.kind.label();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "png".to_string());
+        match ext.as_str() {
+            "svg" => {
+                let doc = self.build_uvvis_plot_doc().ok_or_else(|| "No UV-Vis spectrum data".to_string())?;
+                export::save_plot_svg(path, &doc)?;
+                Ok(format!("Exported {label} SVG: {}", path.display()))
+            }
+            "eps" => {
+                let doc = self.build_uvvis_plot_doc().ok_or_else(|| "No UV-Vis spectrum data".to_string())?;
+                export::save_plot_eps(path, &doc)?;
+                Ok(format!("Exported {label} EPS: {}", path.display()))
+            }
+            "glb" => {
+                let doc = self.build_uvvis_plot_doc().ok_or_else(|| "No UV-Vis spectrum data".to_string())?;
+                export::save_plot_glb(path, &doc)?;
+                Ok(format!("Exported {label} glTF (.glb): {}", path.display()))
+            }
+            _ => {
+                let (w, h) = (1600i32, 960i32);
+                let mut px = vec![0xffffffu32; (w * h) as usize];
+                let mut buf = Buffers::default();
+                let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+                self.paint_uvvis_ex(&mut canvas, 2.0, true);
+                export::save_png(path, w as u32, h as u32, &px, 300)?;
+                Ok(format!("Exported {label} PNG: {}", path.display()))
+            }
+        }
     }
 
 

@@ -4,6 +4,7 @@ pub(crate) mod coords;
 pub(crate) mod csv;
 pub(crate) mod cube;
 pub(crate) mod glb;
+pub(crate) mod plot_export;
 pub(crate) mod png;
 pub(crate) mod save_dialog;
 pub(crate) mod vector;
@@ -20,6 +21,9 @@ pub(crate) use cube::save_cube;
 #[cfg(test)]
 pub(crate) use glb::encode_glb;
 pub(crate) use glb::save_glb;
+pub(crate) use plot_export::{
+    save_plot_eps, save_plot_glb, save_plot_svg, PlotDoc, PlotLine, PlotText, PlotTextAnchor,
+};
 #[cfg(test)]
 pub(crate) use png::{encode_png, encode_png_rgb16, encode_png_rgba16, encode_png_rgba8, encode_pub_png};
 pub(crate) use png::{save_png, save_pub_png};

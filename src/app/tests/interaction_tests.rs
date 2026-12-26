@@ -842,3 +842,135 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn spectrum_export_icon_buttons_and_all_formats_png_svg_eps_glb() {
+    use crate::io::trajectory::Program;
+    use crate::io::uvvis::{ExcitedState, SpinKind, UvVisData, UvVisSpectrum};
+    use crate::io::vibrations::{VibMode, Vibrations};
+    use crate::render::{Buffers, Canvas};
+
+    let mut app = load_xyz("2\n\nH 0 0 0\nH 0.74 0 0\n");
+    app.vib.vibrations = Some(Vibrations {
+        program: Program::Gaussian,
+        base_atoms: app.mol.atoms.clone(),
+        modes: vec![
+            VibMode {
+                index: 1,
+                freq_cm1: 1650.0,
+                symmetry: "A1".into(),
+                ir_intensity: Some(85.0),
+                raman_activity: Some(42.0),
+                disp: vec![[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]],
+            },
+            VibMode {
+                index: 2,
+                freq_cm1: 3100.0,
+                symmetry: "B1".into(),
+                ir_intensity: Some(120.0),
+                raman_activity: Some(90.0),
+                disp: vec![[0.0, 0.1, 0.0], [0.0, -0.1, 0.0]],
+            },
+        ],
+    });
+    app.uvvis.spectrum = Some(UvVisSpectrum {
+        program: Program::Orca,
+        data: UvVisData::Discrete {
+            states: vec![
+                ExcitedState {
+                    index: 1,
+                    energy_ev: 3.1,
+                    wavelength_nm: 400.0,
+                    f_osc: 0.45,
+                    multiplicity: SpinKind::Singlet,
+                    symmetry: "A".into(),
+                    s2: None,
+                    rotatory: Some(18.5),
+                    transitions: Vec::new(),
+                },
+                ExcitedState {
+                    index: 2,
+                    energy_ev: 4.5,
+                    wavelength_nm: 275.5,
+                    f_osc: 0.80,
+                    multiplicity: SpinKind::Singlet,
+                    symmetry: "B".into(),
+                    s2: None,
+                    rotatory: Some(-12.0),
+                    transitions: Vec::new(),
+                },
+            ],
+            has_rotatory: true,
+        },
+    });
+
+    // 1. IR/Raman and UV-Vis export buttons are icon-only buttons with multi-format tooltips
+    let sp_lay = app.spectra_layout(700, 420, 1.0);
+    let sp_btns = app.spectra_toolbar_buttons(&sp_lay);
+    assert_eq!(sp_btns[5].label, "");
+    assert!(sp_btns[5].tooltip.desc.contains("SVG") && sp_btns[5].tooltip.desc.contains("EPS"));
+    let uv_lay = app.uvvis_layout(780, 560, 1.0);
+    let uv_btns = app.uvvis_toolbar_buttons(&uv_lay);
+    assert_eq!(uv_btns[9].label, "");
+    assert!(uv_btns[9].tooltip.desc.contains("SVG") && uv_btns[9].tooltip.desc.contains("EPS"));
+
+    // Verify icon strokes are actually painted inside the button center for both windows
+    {
+        let (w, h) = (700i32, 420i32);
+        let mut px = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+        app.paint_spectra(&mut canvas, 1.0);
+        let cx = (sp_lay.png_r.0 + sp_lay.png_r.2 / 2) as usize;
+        let cy = (sp_lay.png_r.1 + sp_lay.png_r.3 / 2) as usize;
+        assert_ne!(px[cy * w as usize + cx], 0xf3f4f6, "export icon should be painted in Spectra button");
+    }
+    {
+        let (w, h) = (780i32, 560i32);
+        let mut px = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+        app.paint_uvvis(&mut canvas, 1.0);
+        let cx = (uv_lay.png_r.0 + uv_lay.png_r.2 / 2) as usize;
+        let cy = (uv_lay.png_r.1 + uv_lay.png_r.3 / 2) as usize;
+        assert_ne!(px[cy * w as usize + cx], 0xf3f4f6, "export icon should be painted in UV-Vis button");
+    }
+
+    // 2. Export IR spectrum and UV-Vis spectrum to all 4 formats: PNG, SVG, EPS, GLB
+    let tmp = std::env::temp_dir().join("cmdview_spectrum_export_test");
+    let _ = std::fs::create_dir_all(&tmp);
+
+    for (prefix, is_uv) in [("ir", false), ("uvvis", true)] {
+        let p_png = tmp.join(format!("{prefix}.png"));
+        let p_svg = tmp.join(format!("{prefix}.svg"));
+        let p_eps = tmp.join(format!("{prefix}.eps"));
+        let p_glb = tmp.join(format!("{prefix}.glb"));
+
+        if is_uv {
+            app.export_uvvis_to_path(&p_png).expect("UV-Vis PNG export");
+            app.export_uvvis_to_path(&p_svg).expect("UV-Vis SVG export");
+            app.export_uvvis_to_path(&p_eps).expect("UV-Vis EPS export");
+            app.export_uvvis_to_path(&p_glb).expect("UV-Vis GLB export");
+        } else {
+            app.export_spectrum_to_path(&p_png).expect("IR PNG export");
+            app.export_spectrum_to_path(&p_svg).expect("IR SVG export");
+            app.export_spectrum_to_path(&p_eps).expect("IR EPS export");
+            app.export_spectrum_to_path(&p_glb).expect("IR GLB export");
+        }
+
+        let png = std::fs::read(&p_png).unwrap();
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+
+        let svg = std::fs::read_to_string(&p_svg).unwrap();
+        assert!(svg.contains("<svg ") && svg.contains("<polyline ") && svg.contains("</svg>"));
+
+        let eps = std::fs::read_to_string(&p_eps).unwrap();
+        assert!(eps.starts_with("%!PS-Adobe-3.0 EPSF-3.0") && eps.contains("%%BoundingBox:") && eps.contains("%%EOF"));
+
+        let glb = std::fs::read(&p_glb).unwrap();
+        assert_eq!(&glb[0..4], b"glTF");
+        assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -145,23 +145,43 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
             "csv",
         ),
         SaveDialog::SpectrumPng(SpectrumKind::Ir) => (
-            &[("PNG Image (*.png)", "*.png")],
-            "Export IR Spectrum PNG",
+            &[
+                ("PNG Image (*.png)", "*.png"),
+                ("SVG Vector Graphics (*.svg)", "*.svg"),
+                ("EPS Vector Graphics (*.eps)", "*.eps"),
+                ("glTF 2.0 3D Binary (*.glb)", "*.glb"),
+            ],
+            "Export IR Spectrum",
             "png",
         ),
         SaveDialog::SpectrumPng(SpectrumKind::Raman) => (
-            &[("PNG Image (*.png)", "*.png")],
-            "Export Raman Spectrum PNG",
+            &[
+                ("PNG Image (*.png)", "*.png"),
+                ("SVG Vector Graphics (*.svg)", "*.svg"),
+                ("EPS Vector Graphics (*.eps)", "*.eps"),
+                ("glTF 2.0 3D Binary (*.glb)", "*.glb"),
+            ],
+            "Export Raman Spectrum",
             "png",
         ),
         SaveDialog::UvVisPng(OpticalKind::UvVis) => (
-            &[("PNG Image (*.png)", "*.png")],
-            "Export UV-Vis Spectrum PNG",
+            &[
+                ("PNG Image (*.png)", "*.png"),
+                ("SVG Vector Graphics (*.svg)", "*.svg"),
+                ("EPS Vector Graphics (*.eps)", "*.eps"),
+                ("glTF 2.0 3D Binary (*.glb)", "*.glb"),
+            ],
+            "Export UV-Vis Spectrum",
             "png",
         ),
         SaveDialog::UvVisPng(OpticalKind::Ecd) => (
-            &[("PNG Image (*.png)", "*.png")],
-            "Export ECD Spectrum PNG",
+            &[
+                ("PNG Image (*.png)", "*.png"),
+                ("SVG Vector Graphics (*.svg)", "*.svg"),
+                ("EPS Vector Graphics (*.eps)", "*.eps"),
+                ("glTF 2.0 3D Binary (*.glb)", "*.glb"),
+            ],
+            "Export ECD Spectrum",
             "png",
         ),
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => (
@@ -232,13 +252,15 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let mut path = PathBuf::from(String::from_utf16_lossy(&file_buf[..end]));
     if path.extension().is_none() {
         let ext = match kind {
-            SaveDialog::Png | SaveDialog::SpectrumPng(_) | SaveDialog::UvVisPng(_) => "png",
-            SaveDialog::VisualExport => match ofn.n_filter_index {
-                2 => "svg",
-                3 => "eps",
-                4 => "glb",
-                _ => "png",
-            },
+            SaveDialog::Png => "png",
+            SaveDialog::VisualExport | SaveDialog::SpectrumPng(_) | SaveDialog::UvVisPng(_) => {
+                match ofn.n_filter_index {
+                    2 => "svg",
+                    3 => "eps",
+                    4 => "glb",
+                    _ => "png",
+                }
+            }
             SaveDialog::Csv | SaveDialog::VibCsv | SaveDialog::UvVisCsv(_) => "csv",
             SaveDialog::Cube => "cube",
             SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => match ofn.n_filter_index {
@@ -381,10 +403,10 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb, .gro, .vasp)",
         SaveDialog::Csv => "Export Energy CSV (.csv)",
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
-        SaveDialog::SpectrumPng(SpectrumKind::Ir) => "Export IR Spectrum PNG (.png)",
-        SaveDialog::SpectrumPng(SpectrumKind::Raman) => "Export Raman Spectrum PNG (.png)",
-        SaveDialog::UvVisPng(OpticalKind::UvVis) => "Export UV-Vis Spectrum PNG (.png)",
-        SaveDialog::UvVisPng(OpticalKind::Ecd) => "Export ECD Spectrum PNG (.png)",
+        SaveDialog::SpectrumPng(SpectrumKind::Ir) => "Export IR Spectrum (.png, .svg, .eps, .glb)",
+        SaveDialog::SpectrumPng(SpectrumKind::Raman) => "Export Raman Spectrum (.png, .svg, .eps, .glb)",
+        SaveDialog::UvVisPng(OpticalKind::UvVis) => "Export UV-Vis Spectrum (.png, .svg, .eps, .glb)",
+        SaveDialog::UvVisPng(OpticalKind::Ecd) => "Export ECD Spectrum (.png, .svg, .eps, .glb)",
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => "Export UV-Vis CSV (.csv)",
         SaveDialog::UvVisCsv(OpticalKind::Ecd) => "Export ECD CSV (.csv)",
         SaveDialog::Cube => "Export Volumetric Cube (.cube)",
@@ -436,10 +458,22 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb *.gro *.vasp"),
         SaveDialog::Csv => ("Export Energy CSV", "CSV Data | *.csv"),
         SaveDialog::VibCsv => ("Export Vibrations CSV", "CSV Data | *.csv"),
-        SaveDialog::SpectrumPng(SpectrumKind::Ir) => ("Export IR Spectrum PNG", "PNG Image | *.png"),
-        SaveDialog::SpectrumPng(SpectrumKind::Raman) => ("Export Raman Spectrum PNG", "PNG Image | *.png"),
-        SaveDialog::UvVisPng(OpticalKind::UvVis) => ("Export UV-Vis Spectrum PNG", "PNG Image | *.png"),
-        SaveDialog::UvVisPng(OpticalKind::Ecd) => ("Export ECD Spectrum PNG", "PNG Image | *.png"),
+        SaveDialog::SpectrumPng(SpectrumKind::Ir) => (
+            "Export IR Spectrum",
+            "Spectrum Exports (*.png, *.svg, *.eps, *.glb) | *.png *.svg *.eps *.glb",
+        ),
+        SaveDialog::SpectrumPng(SpectrumKind::Raman) => (
+            "Export Raman Spectrum",
+            "Spectrum Exports (*.png, *.svg, *.eps, *.glb) | *.png *.svg *.eps *.glb",
+        ),
+        SaveDialog::UvVisPng(OpticalKind::UvVis) => (
+            "Export UV-Vis Spectrum",
+            "Spectrum Exports (*.png, *.svg, *.eps, *.glb) | *.png *.svg *.eps *.glb",
+        ),
+        SaveDialog::UvVisPng(OpticalKind::Ecd) => (
+            "Export ECD Spectrum",
+            "Spectrum Exports (*.png, *.svg, *.eps, *.glb) | *.png *.svg *.eps *.glb",
+        ),
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => ("Export UV-Vis CSV", "CSV Data | *.csv"),
         SaveDialog::UvVisCsv(OpticalKind::Ecd) => ("Export ECD CSV", "CSV Data | *.csv"),
         SaveDialog::Cube => ("Export Volumetric Cube", "Volumetric Cube | *.cube *.cub"),

@@ -28,14 +28,58 @@ pub(crate) fn draw_ui_button_state(
     let radius = 4.0 * scale;
     canvas.rounded_rect(r.0, r.1, r.2, r.3, radius, bg, border, 1.0);
     let font_px = if left_align { 13.0 * scale } else { 12.0 * scale };
-    let bold = left_align && active;
-    let tx = if left_align {
-        r.0 + px(10, scale)
+    if !label.is_empty() {
+        let bold = left_align && active;
+        let tx = if left_align {
+            r.0 + px(10, scale)
+        } else {
+            let tw = Canvas::measure_text_ui(label, font_px, bold);
+            r.0 + (r.2 - tw) / 2
+        };
+        canvas.text_ui(tx, r.1 + r.3 / 2, label, fg, font_px, bold, 1.0);
+    }
+}
+
+/// Draw a crisp reusable Export icon (open tray with upward arrow) centered inside button `r`,
+/// matching CMDView's standard button foreground colors for active/hover/default/disabled states.
+pub(crate) fn draw_export_icon(
+    canvas: &mut Canvas,
+    r: Rect,
+    active: bool,
+    hovered: bool,
+    enabled: bool,
+    scale: f32,
+) {
+    let fg = if !enabled {
+        0x94a3b8
+    } else if active {
+        0xffffff
+    } else if hovered {
+        0x1e40af
     } else {
-        let tw = Canvas::measure_text_ui(label, font_px, bold);
-        r.0 + (r.2 - tw) / 2
+        0x1f2937
     };
-    canvas.text_ui(tx, r.1 + r.3 / 2, label, fg, font_px, bold, 1.0);
+    let cx = r.0 as f32 + r.2 as f32 * 0.5;
+    let cy = r.1 as f32 + r.3 as f32 * 0.5;
+    let s = scale.max(1.0);
+    let lw = (1.5 * s).max(1.25);
+
+    // Tray (left wall, bottom bar, right wall)
+    let tx0 = cx - 4.8 * s;
+    let tx1 = cx + 4.8 * s;
+    let ty_top = cy + 0.8 * s;
+    let ty_bot = cy + 4.8 * s;
+    canvas.line_2d((tx0, ty_top), (tx0, ty_bot), lw, fg);
+    canvas.line_2d((tx0, ty_bot), (tx1, ty_bot), lw, fg);
+    canvas.line_2d((tx1, ty_bot), (tx1, ty_top), lw, fg);
+
+    // Upward export arrow
+    let ay_bot = cy + 1.8 * s;
+    let ay_top = cy - 4.8 * s;
+    let ah = 3.0 * s;
+    canvas.line_2d((cx, ay_bot), (cx, ay_top), lw, fg);
+    canvas.line_2d((cx - ah, ay_top + ah), (cx, ay_top), lw, fg);
+    canvas.line_2d((cx + ah, ay_top + ah), (cx, ay_top), lw, fg);
 }
 
 pub(crate) fn draw_ui_button(

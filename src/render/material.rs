@@ -478,6 +478,20 @@ impl RenderSettings {
             || (self.exposure - 1.0).abs() > 1e-3
     }
 
+    /// Returns `true` when 3D volumetric surfaces should use the multi-light PBR rig instead of
+    /// default Headlight shading. Switching atom/bond materials while Lighting stays on default
+    /// Headlight must not alter 3D surface lighting.
+    #[allow(dead_code)]
+    pub(crate) fn surface_uses_pbr_lighting(&self) -> bool {
+        self.light_preset != LightPreset::Headlight
+            || (self.shadows && self.quality != QualityPreset::Performance)
+            || !self.camera_fixed_lights
+            || (self.key_azimuth_deg - -32.0).abs() > 1e-3
+            || (self.key_elevation_deg - 32.0).abs() > 1e-3
+            || (self.key_intensity - 1.0).abs() > 1e-3
+            || (self.exposure - 1.0).abs() > 1e-3
+    }
+
     /// Compute the normalized key-light direction vector from `(key_azimuth_deg, key_elevation_deg)`.
     #[allow(dead_code)]
     pub(crate) fn key_light_dir(&self) -> [f32; 3] {

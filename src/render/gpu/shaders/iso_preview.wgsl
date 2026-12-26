@@ -80,6 +80,14 @@ fn srgb_to_linear_vec(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.04045));
 }
 
+fn inv_aces_tonemap(y: vec3<f32>) -> vec3<f32> {
+    let yc = clamp(y, vec3<f32>(0.0), vec3<f32>(0.995));
+    let a = vec3<f32>(2.51) - 2.43 * yc;
+    let b = vec3<f32>(0.03) - 0.59 * yc;
+    let disc = max(b * b + 0.56 * a * yc, vec3<f32>(0.0));
+    return max((-b + sqrt(disc)) / (2.0 * a), vec3<f32>(0.0));
+}
+
 fn sample_shadow(world_p: vec3<f32>, n_world: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let ext = max(u_light.shadow_params.x, 1.0);
     let zr = max(u_light.shadow_params.y, 1.0);
@@ -307,9 +315,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let use_shadows = (sflags & 1u) != 0u;
     let use_pbr = (sflags & 2u) != 0u;
     let hdr_out = (sflags & 4u) != 0u;
+    let surface_use_rig = (sflags & 8u) != 0u;
 
     var rgb: vec3<f32>;
-    if (!use_pbr) {
+    if (!surface_use_rig) {
         let l1 = vec3<f32>(-0.3713907, 0.4332891, 0.8211252);
         let h1 = vec3<f32>(-0.1946814, 0.2271283, 0.9542039);
         let diff = 0.72 * max(dot(n_v, l1), 0.0) + 0.28 * n_v.z;
@@ -318,7 +327,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let lit = u_iso.shading.x + u_iso.shading.y * diff;
         let rim = u_iso.neg_col_rim.w * 0.28 * fresnel;
         rgb = clamp(base_col * lit + vec3<f32>(spec + rim), vec3<f32>(0.0), vec3<f32>(1.0));
-        if (u_cam.pan_z_srgb.w > 0.5) {
+        if (use_pbr && hdr_out) {
+            rgb = inv_aces_tonemap(srgb_to_linear_vec(rgb));
+        } else if (u_cam.pan_z_srgb.w > 0.5) {
             rgb = srgb_to_linear_vec(rgb);
         }
     } else {

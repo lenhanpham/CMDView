@@ -184,6 +184,7 @@ fn build_light_and_shadow(
 
     let extent = (cam.size * 1.45).max(6.0);
     let z_range = (cam.size * 4.5).max(24.0);
+    let surface_use_rig = use_pbr && look.surface_uses_pbr_lighting();
     let mut flags = 0u32;
     if use_shadows {
         flags |= 1;
@@ -193,6 +194,9 @@ fn build_light_and_shadow(
     }
     if hdr_out {
         flags |= 4;
+    }
+    if surface_use_rig {
+        flags |= 8;
     }
 
     let mut mats = [MaterialGpu::from_preset(MaterialPreset::Plastic); 20];

@@ -664,6 +664,28 @@ fn materials_and_light_rig_cover_all_presets() {
     assert!(rs.uses_pbr());
     assert_eq!(QualityPreset::Performance.next(), QualityPreset::Balanced);
     assert_eq!(QualityPreset::Ultra.next(), QualityPreset::Performance);
+
+    // Switching atom/bond materials under default Headlight must keep 3D surface lighting invariant
+    let mut rs_mat = RenderSettings::default();
+    assert!(!rs_mat.surface_uses_pbr_lighting());
+    for &m in &MaterialPreset::ALL {
+        rs_mat.atom_material = m;
+        rs_mat.bond_material = m;
+        rs_mat.metal_elements_auto = true;
+        assert!(
+            !rs_mat.surface_uses_pbr_lighting(),
+            "changing atom/bond material to {m:?} under Headlight must not flip 3D surface lighting"
+        );
+    }
+    // Switching Lighting preset, shadows, or sliders DOES engage the multi-light surface rig
+    rs_mat.light_preset = LightPreset::StudioThreePoint;
+    assert!(rs_mat.surface_uses_pbr_lighting());
+    rs_mat.light_preset = LightPreset::Headlight;
+    rs_mat.shadows = true;
+    assert!(rs_mat.surface_uses_pbr_lighting());
+    rs_mat.shadows = false;
+    rs_mat.key_intensity = 1.4;
+    assert!(rs_mat.surface_uses_pbr_lighting());
 }
 
 #[test]

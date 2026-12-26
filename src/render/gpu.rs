@@ -945,7 +945,7 @@ impl GpuRenderer {
             });
             rpass.set_pipeline(&self.impostors.axes);
             rpass.set_bind_group(0, &self.camera_bg, &[]);
-            rpass.draw(0..54, 0..1);
+            rpass.draw(0..24, 0..1);
             self.labels.draw_axes_letters(&mut rpass, &self.camera_bg);
         }
     }
