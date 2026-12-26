@@ -497,6 +497,9 @@ impl App {
             3 => {
                 if let Some(path) = export::pick_open_field_path(self.mol.source_path.as_deref()) {
                     self.open(&path);
+                    if self.fields.has_any() {
+                        self.surf_win.want = true;
+                    }
                 }
                 true
             }

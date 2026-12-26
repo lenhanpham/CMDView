@@ -22,6 +22,9 @@ impl App {
             }
             WindowEvent::DroppedFile(path) => {
                 self.open(&path);
+                if self.fields.has_any() {
+                    self.surf_win.want = true;
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.surf_win.win.mouse = (position.x as f32, position.y as f32);

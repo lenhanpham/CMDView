@@ -264,24 +264,25 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     assert_eq!(pitems0.len(), 3);
     assert!(!pitems0[2].enabled);
 
-    // Load SCF density cube
+    // Load SCF density cube — Surfaces subwindow stays closed until explicitly opened via Surfaces menu
     app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube"));
     assert_eq!(app.mol.atoms.len(), 55);
     assert_eq!(app.fields.grids.len(), 1);
     assert_eq!(app.fields.surfaces.len(), 1);
-    assert!(app.surf_win.want);
+    assert!(!app.surf_win.want);
     let orig_origin = app.mol.origin;
 
     // Properties -> Surfaces is now enabled
     let pitems1 = app.props_menu_items();
     assert!(pitems1[2].enabled);
 
-    // Drop matching potential cube -> attaches as second field WITHOUT resetting molecule
+    // Drop matching potential cube -> attaches as second field WITHOUT resetting molecule or auto-opening Surfaces
     app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-potential.cube"));
     assert_eq!(app.mol.atoms.len(), 55);
     assert_eq!(app.mol.origin, orig_origin);
     assert_eq!(app.fields.grids.len(), 2);
     assert!(app.fields.grids[0].same_grid(&app.fields.grids[1]));
+    assert!(!app.surf_win.want);
 
     // Map potential onto density surface
     app.fields.set_surface_mapping(0, Some(1), app.mol.origin);
@@ -307,11 +308,11 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     app.paint_surfaces(&mut scanvas, 1.0);
     assert!(spx.iter().any(|&c| c != 0xffffff));
 
-    // Toggle surfaces via `toggle_surfaces`
-    app.toggle_surfaces();
-    assert!(!app.surf_win.want);
+    // Toggle surfaces via `toggle_surfaces` (opens on first toggle, closes on second)
     app.toggle_surfaces();
     assert!(app.surf_win.want);
+    app.toggle_surfaces();
+    assert!(!app.surf_win.want);
 }
 
 #[test]
@@ -638,7 +639,10 @@ fn wavefunction_ui_background_jobs_and_computed_esp_mapping() {
     assert_eq!(app.mol.atoms.len(), 3);
     assert!(app.fields.wavefunction.is_some());
     assert_eq!(app.surf_win.tab, SurfaceTab::Orbitals);
-    assert!(app.surf_win.want);
+    assert!(!app.surf_win.want, "opening .fch should not auto-open Surfaces window");
+    // Clicking unrelated menu actions must not open the Surfaces window
+    app.cycle_style();
+    assert!(!app.surf_win.want);
     app.fields.grid_quality = GridQuality::Coarse;
 
     // 1. Compute HOMO via background job

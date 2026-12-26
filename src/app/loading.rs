@@ -51,7 +51,6 @@ impl App {
                                     self.fields.diff_b = Some(added_first);
                                 }
                             }
-                            self.surf_win.want = true;
                             self.message = format!(
                                 "Attached {count} field{} from {fname} ({} total)",
                                 if count == 1 { "" } else { "s" },
@@ -68,7 +67,6 @@ impl App {
                             self.surf_win.tab = super::SurfaceTab::Orbitals;
                             self.surf_win.selected_mo = homo;
                             self.surf_win.mo_scroll = homo.map_or(0, |h| h.saturating_sub(4));
-                            self.surf_win.want = true;
                             self.message = format!("Attached wavefunction from {fname} ({nbf} BF, {nmo} MOs)");
                             return;
                         }
@@ -164,7 +162,6 @@ impl App {
                             let _ = self.fields.create_surface_for_field(range.start, self.mol.origin);
                         }
                         self.surf_win.tab = super::SurfaceTab::Fields;
-                        self.surf_win.want = true;
                         self.message = format!(
                             "{}: {} atoms, {} field{}",
                             path.display(),
@@ -181,7 +178,6 @@ impl App {
                         self.surf_win.tab = super::SurfaceTab::Orbitals;
                         self.surf_win.selected_mo = homo;
                         self.surf_win.mo_scroll = homo.map_or(0, |h| h.saturating_sub(4));
-                        self.surf_win.want = true;
                         self.message = format!(
                             "{}: {} atoms, {} BF, {} MOs",
                             path.display(),
