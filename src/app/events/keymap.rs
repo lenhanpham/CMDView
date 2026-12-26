@@ -20,6 +20,8 @@ impl App {
             Key::Character("\u{0013}") => self.save_coordinates(),
             Key::Character("s" | "S") if self.input.mods.control_key() => self.save_coordinates(),
             Key::Character("s" | "S") => self.cycle_style(),
+            Key::Character("\u{0005}") => self.export_visualization(),
+            Key::Character("e" | "E") if self.input.mods.control_key() => self.export_visualization(),
             Key::Character("e" | "E") => self.save_coordinates(),
             Key::Character("\u{0010}") => self.open_export_prompt(),
             Key::Character("p" | "P") => self.open_export_prompt(),

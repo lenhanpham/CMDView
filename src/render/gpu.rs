@@ -951,7 +951,6 @@ impl GpuRenderer {
     }
 
     /// Render a `SceneFrame` offscreen to a `0x00RRGGBB` pixel buffer with `samples` accumulated AA passes.
-    #[cfg(test)]
     pub(crate) fn render_offscreen_rgb_samples(
         &mut self,
         device: &wgpu::Device,
@@ -1079,6 +1078,28 @@ impl GpuBackend {
             self.ctx.adapter.name,
             self.ctx.tier.label()
         )
+    }
+
+    /// Capture the current live GPU viewport as a `0x00RRGGBB` buffer (without running the publication render engine).
+    pub(crate) fn capture_live_rgb(
+        &mut self,
+        w: u32,
+        h: u32,
+        frame: &SceneFrame<'_>,
+    ) -> Result<Vec<u32>, String> {
+        // Render into a dedicated Rgba8Unorm offscreen target using live settings and axes
+        let mut offscreen = GpuRenderer::new(
+            &self.ctx.device,
+            &self.ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            self.ctx.tier,
+        )?;
+        let spp = if self.ctx.tier == GpuTier::TierA && frame.look.quality.refinement_samples() >= 5 {
+            5
+        } else {
+            1
+        };
+        offscreen.render_offscreen_rgb_samples(&self.ctx.device, &self.ctx.queue, w, h, frame, spp)
     }
 
     pub(crate) fn draw_window(

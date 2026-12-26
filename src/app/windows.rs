@@ -680,7 +680,7 @@ impl App {
         if self.render_win.want {
             self.render_win
                 .win
-                .ensure_open(el, "CMDView — Render & Camera", (520, 560));
+                .ensure_open(el, "CMDView — Settings", (520, 560));
         } else {
             self.render_win.win.close();
         }

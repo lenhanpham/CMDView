@@ -335,13 +335,17 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
 fn box_menu_uniform_size_hover_and_active_rendering() {
     use crate::app::menu::{FILE_MENU_ROW, MENU_COUNT, OpenSubmenu, PROPS_MENU_ROW, VIEW_MENU_ROW};
 
-    // Khi chưa nạp cấu trúc: File -> Open bật, còn Save/Export bị vô hiệu hóa
+    // Khi chưa nạp cấu trúc: File -> Open bật, còn Save/Render/Export bị vô hiệu hóa
     let empty_app = App::new();
     let fitems_empty = empty_app.file_menu_items();
-    assert_eq!(fitems_empty.len(), 3);
+    assert_eq!(fitems_empty.len(), 4);
     assert!(fitems_empty[0].enabled, "File -> Open must always be enabled");
     assert!(!fitems_empty[1].enabled, "File -> Save should be disabled when no atoms loaded");
-    assert!(!fitems_empty[2].enabled, "File -> Export should be disabled when no atoms loaded");
+    assert!(!fitems_empty[2].enabled, "File -> Render should be disabled when no atoms loaded");
+    assert!(!fitems_empty[3].enabled, "File -> Export should be disabled when no atoms loaded");
+    assert_eq!(fitems_empty[2].label, "Render");
+    assert_eq!(fitems_empty[3].label, "Export");
+    assert_eq!(empty_app.view_menu_items()[9].label, "Settings");
 
     let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
@@ -417,20 +421,20 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     let px_hover_active = render(&mut app, w, 460);
     assert_eq!(px_hover_active[((r2.1 + 4) * w + r2.0 + 4) as usize], 0x1d4ed8);
 
-    // File submenu: mở bằng nhấp chuột, đủ 3 mục Open/Save/Export, nhấp Export mở hộp thoại xuất PNG
+    // File submenu: mở bằng nhấp chuột, đủ 4 mục Open/Save/Render/Export, nhấp Render mở hộp thoại Render
     let file_r = app.menu_item_rect(FILE_MENU_ROW);
     app.input.mouse = ((file_r.0 + 12) as f32, (file_r.1 + 12) as f32);
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, Some(OpenSubmenu::File));
     let fsub = app.submenu_layout_at(OpenSubmenu::File, w, 460, 1.0);
-    assert_eq!(fsub.items.len(), 3);
+    assert_eq!(fsub.items.len(), 4);
     assert!(fsub.panel_r.0 > panel.0 + panel.2);
     for item in app.file_menu_items() {
         assert!(item.enabled);
         assert!(!item.label.contains(": "));
         assert!(!item.title.is_empty() && !item.shortcut.is_empty() && !item.desc.is_empty());
     }
-    // Nhấp File -> Export mở hộp thoại Export PNG và đóng submenu
+    // Nhấp File -> Render mở hộp thoại Render Publication Image và đóng submenu
     app.input.mouse = ((fsub.items[2].0 + 8) as f32, (fsub.items[2].1 + 8) as f32);
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, None);
@@ -732,4 +736,77 @@ fn smooth_truetype_font_renders_cleanly_at_150_percent_dpi() {
         r > 40 && r < 220 && r == g && g == b
     });
     assert!(has_aa, "expected smooth anti-aliased grayscale glyph pixels");
+}
+
+#[test]
+fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
+    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+    app.view.last_size = (640, 480);
+    app.view.symbols = true;
+    app.view.axes = true;
+    app.render_settings.metal_elements_auto = true;
+    app.render_settings.atom_material = crate::render::material::MaterialPreset::Metal;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_vis_export_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    // 1. SVG vector export
+    let svg_path = tmp.join("c2h4.svg");
+    let msg_svg = app.export_visualization_to_path(&svg_path).expect("SVG export failed");
+    assert!(msg_svg.contains("SVG"));
+    let svg = std::fs::read_to_string(&svg_path).unwrap();
+    assert!(svg.starts_with("<?xml") && svg.contains("<svg ") && svg.contains("</svg>"));
+    assert!(svg.contains("<radialGradient") && svg.contains("<circle") && svg.contains("<line"));
+    assert!(svg.contains(">C</text>"));
+
+    // 2. EPS vector export
+    let eps_path = tmp.join("c2h4.eps");
+    let msg_eps = app.export_visualization_to_path(&eps_path).expect("EPS export failed");
+    assert!(msg_eps.contains("EPS"));
+    let eps = std::fs::read_to_string(&eps_path).unwrap();
+    assert!(eps.starts_with("%!PS-Adobe-3.0 EPSF-3.0"));
+    assert!(eps.contains("%%BoundingBox: 0 0 640 480"));
+    assert!(eps.contains("ball") && eps.contains("seg") && eps.contains("showpage") && eps.contains("%%EOF"));
+
+    // 3. Binary glTF 2.0 (.glb) 3D export (with per-vertex colored surface too)
+    let mut scene = app.build_export_scene();
+    scene.surfaces.push(crate::io::export::ExportSurface {
+        pos: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        nrm: vec![[0.0, 0.0, 1.0]; 3],
+        tri: vec![[0, 1, 2]],
+        colors: vec![0xff0000, 0x00ff00, 0x0000ff],
+        opacity: 0.65,
+        wireframe: false,
+    });
+    let glb = crate::io::export::encode_glb(&scene);
+    assert!(glb.len() > 100);
+    assert_eq!(&glb[0..4], b"glTF");
+    assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize, glb.len());
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    assert_eq!(&glb[16..20], b"JSON");
+    let json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+    assert!(json.contains("\"version\":\"2.0\""));
+    assert!(json.contains("\"POSITION\"") && json.contains("\"NORMAL\"") && json.contains("\"COLOR_0\""));
+    assert!(json.contains("\"pbrMetallicRoughness\"") && json.contains("\"alphaMode\":\"BLEND\""));
+    let bin_hdr = 20 + json_len;
+    assert_eq!(&glb[bin_hdr + 4..bin_hdr + 8], b"BIN\0");
+
+    let glb_path = tmp.join("c2h4.glb");
+    let msg_glb = app.export_visualization_to_path(&glb_path).expect("GLB export failed");
+    assert!(msg_glb.contains(".glb"));
+    let glb_disk = std::fs::read(&glb_path).unwrap();
+    assert_eq!(&glb_disk[0..4], b"glTF");
+
+    // 4. Live screen PNG export (exact live viewport size, no publication render engine)
+    let png_path = tmp.join("c2h4.png");
+    let msg_png = app.export_visualization_to_path(&png_path).expect("Live PNG export failed");
+    assert!(msg_png.contains("640x480"));
+    let png = std::fs::read(&png_path).unwrap();
+    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 640);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 480);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

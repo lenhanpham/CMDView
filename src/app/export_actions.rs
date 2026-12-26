@@ -603,6 +603,241 @@ impl App {
         self.message = msg;
     }
 
+    /// Build a backend-agnostic `ExportScene` snapshot of the current live visualization (for SVG, EPS, GLB).
+    pub(crate) fn build_export_scene(&mut self) -> export::ExportScene {
+        use crate::chem::{len, sub};
+        use crate::render::camera::Projection;
+        use crate::render::material::{BackgroundStyle, MaterialPreset};
+        use crate::render::scene::{AtomRadiusStyle, BondKind};
+
+        self.sync_scene_cache(true);
+        let (w, h) = (self.view.last_size.0.max(300), self.view.last_size.1.max(200));
+        let cam = self.make_camera(w, h, 1.0, None);
+        let (k, pan_x, pan_y) = cam.ortho_params();
+        let perspective = match cam.projection {
+            Projection::Orthographic => None,
+            Projection::Perspective { fov_y_deg } => {
+                let half_fov = (fov_y_deg.clamp(5.0, 120.0) * 0.5).to_radians();
+                let tan_h = half_fov.tan().max(1e-4);
+                Some((cam.size / cam.zoom.max(1e-4)) / tan_h)
+            }
+        };
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty());
+        let surface_draws = self.build_surface_draws(show_surfaces);
+        let frame = self.build_frame(cam, &surface_draws, None);
+
+        let mat_table: Vec<_> = MaterialPreset::ALL.iter().map(|m| m.params()).collect();
+        let bond_p = frame.look.bond_material.params();
+        let outlined = frame.atom_style != AtomRadiusStyle::Stick;
+
+        let mut atoms = Vec::with_capacity(frame.atoms.len());
+        for (i, a) in frame.atoms.iter().enumerate() {
+            if !a.visible {
+                continue;
+            }
+            let radius = match frame.atom_style {
+                AtomRadiusStyle::BallAndStick => a.cov * 0.4,
+                AtomRadiusStyle::Sphere => a.vdw,
+                AtomRadiusStyle::Stick => 0.08,
+            };
+            let mp = mat_table
+                .get(a.material_id as usize)
+                .copied()
+                .unwrap_or_else(|| frame.look.atom_material.params());
+            let color = if mp.use_tint != 0 {
+                let r = (mp.tint_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+                let g = (mp.tint_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+                let b = (mp.tint_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                (r << 16) | (g << 8) | b
+            } else {
+                a.color
+            };
+            let label = if !a.is_h {
+                frame
+                    .labels
+                    .and_then(|ls| ls.texts.get(i))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            atoms.push(export::ExportAtom {
+                pos: a.pos,
+                radius,
+                color,
+                text_color: a.text_color,
+                label,
+                metallic: mp.metallic,
+                roughness: mp.roughness,
+                outlined,
+            });
+        }
+
+        let mut bonds = Vec::new();
+        if frame.atom_style != AtomRadiusStyle::Sphere {
+            for b in frame.bonds {
+                let (ia, ib) = (b.a as usize, b.b as usize);
+                if ia >= frame.atoms.len() || ib >= frame.atoms.len() {
+                    continue;
+                }
+                let (aa, ab) = (&frame.atoms[ia], &frame.atoms[ib]);
+                if !aa.visible || !ab.visible {
+                    continue;
+                }
+                if b.max_pbc_dist > 0.0 && len(sub(aa.pos, ab.pos)) > b.max_pbc_dist {
+                    continue;
+                }
+                let kind = match b.kind {
+                    BondKind::Solid(n) => export::ExportBondKind::Solid(n),
+                    BondKind::Aromatic => export::ExportBondKind::Aromatic,
+                    BondKind::Dative => export::ExportBondKind::Dative,
+                };
+                let (ca, cb) = if bond_p.use_tint != 0 {
+                    let r = (bond_p.tint_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let g = (bond_p.tint_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let bl = (bond_p.tint_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let tc = (r << 16) | (g << 8) | bl;
+                    (tc, tc)
+                } else {
+                    (aa.color, ab.color)
+                };
+                bonds.push(export::ExportBond {
+                    a: aa.pos,
+                    b: ab.pos,
+                    side: b.side,
+                    color_a: ca,
+                    color_b: cb,
+                    kind,
+                    metallic: bond_p.metallic,
+                    roughness: bond_p.roughness,
+                });
+            }
+        }
+
+        let mut arrows = Vec::new();
+        if let Some(arr) = frame.arrows {
+            for (i, d) in arr.disp.iter().enumerate() {
+                if i >= frame.atoms.len() || !frame.atoms[i].visible || len(*d) < 0.08 {
+                    continue;
+                }
+                let s = frame.atoms[i].pos;
+                let tip = [s[0] + d[0] * arr.scale, s[1] + d[1] * arr.scale, s[2] + d[2] * arr.scale];
+                arrows.push(export::ExportArrow { start: s, tip, color: arr.color });
+            }
+        }
+
+        let surfaces = frame
+            .surfaces
+            .iter()
+            .filter(|sd| !sd.pos.is_empty() && !sd.tri.is_empty())
+            .map(|sd| export::ExportSurface {
+                pos: sd.pos.to_vec(),
+                nrm: sd.nrm.to_vec(),
+                tri: sd.tri.to_vec(),
+                colors: sd.colors.to_vec(),
+                opacity: sd.material.opacity,
+                wireframe: sd.wireframe,
+            })
+            .collect();
+
+        let background = match frame.look.background {
+            BackgroundStyle::Solid(c) => export::ExportBg::Solid(c),
+            BackgroundStyle::VerticalGradient { top, bottom } => export::ExportBg::VerticalGradient { top, bottom },
+            BackgroundStyle::RadialVignette { center, edge } => export::ExportBg::RadialVignette { center, edge },
+            BackgroundStyle::Transparent => export::ExportBg::Transparent,
+        };
+
+        export::ExportScene {
+            width: w,
+            height: h,
+            rot: cam.rot,
+            k,
+            pan_x,
+            pan_y,
+            perspective,
+            background,
+            show_axes: frame.show_axes,
+            atoms,
+            bonds,
+            arrows,
+            cell_corners: frame.cell_corners,
+            surfaces,
+        }
+    }
+
+    /// Capture the exact live screen pixels (without running the publication render engine).
+    pub(crate) fn capture_live_png_pixels(&mut self) -> (u32, u32, Vec<u32>) {
+        self.sync_scene_cache(true);
+        let (w, h) = (self.view.last_size.0.max(300), self.view.last_size.1.max(200));
+        let scale = self.scale();
+        let camera = self.make_camera(w, h, 1.0, None);
+        let show_surfaces = self
+            .fields
+            .surfaces
+            .iter()
+            .any(|s| s.visible && !s.meshes.is_empty());
+        let mut backend = std::mem::take(&mut self.backend);
+        let px = {
+            let surface_draws = self.build_surface_draws(show_surfaces);
+            let frame = self.build_frame(camera, &surface_draws, None);
+            backend.capture_live_rgb(w, h, &frame, |canvas| {
+                self.paint_scene_overlay(canvas, scale, true, show_surfaces, true);
+            })
+        };
+        self.backend = backend;
+        (w as u32, h as u32, px)
+    }
+
+    /// Open native save dialog to export the current live visualization as PNG, SVG, EPS, or GLB.
+    pub(crate) fn export_visualization(&mut self) {
+        if self.mol.atoms.is_empty() {
+            self.message = "No structure loaded to export".into();
+            return;
+        }
+        let Some(path) = export::pick_save_path(export::SaveDialog::VisualExport, self.mol.source_path.as_deref()) else {
+            return;
+        };
+        self.message = match self.export_visualization_to_path(&path) {
+            Ok(msg) => msg,
+            Err(e) => e,
+        };
+    }
+
+    /// Export the current live visualization directly to `path` based on its file extension (`.png`, `.svg`, `.eps`, `.glb`).
+    pub(crate) fn export_visualization_to_path(&mut self, path: &std::path::Path) -> Result<String, String> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "svg" => {
+                let scene = self.build_export_scene();
+                export::save_svg(path, &scene)?;
+                Ok(format!("Exported SVG: {}", path.display()))
+            }
+            "eps" => {
+                let scene = self.build_export_scene();
+                export::save_eps(path, &scene)?;
+                Ok(format!("Exported EPS: {}", path.display()))
+            }
+            "glb" => {
+                let scene = self.build_export_scene();
+                export::save_glb(path, &scene)?;
+                Ok(format!("Exported glTF 2.0 (.glb): {}", path.display()))
+            }
+            _ => {
+                let (w, h, px) = self.capture_live_png_pixels();
+                export::save_png(path, w, h, &px, 96)?;
+                Ok(format!("Exported live PNG ({w}x{h}): {}", path.display()))
+            }
+        }
+    }
+
 }
 
 fn rgb_u32_to_pub_rgba(px: &[u32], transparent: bool) -> Vec<[f32; 4]> {

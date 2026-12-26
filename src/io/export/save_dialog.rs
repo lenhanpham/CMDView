@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub enum SaveDialog {
     Png,
+    VisualExport,
     Structure,
     TrajectoryFrame(usize),
     Csv,
@@ -29,7 +30,7 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
         .and_then(|s| s.to_str())
         .unwrap_or("structure");
     let default_name = match kind {
-        SaveDialog::Png => format!("{stem}.png"),
+        SaveDialog::Png | SaveDialog::VisualExport => format!("{stem}.png"),
         SaveDialog::Structure => format!("{stem}_export.xyz"),
         SaveDialog::TrajectoryFrame(frame_1based) => format!("{stem}_frame{frame_1based}.xyz"),
         SaveDialog::Csv => format!("{stem}_energy.csv"),
@@ -107,7 +108,17 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let (filter_pairs, title_str, def_ext_str): (&[(&str, &str)], &str, &str) = match kind {
         SaveDialog::Png => (
             &[("PNG Image (*.png)", "*.png")],
-            "Export Publication PNG",
+            "Render Publication Image",
+            "png",
+        ),
+        SaveDialog::VisualExport => (
+            &[
+                ("PNG Live Screen (*.png)", "*.png"),
+                ("SVG Vector Graphics (*.svg)", "*.svg"),
+                ("EPS Vector Graphics (*.eps)", "*.eps"),
+                ("glTF 2.0 3D Binary (*.glb)", "*.glb"),
+            ],
+            "Export Visualization",
             "png",
         ),
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => (
@@ -222,6 +233,12 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     if path.extension().is_none() {
         let ext = match kind {
             SaveDialog::Png | SaveDialog::SpectrumPng(_) | SaveDialog::UvVisPng(_) => "png",
+            SaveDialog::VisualExport => match ofn.n_filter_index {
+                2 => "svg",
+                3 => "eps",
+                4 => "glb",
+                _ => "png",
+            },
             SaveDialog::Csv | SaveDialog::VibCsv | SaveDialog::UvVisCsv(_) => "csv",
             SaveDialog::Cube => "cube",
             SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => match ofn.n_filter_index {
@@ -359,7 +376,8 @@ fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
     let prompt = match kind {
-        SaveDialog::Png => "Export Publication PNG",
+        SaveDialog::Png => "Render Publication Image (.png)",
+        SaveDialog::VisualExport => "Export Visualization (.png, .svg, .eps, .glb)",
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => "Save Coordinates (.xyz, .mol, .mol2, .cif, .pdb, .gro, .vasp)",
         SaveDialog::Csv => "Export Energy CSV (.csv)",
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
@@ -410,7 +428,11 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let default_full = dir.join(default_name);
     let default_str = default_full.to_string_lossy().into_owned();
     let (title, filter) = match kind {
-        SaveDialog::Png => ("Export Publication PNG", "PNG Image | *.png"),
+        SaveDialog::Png => ("Render Publication Image", "PNG Image | *.png"),
+        SaveDialog::VisualExport => (
+            "Export Visualization",
+            "Visual Exports (*.png, *.svg, *.eps, *.glb) | *.png *.svg *.eps *.glb",
+        ),
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => ("Save Coordinates", "Structures | *.xyz *.mol *.mol2 *.cif *.pdb *.gro *.vasp"),
         SaveDialog::Csv => ("Export Energy CSV", "CSV Data | *.csv"),
         SaveDialog::VibCsv => ("Export Vibrations CSV", "CSV Data | *.csv"),

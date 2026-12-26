@@ -104,7 +104,8 @@ impl CpuBackend {
         frame: &SceneFrame<'_>,
         mut paint_overlay: impl FnMut(&mut Canvas<'_>),
     ) -> Vec<u32> {
-        let mut px = vec![0xffffffu32; (w.max(1) * h.max(1)) as usize];
+        let bg = frame.look.background.primary_rgb();
+        let mut px = vec![bg; (w.max(1) * h.max(1)) as usize];
         let mut buf = Buffers::default();
         buf.reset(px.len());
         let mut canvas = Canvas {
@@ -281,6 +282,28 @@ impl RenderBackend {
                 let mut cpu = CpuBackend::default();
                 cpu.draw_into_canvas(canvas, frame, dynamic_div, paint_overlay);
             }
+        }
+    }
+
+    /// Capture the exact live viewport (GPU or CPU) as `0x00RRGGBB` pixels for direct live PNG export.
+    pub(crate) fn capture_live_rgb(
+        &mut self,
+        w: i32,
+        h: i32,
+        frame: &SceneFrame<'_>,
+        paint_overlay: impl FnMut(&mut Canvas<'_>),
+    ) -> Vec<u32> {
+        match self {
+            RenderBackend::Cpu(cpu) => cpu.render_offscreen(w, h, frame, paint_overlay),
+            #[cfg(feature = "gpu")]
+            RenderBackend::Gpu(gpu) => match gpu.capture_live_rgb(w.max(1) as u32, h.max(1) as u32, frame) {
+                Ok(px) => px,
+                Err(err) => {
+                    crate::platform::log_error(&format!("GPU live capture failed ({err}); falling back to CPU"));
+                    let mut cpu = CpuBackend::default();
+                    cpu.render_offscreen(w, h, frame, paint_overlay)
+                }
+            },
         }
     }
 

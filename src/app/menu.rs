@@ -85,8 +85,8 @@ impl App {
             MenuItem {
                 label: "File".into(),
                 title: "File operations",
-                shortcut: "Ctrl+O / S / P",
-                desc: "Open files, save coordinates, or export images.",
+                shortcut: "Ctrl+O / S / P / E",
+                desc: "Open files, save coordinates, render publication PNG, or export SVG/EPS/GLB/PNG.",
                 active: Some(
                     self.view.open_submenu == Some(OpenSubmenu::File)
                         || self.dialogs.export_prompt.is_some(),
@@ -96,7 +96,7 @@ impl App {
                 label: "View".into(),
                 title: "View & display",
                 shortcut: "H / S / R / G",
-                desc: "Hydrogens, labels, style, axes, bonds, unit cell, and Render window.",
+                desc: "Hydrogens, labels, style, axes, bonds, unit cell, and Settings.",
                 active: Some(self.view.open_submenu == Some(OpenSubmenu::View) || self.render_win.want),
             },
             MenuItem {
@@ -161,7 +161,7 @@ impl App {
         }
     }
 
-    pub(crate) fn file_menu_items(&self) -> [SubmenuItem; 3] {
+    pub(crate) fn file_menu_items(&self) -> [SubmenuItem; 4] {
         let has_atoms = !self.mol.atoms.is_empty();
         [
             SubmenuItem {
@@ -185,15 +185,27 @@ impl App {
                 enabled: has_atoms,
             },
             SubmenuItem {
-                label: "Export".into(),
-                title: if has_atoms { "Export image" } else { "Export (unavailable)" },
+                label: "Render".into(),
+                title: if has_atoms { "Render publication image" } else { "Render (unavailable)" },
                 shortcut: if has_atoms { "P / Ctrl+P" } else { "" },
                 desc: if has_atoms {
-                    "Export a high-resolution PNG image (custom DPI)."
+                    "Render a high-resolution PNG using Fast, HQ, or Path Traced engine."
+                } else {
+                    "Open a structure file first to render."
+                },
+                active: self.dialogs.export_prompt.is_some(),
+                enabled: has_atoms,
+            },
+            SubmenuItem {
+                label: "Export".into(),
+                title: if has_atoms { "Export visualization" } else { "Export (unavailable)" },
+                shortcut: if has_atoms { "Ctrl+E" } else { "" },
+                desc: if has_atoms {
+                    "Export the live view directly to PNG, SVG, EPS, or 3D glTF (.glb)."
                 } else {
                     "Open a structure file first to export."
                 },
-                active: self.dialogs.export_prompt.is_some(),
+                active: false,
                 enabled: has_atoms,
             },
         ]
@@ -302,10 +314,10 @@ impl App {
                 enabled: true,
             },
             SubmenuItem {
-                label: "Render...".into(),
+                label: "Settings".into(),
                 title: "Render & camera settings",
                 shortcut: "G",
-                desc: "Open the Render window for GPU/CPU, materials, lighting, effects, and camera.",
+                desc: "Open Settings for GPU/CPU, materials, lighting, effects, and camera.",
                 active: self.render_win.want,
                 enabled: true,
             },
@@ -405,6 +417,7 @@ impl App {
                 0 => self.open_file_dialog(),
                 1 => self.save_coordinates(),
                 2 => self.open_export_prompt(),
+                3 => self.export_visualization(),
                 _ => return false,
             },
             OpenSubmenu::View => match idx {

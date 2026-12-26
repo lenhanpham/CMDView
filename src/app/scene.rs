@@ -586,7 +586,7 @@ impl App {
         }
     }
 
-    fn paint_scene_overlay(
+    pub(crate) fn paint_scene_overlay(
         &self,
         canvas: &mut Canvas,
         scale: f32,
@@ -781,7 +781,7 @@ impl App {
                 // Soft shadow + rounded publication export modal card
                 canvas.rounded_rect(bx + px(2, scale), by + px(3, scale), box_w, box_h, 8.0 * scale, 0x0f172a, 0x0f172a, 0.14);
                 canvas.rounded_rect(bx, by, box_w, box_h, 8.0 * scale, 0xf8fafc, 0x94a3b8, 0.98);
-                canvas.text_ui(bx + pad, by + px(18, scale), "Export Publication PNG", 0x0f172a, 13.5 * scale, true, 1.0);
+                canvas.text_ui(bx + pad, by + px(18, scale), "Render Publication Image", 0x0f172a, 13.5 * scale, true, 1.0);
 
                 // Row 1: Render Mode
                 canvas.text_ui(bx + pad, by + px(39, scale), "Render Mode", 0x334155, 11.5 * scale, true, 1.0);
@@ -867,7 +867,7 @@ impl App {
                 );
                 canvas.text_ui(bx + pad, by + px(216, scale), &size_text, 0x475569, 11.5 * scale, false, 1.0);
 
-                crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Export", true, crate::ui::rect::contains(lay.ok_r, m), scale);
+                crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Render", true, crate::ui::rect::contains(lay.ok_r, m), scale);
                 crate::ui::widgets::draw_button_ex(canvas, lay.cancel_r, "Cancel", false, crate::ui::rect::contains(lay.cancel_r, m), scale);
             }
             if let Some((done, total, label)) = self.pub_export_progress() {

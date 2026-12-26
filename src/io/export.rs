@@ -1,10 +1,12 @@
-//! Xuất ảnh PNG (DEFLATE thuần Rust), tọa độ cấu trúc, bảng CSV và hộp thoại lưu gốc của HĐH.
+//! Xuất ảnh PNG (DEFLATE thuần Rust), vector SVG/EPS, 3D glTF 2.0 (.glb), tọa độ cấu trúc, bảng CSV và hộp thoại lưu gốc của HĐH.
 
 pub(crate) mod coords;
 pub(crate) mod csv;
 pub(crate) mod cube;
+pub(crate) mod glb;
 pub(crate) mod png;
 pub(crate) mod save_dialog;
+pub(crate) mod vector;
 
 pub(crate) use coords::save_structure;
 #[cfg(test)]
@@ -16,6 +18,13 @@ pub(crate) use csv::{save_trajectory_csv, save_uvvis_csv, save_vibrations_csv};
 pub(crate) use cube::format_cube;
 pub(crate) use cube::save_cube;
 #[cfg(test)]
+pub(crate) use glb::encode_glb;
+pub(crate) use glb::save_glb;
+#[cfg(test)]
 pub(crate) use png::{encode_png, encode_png_rgb16, encode_png_rgba16, encode_png_rgba8, encode_pub_png};
 pub(crate) use png::{save_png, save_pub_png};
 pub(crate) use save_dialog::{pick_open_field_path, pick_open_file_path, pick_save_path, SaveDialog};
+pub(crate) use vector::{
+    save_eps, save_svg, ExportArrow, ExportAtom, ExportBg, ExportBond, ExportBondKind,
+    ExportScene, ExportSurface,
+};
