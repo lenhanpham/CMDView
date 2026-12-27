@@ -5,8 +5,8 @@ use crate::chem::basis::{Spin, Wavefunction};
 use crate::chem::esp::EspEvaluator;
 use crate::chem::grid::{FieldKind, ScalarGrid, ANG_TO_BOHR};
 use crate::chem::orbital_eval::{
-    auto_grid_spec, eval_density_from_orbitals_on_grid, eval_density_matrix_on_grid,
-    eval_orbital_on_grid, EvalControl, GridQuality,
+    auto_grid_spec, auto_orbital_grid_spec, eval_density_from_orbitals_on_grid,
+    eval_density_matrix_on_grid, eval_orbital_on_grid, EvalControl, GridQuality,
 };
 use crate::chem::Atom;
 use crate::surface::{
@@ -316,7 +316,7 @@ impl FieldState {
         let ctrl_bg = ctrl.clone();
         let (tx, rx) = mpsc::channel();
         let job_label = format!("Computing {label} ({})...", quality.label());
-        let spec = auto_grid_spec(&wf.coords_bohr, quality);
+        let spec = auto_orbital_grid_spec(&wf, mo_idx, quality);
         #[cfg(feature = "gpu")]
         let gpu_dev = self.gpu_compute.clone();
         std::thread::spawn(move || {

@@ -66,27 +66,8 @@ pub(crate) struct GridSpec {
     pub(crate) dims: [usize; 3],
 }
 
-/// Build an orthogonal grid covering the molecule bounding box + 5.0 Bohr padding,
-/// capped at 8,000,000 grid points.
-pub(crate) fn auto_grid_spec(coords_bohr: &[[f64; 3]], quality: GridQuality) -> GridSpec {
-    let mut mn = [f64::INFINITY; 3];
-    let mut mx = [f64::NEG_INFINITY; 3];
-    for p in coords_bohr {
-        for c in 0..3 {
-            mn[c] = mn[c].min(p[c]);
-            mx[c] = mx[c].max(p[c]);
-        }
-    }
-    if !mn[0].is_finite() {
-        mn = [-2.0; 3];
-        mx = [2.0; 3];
-    }
-    let pad = 5.0_f64;
-    for c in 0..3 {
-        mn[c] -= pad;
-        mx[c] += pad;
-    }
-
+/// Build an orthogonal grid from explicit `[mn, mx]` Bohr bounds, capped at 8,000,000 grid points.
+fn grid_spec_from_bounds(mn: [f64; 3], mx: [f64; 3], quality: GridQuality) -> GridSpec {
     let mut step = quality.step_bohr();
     let mut dims = [0usize; 3];
     for c in 0..3 {
@@ -112,6 +93,116 @@ pub(crate) fn auto_grid_spec(coords_bohr: &[[f64; 3]], quality: GridQuality) -> 
         axes: [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
         dims,
     }
+}
+
+/// Build an orthogonal grid covering the molecule bounding box + 5.0 Bohr padding,
+/// capped at 8,000,000 grid points.
+pub(crate) fn auto_grid_spec(coords_bohr: &[[f64; 3]], quality: GridQuality) -> GridSpec {
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for p in coords_bohr {
+        for c in 0..3 {
+            mn[c] = mn[c].min(p[c]);
+            mx[c] = mx[c].max(p[c]);
+        }
+    }
+    if !mn[0].is_finite() {
+        mn = [-2.0; 3];
+        mx = [2.0; 3];
+    }
+    let pad = 5.0_f64;
+    for c in 0..3 {
+        mn[c] -= pad;
+        mx[c] += pad;
+    }
+    grid_spec_from_bounds(mn, mx, quality)
+}
+
+/// Build an orbital-aware orthogonal grid sized to the radial reach of the active basis shells
+/// in molecular orbital `mo_idx` (expanding beyond 5.0 Bohr for diffuse / Rydberg orbitals while
+/// keeping compact orbitals tight).
+pub(crate) fn auto_orbital_grid_spec(
+    wf: &Wavefunction,
+    mo_idx: usize,
+    quality: GridQuality,
+) -> GridSpec {
+    let Some(mo) = wf.orbitals.get(mo_idx) else {
+        return auto_grid_spec(&wf.coords_bohr, quality);
+    };
+    if mo.coefs.len() != wf.nbf {
+        return auto_grid_spec(&wf.coords_bohr, quality);
+    }
+
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for p in &wf.coords_bohr {
+        for c in 0..3 {
+            mn[c] = mn[c].min(p[c]);
+            mx[c] = mx[c].max(p[c]);
+        }
+    }
+    if !mn[0].is_finite() {
+        mn = [-2.0; 3];
+        mx = [2.0; 3];
+    }
+    const BASE_PAD: f64 = 5.0;
+    const MAX_REACH: f64 = 20.0;
+    const SAMPLE_DR: f64 = 0.25;
+    for c in 0..3 {
+        mn[c] -= BASE_PAD;
+        mx[c] += BASE_PAD;
+    }
+
+    let offs = shell_offsets(&wf.shells);
+    let mut active: Vec<(&Shell, f64, f64)> = Vec::with_capacity(wf.shells.len());
+    let mut max_shell_peak = 0.0_f64;
+    for (sh, &off) in wf.shells.iter().zip(&offs) {
+        let slice = &mo.coefs[off..off + sh.nbf()];
+        let l2: f64 = slice.iter().map(|&c| c * c).sum::<f64>().sqrt();
+        let w = 1.25 * l2;
+        if w <= 1e-4 {
+            continue;
+        }
+        let r_cap = sh.cutoff_r2.sqrt().min(MAX_REACH + 2.0);
+        let steps = (r_cap / SAMPLE_DR).ceil() as usize;
+        let l_i = sh.l as i32;
+        let mut peak = 0.0_f64;
+        for s in 0..=steps {
+            let r = s as f64 * SAMPLE_DR;
+            let amp = w * r.powi(l_i) * sh.eval_radial(r * r).abs();
+            if amp > peak {
+                peak = amp;
+            }
+        }
+        if peak > max_shell_peak {
+            max_shell_peak = peak;
+        }
+        active.push((sh, w, r_cap));
+    }
+
+    if max_shell_peak > 1e-9 {
+        let tail_thresh = (max_shell_peak * 0.018).clamp(3.5e-4, 1.5e-3);
+        for &(sh, w, r_cap) in &active {
+            let steps = (r_cap / SAMPLE_DR).ceil() as usize;
+            let l_i = sh.l as i32;
+            let mut r_last = 0.0_f64;
+            for s in (0..=steps).rev() {
+                let r = s as f64 * SAMPLE_DR;
+                let amp = w * r.powi(l_i) * sh.eval_radial(r * r).abs();
+                if amp >= tail_thresh {
+                    r_last = r;
+                    break;
+                }
+            }
+            let reach = (r_last + 1.0).clamp(BASE_PAD, MAX_REACH);
+            for c in 0..3 {
+                mn[c] = mn[c].min(sh.center[c] - reach);
+                mx[c] = mx[c].max(sh.center[c] + reach);
+            }
+        }
+    }
+
+    grid_spec_from_bounds(mn, mx, quality)
 }
 
 fn shell_offsets(shells: &[Shell]) -> Vec<usize> {

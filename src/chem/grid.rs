@@ -278,7 +278,13 @@ impl ScalarGrid {
                         note: format!("Suggested PARCHG iso = {} (80% enclosed density)", fmt_iso_short(iso)),
                     }
                 } else {
-                    // Molecular orbital ψ (bohr^-3/2): enclose 85% of |ψ|² and check normalization ∫|ψ|² dV
+                    // Molecular orbital ψ (bohr^-3/2):
+                    // 1) Base contour encloses 80% of |ψ|² (sharper lobe definition than 85% while keeping
+                    //    delocalized/multi-center lobes visible).
+                    // 2) Diffuse-halo guard prevents large-volume low-amplitude 4πr² mist from pulling
+                    //    valence orbital contours down near zero.
+                    // 3) Non-periodic boundary-closure floor keeps the suggested contour strictly above
+                    //    the grid's outer face amplitude so lobes never slice open against the box walls.
                     let sum_sq: f64 = self
                         .data
                         .iter()
@@ -289,10 +295,40 @@ impl ScalarGrid {
                         })
                         .sum();
                     let norm = sum_sq * self.voxel_volume();
-                    let iso = clamp_visible(
+                    let base_iso = clamp_visible(
                         iso_for_fraction(&self.data, 0.85, |a| a * a).unwrap_or(0.03),
                     );
-                    let note = if norm > 1e-4 && norm < 0.80 {
+                    let diffuse_floor = (max_abs * 0.065).min(0.022);
+                    let mut iso = if diffuse_floor < max_abs * 0.80 {
+                        base_iso.max(diffuse_floor)
+                    } else {
+                        base_iso
+                    };
+
+                    let mut boundary_lifted = false;
+                    let mut bmax = 0.0_f32;
+                    if !self.periodic && self.dims.iter().all(|&d| d >= 3) {
+                        bmax = self.max_boundary_abs();
+                        if bmax >= iso * 0.95 && bmax < max_abs * 0.95 {
+                            let safe = if bmax * 1.12 <= max_abs * 0.82 {
+                                bmax * 1.12
+                            } else {
+                                0.5 * (bmax + max_abs)
+                            };
+                            if safe > iso {
+                                iso = safe;
+                                boundary_lifted = true;
+                            }
+                        }
+                    }
+
+                    let note = if boundary_lifted {
+                        format!(
+                            "Suggested MO iso = {} bohr^-3/2 (raised above box boundary {} to avoid clipped lobes; int |psi|^2 dV = {norm:.2})",
+                            fmt_iso_short(iso),
+                            fmt_iso_short(bmax),
+                        )
+                    } else if norm > 1e-4 && norm < 0.80 {
                         format!(
                             "Suggested MO iso = {} bohr^-3/2 (85% |psi|^2; int |psi|^2 dV = {norm:.2} < 1 — box may clip tail)",
                             fmt_iso_short(iso)
@@ -494,6 +530,45 @@ impl ScalarGrid {
     #[inline]
     pub(crate) fn max_abs(&self) -> f32 {
         self.min_val.abs().max(self.max_val.abs())
+    }
+
+    /// Maximum finite `|value|` across the 6 outer boundary faces of this grid in O(N^(2/3)) time.
+    pub(crate) fn max_boundary_abs(&self) -> f32 {
+        let [nx, ny, nz] = self.dims;
+        if nx == 0 || ny == 0 || nz == 0 || self.data.len() < nx * ny * nz {
+            return 0.0;
+        }
+        let mut bmax = 0.0_f32;
+        let mut upd = |v: f32| {
+            if v.is_finite() {
+                let a = v.abs();
+                if a > bmax {
+                    bmax = a;
+                }
+            }
+        };
+        for i in [0, nx - 1] {
+            for j in 0..ny {
+                for k in 0..nz {
+                    upd(self.value(i, j, k));
+                }
+            }
+        }
+        for j in [0, ny - 1] {
+            for i in 0..nx {
+                for k in 0..nz {
+                    upd(self.value(i, j, k));
+                }
+            }
+        }
+        for k in [0, nz - 1] {
+            for i in 0..nx {
+                for j in 0..ny {
+                    upd(self.value(i, j, k));
+                }
+            }
+        }
+        bmax
     }
 
     /// Convert fractional voxel coordinates `(fx, fy, fz)` to Bohr position.

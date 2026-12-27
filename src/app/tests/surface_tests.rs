@@ -1681,3 +1681,259 @@ fn remove_loaded_field_updates_surfaces_mappings_and_indices_safely() {
     let mut canvas = Canvas { px: &mut px, buf: &mut buf, w: 840, h: 620 };
     app.paint_surfaces(&mut canvas, 1.0);
 }
+
+#[test]
+fn orbital_suggested_iso_and_box_produce_closed_full_shape_lobes() {
+    use crate::chem::basis::{Orbital, Shell, ShellConvention, Spin, Wavefunction};
+    use crate::chem::orbital_eval::GridQuality;
+    use crate::chem::Atom;
+    use crate::surface::extract::extract_surface_meshes;
+    use crate::surface::{LobeMode, SurfaceMesh};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // Count open boundary edges across each extracted SurfaceMesh independently.
+    // A complete, un-clipped 3D orbital lobe is a closed surface (`open_edges == 0`);
+    // any lobe sliced open by the grid box boundary leaves single-incident boundary edges (`cnt == 1`).
+    let count_open_boundary_edges = |meshes: &[SurfaceMesh]| -> usize {
+        let mut open = 0usize;
+        for m in meshes {
+            let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::new();
+            for &[a, b, c] in &m.tri {
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let key = (u.min(v), u.max(v));
+                    *edge_counts.entry(key).or_insert(0) += 1;
+                }
+            }
+            open += edge_counts.values().filter(|&&cnt| cnt % 2 != 0).count();
+        }
+        open
+    };
+
+    // 1. Diffuse d_xz orbital from a wavefunction (alpha = 0.023 Bohr^-2, radial peak at ~6.6 Bohr,
+    //    modeled on diffuse transition-metal / RASSCF basis sets) vs. a compact d_xz orbital (alpha = 0.65)
+    //    in the exact same wavefunction.
+    let mut app = load_xyz("1\n\nNb 0.0 0.0 0.0\n");
+    let sh_compact = Shell::new(
+        [0.0, 0.0, 0.0],
+        2,
+        true,
+        ShellConvention::MoldenStandard,
+        vec![0.65],
+        &[1.0],
+        true,
+        true,
+    );
+    let sh_diffuse = Shell::new(
+        [0.0, 0.0, 0.0],
+        2,
+        true,
+        ShellConvention::MoldenStandard,
+        vec![0.023],
+        &[1.0],
+        true,
+        true,
+    );
+    let nbf = sh_compact.nbf() + sh_diffuse.nbf();
+    assert_eq!(nbf, 10);
+    // Pure d shell ordering: d0, d+1 (xz), d-1 (yz), d+2 (x^2-y^2), d-2 (xy)
+    let mut c_diffuse_mo = vec![0.0; nbf];
+    c_diffuse_mo[5 + 1] = 1.0; // diffuse d_xz
+    let mut c_compact_mo = vec![0.0; nbf];
+    c_compact_mo[1] = 1.0; // compact d_xz
+
+    let wf = Wavefunction {
+        atoms: vec![Atom {
+            s: "Nb".into(),
+            p: [0.0, 0.0, 0.0],
+        }],
+        coords_bohr: vec![[0.0, 0.0, 0.0]],
+        nuclear_charges: vec![41.0],
+        shells: vec![sh_compact, sh_diffuse],
+        nbf,
+        n_alpha: 1,
+        n_beta: 0,
+        unrestricted: false,
+        orbitals: vec![
+            Orbital {
+                index_1based: 1,
+                energy_eh: -0.12,
+                occ: 1.0,
+                spin: Spin::Alpha,
+                sym: "a'".into(),
+                coefs: c_diffuse_mo,
+            },
+            Orbital {
+                index_1based: 2,
+                energy_eh: -0.35,
+                occ: 1.0,
+                spin: Spin::Alpha,
+                sym: "a'".into(),
+                coefs: c_compact_mo,
+            },
+        ],
+        densities: Vec::new(),
+    };
+
+    app.fields.wavefunction = Some(Arc::new(wf));
+    app.fields.grid_quality = GridQuality::Coarse;
+
+    // Request diffuse MO 0 end-to-end through FieldManager::request_orbital
+    assert!(app.fields.request_orbital(0, true, app.mol.origin));
+    let t0 = Instant::now();
+    while app.fields.active_job.is_some() && t0.elapsed() < Duration::from_secs(10) {
+        let _ = app.fields.poll_job(app.mol.origin);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.fields.grids.len(), 1);
+    assert_eq!(app.fields.surfaces.len(), 1);
+    let diff_grid = &app.fields.grids[0];
+    let diff_surf = &app.fields.surfaces[0];
+    let diff_span_x = (diff_grid.dims[0] - 1) as f64 * diff_grid.axes[0][0];
+    let diff_norm: f64 = diff_grid
+        .data
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        * diff_grid.voxel_volume();
+    assert!(
+        diff_span_x >= 24.0,
+        "diffuse d-orbital grid span ({diff_span_x:.2} Bohr) must auto-expand beyond fixed 10 Bohr box"
+    );
+    assert!(
+        diff_norm >= 0.94,
+        "diffuse d-orbital box should capture >= 94% of |psi|^2 (got {diff_norm:.3})"
+    );
+    assert_eq!(
+        diff_surf.meshes.len(),
+        2,
+        "both (+) and (-) lobes of diffuse d_xz orbital must be extracted"
+    );
+    let open_diff = count_open_boundary_edges(&diff_surf.meshes);
+    assert_eq!(
+        open_diff, 0,
+        "diffuse d_xz orbital lobes must be closed full-shape 3D meshes (got {open_diff} open boundary edges at iso={})",
+        diff_surf.iso
+    );
+
+    // Compact MO 1 in the same wavefunction must keep a tight evaluation box (not bloated by MO 0's diffuse shell)
+    assert!(app.fields.request_orbital(1, false, app.mol.origin));
+    let t1 = Instant::now();
+    while app.fields.active_job.is_some() && t1.elapsed() < Duration::from_secs(10) {
+        let _ = app.fields.poll_job(app.mol.origin);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let comp_grid = &app.fields.grids[1];
+    let comp_span_x = (comp_grid.dims[0] - 1) as f64 * comp_grid.axes[0][0];
+    assert!(
+        comp_span_x <= 15.0,
+        "compact d-orbital grid span ({comp_span_x:.2} Bohr) should stay tight for crisp resolution"
+    );
+
+    // 2. Fixed pre-computed Cube-style orbital grid whose outer p_z tail reaches the box walls:
+    //    suggested isovalue must stay safely above the box-wall amplitude so lobes close in full shape.
+    let n = 25usize;
+    let step = 0.26f64;
+    let half = (n as f64 - 1.0) * 0.5 * step; // [-3.12, +3.12] Bohr tight box
+    let mut tight_pz = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        let x = -half + i as f64 * step;
+        for j in 0..n {
+            let y = -half + j as f64 * step;
+            for k in 0..n {
+                let z = -half + k as f64 * step;
+                let r2 = x * x + y * y + z * z;
+                tight_pz.push((0.32 * z * (-0.18 * r2).exp()) as f32);
+            }
+        }
+    }
+    let tight_grid = ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        tight_pz,
+        FieldKind::Orbital,
+        "Tight Cube MO".into(),
+        false,
+    );
+    let raw_iso85 = crate::chem::grid::iso_for_fraction(&tight_grid.data, 0.85, |a| a * a).unwrap();
+    let raw_clipped_meshes = extract_surface_meshes(&tight_grid, raw_iso85, LobeMode::Both, [0.0; 3]);
+    assert!(
+        count_open_boundary_edges(&raw_clipped_meshes) > 0,
+        "raw 85% quantile ({raw_iso85}) on tight box should slice lobes open"
+    );
+    let tight_sugg = tight_grid.suggest_isovalue();
+    assert!(tight_sugg.note.contains("clip"));
+    let tight_meshes = extract_surface_meshes(&tight_grid, tight_sugg.iso, LobeMode::Both, [0.0; 3]);
+    assert_eq!(tight_meshes.len(), 2, "both (+) and (-) p_z lobes must appear");
+    let open_tight = count_open_boundary_edges(&tight_meshes);
+    assert_eq!(
+        open_tight, 0,
+        "tight-box orbital suggested iso ({}) must prevent sliced-open boundary holes (got {open_tight} open edges)",
+        tight_sugg.iso
+    );
+
+    // 3. Valence p_x orbital surrounded by a large-volume low-amplitude diffuse Rydberg mist:
+    //    4*pi*r^2 volume weight of the 0.004 mist must not drag suggested iso down into the mist
+    //    (which would swallow the (-) lobe and bloat into a featureless sphere).
+    let nm = 45usize;
+    let step_m = 0.60f64;
+    let half_m = (nm as f64 - 1.0) * 0.5 * step_m; // [-13.2, +13.2] Bohr
+    let mut mist_px = Vec::with_capacity(nm * nm * nm);
+    for i in 0..nm {
+        let x = -half_m + i as f64 * step_m;
+        for j in 0..nm {
+            let y = -half_m + j as f64 * step_m;
+            for k in 0..nm {
+                let z = -half_m + k as f64 * step_m;
+                let r2 = x * x + y * y + z * z;
+                let val = 0.45 * x * (-0.45 * r2).exp() + 0.0045 * (-0.012 * r2).exp();
+                mist_px.push(val as f32);
+            }
+        }
+    }
+    let mist_grid = ScalarGrid::new(
+        [-half_m, -half_m, -half_m],
+        [[step_m, 0.0, 0.0], [0.0, step_m, 0.0], [0.0, 0.0, step_m]],
+        [nm, nm, nm],
+        mist_px,
+        FieldKind::Orbital,
+        "Valence + Diffuse Mist MO".into(),
+        false,
+    );
+    let mist_sugg = mist_grid.suggest_isovalue();
+    assert!(
+        mist_sugg.iso >= 0.010,
+        "suggested iso ({}) must stay above the 0.0045 diffuse mist floor",
+        mist_sugg.iso
+    );
+    let mist_meshes = extract_surface_meshes(&mist_grid, mist_sugg.iso, LobeMode::Both, [0.0; 3]);
+    assert_eq!(mist_meshes.len(), 2, "both (+) and (-) p_x lobes must remain distinct above diffuse mist");
+    assert_eq!(count_open_boundary_edges(&mist_meshes), 0);
+
+    // 4. Real-world RASSCF Molden orbital (`tests/orbitals/22.rasscf.molden`, MO 56 / 56a' on NbSi3
+    //    with diffuse ANO-RCC shells): previously sliced open with >200 boundary edges under fixed 5 Bohr
+    //    box + 85% quantile; must now render as complete closed 3D lobes (`open_edges == 0`).
+    let molden_txt = std::fs::read_to_string("tests/orbitals/22.rasscf.molden").unwrap();
+    let rwf = crate::io::volumetric::molden::parse_molden_str(&molden_txt).unwrap();
+    let mi = 55usize; // MO 56 (56a')
+    let new_spec = crate::chem::orbital_eval::auto_orbital_grid_spec(&rwf, mi, GridQuality::Coarse);
+    let new_g = crate::chem::orbital_eval::eval_orbital_on_grid(
+        &rwf,
+        mi,
+        new_spec,
+        "MO 56 56a'".into(),
+        None,
+    )
+    .unwrap();
+    let new_sugg = new_g.suggest_isovalue();
+    let new_m = extract_surface_meshes(&new_g, new_sugg.iso, LobeMode::Both, [0.0; 3]);
+    assert_eq!(new_m.len(), 2, "MO 56 should extract both (+) and (-) lobes");
+    assert_eq!(
+        count_open_boundary_edges(&new_m),
+        0,
+        "22.rasscf MO 56 should have zero sliced-open boundary edges at iso={}",
+        new_sugg.iso
+    );
+}
