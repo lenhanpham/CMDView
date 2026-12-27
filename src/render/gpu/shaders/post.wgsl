@@ -120,16 +120,17 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
 
     let scene = textureLoad(t_color, px, 0);
     let d0 = textureLoad(t_depth, px, 0);
-    let bg = eval_bg(in.uv, use_pbr);
+    let bg_srgb = eval_bg(in.uv, false);
 
     if (d0 >= 0.9999 && scene.a <= 0.001) {
-        return bg;
+        return bg_srgb;
     }
 
     var rgb = scene.rgb;
     var alpha = scene.a;
 
     if (use_pbr) {
+        let bg = eval_bg(in.uv, true);
         // 1. Depth-based 12-tap Vogel-disk Screen-Space Ambient Occlusion (in linear HDR space)
         if (use_ao && d0 < 0.9999) {
             let vz0 = depth_to_vz(d0);
@@ -242,23 +243,33 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
                 }
             }
         }
+
+        // Always output perceptual sRGB [0..1] into the 16-bit float post/accum buffer so
+        // post-tonemap Headlight surfaces, RGSS sample accumulation, and FXAA behave identically.
+        rgb = linear_to_srgb_vec(rgb);
     } else if (alpha < 0.999) {
         // Legacy Headlight mode: composite transparent scene edges over sRGB background
-        rgb = rgb + bg.rgb * (1.0 - alpha);
-        alpha = max(alpha, bg.a);
+        rgb = rgb + bg_srgb.rgb * (1.0 - alpha);
+        alpha = max(alpha, bg_srgb.a);
     }
 
     return vec4<f32>(rgb, alpha);
 }
 
-fn fxaa_luma(c: vec3<f32>, use_pbr: bool) -> f32 {
-    let cl = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let srgb = select(cl, linear_to_srgb_vec(cl), use_pbr);
-    return dot(srgb, vec3<f32>(0.299, 0.587, 0.114));
+@fragment
+fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(u_post.view.x), i32(u_post.view.y));
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+    return load_color_clamped(px, dims);
 }
 
-fn load_luma(p: vec2<i32>, dims: vec2<i32>, use_pbr: bool) -> f32 {
-    return fxaa_luma(load_color_clamped(p, dims).rgb, use_pbr);
+fn fxaa_luma(c: vec3<f32>) -> f32 {
+    let cl = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return dot(cl, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn load_luma(p: vec2<i32>, dims: vec2<i32>) -> f32 {
+    return fxaa_luma(load_color_clamped(p, dims).rgb);
 }
 
 @fragment
@@ -266,7 +277,6 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u_post.view.x), i32(u_post.view.y));
     let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
     let flags = u32(u_post.misc.z + 0.5);
-    let use_pbr = (flags & 1u) != 0u;
     let target_is_srgb = (flags & 16u) != 0u;
     let use_fxaa = (flags & 32u) != 0u;
 
@@ -276,21 +286,21 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
 
     // Contour-tracing FXAA 3.11 on single-sample frames (active in both Headlight and PBR modes)
     if (use_fxaa) {
-        let l_m = fxaa_luma(col, use_pbr);
-        let l_n = load_luma(px + vec2<i32>( 0, -1), dims, use_pbr);
-        let l_s = load_luma(px + vec2<i32>( 0,  1), dims, use_pbr);
-        let l_w = load_luma(px + vec2<i32>(-1,  0), dims, use_pbr);
-        let l_e = load_luma(px + vec2<i32>( 1,  0), dims, use_pbr);
+        let l_m = fxaa_luma(col);
+        let l_n = load_luma(px + vec2<i32>( 0, -1), dims);
+        let l_s = load_luma(px + vec2<i32>( 0,  1), dims);
+        let l_w = load_luma(px + vec2<i32>(-1,  0), dims);
+        let l_e = load_luma(px + vec2<i32>( 1,  0), dims);
 
         let l_min = min(l_m, min(min(l_n, l_s), min(l_w, l_e)));
         let l_max = max(l_m, max(max(l_n, l_s), max(l_w, l_e)));
         let l_range = l_max - l_min;
 
         if (l_range >= max(0.0312, l_max * 0.125)) {
-            let l_nw = load_luma(px + vec2<i32>(-1, -1), dims, use_pbr);
-            let l_ne = load_luma(px + vec2<i32>( 1, -1), dims, use_pbr);
-            let l_sw = load_luma(px + vec2<i32>(-1,  1), dims, use_pbr);
-            let l_se = load_luma(px + vec2<i32>( 1,  1), dims, use_pbr);
+            let l_nw = load_luma(px + vec2<i32>(-1, -1), dims);
+            let l_ne = load_luma(px + vec2<i32>( 1, -1), dims);
+            let l_sw = load_luma(px + vec2<i32>(-1,  1), dims);
+            let l_se = load_luma(px + vec2<i32>( 1,  1), dims);
 
             let edge_h = abs((l_nw + l_ne) - 2.0 * l_n)
                 + 2.0 * abs((l_w + l_e) - 2.0 * l_m)
@@ -327,13 +337,13 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
                 if (!done_n) {
                     off_n = off_n + st;
                     let pn = px - tang * off_n;
-                    end_n = 0.5 * (load_luma(pn, dims, use_pbr) + load_luma(pn + perp, dims, use_pbr)) - l_edge_avg;
+                    end_n = 0.5 * (load_luma(pn, dims) + load_luma(pn + perp, dims)) - l_edge_avg;
                     done_n = abs(end_n) >= grad_scaled;
                 }
                 if (!done_p) {
                     off_p = off_p + st;
                     let pp = px + tang * off_p;
-                    end_p = 0.5 * (load_luma(pp, dims, use_pbr) + load_luma(pp + perp, dims, use_pbr)) - l_edge_avg;
+                    end_p = 0.5 * (load_luma(pp, dims) + load_luma(pp + perp, dims)) - l_edge_avg;
                     done_p = abs(end_p) >= grad_scaled;
                 }
                 if (done_n && done_p) {
@@ -364,14 +374,8 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Encode for the swapchain format:
-    // - In PBR mode, `col` is linear [0..1]: convert to sRGB only if swapchain is non-sRGB.
-    // - In legacy Headlight mode, `col` is already sRGB [0..1]: convert to linear only if swapchain IS sRGB.
-    if (use_pbr) {
-        if (!target_is_srgb) {
-            col = linear_to_srgb_vec(col);
-        }
-    } else if (target_is_srgb) {
+    // `hdr_accum` always stores perceptual sRGB [0..1]: convert to linear only for sRGB swapchains.
+    if (target_is_srgb) {
         col = srgb_to_linear_vec(col);
     }
 

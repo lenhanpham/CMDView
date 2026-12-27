@@ -21,6 +21,7 @@ pub(crate) struct PostPipelines {
     pub(crate) bgl: wgpu::BindGroupLayout,
     pub(crate) post_replace: wgpu::RenderPipeline,
     pub(crate) post_accum: wgpu::RenderPipeline,
+    pub(crate) blit_accum: wgpu::RenderPipeline,
     pub(crate) present: wgpu::RenderPipeline,
     pub(crate) uniform_buf: wgpu::Buffer,
 }
@@ -106,6 +107,19 @@ impl PostPipelines {
             cache: None,
         });
 
+        let accum_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Constant,
+                dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Constant,
+                dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                operation: wgpu::BlendOperation::Add,
+            },
+        });
+
         // Running-average progressive accumulation: dst = c * src + (1 - c) * dst via set_blend_constant(c)
         let post_accum = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("CMDView Post Accum Pipeline"),
@@ -122,18 +136,33 @@ impl PostPipelines {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: hdr_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Constant,
-                            dst_factor: wgpu::BlendFactor::OneMinusConstant,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Constant,
-                            dst_factor: wgpu::BlendFactor::OneMinusConstant,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
+                    blend: accum_blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let blit_accum = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("CMDView Blit Accum Pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_blit"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: accum_blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -185,6 +214,7 @@ impl PostPipelines {
             bgl,
             post_replace,
             post_accum,
+            blit_accum,
             present,
             uniform_buf,
         })

@@ -549,6 +549,314 @@ mod gpu_unit_tests {
     }
 
     #[test]
+    fn gpu_headlight_orbital_surfaces_stay_invariant_across_atom_bond_materials() {
+        use crate::app::tests::load_xyz;
+        use crate::chem::grid::{FieldKind, ScalarGrid, ANG_TO_BOHR};
+        use crate::render::gpu::{create_headless_device, GpuRenderer};
+        use crate::render::material::{LightPreset, MaterialPreset, RenderSettings};
+        use crate::render::mesh_raster::{MeshMaterial, OutlineSpec};
+        use crate::render::scene::{IsoPreviewSpec, SurfaceDraw};
+
+        let Some((device, queue, tier)) = create_headless_device() else {
+            eprintln!("SKIP: no headless wgpu adapter available");
+            return;
+        };
+        eprintln!("Running orbital material invariance test on {tier:?}");
+
+        let (w, h) = (160u32, 160u32);
+        let mut renderer = GpuRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            tier,
+        )
+        .expect("GpuRenderer creation failed");
+
+        // Place atoms/bond strictly in the lower half (world y < 0 => screen y > h/2)
+        // and orbital lobes strictly in the upper half (world y > 0 => screen y < h/2).
+        let mut app = load_xyz("2\n\nFe -0.75 0.0 0.0\nC 0.75 0.0 0.0\n");
+        app.mol.atoms[0].p = [-0.75, -2.0, 0.0];
+        app.mol.atoms[1].p = [0.75, -2.0, 0.0];
+        app.view.size = 4.2;
+        app.scene_cache.revs.geometry += 1;
+        app.view.show_menu = false;
+        app.view.axes = false;
+        app.render_settings = RenderSettings::default();
+        assert_eq!(app.render_settings.light_preset, LightPreset::Headlight);
+        assert!(app.render_settings.camera_fixed_lights);
+
+        // Curved front lobe (+, blue #2563eb) and slightly offset back lobe (-, red #dc2626) in upper half
+        let pos_a = [
+            [-1.8f32, 1.0, 0.3],
+            [0.4, 1.0, 0.5],
+            [0.4, 2.8, 0.2],
+            [-1.8, 2.8, 0.1],
+        ];
+        let nrm_a = [
+            [-0.45f32, -0.35, 0.82],
+            [0.30, -0.30, 0.91],
+            [0.35, 0.40, 0.85],
+            [-0.40, 0.45, 0.80],
+        ];
+        let pos_b = [
+            [-0.4f32, 1.1, -0.4],
+            [1.8, 1.1, -0.2],
+            [1.8, 2.9, -0.3],
+            [-0.4, 2.9, -0.5],
+        ];
+        let nrm_b = [
+            [-0.30f32, -0.40, 0.87],
+            [0.45, -0.35, 0.82],
+            [0.40, 0.45, 0.80],
+            [-0.35, 0.40, 0.85],
+        ];
+        let tri = [[0u32, 1, 2], [0, 2, 3]];
+        let col_pos = [0x2563ebu32];
+        let col_neg = [0xdc2626u32];
+
+        let base_mat = MeshMaterial {
+            opacity: 0.85,
+            ambient: 0.32,
+            diffuse: 0.68,
+            specular: 0.35,
+            shininess: 12.0,
+            rim_strength: 0.15,
+            cel_bands: 0,
+            flat_shading: false,
+            all_layers: false,
+            mesh_overlay: false,
+            surface_id: 1,
+        };
+
+        let upper_rows = (h / 2 - 10) as usize;
+        let upper_end = upper_rows * (w as usize);
+        let lower_start = ((h / 2 + 10) as usize) * (w as usize);
+
+        let assert_upper_matches =
+            |mode_label: &str, mat_label: &str, min_px: usize, base_px: &[u32], test_px: &[u32]| {
+                let non_white = base_px[..upper_end].iter().filter(|&&c| c != 0xffffff).count();
+                assert!(
+                    non_white >= min_px,
+                    "{mode_label}: upper half must contain visible surface pixels (got {non_white}, min {min_px})"
+                );
+                for idx in 0..upper_end {
+                    let a = base_px[idx];
+                    let b = test_px[idx];
+                    let dr = (((a >> 16) & 255) as i32 - ((b >> 16) & 255) as i32).abs();
+                    let dg = (((a >> 8) & 255) as i32 - ((b >> 8) & 255) as i32).abs();
+                    let db = ((a & 255) as i32 - (b & 255) as i32).abs();
+                    assert!(
+                        dr <= 1 && dg <= 1 && db <= 1,
+                        "{mode_label} ({mat_label}): pixel ({}, {}) changed from #{a:06x} (Plastic) to #{b:06x}",
+                        idx % (w as usize),
+                        idx / (w as usize),
+                    );
+                }
+            };
+
+        let presets_to_check = [
+            ("Metal", MaterialPreset::Metal, false),
+            ("Gold", MaterialPreset::Gold, false),
+            ("Glass", MaterialPreset::Glass, false),
+            ("Toon", MaterialPreset::Toon, false),
+            ("Flat", MaterialPreset::Flat, false),
+            ("Auto-Metal", MaterialPreset::Plastic, true),
+        ];
+
+        // Check 1: FrontLayer semi-transparent orbital (default orbital opacity = 0.85) + outline, 1spp & 5spp
+        let front_draws = [
+            SurfaceDraw {
+                pos: &pos_a,
+                nrm: &nrm_a,
+                tri: &tri,
+                colors: &col_pos,
+                material: base_mat,
+                outline: OutlineSpec {
+                    enabled: true,
+                    width_px: 1.5,
+                    color: 0x1e293b,
+                },
+                wireframe: false,
+                dots: false,
+            },
+            SurfaceDraw {
+                pos: &pos_b,
+                nrm: &nrm_b,
+                tri: &tri,
+                colors: &col_neg,
+                material: MeshMaterial {
+                    surface_id: 2,
+                    ..base_mat
+                },
+                outline: OutlineSpec::default(),
+                wireframe: false,
+                dots: false,
+            },
+        ];
+
+        // Check 2: AllLayers (WBOIT) overlapping semi-transparent orbital lobes
+        let oit_mat = MeshMaterial {
+            all_layers: true,
+            ..base_mat
+        };
+        let oit_draws = [
+            SurfaceDraw {
+                pos: &pos_a,
+                nrm: &nrm_a,
+                tri: &tri,
+                colors: &col_pos,
+                material: oit_mat,
+                outline: OutlineSpec::default(),
+                wireframe: false,
+                dots: false,
+            },
+            SurfaceDraw {
+                pos: &pos_b,
+                nrm: &nrm_b,
+                tri: &tri,
+                colors: &col_neg,
+                material: oit_mat,
+                outline: OutlineSpec::default(),
+                wireframe: false,
+                dots: false,
+            },
+        ];
+
+        // Check 3: Wireframe (Mesh) & Check 4: Dots surface modes
+        let wire_draws = [SurfaceDraw {
+            pos: &pos_a,
+            nrm: &nrm_a,
+            tri: &tri,
+            colors: &col_pos,
+            material: base_mat,
+            outline: OutlineSpec::default(),
+            wireframe: true,
+            dots: false,
+        }];
+        let dot_draws = [SurfaceDraw {
+            pos: &pos_a,
+            nrm: &nrm_a,
+            tri: &tri,
+            colors: &col_pos,
+            material: base_mat,
+            outline: OutlineSpec::default(),
+            wireframe: false,
+            dots: true,
+        }];
+
+        for &(mode_label, draws, spp, min_px) in &[
+            ("FrontLayer 1spp", &front_draws[..], 1u32, 80usize),
+            ("FrontLayer 5spp", &front_draws[..], 5u32, 80usize),
+            ("AllLayers WBOIT 1spp", &oit_draws[..], 1u32, 80usize),
+            ("Wireframe 1spp", &wire_draws[..], 1u32, 60usize),
+            ("Dots 1spp", &dot_draws[..], 1u32, 20usize),
+        ] {
+            app.render_settings.atom_material = MaterialPreset::Plastic;
+            app.render_settings.bond_material = MaterialPreset::Plastic;
+            app.render_settings.metal_elements_auto = false;
+            app.bump_style_rev();
+            app.sync_scene_cache(false);
+            let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+            let base_frame = app.build_frame(cam, draws, None);
+            let base_px = renderer
+                .render_offscreen_rgb_samples(&device, &queue, w, h, &base_frame, spp)
+                .expect("Plastic baseline surface render failed");
+
+            for &(mat_label, preset, auto_metal) in &presets_to_check {
+                app.render_settings.atom_material = preset;
+                app.render_settings.bond_material = preset;
+                app.render_settings.metal_elements_auto = auto_metal;
+                app.bump_style_rev();
+                app.sync_scene_cache(false);
+                let frame = app.build_frame(cam, draws, None);
+                let test_px = renderer
+                    .render_offscreen_rgb_samples(&device, &queue, w, h, &frame, spp)
+                    .expect("Non-Plastic surface render failed");
+
+                assert_upper_matches(mode_label, mat_label, min_px, &base_px, &test_px);
+                if preset == MaterialPreset::Gold {
+                    assert_ne!(
+                        &base_px[lower_start..],
+                        &test_px[lower_start..],
+                        "{mode_label}: switching atoms/bonds to Gold must still change atom/bond pixels"
+                    );
+                }
+            }
+        }
+
+        // Check 5: Live 3D-texture ray-marched IsoPreview (active while dragging Isovalue slider)
+        let dims = [16usize, 16, 16];
+        let step_b = 0.22 * ANG_TO_BOHR;
+        let origin_b = [-1.65 * ANG_TO_BOHR, 0.5 * ANG_TO_BOHR, -1.65 * ANG_TO_BOHR];
+        let mut gdata = vec![0.0f32; dims[0] * dims[1] * dims[2]];
+        for ix in 0..dims[0] {
+            let x = -1.65 + ix as f32 * 0.22;
+            for iy in 0..dims[1] {
+                let y = 0.5 + iy as f32 * 0.22;
+                for iz in 0..dims[2] {
+                    let z = -1.65 + iz as f32 * 0.22;
+                    let r2_pos = (x + 0.65) * (x + 0.65) + (y - 2.0) * (y - 2.0) + z * z;
+                    let r2_neg = (x - 0.65) * (x - 0.65) + (y - 2.0) * (y - 2.0) + z * z;
+                    let val = (-2.2 * r2_pos).exp() - (-2.2 * r2_neg).exp();
+                    gdata[(ix * dims[1] + iy) * dims[2] + iz] = val;
+                }
+            }
+        }
+        let grid = ScalarGrid {
+            origin: origin_b,
+            axes: [[step_b, 0.0, 0.0], [0.0, step_b, 0.0], [0.0, 0.0, step_b]],
+            dims,
+            data: gdata,
+            kind: FieldKind::Orbital,
+            label: "p-orbital".into(),
+            periodic: false,
+            native_ev: false,
+            min_val: -1.0,
+            max_val: 1.0,
+        };
+        let make_iso_spec = || IsoPreviewSpec {
+            grid: &grid,
+            mol_origin_ang: [0.0, 0.0, 0.0],
+            iso: 0.25,
+            lobe_mode: 0,
+            pos_color: 0x2563eb,
+            neg_color: 0xdc2626,
+            opacity: 0.85,
+            ambient: 0.32,
+            diffuse: 0.68,
+            specular: 0.35,
+            shininess: 12.0,
+            rim_strength: 0.15,
+        };
+
+        app.render_settings.atom_material = MaterialPreset::Plastic;
+        app.render_settings.bond_material = MaterialPreset::Plastic;
+        app.render_settings.metal_elements_auto = false;
+        app.bump_style_rev();
+        app.sync_scene_cache(false);
+        let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+        let mut base_iso_frame = app.build_frame(cam, &[], None);
+        base_iso_frame.iso_preview = Some(make_iso_spec());
+        let base_iso_px = renderer
+            .render_offscreen_rgb_samples(&device, &queue, w, h, &base_iso_frame, 1)
+            .expect("Plastic IsoPreview render failed");
+
+        for &(mat_label, preset, auto_metal) in &presets_to_check {
+            app.render_settings.atom_material = preset;
+            app.render_settings.bond_material = preset;
+            app.render_settings.metal_elements_auto = auto_metal;
+            app.bump_style_rev();
+            app.sync_scene_cache(false);
+            let mut test_iso_frame = app.build_frame(cam, &[], None);
+            test_iso_frame.iso_preview = Some(make_iso_spec());
+            let test_iso_px = renderer
+                .render_offscreen_rgb_samples(&device, &queue, w, h, &test_iso_frame, 1)
+                .expect("Non-Plastic IsoPreview render failed");
+            assert_upper_matches("IsoPreview 1spp", mat_label, 80, &base_iso_px, &test_iso_px);
+        }
+    }
+
+    #[test]
     fn gpu_compute_shell_packing_and_headless_crosscheck() {
         use crate::chem::basis::{Orbital, Shell, ShellConvention, Spin, Wavefunction};
         use crate::chem::esp::EspEvaluator;

@@ -21,7 +21,7 @@ use crate::render::gpu::pipelines::mesh::{OutlineUniform, SurfacePipelines};
 use crate::render::gpu::pipelines::post::{PostPipelines, PostUniform};
 use crate::render::gpu::pipelines::shadow::ShadowPass;
 use crate::render::material::BackgroundStyle;
-use crate::render::scene::SceneFrame;
+use crate::render::scene::{IsoPreviewSpec, SceneFrame};
 use crate::render::Canvas;
 use std::sync::Arc;
 use std::time::Instant;
@@ -45,6 +45,8 @@ struct FrameTargets {
     hdr_accum_view: Option<wgpu::TextureView>,
     post_scene_bg: Option<wgpu::BindGroup>,
     post_present_bg: Option<wgpu::BindGroup>,
+    hdr_post_scratch_view: Option<wgpu::TextureView>,
+    post_scratch_bg: Option<wgpu::BindGroup>,
     id_depth_view: Option<wgpu::TextureView>,
     outline_bg: Option<wgpu::BindGroup>,
     oit_accum_view: Option<wgpu::TextureView>,
@@ -159,6 +161,7 @@ impl GpuRenderer {
         h: u32,
         need_id: bool,
         need_oit: bool,
+        need_post_scratch: bool,
     ) {
         let recreate_base = self.targets.as_ref().is_none_or(|t| t.size != (w, h));
         if recreate_base {
@@ -220,6 +223,8 @@ impl GpuRenderer {
                 hdr_accum_view,
                 post_scene_bg,
                 post_present_bg,
+                hdr_post_scratch_view: None,
+                post_scratch_bg: None,
                 id_depth_view: None,
                 outline_bg: None,
                 oit_accum_view: None,
@@ -229,6 +234,37 @@ impl GpuRenderer {
         }
 
         let t = self.targets.as_mut().expect("targets initialized");
+        if need_post_scratch
+            && t.hdr_post_scratch_view.is_none()
+            && let Some(post) = &self.post
+        {
+            let scratch_view = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("CMDView HDR Post Scratch"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let scratch_bg = post.create_bind_group(
+                device,
+                &scratch_view,
+                &t.depth_view,
+                "CMDView Post Scratch BG",
+            );
+            t.hdr_post_scratch_view = Some(scratch_view);
+            t.post_scratch_bg = Some(scratch_bg);
+        }
         if need_id && t.id_depth_view.is_none() {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("CMDView Surface ID+Depth"),
@@ -342,6 +378,7 @@ impl GpuRenderer {
         let swapchain_is_srgb = self.target_format.has_srgb_suffix();
         let use_hdr = self.post.is_some();
         let use_pbr = frame.look.uses_pbr();
+        let surface_use_rig = use_pbr && frame.look.surface_uses_pbr_lighting();
         let scene_is_linear = if use_hdr { use_pbr } else { swapchain_is_srgb };
         let eff_sample = if use_hdr { sample_index } else { 0 };
 
@@ -401,7 +438,12 @@ impl GpuRenderer {
 
         let need_id = !opaque_indices.is_empty() || !front_indices.is_empty();
         let need_oit = !oit_indices.is_empty();
-        self.ensure_targets(device, w, h, need_id, need_oit);
+        let has_any_surfaces = !self.buffers.surfaces.is_empty() || frame.iso_preview.is_some();
+        // When Lighting stays on default Headlight (`!surface_use_rig`) on Tier A, 3D surfaces render
+        // in post-tonemap sRGB space so changing atom/bond materials never alters surface appearance.
+        let post_tonemap_surfaces = use_hdr && !surface_use_rig && has_any_surfaces;
+        let need_post_scratch = post_tonemap_surfaces && eff_sample > 0;
+        self.ensure_targets(device, w, h, need_id, need_oit, need_post_scratch);
 
         // Upload per-surface material uniforms
         let total_surf = self.buffers.surfaces.len();
@@ -469,7 +511,7 @@ impl GpuRenderer {
         let z_thresh_ang = (0.28_f32).max(6.0 / k.max(1e-4));
         let z_thresh_norm = (z_thresh_ang / z_range).clamp(0.002, 0.25);
 
-        // Pass 1: Opaque geometry (atoms, bonds, arrows, unit cell, dots, wireframe, labels)
+        // Pass 1: Opaque atom/bond geometry & labels
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("CMDView Pass 1 Opaque"),
@@ -511,304 +553,36 @@ impl GpuRenderer {
                     rpass.draw(0..6, 0..self.buffers.cyl_count);
                 }
             }
-            for &si in &dot_indices {
-                let m = &self.buffers.surfaces[si];
-                if let Some(dbuf) = &m.dot_buf {
-                    rpass.set_pipeline(&self.impostors.sphere);
-                    rpass.set_bind_group(0, &self.camera_bg, &[]);
-                    rpass.set_vertex_buffer(0, dbuf.slice(..));
-                    rpass.draw(0..6, 0..m.vert_count);
-                }
-            }
-            for &si in &wire_indices {
-                let m = &self.buffers.surfaces[si];
-                if m.wire_index_count > 0 {
-                    rpass.set_pipeline(&self.surfaces.wireframe);
-                    rpass.set_bind_group(0, &self.camera_bg, &[]);
-                    rpass.set_bind_group(1, &self.surfaces.mat_bufs[si].1, &[]);
-                    rpass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    rpass.set_index_buffer(m.wire_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..m.wire_index_count, 0, 0..1);
-                }
-            }
             self.labels.draw_atom_labels(&mut rpass, &self.camera_bg);
         }
 
-        // Pass 2: Opaque volumetric surfaces + screen-space outlines
-        if !opaque_indices.is_empty() {
-            if let Some(id_view) = &targets.id_depth_view {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("CMDView Pass 2 Opaque Surfaces"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: scene_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: id_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &targets.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rpass.set_pipeline(&self.surfaces.opaque);
-                rpass.set_bind_group(0, &self.camera_bg, &[]);
-                for &si in &opaque_indices {
-                    let m = &self.buffers.surfaces[si];
-                    if m.tri_index_count > 0 {
-                        rpass.set_bind_group(1, &self.surfaces.mat_bufs[si].1, &[]);
-                        rpass.set_vertex_buffer(0, m.vbuf.slice(..));
-                        rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
-                    }
-                }
-            }
-            if has_opaque_outline {
-                let u = OutlineUniform {
-                    params: [w as f32, h as f32, z_thresh_norm, if scene_is_linear { 1.0 } else { 0.0 }],
-                    specs: opaque_outline_specs,
-                };
-                queue.write_buffer(&self.surfaces.outline_buf, 0, as_bytes(&u));
-                if let Some(obg) = &targets.outline_bg {
-                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("CMDView Opaque Outlines"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: scene_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    rpass.set_pipeline(&self.surfaces.outline);
-                    rpass.set_bind_group(0, obg, &[]);
-                    rpass.draw(0..3, 0..1);
-                }
-            }
-        }
-
-        // Pass 3a: AllLayers WBOIT transparent surfaces (no depth write, depth-tested against opaque)
-        if !oit_indices.is_empty() {
-            if let (Some(accum_view), Some(reveal_view), Some(resolve_bg)) = (
-                &targets.oit_accum_view,
-                &targets.oit_reveal_view,
-                &targets.oit_resolve_bg,
-            ) {
-                {
-                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("CMDView Pass 3a WBOIT Accum"),
-                        color_attachments: &[
-                            Some(wgpu::RenderPassColorAttachment {
-                                view: accum_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            }),
-                            Some(wgpu::RenderPassColorAttachment {
-                                view: reveal_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            }),
-                        ],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &targets.depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    rpass.set_pipeline(&self.surfaces.oit_accum);
-                    rpass.set_bind_group(0, &self.camera_bg, &[]);
-                    for &si in &oit_indices {
-                        let m = &self.buffers.surfaces[si];
-                        if m.tri_index_count > 0 {
-                            rpass.set_bind_group(1, &self.surfaces.mat_bufs[si].1, &[]);
-                            rpass.set_vertex_buffer(0, m.vbuf.slice(..));
-                            rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                            rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
-                        }
-                    }
-                }
-                {
-                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("CMDView Pass 3a WBOIT Resolve"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: scene_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    rpass.set_pipeline(&self.surfaces.oit_resolve);
-                    rpass.set_bind_group(0, resolve_bg, &[]);
-                    rpass.draw(0..3, 0..1);
-                }
-            }
-        }
-
-        // Pass 3b: FrontLayer transparent surfaces (depth prepass -> nearest-only color + outlines)
-        if !front_indices.is_empty() {
-            {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("CMDView Pass 3b FrontLayer Depth"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &targets.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rpass.set_pipeline(&self.surfaces.front_depth_prepass);
-                rpass.set_bind_group(0, &self.camera_bg, &[]);
-                for &si in &front_indices {
-                    let m = &self.buffers.surfaces[si];
-                    if m.tri_index_count > 0 {
-                        rpass.set_bind_group(1, &self.surfaces.mat_bufs[si].1, &[]);
-                        rpass.set_vertex_buffer(0, m.vbuf.slice(..));
-                        rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
-                    }
-                }
-            }
-            if let Some(id_view) = &targets.id_depth_view {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("CMDView Pass 3b FrontLayer Color"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: scene_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: id_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &targets.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rpass.set_pipeline(&self.surfaces.front_color);
-                rpass.set_bind_group(0, &self.camera_bg, &[]);
-                for &si in &front_indices {
-                    let m = &self.buffers.surfaces[si];
-                    if m.tri_index_count > 0 {
-                        rpass.set_bind_group(1, &self.surfaces.mat_bufs[si].1, &[]);
-                        rpass.set_vertex_buffer(0, m.vbuf.slice(..));
-                        rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
-                    }
-                }
-            }
-            if has_front_outline {
-                let u = OutlineUniform {
-                    params: [w as f32, h as f32, z_thresh_norm, if scene_is_linear { 1.0 } else { 0.0 }],
-                    specs: front_outline_specs,
-                };
-                queue.write_buffer(&self.surfaces.outline_buf, 0, as_bytes(&u));
-                if let Some(obg) = &targets.outline_bg {
-                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("CMDView FrontLayer Outlines"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: scene_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    rpass.set_pipeline(&self.surfaces.outline);
-                    rpass.set_bind_group(0, obg, &[]);
-                    rpass.draw(0..3, 0..1);
-                }
-            }
-        }
-
-        // Pass 3.2: Live GPU 3D-texture ray-marched isosurface preview while dragging the Iso slider
-        if let Some(iso_spec) = &frame.iso_preview {
-            self.iso_preview.encode(
+        // Pre-tonemap surface passes when surfaces participate in the 4-light HDR rig (or on Tier B without HDR post)
+        if has_any_surfaces && !post_tonemap_surfaces {
+            encode_surface_passes(
                 device,
                 queue,
                 encoder,
                 &self.camera_bg,
+                &self.buffers,
+                &self.impostors,
+                &self.surfaces,
+                &mut self.iso_preview,
+                targets,
                 scene_view,
-                &targets.depth_view,
-                targets.depth_gen,
-                iso_spec,
+                w,
+                h,
+                z_thresh_norm,
+                scene_is_linear,
+                &dot_indices,
+                &wire_indices,
+                &opaque_indices,
+                &oit_indices,
+                &front_indices,
+                has_opaque_outline,
+                &opaque_outline_specs,
+                has_front_outline,
+                &front_outline_specs,
+                frame.iso_preview.as_ref(),
             );
         }
 
@@ -855,43 +629,163 @@ impl GpuRenderer {
             };
             post.write_uniform(queue, &pu);
 
-            // Step A: Post FX + temporal accumulation into HDR accum buffer
-            {
-                let is_accum = eff_sample > 0;
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("CMDView Pass 3.5 Post + Accum"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: accum_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: if is_accum {
-                                wgpu::LoadOp::Load
-                            } else {
-                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            let is_accum = eff_sample > 0;
+            if post_tonemap_surfaces && is_accum {
+                // Multi-sample frame with Headlight surfaces:
+                // 1) Resolve this sample's atom/bond HDR scene -> `hdr_post_scratch_view` (sRGB [0..1])
+                // 2) Composite Headlight 3D surfaces onto `hdr_post_scratch_view` in sRGB space
+                // 3) Running-average blend `hdr_post_scratch_view` -> `hdr_accum_view`
+                let scratch_view = targets
+                    .hdr_post_scratch_view
+                    .as_ref()
+                    .expect("post scratch view allocated");
+                let scratch_bg = targets
+                    .post_scratch_bg
+                    .as_ref()
+                    .expect("post scratch bg allocated");
+                {
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("CMDView Pass 3.5a Post Sample"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: scratch_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
                             },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                if is_accum {
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rpass.set_pipeline(&post.post_replace);
+                    rpass.set_bind_group(0, scene_bg, &[]);
+                    rpass.draw(0..3, 0..1);
+                }
+                encode_surface_passes(
+                    device,
+                    queue,
+                    encoder,
+                    &self.camera_bg,
+                    &self.buffers,
+                    &self.impostors,
+                    &self.surfaces,
+                    &mut self.iso_preview,
+                    targets,
+                    scratch_view,
+                    w,
+                    h,
+                    z_thresh_norm,
+                    false,
+                    &dot_indices,
+                    &wire_indices,
+                    &opaque_indices,
+                    &oit_indices,
+                    &front_indices,
+                    has_opaque_outline,
+                    &opaque_outline_specs,
+                    has_front_outline,
+                    &front_outline_specs,
+                    frame.iso_preview.as_ref(),
+                );
+                {
                     let w_blend = 1.0 / (eff_sample as f64 + 1.0);
-                    rpass.set_pipeline(&post.post_accum);
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("CMDView Pass 3.5b Accum Sample"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: accum_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rpass.set_pipeline(&post.blit_accum);
                     rpass.set_blend_constant(wgpu::Color {
                         r: w_blend,
                         g: w_blend,
                         b: w_blend,
                         a: w_blend,
                     });
-                } else {
-                    rpass.set_pipeline(&post.post_replace);
+                    rpass.set_bind_group(0, scratch_bg, &[]);
+                    rpass.draw(0..3, 0..1);
                 }
-                rpass.set_bind_group(0, scene_bg, &[]);
-                rpass.draw(0..3, 0..1);
+            } else {
+                // Step A: Post FX (+ direct temporal accumulation when no post-tonemap surfaces)
+                {
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("CMDView Pass 3.5 Post + Accum"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: accum_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: if is_accum {
+                                    wgpu::LoadOp::Load
+                                } else {
+                                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                                },
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    if is_accum {
+                        let w_blend = 1.0 / (eff_sample as f64 + 1.0);
+                        rpass.set_pipeline(&post.post_accum);
+                        rpass.set_blend_constant(wgpu::Color {
+                            r: w_blend,
+                            g: w_blend,
+                            b: w_blend,
+                            a: w_blend,
+                        });
+                    } else {
+                        rpass.set_pipeline(&post.post_replace);
+                    }
+                    rpass.set_bind_group(0, scene_bg, &[]);
+                    rpass.draw(0..3, 0..1);
+                }
+                if post_tonemap_surfaces {
+                    // Single-sample frame (`eff_sample == 0`): composite Headlight 3D surfaces
+                    // directly onto `hdr_accum_view` in sRGB [0..1] with zero extra render targets.
+                    encode_surface_passes(
+                        device,
+                        queue,
+                        encoder,
+                        &self.camera_bg,
+                        &self.buffers,
+                        &self.impostors,
+                        &self.surfaces,
+                        &mut self.iso_preview,
+                        targets,
+                        accum_view,
+                        w,
+                        h,
+                        z_thresh_norm,
+                        false,
+                        &dot_indices,
+                        &wire_indices,
+                        &opaque_indices,
+                        &oit_indices,
+                        &front_indices,
+                        has_opaque_outline,
+                        &opaque_outline_specs,
+                        has_front_outline,
+                        &front_outline_specs,
+                        frame.iso_preview.as_ref(),
+                    );
+                }
             }
 
             // Step B: Present HDR accum -> swapchain color_view (FXAA + gamma)
@@ -1192,6 +1086,369 @@ impl GpuBackend {
         }
 
         GpuDrawOutcome::Presented(t0.elapsed().as_secs_f32() * 1000.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_surface_passes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    camera_bg: &wgpu::BindGroup,
+    buffers: &GpuSceneBuffers,
+    impostors: &ImpostorPipelines,
+    surfaces: &SurfacePipelines,
+    iso_preview: &mut IsoPreviewPipeline,
+    targets: &FrameTargets,
+    target_view: &wgpu::TextureView,
+    w: u32,
+    h: u32,
+    z_thresh_norm: f32,
+    target_is_linear: bool,
+    dot_indices: &[usize],
+    wire_indices: &[usize],
+    opaque_indices: &[usize],
+    oit_indices: &[usize],
+    front_indices: &[usize],
+    has_opaque_outline: bool,
+    opaque_outline_specs: &[[f32; 4]; 16],
+    has_front_outline: bool,
+    front_outline_specs: &[[f32; 4]; 16],
+    iso_spec: Option<&IsoPreviewSpec<'_>>,
+) {
+    // 1. Dots & Wireframe surface modes (depth-tested against opaque scene)
+    if !dot_indices.is_empty() || !wire_indices.is_empty() {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("CMDView Surface Dots + Wireframe"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        for &si in dot_indices {
+            let m = &buffers.surfaces[si];
+            if let Some(dbuf) = &m.dot_buf {
+                rpass.set_pipeline(&impostors.sphere);
+                rpass.set_bind_group(0, camera_bg, &[]);
+                rpass.set_vertex_buffer(0, dbuf.slice(..));
+                rpass.draw(0..6, 0..m.vert_count);
+            }
+        }
+        for &si in wire_indices {
+            let m = &buffers.surfaces[si];
+            if m.wire_index_count > 0 {
+                rpass.set_pipeline(&surfaces.wireframe);
+                rpass.set_bind_group(0, camera_bg, &[]);
+                rpass.set_bind_group(1, &surfaces.mat_bufs[si].1, &[]);
+                rpass.set_vertex_buffer(0, m.vbuf.slice(..));
+                rpass.set_index_buffer(m.wire_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..m.wire_index_count, 0, 0..1);
+            }
+        }
+    }
+
+    // 2. Opaque volumetric surfaces + screen-space outlines
+    if !opaque_indices.is_empty() {
+        if let Some(id_view) = &targets.id_depth_view {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("CMDView Pass 2 Opaque Surfaces"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: id_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&surfaces.opaque);
+            rpass.set_bind_group(0, camera_bg, &[]);
+            for &si in opaque_indices {
+                let m = &buffers.surfaces[si];
+                if m.tri_index_count > 0 {
+                    rpass.set_bind_group(1, &surfaces.mat_bufs[si].1, &[]);
+                    rpass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
+                }
+            }
+        }
+        if has_opaque_outline {
+            let u = OutlineUniform {
+                params: [
+                    w as f32,
+                    h as f32,
+                    z_thresh_norm,
+                    if target_is_linear { 1.0 } else { 0.0 },
+                ],
+                specs: *opaque_outline_specs,
+            };
+            queue.write_buffer(&surfaces.outline_buf, 0, as_bytes(&u));
+            if let Some(obg) = &targets.outline_bg {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("CMDView Opaque Outlines"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&surfaces.outline);
+                rpass.set_bind_group(0, obg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    // 3a. AllLayers WBOIT transparent surfaces (no depth write, depth-tested against opaque)
+    if !oit_indices.is_empty()
+        && let (Some(accum_view), Some(reveal_view), Some(resolve_bg)) = (
+            &targets.oit_accum_view,
+            &targets.oit_reveal_view,
+            &targets.oit_resolve_bg,
+        )
+    {
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("CMDView Pass 3a WBOIT Accum"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: accum_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: reveal_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&surfaces.oit_accum);
+            rpass.set_bind_group(0, camera_bg, &[]);
+            for &si in oit_indices {
+                let m = &buffers.surfaces[si];
+                if m.tri_index_count > 0 {
+                    rpass.set_bind_group(1, &surfaces.mat_bufs[si].1, &[]);
+                    rpass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
+                }
+            }
+        }
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("CMDView Pass 3a WBOIT Resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&surfaces.oit_resolve);
+            rpass.set_bind_group(0, resolve_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+    }
+
+    // 3b. FrontLayer transparent surfaces (depth prepass -> nearest-only color + outlines)
+    if !front_indices.is_empty() {
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("CMDView Pass 3b FrontLayer Depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&surfaces.front_depth_prepass);
+            rpass.set_bind_group(0, camera_bg, &[]);
+            for &si in front_indices {
+                let m = &buffers.surfaces[si];
+                if m.tri_index_count > 0 {
+                    rpass.set_bind_group(1, &surfaces.mat_bufs[si].1, &[]);
+                    rpass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
+                }
+            }
+        }
+        if let Some(id_view) = &targets.id_depth_view {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("CMDView Pass 3b FrontLayer Color"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: id_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&surfaces.front_color);
+            rpass.set_bind_group(0, camera_bg, &[]);
+            for &si in front_indices {
+                let m = &buffers.surfaces[si];
+                if m.tri_index_count > 0 {
+                    rpass.set_bind_group(1, &surfaces.mat_bufs[si].1, &[]);
+                    rpass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    rpass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..m.tri_index_count, 0, 0..1);
+                }
+            }
+        }
+        if has_front_outline {
+            let u = OutlineUniform {
+                params: [
+                    w as f32,
+                    h as f32,
+                    z_thresh_norm,
+                    if target_is_linear { 1.0 } else { 0.0 },
+                ],
+                specs: *front_outline_specs,
+            };
+            queue.write_buffer(&surfaces.outline_buf, 0, as_bytes(&u));
+            if let Some(obg) = &targets.outline_bg {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("CMDView FrontLayer Outlines"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&surfaces.outline);
+                rpass.set_bind_group(0, obg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    // 3.2. Live GPU 3D-texture ray-marched isosurface preview while dragging the Iso slider
+    if let Some(spec) = iso_spec {
+        iso_preview.encode(
+            device,
+            queue,
+            encoder,
+            camera_bg,
+            target_view,
+            &targets.depth_view,
+            targets.depth_gen,
+            spec,
+        );
     }
 }
 

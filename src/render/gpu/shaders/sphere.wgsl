@@ -260,13 +260,16 @@ fn fs_main(in: VsOut) -> FsOut {
     let use_shadows = (sflags & 1u) != 0u;
     let use_pbr = (sflags & 2u) != 0u;
     let hdr_out = (sflags & 4u) != 0u;
+    let surface_use_rig = (sflags & 8u) != 0u;
 
     let picked = (in.flags & 1u) != 0u;
     let outlined = (in.flags & 2u) != 0u;
+    let is_dot = (in.flags & 8u) != 0u;
+    let shade_pbr = select(use_pbr, surface_use_rig, is_dot);
 
     var col: vec3<f32>;
 
-    if (!use_pbr) {
+    if (!shade_pbr) {
         // Legacy Headlight fast path (exact CPU parity)
         let hx = in.local_px.x * inv_r + 0.35;
         let hy = in.local_px.y * inv_r + 0.35;

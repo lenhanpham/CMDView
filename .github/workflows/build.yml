@@ -30,9 +30,9 @@ on:
         type: choice
         options:
           - all
-          - ubuntu-latest
-          - windows-latest
-          - macos-latest
+          - ubuntu-dev
+          - windows-dev
+          - macos-dev
 
 jobs:
   build:
@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        os: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-dev","windows-dev","macos-dev"]') }}
 
     steps:
       - name: Checkout code
@@ -96,7 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        os: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-dev","windows-dev","macos-dev"]') }}
 
     steps:
       - name: Checkout code
