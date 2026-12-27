@@ -1233,6 +1233,238 @@ fn sah_bvh_and_cpu_path_tracer_render_pbr_and_transparent_bg() {
 }
 
 #[test]
+fn path_tracer_preserves_exact_bg_surface_appearance_and_zero_nan_speckles() {
+    use crate::app::tests::load_xyz;
+    use crate::render::material::{BackgroundStyle, LightPreset, RenderSettings};
+    use crate::render::mesh_raster::{MeshMaterial, OutlineSpec};
+    use crate::render::raytrace::bvh::RtScene;
+    use crate::render::raytrace::cpu_tracer::trace_cpu;
+    use crate::render::raytrace::PathTraceConfig;
+    use crate::render::scene::SurfaceDraw;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut app = load_xyz("2\n\nNb 0.0 -1.6 0.0\nSi 0.0 -3.0 0.0\n");
+    app.mol.atoms[0].p = [0.0, -1.6, 0.0];
+    app.mol.atoms[1].p = [0.0, -3.0, 0.0];
+    app.view.size = 3.8;
+    app.scene_cache.revs.geometry += 1;
+    app.view.show_menu = false;
+    app.view.axes = false;
+    app.render_settings = RenderSettings::default();
+    assert_eq!(app.render_settings.light_preset, LightPreset::Headlight);
+    assert_eq!(app.render_settings.background, BackgroundStyle::Solid(0xffffff));
+
+    // Closed 2-wall box/pillow lobe in upper half (front quad at z=+0.4, back quad at z=-0.4)
+    // so rays through the lobe encounter BOTH front and back walls just like real closed orbitals,
+    // and include normal directions where Headlight `dot(v_dir, hv)` approaches 1.0.
+    let pos = [
+        // Front wall (z = +0.4)
+        [-1.4f32, 0.6, 0.4],
+        [1.4, 0.6, 0.4],
+        [1.4, 2.6, 0.4],
+        [-1.4, 2.6, 0.4],
+        // Back wall (z = -0.4)
+        [-1.4, 0.6, -0.4],
+        [1.4, 0.6, -0.4],
+        [1.4, 2.6, -0.4],
+        [-1.4, 2.6, -0.4],
+    ];
+    let nrm = [
+        [-0.25f32, -0.20, 0.947],
+        [0.25, -0.20, 0.947],
+        [0.0, 0.0, 1.0],
+        [-0.15, 0.25, 0.956],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+    ];
+    let tri = [[0u32, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]];
+    let col_blue = [0x2563ebu32];
+
+    let satin_mat = MeshMaterial {
+        opacity: 0.85,
+        ambient: 0.32,
+        diffuse: 0.68,
+        specular: 0.35,
+        shininess: 12.0,
+        rim_strength: 0.15,
+        cel_bands: 0,
+        flat_shading: false,
+        all_layers: false,
+        mesh_overlay: false,
+        surface_id: 1,
+    };
+    let draws_satin = [SurfaceDraw {
+        pos: &pos,
+        nrm: &nrm,
+        tri: &tri,
+        colors: &col_blue,
+        material: satin_mat,
+        outline: OutlineSpec::default(),
+        wireframe: false,
+        dots: false,
+    }];
+
+    let (w, h) = (96u32, 96u32);
+    app.sync_scene_cache(true);
+    let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+    let frame_satin = app.build_frame(cam, &draws_satin, None);
+    let rt_satin = RtScene::from_frame(&frame_satin);
+
+    let cfg = PathTraceConfig {
+        width: w,
+        height: h,
+        samples: 16,
+        max_bounces: 3,
+        transparent_bg: false,
+        dof_aperture: 0.0,
+        dof_focus_dist: 0.0,
+        camera: cam,
+        look: app.render_settings,
+    };
+
+    let check_pt_image = |label: &str, img: &[[f32; 4]]| {
+        assert_eq!(img.len(), (w * h) as usize);
+        // 1) Pure white #FFFFFF background must remain exact #FFFFFF (not ACES-grayed #E8E8E8 ~ 0.909)
+        for &(cx, cy) in &[(1usize, 1usize), (w as usize - 2, 1), (1, h as usize - 2)] {
+            let p = img[cy * w as usize + cx];
+            assert!(
+                (p[0] - 1.0).abs() < 0.005 && (p[1] - 1.0).abs() < 0.005 && (p[2] - 1.0).abs() < 0.005,
+                "{label}: white background corner ({cx},{cy}) darkened to {:?}",
+                p
+            );
+        }
+        // 2) Zero NaN or pitch-black #000000 speckle dots anywhere in the image
+        for (idx, p) in img.iter().enumerate() {
+            assert!(
+                p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3].is_finite(),
+                "{label}: non-finite pixel at {idx}: {p:?}"
+            );
+            let is_black = p[0] < 0.02 && p[1] < 0.02 && p[2] < 0.02;
+            assert!(
+                !is_black,
+                "{label}: pitch-black NaN speckle dot at ({}, {}): {p:?}",
+                idx % w as usize,
+                idx / w as usize
+            );
+        }
+        // 3) Interior pixels of the uniform FrontLayer orbital must be smooth (no stochastic 2-wall roulette grain)
+        let row_y = 22usize;
+        let p_a = img[row_y * w as usize + 46];
+        let p_b = img[row_y * w as usize + 47];
+        let diff = (p_a[0] - p_b[0]).abs() + (p_a[1] - p_b[1]).abs() + (p_a[2] - p_b[2]).abs();
+        assert!(
+            diff < 0.04,
+            "{label}: adjacent orbital pixels have stochastic grain ({p_a:?} vs {p_b:?}, diff={diff})"
+        );
+    };
+
+    let done = AtomicUsize::new(0);
+    let cancel = AtomicBool::new(false);
+    let cpu_satin = trace_cpu(&rt_satin, &cfg, &done, &cancel).expect("CPU path trace");
+    check_pt_image("CPU PathTracer", &cpu_satin);
+
+    // 4) Changing surface appearance (e.g. Satin specular=0.35, ambient=0.32 vs Unlit/Matte ambient=0.85, diffuse=0.15, specular=0.0)
+    //    must genuinely change the path-traced 3D surface (not discard `SurfaceDraw.material` for hardcoded Plastic)
+    let draws_flat = [SurfaceDraw {
+        material: MeshMaterial {
+            ambient: 0.85,
+            diffuse: 0.15,
+            specular: 0.0,
+            rim_strength: 0.0,
+            ..satin_mat
+        },
+        ..draws_satin[0]
+    }];
+    let frame_flat = app.build_frame(cam, &draws_flat, None);
+    let rt_flat = RtScene::from_frame(&frame_flat);
+    let cpu_flat = trace_cpu(&rt_flat, &cfg, &done, &cancel).expect("CPU flat surface path trace");
+    let lobe_px_idx = 22 * (w as usize) + 48;
+    let lobe_delta = (cpu_satin[lobe_px_idx][0] - cpu_flat[lobe_px_idx][0]).abs()
+        + (cpu_satin[lobe_px_idx][1] - cpu_flat[lobe_px_idx][1]).abs()
+        + (cpu_satin[lobe_px_idx][2] - cpu_flat[lobe_px_idx][2]).abs();
+    assert!(
+        lobe_delta > 0.05,
+        "path tracer must respect SurfaceDraw.material appearance instead of hardcoding Plastic (delta={lobe_delta})"
+    );
+
+    // 5) Per-vertex mapped colors must interpolate smoothly across barycentrics (not flat triangle average)
+    let map_pos = [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, 1.0, 0.0]];
+    let map_nrm = [[0.0f32, 0.0, 1.0]; 3];
+    let map_tri = [[0u32, 1, 2]];
+    let map_cols = [0xff0000u32, 0x00ff00, 0x0000ff];
+    let map_draw = [SurfaceDraw {
+        pos: &map_pos,
+        nrm: &map_nrm,
+        tri: &map_tri,
+        colors: &map_cols,
+        material: satin_mat,
+        outline: OutlineSpec::default(),
+        wireframe: false,
+        dots: false,
+    }];
+    let map_rt = RtScene::from_frame(&app.build_frame(cam, &map_draw, None));
+    let hit_near_v0 = map_rt
+        .intersect([-0.85, -0.85, 5.0], [0.0, 0.0, -1.0], 0.01, 20.0)
+        .expect("hit near v0");
+    assert!(
+        hit_near_v0.albedo[0] > 0.75 && hit_near_v0.albedo[1] < 0.20,
+        "per-vertex color near red vertex v0 should stay predominantly red, got {:?}",
+        hit_near_v0.albedo
+    );
+
+    // 6) Under Headlight + Camera-Fixed Lights, changing atom/bond material (Plastic -> Gold)
+    //    must not alter the path-traced 3D orbital surface color; transparent_bg must preserve semi-transparent alpha
+    let mut cfg_gold = cfg;
+    cfg_gold.look.atom_material = crate::render::material::MaterialPreset::Gold;
+    cfg_gold.look.bond_material = crate::render::material::MaterialPreset::Gold;
+    let cpu_gold = trace_cpu(&rt_satin, &cfg_gold, &done, &cancel).expect("CPU gold atoms path trace");
+    let mat_inv_delta = (cpu_satin[lobe_px_idx][0] - cpu_gold[lobe_px_idx][0]).abs()
+        + (cpu_satin[lobe_px_idx][1] - cpu_gold[lobe_px_idx][1]).abs()
+        + (cpu_satin[lobe_px_idx][2] - cpu_gold[lobe_px_idx][2]).abs();
+    assert!(
+        mat_inv_delta < 0.005,
+        "Headlight orbital surface should stay invariant when atom/bond material changes (delta={mat_inv_delta})"
+    );
+
+    let mut cfg_trans = cfg;
+    cfg_trans.transparent_bg = true;
+    let cpu_trans = trace_cpu(&rt_satin, &cfg_trans, &done, &cancel).expect("CPU transparent bg path trace");
+    let lobe_alpha = cpu_trans[lobe_px_idx][3];
+    assert!(
+        (0.80..0.95).contains(&lobe_alpha),
+        "translucent 0.85 orbital over transparent BG should retain semi-transparent alpha, got {lobe_alpha}"
+    );
+
+    // 7) Also verify GPU compute path tracer (`GpuPathTraceJob` + `trace.wgsl`) when Tier-A adapter is present
+    #[cfg(feature = "gpu")]
+    if let Some((device, queue, crate::gpu::probe::GpuTier::TierA)) =
+        crate::render::gpu::create_headless_device()
+    {
+        let mut job = crate::render::gpu::pathtrace::GpuPathTraceJob::new(
+            &device,
+            &queue,
+            &rt_satin,
+            cfg,
+        )
+        .expect("GpuPathTraceJob init");
+        while !job.is_done() {
+            job.step(&device, &queue).expect("GpuPathTraceJob step");
+        }
+        let gpu_satin = job.take_output();
+        check_pt_image("GPU PathTracer", &gpu_satin);
+        let cpu_gpu_lobe_diff = (cpu_satin[lobe_px_idx][0] - gpu_satin[lobe_px_idx][0]).abs()
+            + (cpu_satin[lobe_px_idx][1] - gpu_satin[lobe_px_idx][1]).abs()
+            + (cpu_satin[lobe_px_idx][2] - gpu_satin[lobe_px_idx][2]).abs();
+        assert!(
+            cpu_gpu_lobe_diff < 0.03,
+            "CPU and GPU path tracers must match on 3D orbital surfaces (diff={cpu_gpu_lobe_diff})"
+        );
+    }
+}
+
+#[test]
 fn publication_export_modal_options_and_size_presets_work() {
     use crate::app::tests::load_xyz;
     use crate::render::raytrace::{PubRenderMode, PubSizePreset};

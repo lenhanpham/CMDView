@@ -33,16 +33,37 @@ pub(crate) struct RtCylinder {
 pub(crate) struct RtTriangle {
     /// `[v0.x, v0.y, v0.z, opacity]`
     pub(crate) v0_op: [f32; 4],
-    /// `[v1.x, v1.y, v1.z, mat_id_f32]`
+    /// `[v1.x, v1.y, v1.z, encoded_mat_id_f32]` (`>= 100` for 3D surfaces: `100 + (lobe_id << 4) + surf_mat_slot`)
     pub(crate) v1_mat: [f32; 4],
-    /// `[v2.x, v2.y, v2.z, 0.0]`
+    /// `[v2.x, v2.y, v2.z, flat_shading_f32]`
     pub(crate) v2_pad: [f32; 4],
-    /// `[n0.x, n0.y, n0.z, color_r]`
+    /// `[n0.x, n0.y, n0.z, packed_rgb_v0_f32]`
     pub(crate) n0_r: [f32; 4],
-    /// `[n1.x, n1.y, n1.z, color_g]`
+    /// `[n1.x, n1.y, n1.z, packed_rgb_v1_f32]`
     pub(crate) n1_g: [f32; 4],
-    /// `[n2.x, n2.y, n2.z, color_b]`
+    /// `[n2.x, n2.y, n2.z, packed_rgb_v2_f32]`
     pub(crate) n2_b: [f32; 4],
+}
+
+pub(crate) const MAX_RT_SURFACE_MATS: usize = 16;
+
+/// 32-byte 16-byte-aligned surface appearance record shared between CPU and WGSL path tracers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RtSurfaceMat {
+    /// `[opacity, ambient, diffuse, specular]`
+    pub(crate) light_a: [f32; 4],
+    /// `[shininess, rim_strength, cel_bands_f32, all_layers_f32]`
+    pub(crate) light_b: [f32; 4],
+}
+
+impl Default for RtSurfaceMat {
+    fn default() -> Self {
+        Self {
+            light_a: [0.85, 0.32, 0.68, 0.35],
+            light_b: [12.0, 0.15, 0.0, 0.0],
+        }
+    }
 }
 
 #[repr(C)]
@@ -71,6 +92,8 @@ unsafe impl crate::gpu::bytes::PodBytes for RtCylinder {}
 #[cfg(feature = "gpu")]
 unsafe impl crate::gpu::bytes::PodBytes for RtTriangle {}
 #[cfg(feature = "gpu")]
+unsafe impl crate::gpu::bytes::PodBytes for RtSurfaceMat {}
+#[cfg(feature = "gpu")]
 unsafe impl crate::gpu::bytes::PodBytes for BvhNode {}
 #[cfg(feature = "gpu")]
 unsafe impl crate::gpu::bytes::PodBytes for PrimRef {}
@@ -81,6 +104,7 @@ pub(crate) struct RtScene {
     pub(crate) spheres: Vec<RtSphere>,
     pub(crate) cylinders: Vec<RtCylinder>,
     pub(crate) triangles: Vec<RtTriangle>,
+    pub(crate) surface_mats: Vec<RtSurfaceMat>,
     pub(crate) nodes: Vec<BvhNode>,
     pub(crate) prims: Vec<PrimRef>,
 }
@@ -310,14 +334,45 @@ impl RtScene {
             }
         }
 
-        // 5. Volumetric surface triangles
+        // 5. Volumetric surface triangles (preserving MeshMaterial appearance & per-vertex colors)
+        let mut surface_mats: Vec<RtSurfaceMat> = Vec::new();
+        let mut lobe_idx = 0usize;
         for sd in frame.surfaces {
             if sd.wireframe || sd.dots {
                 continue;
             }
             let per_vert = sd.colors.len() == sd.pos.len();
-            let ucol = sd.colors.first().copied().unwrap_or(0x2563eb);
-            let opacity = sd.material.opacity.clamp(0.05, 1.0);
+            let ucol = sd.colors.first().copied().unwrap_or(0x2563eb) & 0x00ff_ffff;
+            let opacity = sd.material.opacity.clamp(0.02, 1.0);
+            let cand = RtSurfaceMat {
+                light_a: [
+                    opacity,
+                    sd.material.ambient,
+                    sd.material.diffuse,
+                    sd.material.specular,
+                ],
+                light_b: [
+                    sd.material.shininess.max(1.0),
+                    sd.material.rim_strength,
+                    sd.material.cel_bands as f32,
+                    if sd.material.all_layers { 1.0 } else { 0.0 },
+                ],
+            };
+            let mat_slot = if let Some(pos) = surface_mats.iter().position(|m| {
+                m.light_a.map(f32::to_bits) == cand.light_a.map(f32::to_bits)
+                    && m.light_b.map(f32::to_bits) == cand.light_b.map(f32::to_bits)
+            }) {
+                pos
+            } else if surface_mats.len() < MAX_RT_SURFACE_MATS {
+                surface_mats.push(cand);
+                surface_mats.len() - 1
+            } else {
+                MAX_RT_SURFACE_MATS - 1
+            };
+            let encoded_mat_id = 100u32 + ((lobe_idx.min(31) as u32) << 4) + (mat_slot as u32);
+            let flat_flag = if sd.material.flat_shading { 1.0 } else { 0.0 };
+            lobe_idx += 1;
+
             for &[i0, i1, i2] in sd.tri {
                 let (u0, u1, u2) = (i0 as usize, i1 as usize, i2 as usize);
                 if u0 >= sd.pos.len() || u1 >= sd.pos.len() || u2 >= sd.pos.len() {
@@ -329,25 +384,23 @@ impl RtScene {
                 let n0 = sd.nrm[u0];
                 let n1 = sd.nrm[u1];
                 let n2 = sd.nrm[u2];
-                let col = if per_vert {
-                    let c0 = unpack_rgb_srgb(sd.colors[u0]);
-                    let c1 = unpack_rgb_srgb(sd.colors[u1]);
-                    let c2 = unpack_rgb_srgb(sd.colors[u2]);
-                    [
-                        (c0[0] + c1[0] + c2[0]) / 3.0,
-                        (c0[1] + c1[1] + c2[1]) / 3.0,
-                        (c0[2] + c1[2] + c2[2]) / 3.0,
-                    ]
+                let (c0, c1, c2) = if per_vert {
+                    (
+                        (sd.colors[u0] & 0x00ff_ffff) as f32,
+                        (sd.colors[u1] & 0x00ff_ffff) as f32,
+                        (sd.colors[u2] & 0x00ff_ffff) as f32,
+                    )
                 } else {
-                    unpack_rgb_srgb(ucol)
+                    let cf = ucol as f32;
+                    (cf, cf, cf)
                 };
                 triangles.push(RtTriangle {
                     v0_op: [p0[0], p0[1], p0[2], opacity],
-                    v1_mat: [p1[0], p1[1], p1[2], 0.0],
-                    v2_pad: [p2[0], p2[1], p2[2], 0.0],
-                    n0_r: [n0[0], n0[1], n0[2], col[0]],
-                    n1_g: [n1[0], n1[1], n1[2], col[1]],
-                    n2_b: [n2[0], n2[1], n2[2], col[2]],
+                    v1_mat: [p1[0], p1[1], p1[2], encoded_mat_id as f32],
+                    v2_pad: [p2[0], p2[1], p2[2], flat_flag],
+                    n0_r: [n0[0], n0[1], n0[2], c0],
+                    n1_g: [n1[0], n1[1], n1[2], c1],
+                    n2_b: [n2[0], n2[1], n2[2], c2],
                 });
             }
         }
@@ -417,6 +470,7 @@ impl RtScene {
             spheres,
             cylinders,
             triangles,
+            surface_mats,
             nodes,
             prims,
         }
@@ -606,7 +660,16 @@ impl RtScene {
     }
 
     /// Any-hit shadow occlusion test (returns transmittance in `[0, 1]`, allowing semi-transparent surfaces).
-    pub(crate) fn shadow_transmittance(&self, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> f32 {
+    /// `seen_lobe_mask` tracks 3D surface lobes (`0..31`) already attenuated so a closed translucent lobe
+    /// attenuates a shadow ray once instead of twice across entry and exit walls.
+    pub(crate) fn shadow_transmittance_masked(
+        &self,
+        ro: [f32; 3],
+        rd: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+        mut seen_lobe_mask: u32,
+    ) -> f32 {
         if self.prims.is_empty() {
             return 1.0;
         }
@@ -631,10 +694,22 @@ impl RtScene {
                 let first = node.left_or_first as usize;
                 for p in &self.prims[first..first + node.count as usize] {
                     if let Some(hit) = self.intersect_prim(*p, ro, rd, t_min, t_max) {
-                        if hit.opacity >= 0.99 {
+                        if hit.mat_id >= 100 {
+                            let lobe_id = ((hit.mat_id - 100) >> 4) & 31;
+                            let bit = 1u32 << lobe_id;
+                            if (seen_lobe_mask & bit) != 0 {
+                                continue;
+                            }
+                            if hit.opacity >= 0.995 {
+                                return 0.0;
+                            }
+                            seen_lobe_mask |= bit;
+                            trans *= 1.0 - hit.opacity * 0.55;
+                        } else if hit.opacity >= 0.995 {
                             return 0.0;
+                        } else {
+                            trans *= 1.0 - hit.opacity * 0.75;
                         }
-                        trans *= 1.0 - hit.opacity * 0.75;
                         if trans < 0.02 {
                             return 0.0;
                         }
@@ -651,6 +726,10 @@ impl RtScene {
             }
         }
         trans
+    }
+
+    pub(crate) fn shadow_transmittance(&self, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> f32 {
+        self.shadow_transmittance_masked(ro, rd, t_min, t_max, 0)
     }
 
     fn intersect_prim(&self, p: PrimRef, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
@@ -774,18 +853,33 @@ fn intersect_triangle(tr: &RtTriangle, ro: [f32; 3], rd: [f32; 3], t_min: f32, t
         return None;
     }
     let w = 1.0 - u - v;
-    let n_raw = [
-        tr.n0_r[0] * w + tr.n1_g[0] * u + tr.n2_b[0] * v,
-        tr.n0_r[1] * w + tr.n1_g[1] * u + tr.n2_b[1] * v,
-        tr.n0_r[2] * w + tr.n1_g[2] * u + tr.n2_b[2] * v,
-    ];
-    let nl = len(n_raw).max(1e-6);
-    let mut normal = [n_raw[0] / nl, n_raw[1] / nl, n_raw[2] / nl];
+    let n_raw = if tr.v2_pad[3] > 0.5 {
+        cross(e1, e2)
+    } else {
+        [
+            tr.n0_r[0] * w + tr.n1_g[0] * u + tr.n2_b[0] * v,
+            tr.n0_r[1] * w + tr.n1_g[1] * u + tr.n2_b[1] * v,
+            tr.n0_r[2] * w + tr.n1_g[2] * u + tr.n2_b[2] * v,
+        ]
+    };
+    let nl = len(n_raw);
+    let mut normal = if nl > 1e-6 {
+        [n_raw[0] / nl, n_raw[1] / nl, n_raw[2] / nl]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
     if dot(normal, rd) > 0.0 {
         normal = [-normal[0], -normal[1], -normal[2]];
     }
     let pos = [ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t];
-    let albedo = [tr.n0_r[3], tr.n1_g[3], tr.n2_b[3]];
+    let c0 = unpack_rgb_srgb(tr.n0_r[3] as u32);
+    let c1 = unpack_rgb_srgb(tr.n1_g[3] as u32);
+    let c2 = unpack_rgb_srgb(tr.n2_b[3] as u32);
+    let albedo = [
+        c0[0] * w + c1[0] * u + c2[0] * v,
+        c0[1] * w + c1[1] * u + c2[1] * v,
+        c0[2] * w + c1[2] * u + c2[2] * v,
+    ];
     Some(RayHit {
         t,
         pos,

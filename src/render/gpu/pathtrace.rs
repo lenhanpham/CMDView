@@ -5,7 +5,10 @@ use crate::gpu::bytes::{as_bytes, slice_as_bytes, PodBytes};
 use crate::render::camera::Projection;
 use crate::render::gpu::buffers::{unpack_rgb, MaterialGpu};
 use crate::render::material::MaterialPreset;
-use crate::render::raytrace::bvh::{BvhNode, PrimRef, RtCylinder, RtScene, RtSphere, RtTriangle};
+use crate::render::raytrace::bvh::{
+    BvhNode, PrimRef, RtCylinder, RtScene, RtSphere, RtSurfaceMat, RtTriangle, MAX_RT_SURFACE_MATS,
+};
+use crate::render::raytrace::cpu_tracer::resolve_pathtrace_pixel;
 use crate::render::raytrace::PathTraceConfig;
 
 pub(crate) const TRACE_WGSL: &str = include_str!("shaders/trace.wgsl");
@@ -30,6 +33,7 @@ struct PathTraceUniform {
     ambient_sky: [f32; 4],
     ambient_ground: [f32; 4],
     mats: [MaterialGpu; 20],
+    surf_mats: [RtSurfaceMat; MAX_RT_SURFACE_MATS],
 }
 
 unsafe impl PodBytes for PathTraceUniform {}
@@ -125,7 +129,7 @@ impl GpuPathTraceJob {
         let tri_buf = make_storage(device, queue, if scene.triangles.is_empty() { slice_as_bytes(&dummy_tri) } else { slice_as_bytes(&scene.triangles) }, "PT Triangles");
 
         let max_tile_px = (TILE_DIM * TILE_DIM) as u64;
-        let accum_size = max_tile_px * 16; // vec4<f32> per pixel
+        let accum_size = max_tile_px * 32; // 2 x vec4<f32> per pixel: (pbr_hdr, pbr_w) + (surf_srgb, bg_w)
         let accum_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("CMDView PT Tile Accum"),
             size: accum_size,
@@ -177,7 +181,7 @@ impl GpuPathTraceJob {
         }
         let batches_per_tile = cfg.samples.max(1).div_ceil(SAMPLES_PER_BATCH) as usize;
         let batches_total = (tiles.len() * batches_per_tile).max(1);
-        let base_uniform = build_pt_uniform(&cfg, scene.prims.len() as u32);
+        let base_uniform = build_pt_uniform(&cfg, scene.prims.len() as u32, &scene.surface_mats);
 
         Ok(Self {
             pipeline,
@@ -234,7 +238,7 @@ impl GpuPathTraceJob {
         self.sample_cur += batch_n;
         self.batches_done += 1;
         let finished_tile = self.sample_cur >= total_spp;
-        let copy_bytes = (tw as u64) * (th as u64) * 16;
+        let copy_bytes = (tw as u64) * (th as u64) * 32;
         if finished_tile {
             encoder.copy_buffer_to_buffer(&self.accum_buf, 0, &self.staging_buf, 0, copy_bytes);
         }
@@ -257,25 +261,42 @@ impl GpuPathTraceJob {
             let inv_spp = 1.0 / total_spp as f32;
             let exposure = self.cfg.look.exposure.max(0.05);
             let full_w = self.cfg.width as usize;
+            let wf = self.cfg.width.max(1) as f32;
+            let hf = self.cfg.height.max(1) as f32;
+            let rd_f32 = |o: usize| -> f32 {
+                let v = f32::from_le_bytes(mapped[o..o + 4].try_into().unwrap());
+                if v.is_finite() { v.max(0.0) } else { 0.0 }
+            };
 
             for ly in 0..th {
                 for lx in 0..tw {
-                    let off = ((ly * tw + lx) * 16) as usize;
-                    let r = f32::from_le_bytes(mapped[off..off + 4].try_into().unwrap()) * inv_spp;
-                    let g = f32::from_le_bytes(mapped[off + 4..off + 8].try_into().unwrap()) * inv_spp;
-                    let b = f32::from_le_bytes(mapped[off + 8..off + 12].try_into().unwrap()) * inv_spp;
-                    let a = (f32::from_le_bytes(mapped[off + 12..off + 16].try_into().unwrap()) * inv_spp).clamp(0.0, 1.0);
-                    let (mut rr, mut gg, mut bb) = (r, g, b);
-                    if self.cfg.transparent_bg && a > 1e-4 {
-                        rr /= a;
-                        gg /= a;
-                        bb /= a;
-                    }
-                    let tr = linear_to_srgb(aces(rr * exposure));
-                    let tg = linear_to_srgb(aces(gg * exposure));
-                    let tb = linear_to_srgb(aces(bb * exposure));
-                    let dst = (ty + ly) as usize * full_w + (tx + lx) as usize;
-                    self.output[dst] = [tr, tg, tb, if self.cfg.transparent_bg { a } else { 1.0 }];
+                    let off = ((ly * tw + lx) * 32) as usize;
+                    let avg_pbr_hdr = [
+                        rd_f32(off) * inv_spp,
+                        rd_f32(off + 4) * inv_spp,
+                        rd_f32(off + 8) * inv_spp,
+                    ];
+                    let avg_pbr_w = (rd_f32(off + 12) * inv_spp).clamp(0.0, 1.0);
+                    let avg_surf_srgb = [
+                        rd_f32(off + 16) * inv_spp,
+                        rd_f32(off + 20) * inv_spp,
+                        rd_f32(off + 24) * inv_spp,
+                    ];
+                    let avg_bg_w = (rd_f32(off + 28) * inv_spp).clamp(0.0, 1.0);
+                    let gx = tx + lx;
+                    let gy = ty + ly;
+                    let center_uv = [(gx as f32 + 0.5) / wf, (gy as f32 + 0.5) / hf];
+                    let dst = gy as usize * full_w + gx as usize;
+                    self.output[dst] = resolve_pathtrace_pixel(
+                        avg_pbr_hdr,
+                        avg_pbr_w,
+                        avg_surf_srgb,
+                        avg_bg_w,
+                        exposure,
+                        self.cfg.look.background,
+                        center_uv,
+                        self.cfg.transparent_bg,
+                    );
                 }
             }
             drop(mapped);
@@ -292,7 +313,11 @@ impl GpuPathTraceJob {
     }
 }
 
-fn build_pt_uniform(cfg: &PathTraceConfig, num_prims: u32) -> PathTraceUniform {
+fn build_pt_uniform(
+    cfg: &PathTraceConfig,
+    num_prims: u32,
+    scene_surf_mats: &[RtSurfaceMat],
+) -> PathTraceUniform {
     let r = cfg.camera.rot;
     let (k_ortho, pan_x, pan_y) = cfg.camera.ortho_params();
     let (is_persp, cam_dist) = match cfg.camera.projection {
@@ -345,6 +370,13 @@ fn build_pt_uniform(cfg: &PathTraceConfig, num_prims: u32) -> PathTraceUniform {
         };
     }
 
+    let mut surf_mats = [RtSurfaceMat::default(); MAX_RT_SURFACE_MATS];
+    for (i, &sm) in scene_surf_mats.iter().take(MAX_RT_SURFACE_MATS).enumerate() {
+        surf_mats[i] = sm;
+    }
+    let surface_use_rig = cfg.look.uses_pbr() && cfg.look.surface_uses_pbr_lighting();
+    let mode_flags = (cfg.look.background.mode_code() & 0xff) | (u32::from(surface_use_rig) << 8);
+
     PathTraceUniform {
         cam_right: [r[0][0], r[0][1], r[0][2], k_ortho],
         cam_up: [r[1][0], r[1][1], r[1][2], pan_x],
@@ -355,7 +387,7 @@ fn build_pt_uniform(cfg: &PathTraceConfig, num_prims: u32) -> PathTraceUniform {
             cfg.max_bounces.clamp(1, 6),
             is_persp,
             u32::from(cfg.transparent_bg),
-            cfg.look.background.mode_code(),
+            mode_flags,
         ],
         dof_exp: [cam_dist, cfg.dof_aperture, cfg.dof_focus_dist, cfg.look.exposure],
         bg0: [bg0[0], bg0[1], bg0[2], cfg.look.shadow_softness],
@@ -365,6 +397,7 @@ fn build_pt_uniform(cfg: &PathTraceConfig, num_prims: u32) -> PathTraceUniform {
         ambient_sky: [rig.ambient_sky[0], rig.ambient_sky[1], rig.ambient_sky[2], rig.ambient_strength],
         ambient_ground: [rig.ambient_ground[0], rig.ambient_ground[1], rig.ambient_ground[2], rig.env_strength],
         mats,
+        surf_mats,
     }
 }
 
@@ -391,14 +424,4 @@ fn make_storage(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8], label:
     });
     queue.write_buffer(&buf, 0, bytes);
     buf
-}
-
-fn aces(x: f32) -> f32 {
-    let x = x.max(0.0);
-    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
-}
-
-fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }

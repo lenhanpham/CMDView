@@ -5,11 +5,12 @@
 use crate::chem::{cross, dot, len};
 use crate::render::camera::Projection;
 use crate::render::material::{BackgroundStyle, LightRig, MaterialParams, MaterialPreset};
-use crate::render::raytrace::bvh::RtScene;
+use crate::render::raytrace::bvh::{RayHit, RtScene};
 use crate::render::raytrace::PathTraceConfig;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const PI: f32 = std::f32::consts::PI;
+const TAU: f32 = std::f32::consts::TAU;
 
 /// Render `scene` with the multithreaded CPU path tracer into sRGB `[r, g, b, a]` floats in `[0, 1]`.
 /// Updates `tiles_done` as 32x32 tiles complete and aborts early if `cancel` becomes `true`.
@@ -179,12 +180,15 @@ fn render_tile(
     let spp = cfg.samples.max(1);
     let inv_spp = 1.0 / spp as f32;
     let exposure = cfg.look.exposure.max(0.05);
+    let surface_use_rig = cfg.look.uses_pbr() && cfg.look.surface_uses_pbr_lighting();
 
     for y in y0..y1 {
         let row_off = (y - y0) * full_w;
         for x in x0..x1 {
-            let mut acc_rgb = [0.0f32; 3];
-            let mut acc_alpha = 0.0f32;
+            let mut sum_pbr_hdr = [0.0f32; 3];
+            let mut sum_pbr_w = 0.0f32;
+            let mut sum_surf_srgb = [0.0f32; 3];
+            let mut sum_bg_w = 0.0f32;
             let mut rng = pcg_seed(x as u32, y as u32, 0x9e37_79b9);
 
             for s in 0..spp {
@@ -192,26 +196,36 @@ fn render_tile(
                 let jy = if spp == 1 { 0.5 } else { rng_f32(&mut rng) };
                 let sx = x as f32 + jx;
                 let sy = y as f32 + jy;
-                let uv = [sx / wf, sy / hf];
 
                 let (ro, rd) = make_camera_ray(cam, sx, sy, wf, hf, cfg.dof_aperture, cfg.dof_focus_dist, &mut rng);
-                let (rgb, hit_alpha) = trace_path(scene, cfg, rig, mats, ro, rd, uv, &mut rng);
-                acc_rgb[0] += rgb[0];
-                acc_rgb[1] += rgb[1];
-                acc_rgb[2] += rgb[2];
-                acc_alpha += hit_alpha;
+                let samp = trace_path(scene, cfg, rig, mats, cam, surface_use_rig, ro, rd, &mut rng);
+                sum_pbr_hdr[0] += samp.pbr_hdr[0];
+                sum_pbr_hdr[1] += samp.pbr_hdr[1];
+                sum_pbr_hdr[2] += samp.pbr_hdr[2];
+                sum_pbr_w += samp.pbr_w;
+                sum_surf_srgb[0] += samp.surf_srgb[0];
+                sum_surf_srgb[1] += samp.surf_srgb[1];
+                sum_surf_srgb[2] += samp.surf_srgb[2];
+                sum_bg_w += samp.bg_w;
                 let _ = s;
             }
 
-            let alpha = (acc_alpha * inv_spp).clamp(0.0, 1.0);
-            let mut col = [acc_rgb[0] * inv_spp, acc_rgb[1] * inv_spp, acc_rgb[2] * inv_spp];
-            if cfg.transparent_bg && alpha > 1e-4 {
-                // Un-premultiply foreground color so transparent PNG edges don't get dark fringes
-                col = [col[0] / alpha, col[1] / alpha, col[2] / alpha];
-            }
-            col = aces_tonemap([col[0] * exposure, col[1] * exposure, col[2] * exposure]);
-            col = [linear_to_srgb(col[0]), linear_to_srgb(col[1]), linear_to_srgb(col[2])];
-            strip[row_off + x] = [col[0], col[1], col[2], if cfg.transparent_bg { alpha } else { 1.0 }];
+            let avg_pbr_hdr = scale3(sum_pbr_hdr, inv_spp);
+            let avg_pbr_w = (sum_pbr_w * inv_spp).clamp(0.0, 1.0);
+            let avg_surf_srgb = scale3(sum_surf_srgb, inv_spp);
+            let avg_bg_w = (sum_bg_w * inv_spp).clamp(0.0, 1.0);
+            let center_uv = [(x as f32 + 0.5) / wf, (y as f32 + 0.5) / hf];
+
+            strip[row_off + x] = resolve_pathtrace_pixel(
+                avg_pbr_hdr,
+                avg_pbr_w,
+                avg_surf_srgb,
+                avg_bg_w,
+                exposure,
+                cfg.look.background,
+                center_uv,
+                cfg.transparent_bg,
+            );
         }
     }
 }
@@ -277,241 +291,509 @@ fn make_camera_ray(
     }
 }
 
+struct PathSample {
+    pbr_hdr: [f32; 3],
+    pbr_w: f32,
+    surf_srgb: [f32; 3],
+    bg_w: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trace_path(
     scene: &RtScene,
     cfg: &PathTraceConfig,
     rig: &LightRig,
     mats: &[MaterialParams; 19],
+    cam: &CamBasis,
+    surface_use_rig: bool,
     mut ro: [f32; 3],
     mut rd: [f32; 3],
-    uv: [f32; 2],
     rng: &mut u32,
-) -> ([f32; 3], f32) {
-    let mut throughput = [1.0f32; 3];
-    let mut radiance = [0.0f32; 3];
-    let mut hit_primary = false;
+) -> PathSample {
     let max_bounces = cfg.max_bounces.clamp(1, 6);
     let sun_ang = 0.02 + cfg.look.shadow_softness.clamp(0.0, 1.0) * 0.22;
 
-    for bounce in 0..=max_bounces {
+    let mut rem_trans = 1.0f32;
+    let mut surf_srgb = [0.0f32; 3];
+    let mut pbr_hdr = [0.0f32; 3];
+    let mut pbr_w = 0.0f32;
+    let mut bg_w = 0.0f32;
+    let mut seen_front_layer = false;
+    let mut primary_atom_hit: Option<RayHit> = None;
+    let mut need_atom_trace = true;
+
+    // 1. Deterministic primary-ray 3D surface compositing (preserves MeshMaterial appearance,
+    //    eliminates stochastic two-wall Russian-roulette grain, and honors FrontLayer vs AllLayers).
+    for _ in 0..16 {
         let Some(hit) = scene.intersect(ro, rd, 0.0015, 1e5) else {
-            if bounce == 0 {
-                if cfg.transparent_bg {
-                    return ([0.0; 3], 0.0);
-                }
-                return (eval_background(cfg.look.background, uv), 1.0);
-            } else {
-                let env = eval_env_dome(rd, rig);
-                radiance[0] += throughput[0] * env[0];
-                radiance[1] += throughput[1] * env[1];
-                radiance[2] += throughput[2] * env[2];
-                break;
-            }
+            bg_w = rem_trans;
+            need_atom_trace = false;
+            break;
         };
-
-        if bounce == 0 {
-            hit_primary = true;
-        }
-
-        // Handle semi-transparent volumetric surface pass-through stochastically
-        if hit.opacity < 0.99 && rng_f32(rng) > hit.opacity {
-            ro = [hit.pos[0] + rd[0] * 0.004, hit.pos[1] + rd[1] * 0.004, hit.pos[2] + rd[2] * 0.004];
-            continue;
-        }
-
-        let mat = mats[(hit.mat_id as usize).min(mats.len() - 1)];
-        let mut albedo = [
-            srgb_to_linear(hit.albedo[0]),
-            srgb_to_linear(hit.albedo[1]),
-            srgb_to_linear(hit.albedo[2]),
-        ];
-        if mat.use_tint != 0 {
-            albedo = [
-                srgb_to_linear(mat.tint_rgb[0]),
-                srgb_to_linear(mat.tint_rgb[1]),
-                srgb_to_linear(mat.tint_rgb[2]),
-            ];
-        }
-        let mut rough = mat.roughness.clamp(0.03, 1.0);
-        apply_procedural_pattern(hit.pos, mat.pattern, mat.pattern_scale, &mut albedo, &mut rough);
-
-        let v_dir = [-rd[0], -rd[1], -rd[2]];
-        let front_face = dot(rd, hit.normal) < 0.0;
-        let n = if front_face { hit.normal } else { [-hit.normal[0], -hit.normal[1], -hit.normal[2]] };
-        let ndotv = dot(n, v_dir).clamp(0.001, 1.0);
-
-        if mat.unlit != 0 {
-            radiance[0] += throughput[0] * albedo[0];
-            radiance[1] += throughput[1] * albedo[1];
-            radiance[2] += throughput[2] * albedo[2];
+        if hit.mat_id < 100 {
+            primary_atom_hit = Some(hit);
             break;
         }
 
-        // Glass dielectric refraction / reflection
-        if mat.transmission > 0.2 {
-            let ior = mat.ior.max(1.05);
-            let eta = if front_face { 1.0 / ior } else { ior };
-            let f0 = ((1.0 - ior) / (1.0 + ior)).powi(2);
-            let fres = f0 + (1.0 - f0) * (1.0 - ndotv).powi(5);
-            let sin2_t = eta * eta * (1.0 - ndotv * ndotv);
-            if sin2_t > 1.0 || rng_f32(rng) < fres {
-                let refl = reflect(rd, n);
-                let fuzz = rough * rough * 0.35;
-                rd = normalize3(add3(refl, scale3(sample_unit_sphere(rng), fuzz)));
-                ro = add3(hit.pos, scale3(n, 0.003));
-            } else {
-                let cos_t = (1.0 - sin2_t).sqrt();
-                let refr = [
-                    eta * rd[0] + (eta * ndotv - cos_t) * n[0],
-                    eta * rd[1] + (eta * ndotv - cos_t) * n[1],
-                    eta * rd[2] + (eta * ndotv - cos_t) * n[2],
-                ];
-                let fuzz = rough * rough * 0.25;
-                rd = normalize3(add3(refr, scale3(sample_unit_sphere(rng), fuzz)));
-                ro = add3(hit.pos, scale3(n, -0.003));
-                throughput = [
-                    throughput[0] * (0.25 + 0.75 * albedo[0]),
-                    throughput[1] * (0.25 + 0.75 * albedo[1]),
-                    throughput[2] * (0.25 + 0.75 * albedo[2]),
-                ];
-            }
-            continue;
-        }
+        let code = hit.mat_id - 100;
+        let mat_slot = (code & 15) as usize;
+        let lobe_id = (code >> 4) & 31;
+        let sm = scene.surface_mats.get(mat_slot).copied().unwrap_or_default();
+        let opacity = sm.light_a[0];
+        let all_layers = sm.light_b[3] > 0.5;
+        let is_translucent = opacity < 0.995;
 
-        let metallic = mat.metallic;
-        let f0 = [
-            0.04 + (albedo[0] - 0.04) * metallic,
-            0.04 + (albedo[1] - 0.04) * metallic,
-            0.04 + (albedo[2] - 0.04) * metallic,
-        ];
-
-        // Next-Event Estimation: direct area lights with soft disk shadows
-        let shadow_origin = add3(hit.pos, scale3(n, 0.004));
-        for l in &rig.lights {
-            if l.intensity <= 0.001 {
+        if is_translucent && !all_layers {
+            if seen_front_layer {
+                ro = add3(hit.pos, scale3(rd, 0.003));
                 continue;
             }
-            // Jitter light direction over finite disk for soft penumbra shadows
-            let (lx, ly) = sample_disk(rng);
-            let (lt, lb) = build_onb(l.dir);
-            let l_dir = normalize3([
-                l.dir[0] + (lt[0] * lx + lb[0] * ly) * sun_ang,
-                l.dir[1] + (lt[1] * lx + lb[1] * ly) * sun_ang,
-                l.dir[2] + (lt[2] * lx + lb[2] * ly) * sun_ang,
-            ]);
-            let raw_ndotl = dot(n, l_dir);
-            let mut ndotl = ((raw_ndotl + mat.wrap_diffuse) / (1.0 + mat.wrap_diffuse)).max(0.0);
-            if mat.cel_bands > 0 {
-                let b = mat.cel_bands as f32;
-                ndotl = ((ndotl * b).floor() + 0.5) / b;
-            }
-            if ndotl <= 0.0001 {
-                continue;
-            }
-            let vis = scene.shadow_transmittance(shadow_origin, l_dir, 0.002, 1e4);
-            if vis <= 0.001 {
-                continue;
-            }
-            let h_vec = normalize3(add3(l_dir, v_dir));
-            let ndoth = dot(n, h_vec).max(0.0);
-            let vdoth = dot(v_dir, h_vec).max(0.0);
-            let a = rough * rough;
-            let a2 = (a * a).max(1e-5);
-            let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-            let d_ggx = a2 / (PI * denom * denom).max(1e-5);
-            let k_g = (rough + 1.0) * (rough + 1.0) * 0.125;
-            let g = (ndotv / (ndotv * (1.0 - k_g) + k_g)) * (ndotl / (ndotl * (1.0 - k_g) + k_g));
-            let pow5 = (1.0 - vdoth).powi(5);
-            for c in 0..3 {
-                let f = f0[c] + (1.0 - f0[c]) * pow5;
-                let spec = (d_ggx * g * f) / (4.0 * ndotv * ndotl).max(0.001);
-                let diff = (1.0 - f) * (1.0 - metallic) * albedo[c] / PI;
-                let mut cc = 0.0;
-                if mat.clearcoat > 0.01 {
-                    let cd = ndoth * ndoth * (0.0036 - 1.0) + 1.0;
-                    cc = (0.0036 / (PI * cd * cd).max(1e-5)) * 0.18 * mat.clearcoat;
-                }
-                radiance[c] += throughput[c] * (diff + spec + cc) * l.color[c] * l.intensity * ndotl * vis;
-            }
+            seen_front_layer = true;
         }
 
-        // Grazing velvet sheen & pearl iridescence
-        let grazing = (1.0 - ndotv).powi(3);
-        if mat.sheen > 0.01 {
-            for c in 0..3 {
-                radiance[c] += throughput[c] * (albedo[c] * 0.55 + 0.45) * mat.sheen * grazing * 0.35;
-            }
+        let mut n_v = normalize3([
+            dot(cam.right, hit.normal),
+            dot(cam.up, hit.normal),
+            dot(cam.fwd, hit.normal),
+        ]);
+        if n_v[2] < 0.0 {
+            n_v = [-n_v[0], -n_v[1], -n_v[2]];
         }
-        if mat.iridescence > 0.01 {
-            let ph = (1.0 - ndotv) * 6.2831853;
-            let iri = [0.5 + 0.5 * ph.cos(), 0.5 + 0.5 * (ph + 2.094).cos(), 0.5 + 0.5 * (ph + 4.188).cos()];
-            for c in 0..3 {
-                radiance[c] += throughput[c] * iri[c] * mat.iridescence * grazing * 0.35;
-            }
-        }
+        let f = (1.0 - n_v[2]).clamp(0.0, 1.0);
+        let fresnel = f * f * f;
 
-        if bounce == max_bounces {
-            break;
-        }
-
-        // Indirect bounce sampling (specular vs cosine diffuse)
-        let f_avg = 0.04 + (0.85 - 0.04) * metallic + mat.clearcoat * 0.18;
-        let spec_prob = (f_avg + (1.0 - f_avg) * (1.0 - ndotv).powi(5)).clamp(0.08, 0.92);
-        if rng_f32(rng) < spec_prob {
-            let refl = reflect(rd, n);
-            let fuzz = rough * rough * 0.85;
-            let next_d = normalize3(add3(refl, scale3(sample_unit_sphere(rng), fuzz)));
-            if dot(next_d, n) <= 0.0 {
-                break;
-            }
-            let tint = [
-                1.0 + (albedo[0] - 1.0) * metallic,
-                1.0 + (albedo[1] - 1.0) * metallic,
-                1.0 + (albedo[2] - 1.0) * metallic,
-            ];
-            let w_spec = 0.72 / spec_prob.max(0.15);
-            throughput = [
-                (throughput[0] * tint[0] * w_spec).min(2.0),
-                (throughput[1] * tint[1] * w_spec).min(2.0),
-                (throughput[2] * tint[2] * w_spec).min(2.0),
-            ];
-            rd = next_d;
+        let ambient = sm.light_a[1];
+        let diffuse = sm.light_a[2];
+        let specular = sm.light_a[3];
+        let shininess = sm.light_b[0].max(1.0);
+        let rim_strength = sm.light_b[1];
+        let cel_bands = sm.light_b[2];
+        let alpha_hit = if is_translucent {
+            (opacity + rim_strength * (1.0 - opacity) * fresnel).clamp(0.0, 1.0)
         } else {
-            let next_d = sample_cosine_hemisphere(n, rng);
-            let inv_p = (1.0 - metallic) / (1.0 - spec_prob).max(0.15);
-            throughput = [
-                (throughput[0] * albedo[0] * inv_p).min(2.0),
-                (throughput[1] * albedo[1] * inv_p).min(2.0),
-                (throughput[2] * albedo[2] * inv_p).min(2.0),
+            1.0
+        };
+        let w_hit = rem_trans * alpha_hit;
+
+        if !surface_use_rig {
+            // Headlight surface shading in post-tonemap sRGB [0..1] space (matches Live GPU mesh.wgsl)
+            let l1 = [-0.371_390_7f32, 0.433_289_1, 0.821_125_2];
+            let h1 = [-0.194_681_4f32, 0.227_128_3, 0.954_203_9];
+            let ndotl1 = dot(n_v, l1).max(0.0);
+            let mut diff = 0.72 * ndotl1 + 0.28 * n_v[2];
+            if cel_bands > 0.5 {
+                diff = (((diff * cel_bands).floor() + 0.5) / cel_bands).clamp(0.18, 1.0);
+            }
+            let ndoth = dot(n_v, h1).clamp(0.0, 1.0);
+            let spec = if specular > 0.001 && ndoth > 0.01 {
+                specular * ndoth.powf(shininess)
+            } else {
+                0.0
+            };
+            let lit = ambient + diffuse * diff;
+            let rim_glow = rim_strength * 0.28 * fresnel;
+            for (dst, &alb) in surf_srgb.iter_mut().zip(&hit.albedo) {
+                let sc = (alb * lit + spec + rim_glow).clamp(0.0, 1.0);
+                *dst += w_hit * sc;
+            }
+        } else {
+            // Full 4-light studio rig + soft disk area shadows + hemisphere ambient in linear HDR
+            let albedo_lin = [
+                srgb_to_linear(hit.albedo[0]),
+                srgb_to_linear(hit.albedo[1]),
+                srgb_to_linear(hit.albedo[2]),
             ];
-            rd = next_d;
+            let v_dir = [-rd[0], -rd[1], -rd[2]];
+            let shadow_o = add3(hit.pos, scale3(hit.normal, 0.004));
+            let self_mask = if !all_layers { 1u32 << lobe_id } else { 0u32 };
+            let mut lo = [0.0f32; 3];
+            for l in &rig.lights {
+                if l.intensity <= 0.001 {
+                    continue;
+                }
+                let (lx, ly) = sample_disk(rng);
+                let (lt, lb) = build_onb(l.dir);
+                let l_dir = normalize3([
+                    l.dir[0] + (lt[0] * lx + lb[0] * ly) * sun_ang,
+                    l.dir[1] + (lt[1] * lx + lb[1] * ly) * sun_ang,
+                    l.dir[2] + (lt[2] * lx + lb[2] * ly) * sun_ang,
+                ]);
+                let mut ndotl = dot(hit.normal, l_dir).max(0.0);
+                if cel_bands > 0.5 {
+                    ndotl = (((ndotl * cel_bands).floor() + 0.5) / cel_bands).clamp(0.15, 1.0);
+                }
+                if ndotl <= 0.0001 {
+                    continue;
+                }
+                let vis = scene.shadow_transmittance_masked(shadow_o, l_dir, 0.002, 1e4, self_mask);
+                if vis <= 0.001 {
+                    continue;
+                }
+                let mut spec_term = 0.0f32;
+                if specular > 0.001 {
+                    let h_vec = normalize3_fallback(add3(l_dir, v_dir), hit.normal);
+                    let ndoth = dot(hit.normal, h_vec).clamp(0.0, 1.0);
+                    if ndoth > 0.01 {
+                        spec_term = specular * 0.45 * ndoth.powf(shininess);
+                    }
+                }
+                for c in 0..3 {
+                    let l_col = l.color[c] * l.intensity;
+                    lo[c] += (albedo_lin[c] * (diffuse * 0.48) + spec_term) * l_col * ndotl * vis;
+                }
+            }
+            let hemi_t = (n_v[1] * 0.5 + 0.5).clamp(0.0, 1.0);
+            for c in 0..3 {
+                let hemi = (rig.ambient_ground[c] * (1.0 - hemi_t) + rig.ambient_sky[c] * hemi_t)
+                    * rig.ambient_strength;
+                let rim_glow = rig.ambient_sky[c]
+                    * (rim_strength * 0.28 * fresnel * (0.4 + 0.6 * rig.env_strength));
+                let shdr = lo[c] + albedo_lin[c] * hemi * (0.45 + ambient * 1.1) + rim_glow;
+                pbr_hdr[c] += w_hit * shdr;
+            }
+            pbr_w += w_hit;
         }
-        ro = shadow_origin;
+
+        rem_trans *= 1.0 - alpha_hit;
+        if rem_trans < 0.004 {
+            need_atom_trace = false;
+            break;
+        }
+        ro = add3(hit.pos, scale3(rd, 0.003));
     }
 
-    (radiance, if hit_primary { 1.0 } else { 0.0 })
+    // 2. Physically based multi-bounce path tracing for atoms, bonds, arrows, and unit cell rods
+    if need_atom_trace && rem_trans >= 0.004 {
+        let mut throughput = [1.0f32; 3];
+        let mut radiance = [0.0f32; 3];
+        let mut hit_atom_primary = false;
+        let mut bounce = 0u32;
+        let mut surf_pass_guard = 0u32;
+
+        while bounce <= max_bounces {
+            let maybe_hit = if bounce == 0 && primary_atom_hit.is_some() {
+                primary_atom_hit.take()
+            } else {
+                scene.intersect(ro, rd, 0.0015, 1e5)
+            };
+            let Some(hit) = maybe_hit else {
+                if bounce == 0 && !hit_atom_primary {
+                    bg_w += rem_trans;
+                } else {
+                    let env = eval_env_dome(rd, rig);
+                    radiance[0] += throughput[0] * env[0];
+                    radiance[1] += throughput[1] * env[1];
+                    radiance[2] += throughput[2] * env[2];
+                }
+                break;
+            };
+
+            if hit.mat_id >= 100 {
+                let sm = scene
+                    .surface_mats
+                    .get(((hit.mat_id - 100) & 15) as usize)
+                    .copied()
+                    .unwrap_or_default();
+                let opacity = sm.light_a[0];
+                if opacity < 0.995 && surf_pass_guard < 12 && rng_f32(rng) > opacity {
+                    surf_pass_guard += 1;
+                    ro = add3(hit.pos, scale3(rd, 0.003));
+                    continue;
+                }
+                if bounce == 0 {
+                    hit_atom_primary = true;
+                }
+                let amb_s = rig.ambient_strength * 1.1 + 0.35;
+                let lit_k = (sm.light_a[1] + sm.light_a[2] * 0.5) * amb_s;
+                for c in 0..3 {
+                    radiance[c] += throughput[c] * srgb_to_linear(hit.albedo[c]) * lit_k;
+                }
+                break;
+            }
+
+            if bounce == 0 {
+                hit_atom_primary = true;
+            }
+
+            let mat = mats[(hit.mat_id as usize).min(mats.len() - 1)];
+            let mut albedo = [
+                srgb_to_linear(hit.albedo[0]),
+                srgb_to_linear(hit.albedo[1]),
+                srgb_to_linear(hit.albedo[2]),
+            ];
+            if mat.use_tint != 0 {
+                albedo = [
+                    srgb_to_linear(mat.tint_rgb[0]),
+                    srgb_to_linear(mat.tint_rgb[1]),
+                    srgb_to_linear(mat.tint_rgb[2]),
+                ];
+            }
+            let mut rough = mat.roughness.clamp(0.03, 1.0);
+            apply_procedural_pattern(hit.pos, mat.pattern, mat.pattern_scale, &mut albedo, &mut rough);
+
+            let v_dir = [-rd[0], -rd[1], -rd[2]];
+            let front_face = dot(rd, hit.normal) < 0.0;
+            let n = if front_face {
+                hit.normal
+            } else {
+                [-hit.normal[0], -hit.normal[1], -hit.normal[2]]
+            };
+            let ndotv = dot(n, v_dir).clamp(0.001, 1.0);
+
+            if mat.unlit != 0 {
+                radiance[0] += throughput[0] * albedo[0];
+                radiance[1] += throughput[1] * albedo[1];
+                radiance[2] += throughput[2] * albedo[2];
+                break;
+            }
+
+            // Glass dielectric refraction / reflection
+            if mat.transmission > 0.2 {
+                let ior = mat.ior.max(1.05);
+                let eta = if front_face { 1.0 / ior } else { ior };
+                let f0 = ((1.0 - ior) / (1.0 + ior)).powi(2);
+                let fres = f0 + (1.0 - f0) * (1.0 - ndotv).clamp(0.0, 1.0).powi(5);
+                let sin2_t = eta * eta * (1.0 - ndotv * ndotv);
+                if sin2_t > 1.0 || rng_f32(rng) < fres {
+                    let refl = reflect(rd, n);
+                    let fuzz = rough * rough * 0.35;
+                    rd = normalize3(add3(refl, scale3(sample_unit_sphere(rng), fuzz)));
+                    ro = add3(hit.pos, scale3(n, 0.003));
+                } else {
+                    let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+                    let refr = [
+                        eta * rd[0] + (eta * ndotv - cos_t) * n[0],
+                        eta * rd[1] + (eta * ndotv - cos_t) * n[1],
+                        eta * rd[2] + (eta * ndotv - cos_t) * n[2],
+                    ];
+                    let fuzz = rough * rough * 0.25;
+                    rd = normalize3(add3(refr, scale3(sample_unit_sphere(rng), fuzz)));
+                    ro = add3(hit.pos, scale3(n, -0.003));
+                    throughput = [
+                        throughput[0] * (0.25 + 0.75 * albedo[0]),
+                        throughput[1] * (0.25 + 0.75 * albedo[1]),
+                        throughput[2] * (0.25 + 0.75 * albedo[2]),
+                    ];
+                }
+                bounce += 1;
+                continue;
+            }
+
+            let metallic = mat.metallic;
+            let base_f0 = 0.04 + 0.02 * mat.clearcoat;
+            let f0 = [
+                base_f0 + (albedo[0] - base_f0) * metallic,
+                base_f0 + (albedo[1] - base_f0) * metallic,
+                base_f0 + (albedo[2] - base_f0) * metallic,
+            ];
+
+            // Next-Event Estimation: direct area lights with soft disk shadows
+            let shadow_origin = add3(hit.pos, scale3(n, 0.004));
+            for l in &rig.lights {
+                if l.intensity <= 0.001 {
+                    continue;
+                }
+                let (lx, ly) = sample_disk(rng);
+                let (lt, lb) = build_onb(l.dir);
+                let l_dir = normalize3([
+                    l.dir[0] + (lt[0] * lx + lb[0] * ly) * sun_ang,
+                    l.dir[1] + (lt[1] * lx + lb[1] * ly) * sun_ang,
+                    l.dir[2] + (lt[2] * lx + lb[2] * ly) * sun_ang,
+                ]);
+                let raw_ndotl = dot(n, l_dir);
+                let mut ndotl = ((raw_ndotl + mat.wrap_diffuse) / (1.0 + mat.wrap_diffuse)).max(0.0);
+                if mat.cel_bands > 0 {
+                    let b = mat.cel_bands as f32;
+                    ndotl = ((ndotl * b).floor() + 0.5) / b;
+                }
+                if ndotl <= 0.0001 {
+                    continue;
+                }
+                let vis = scene.shadow_transmittance(shadow_origin, l_dir, 0.002, 1e4);
+                if vis <= 0.001 {
+                    continue;
+                }
+                let h_vec = normalize3_fallback(add3(l_dir, v_dir), n);
+                let ndoth = dot(n, h_vec).clamp(0.0, 1.0);
+                let vdoth = dot(v_dir, h_vec).clamp(0.0, 1.0);
+                let a = rough * rough;
+                let a2 = (a * a).max(1e-5);
+                let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+                let d_ggx = a2 / (PI * denom * denom).max(1e-5);
+                let k_g = (rough + 1.0) * (rough + 1.0) * 0.125;
+                let g = (ndotv / (ndotv * (1.0 - k_g) + k_g)) * (ndotl / (ndotl * (1.0 - k_g) + k_g));
+                let pow5 = (1.0 - vdoth).clamp(0.0, 1.0).powi(5);
+                for c in 0..3 {
+                    let f = f0[c] + (1.0 - f0[c]) * pow5;
+                    let spec = (d_ggx * g * f) / (4.0 * ndotv * ndotl).max(0.001);
+                    let diff = (1.0 - f) * (1.0 - metallic) * albedo[c] / PI;
+                    let mut cc = 0.0;
+                    if mat.clearcoat > 0.01 {
+                        let cd = ndoth * ndoth * (0.0036 - 1.0) + 1.0;
+                        cc = (0.0036 / (PI * cd * cd).max(1e-5)) * 0.18 * mat.clearcoat;
+                    }
+                    radiance[c] +=
+                        throughput[c] * (diff + spec + cc) * l.color[c] * l.intensity * ndotl * vis;
+                }
+            }
+
+            // Grazing velvet sheen & pearl iridescence
+            let grazing = (1.0 - ndotv).clamp(0.0, 1.0).powi(3);
+            if mat.sheen > 0.01 {
+                for c in 0..3 {
+                    radiance[c] +=
+                        throughput[c] * (albedo[c] * 0.55 + 0.45) * mat.sheen * grazing * 0.35;
+                }
+            }
+            if mat.iridescence > 0.01 {
+                let ph = (1.0 - ndotv) * TAU;
+                let iri = [
+                    0.5 + 0.5 * ph.cos(),
+                    0.5 + 0.5 * (ph + 2.094).cos(),
+                    0.5 + 0.5 * (ph + 4.188).cos(),
+                ];
+                for c in 0..3 {
+                    radiance[c] += throughput[c] * iri[c] * mat.iridescence * grazing * 0.35;
+                }
+            }
+
+            if bounce == max_bounces {
+                break;
+            }
+
+            // Energy-conserving indirect bounce sampling (dielectric Fresnel ~4.6% vs metallic albedo)
+            let schlick_v = (1.0 - ndotv).clamp(0.0, 1.0).powi(5);
+            let rough_gloss = 1.0 - rough * 0.55;
+            let f_spec = [
+                f0[0] + (rough_gloss.max(f0[0]) - f0[0]) * schlick_v,
+                f0[1] + (rough_gloss.max(f0[1]) - f0[1]) * schlick_v,
+                f0[2] + (rough_gloss.max(f0[2]) - f0[2]) * schlick_v,
+            ];
+            let spec_prob = ((f_spec[0] + f_spec[1] + f_spec[2]) * (1.0 / 3.0)).clamp(0.05, 0.95);
+            if rng_f32(rng) < spec_prob {
+                let refl = reflect(rd, n);
+                let fuzz = rough * rough * 0.85;
+                let next_d = normalize3(add3(refl, scale3(sample_unit_sphere(rng), fuzz)));
+                if dot(next_d, n) <= 0.0 {
+                    break;
+                }
+                throughput = [
+                    (throughput[0] * (f_spec[0] / spec_prob)).min(2.0),
+                    (throughput[1] * (f_spec[1] / spec_prob)).min(2.0),
+                    (throughput[2] * (f_spec[2] / spec_prob)).min(2.0),
+                ];
+                rd = next_d;
+            } else {
+                let next_d = sample_cosine_hemisphere(n, rng);
+                let inv_diff_p = (1.0 - metallic) / (1.0 - spec_prob).max(0.05);
+                throughput = [
+                    (throughput[0] * (1.0 - f_spec[0]) * albedo[0] * inv_diff_p).min(2.0),
+                    (throughput[1] * (1.0 - f_spec[1]) * albedo[1] * inv_diff_p).min(2.0),
+                    (throughput[2] * (1.0 - f_spec[2]) * albedo[2] * inv_diff_p).min(2.0),
+                ];
+                rd = next_d;
+            }
+            ro = shadow_origin;
+            bounce += 1;
+        }
+
+        if hit_atom_primary {
+            pbr_hdr[0] += rem_trans * radiance[0];
+            pbr_hdr[1] += rem_trans * radiance[1];
+            pbr_hdr[2] += rem_trans * radiance[2];
+            pbr_w += rem_trans;
+        }
+    }
+
+    PathSample {
+        pbr_hdr,
+        pbr_w,
+        surf_srgb,
+        bg_w,
+    }
 }
 
-fn eval_background(bg: BackgroundStyle, uv: [f32; 2]) -> [f32; 3] {
-    let unpack_lin = |c: u32| -> [f32; 3] {
+/// Shared pixel resolver for both CPU and GPU path tracers:
+/// - ACES-tonemaps only linear HDR foreground (`avg_pbr_hdr` un-premultiplied by `avg_pbr_w`),
+/// - Composites Headlight sRGB surfaces (`avg_surf_srgb`) in post-tonemap sRGB space,
+/// - Preserves exact configured sRGB background colors (`#FFFFFF` stays exact `#FFFFFF`),
+/// - Supports semi-transparent foreground coverage (`1.0 - avg_bg_w`) on transparent PNG exports.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_pathtrace_pixel(
+    avg_pbr_hdr: [f32; 3],
+    avg_pbr_w: f32,
+    avg_surf_srgb: [f32; 3],
+    avg_bg_w: f32,
+    exposure: f32,
+    bg: BackgroundStyle,
+    uv: [f32; 2],
+    transparent_bg: bool,
+) -> [f32; 4] {
+    let pbr_srgb = if avg_pbr_w > 1e-5 {
+        let inv_w = 1.0 / avg_pbr_w;
+        let unpremul = [
+            (avg_pbr_hdr[0] * inv_w).max(0.0),
+            (avg_pbr_hdr[1] * inv_w).max(0.0),
+            (avg_pbr_hdr[2] * inv_w).max(0.0),
+        ];
+        let tm = aces_tonemap([
+            unpremul[0] * exposure,
+            unpremul[1] * exposure,
+            unpremul[2] * exposure,
+        ]);
+        [linear_to_srgb(tm[0]), linear_to_srgb(tm[1]), linear_to_srgb(tm[2])]
+    } else {
+        [0.0; 3]
+    };
+
+    let fg_srgb = [
+        (avg_surf_srgb[0] + pbr_srgb[0] * avg_pbr_w).clamp(0.0, 1.0),
+        (avg_surf_srgb[1] + pbr_srgb[1] * avg_pbr_w).clamp(0.0, 1.0),
+        (avg_surf_srgb[2] + pbr_srgb[2] * avg_pbr_w).clamp(0.0, 1.0),
+    ];
+
+    if transparent_bg {
+        let fg_cov = (1.0 - avg_bg_w).clamp(0.0, 1.0);
+        if fg_cov > 1e-4 {
+            [
+                (fg_srgb[0] / fg_cov).clamp(0.0, 1.0),
+                (fg_srgb[1] / fg_cov).clamp(0.0, 1.0),
+                (fg_srgb[2] / fg_cov).clamp(0.0, 1.0),
+                fg_cov,
+            ]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        }
+    } else {
+        let bg_srgb = eval_background_srgb(bg, uv);
         [
-            srgb_to_linear(((c >> 16) & 255) as f32 / 255.0),
-            srgb_to_linear(((c >> 8) & 255) as f32 / 255.0),
-            srgb_to_linear((c & 255) as f32 / 255.0),
+            (fg_srgb[0] + avg_bg_w * bg_srgb[0]).clamp(0.0, 1.0),
+            (fg_srgb[1] + avg_bg_w * bg_srgb[1]).clamp(0.0, 1.0),
+            (fg_srgb[2] + avg_bg_w * bg_srgb[2]).clamp(0.0, 1.0),
+            1.0,
+        ]
+    }
+}
+
+pub(crate) fn eval_background_srgb(bg: BackgroundStyle, uv: [f32; 2]) -> [f32; 3] {
+    let unpack_srgb = |c: u32| -> [f32; 3] {
+        [
+            ((c >> 16) & 255) as f32 / 255.0,
+            ((c >> 8) & 255) as f32 / 255.0,
+            (c & 255) as f32 / 255.0,
         ]
     };
     match bg {
-        BackgroundStyle::Solid(c) => unpack_lin(c),
+        BackgroundStyle::Solid(c) => unpack_srgb(c),
         BackgroundStyle::VerticalGradient { top, bottom } => {
-            let a = unpack_lin(top);
-            let b = unpack_lin(bottom);
+            let a = unpack_srgb(top);
+            let b = unpack_srgb(bottom);
             let t = uv[1].clamp(0.0, 1.0);
             [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
         }
         BackgroundStyle::RadialVignette { center, edge } => {
-            let a = unpack_lin(center);
-            let b = unpack_lin(edge);
+            let a = unpack_srgb(center);
+            let b = unpack_srgb(edge);
             let dx = (uv[0] - 0.5) * 1.5;
             let dy = (uv[1] - 0.5) * 1.5;
             let t = (dx * dx + dy * dy).clamp(0.0, 1.0);
@@ -663,6 +945,11 @@ fn reflect(i: [f32; 3], n: [f32; 3]) -> [f32; 3] {
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let l = len(v);
     if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
+}
+
+fn normalize3_fallback(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l = len(v);
+    if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l] } else { fallback }
 }
 
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
