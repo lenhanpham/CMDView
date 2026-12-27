@@ -539,10 +539,13 @@ impl App {
         let my = self.uvvis.win.mouse.1 as i32;
         let over_sb = self.uvvis_scrollbar(w, h, scale).is_some_and(|sb| rect::contains(sb.track_r, self.uvvis.win.mouse));
         let filtered = self.uvvis_filtered_indices();
+        let visible = ((h - lay.table_top).max(0) / lay.row_h.max(1)) as usize;
+        let max_scroll = filtered.len().saturating_sub(visible);
+        self.uvvis.scroll = self.uvvis.scroll.min(max_scroll);
         let new_hover = if !over_sb && my >= lay.table_top && !filtered.is_empty() {
             let slot = ((my - lay.table_top) / lay.row_h.max(1)) as usize;
             let idx = self.uvvis.scroll + slot;
-            (idx < filtered.len()).then_some(idx)
+            (slot < visible && idx < filtered.len()).then_some(idx)
         } else {
             None
         };
@@ -595,9 +598,12 @@ impl App {
         let my = mouse.1 as i32;
         if my >= lay.table_top {
             let filtered = self.uvvis_filtered_indices();
+            let visible = ((self.uvvis.win.size.1 - lay.table_top).max(0) / lay.row_h.max(1)) as usize;
+            let max_scroll = filtered.len().saturating_sub(visible);
+            self.uvvis.scroll = self.uvvis.scroll.min(max_scroll);
             let slot = ((my - lay.table_top) / lay.row_h.max(1)) as usize;
             let pos = self.uvvis.scroll + slot;
-            if pos < filtered.len() {
+            if slot < visible && pos < filtered.len() {
                 self.select_uvvis_row(pos);
                 return true;
             }

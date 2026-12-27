@@ -554,8 +554,13 @@ impl App {
         let mut changed = self.vib_win.win.update_toolbar_hover_at(&btns, now);
         let over_sb = self.vib_scrollbar(w, h, scale).is_some_and(|sb| rect::contains(sb.track_r, self.vib_win.win.mouse));
         let hover = if !over_sb && self.vib_win.win.mouse.1 >= lay.table_top as f32 {
-            let idx = self.vib_win.scroll + ((self.vib_win.win.mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
-            self.vib.vibrations.as_ref().filter(|v| idx < v.modes.len()).map(|_| idx)
+            let visible = ((h - lay.table_top).max(0) / lay.row_h.max(1)) as usize;
+            let slot = ((self.vib_win.win.mouse.1 as i32 - lay.table_top) / lay.row_h.max(1)) as usize;
+            self.vib.vibrations.as_ref().and_then(|v| {
+                let scroll = self.vib_win.scroll.min(v.modes.len().saturating_sub(visible));
+                let idx = scroll + slot;
+                (slot < visible && idx < v.modes.len()).then_some(idx)
+            })
         } else {
             None
         };
@@ -624,11 +629,16 @@ impl App {
             return self.trigger_vib_button(idx);
         }
         if mouse.1 >= lay.table_top as f32 {
-            let slot = ((mouse.1 as i32 - lay.table_top) / lay.row_h) as usize;
-            let idx = self.vib_win.scroll + slot;
-            if self.vib.vibrations.as_ref().is_some_and(|v| idx < v.modes.len()) {
-                self.select_vib_mode(idx);
-                return true;
+            let visible = ((self.vib_win.win.size.1 - lay.table_top).max(0) / lay.row_h.max(1)) as usize;
+            let slot = ((mouse.1 as i32 - lay.table_top) / lay.row_h.max(1)) as usize;
+            if let Some(n_modes) = self.vib.vibrations.as_ref().map(|v| v.modes.len()) {
+                let max_scroll = n_modes.saturating_sub(visible);
+                self.vib_win.scroll = self.vib_win.scroll.min(max_scroll);
+                let idx = self.vib_win.scroll + slot;
+                if slot < visible && idx < n_modes {
+                    self.select_vib_mode(idx);
+                    return true;
+                }
             }
         }
         changed

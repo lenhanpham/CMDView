@@ -145,6 +145,7 @@ impl VerticalScrollbar {
         if !rect::contains(geom.track_r, pt) {
             return false;
         }
+        *scroll = (*scroll).min(geom.max_scroll);
         state.dragging = true;
         if rect::contains(geom.thumb_r, pt) {
             state.grab_y = pt.1 - geom.thumb_r.1 as f32;
@@ -187,7 +188,8 @@ impl VerticalScrollbar {
         visible: usize,
     ) -> bool {
         let max_scroll = total.saturating_sub(visible);
-        let next = (*scroll as isize + delta_rows).clamp(0, max_scroll as isize) as usize;
+        let cur = (*scroll).min(max_scroll);
+        let next = (cur as isize + delta_rows).clamp(0, max_scroll as isize) as usize;
         if next != *scroll {
             *scroll = next;
             true

@@ -231,6 +231,8 @@ impl App {
                 let next_pos = (cur_pos as isize + delta).clamp(0, (filtered.len() - 1) as isize) as usize;
                 let mo_idx = filtered[next_pos];
                 self.surf_win.selected_mo = Some(mo_idx);
+                let max_scroll = filtered.len().saturating_sub(vis);
+                self.surf_win.mo_scroll = self.surf_win.mo_scroll.min(max_scroll);
                 if next_pos < self.surf_win.mo_scroll {
                     self.surf_win.mo_scroll = next_pos;
                 } else if next_pos >= self.surf_win.mo_scroll + vis {
@@ -246,6 +248,8 @@ impl App {
                 let cur = self.fields.selected_field.unwrap_or(0);
                 let next = (cur as isize + delta).clamp(0, (self.fields.grids.len() - 1) as isize) as usize;
                 self.fields.selected_field = Some(next);
+                let max_scroll = self.fields.grids.len().saturating_sub(vis);
+                self.surf_win.field_scroll = self.surf_win.field_scroll.min(max_scroll);
                 if next < self.surf_win.field_scroll {
                     self.surf_win.field_scroll = next;
                 } else if next >= self.surf_win.field_scroll + vis {

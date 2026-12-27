@@ -642,11 +642,8 @@ impl App {
         }
     }
 
-    pub(crate) fn surface_visible_list_rows(&self) -> usize {
-        let (w, h) = self.surf_win.win.size;
-        let scale = self.surf_win.win.scale();
-        let lay = self.surface_layout(w, h, scale);
-        match self.surf_win.tab {
+    fn surface_list_vis_rows(lay: &SurfaceLayout, tab: SurfaceTab, scale: f32) -> usize {
+        match tab {
             SurfaceTab::Orbitals => {
                 let avail = (lay.fields_r.1 + lay.fields_r.3 - lay.mo_list_top - px(4, scale)).max(0);
                 (avail / lay.mo_row_h.max(1)).max(1) as usize
@@ -656,6 +653,13 @@ impl App {
                 (avail / lay.field_row_h.max(1)).max(1) as usize
             }
         }
+    }
+
+    pub(crate) fn surface_visible_list_rows(&self) -> usize {
+        let (w, h) = self.surf_win.win.size;
+        let scale = self.surf_win.win.scale();
+        let lay = self.surface_layout(w, h, scale);
+        Self::surface_list_vis_rows(&lay, self.surf_win.tab, scale)
     }
 
     fn active_surface_pills(&self, lay: &SurfaceLayout, scale: f32) -> Vec<(usize, Rect, Rect, Rect)> {
@@ -779,8 +783,7 @@ impl App {
                 .map(|(i, _)| i)
         });
 
-        let vis_rows = ((lay.fields_r.1 + lay.fields_r.3 - lay.mo_list_top - px(4, scale)).max(0)
-            / lay.mo_row_h.max(1)) as usize;
+        let vis_rows = Self::surface_list_vis_rows(lay, SurfaceTab::Orbitals, scale);
         let sb = VerticalScrollbar::layout_in_card(
             lay.fields_r,
             lay.mo_list_top,
@@ -881,8 +884,7 @@ impl App {
         let hdr = format!("Wavefunction Densities ({})", opts.len());
         canvas.text_ui(lay.fields_r.0 + px(10, scale), lay.fields_r.1 + px(13, scale), &hdr, 0x0f172a, 12.0 * scale, true, 1.0);
 
-        let vis_rows = ((lay.fields_r.1 + lay.fields_r.3 - lay.fields_list_top - px(4, scale)).max(0)
-            / lay.field_row_h.max(1)) as usize;
+        let vis_rows = Self::surface_list_vis_rows(lay, SurfaceTab::Densities, scale);
         let sb = VerticalScrollbar::layout_in_card(
             lay.fields_r,
             lay.fields_list_top,
@@ -947,8 +949,7 @@ impl App {
         let hdr = format!("Loaded Fields ({})", self.fields.grids.len());
         canvas.text_ui(lay.fields_r.0 + px(10, scale), lay.fields_r.1 + px(13, scale), &hdr, 0x0f172a, 12.0 * scale, true, 1.0);
 
-        let vis_rows = ((lay.fields_r.1 + lay.fields_r.3 - lay.fields_list_top - px(4, scale)).max(0)
-            / lay.field_row_h.max(1)) as usize;
+        let vis_rows = Self::surface_list_vis_rows(lay, SurfaceTab::Fields, scale);
         let sb = VerticalScrollbar::layout_in_card(
             lay.fields_r,
             lay.fields_list_top,
@@ -1336,12 +1337,17 @@ impl App {
         let active_sb = self.active_list_scrollbar(&lay, scale);
         let over_sb = active_sb.is_some_and(|g| rect::contains(g.track_r, pt));
 
+        let vis_rows = Self::surface_list_vis_rows(&lay, self.surf_win.tab, scale);
         match self.surf_win.tab {
             SurfaceTab::Orbitals => {
                 let filtered = self.fields.filtered_mo_indices(self.surf_win.spin_filter);
+                let max_scroll = filtered.len().saturating_sub(vis_rows);
+                self.surf_win.mo_scroll = self.surf_win.mo_scroll.min(max_scroll);
                 let new_hov = if !over_sb && rect::contains(lay.fields_r, pt) && pt.1 >= lay.mo_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.mo_list_top) / lay.mo_row_h.max(1)) as usize;
-                    filtered.get(self.surf_win.mo_scroll + row).copied()
+                    (row < vis_rows)
+                        .then(|| filtered.get(self.surf_win.mo_scroll + row).copied())
+                        .flatten()
                 } else {
                     None
                 };
@@ -1352,10 +1358,12 @@ impl App {
             }
             SurfaceTab::Densities => {
                 let n = self.fields.density_options().len();
+                let max_scroll = n.saturating_sub(vis_rows);
+                self.surf_win.dens_scroll = self.surf_win.dens_scroll.min(max_scroll);
                 let new_hov = if !over_sb && rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.fields_list_top) / lay.field_row_h.max(1)) as usize;
                     let idx = self.surf_win.dens_scroll + row;
-                    (idx < n).then_some(idx)
+                    (row < vis_rows && idx < n).then_some(idx)
                 } else {
                     None
                 };
@@ -1365,10 +1373,13 @@ impl App {
                 }
             }
             SurfaceTab::Fields => {
+                let n = self.fields.grids.len();
+                let max_scroll = n.saturating_sub(vis_rows);
+                self.surf_win.field_scroll = self.surf_win.field_scroll.min(max_scroll);
                 let new_hov = if !over_sb && rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.fields_list_top) / lay.field_row_h.max(1)) as usize;
                     let idx = self.surf_win.field_scroll + row;
-                    (idx < self.fields.grids.len()).then_some(idx)
+                    (row < vis_rows && idx < n).then_some(idx)
                 } else {
                     None
                 };
@@ -1433,12 +1444,17 @@ impl App {
         }
 
         // Left column interaction by tab
+        let vis_rows = Self::surface_list_vis_rows(&lay, self.surf_win.tab, scale);
         match self.surf_win.tab {
             SurfaceTab::Orbitals => {
                 if rect::contains(lay.fields_r, pt) && pt.1 >= lay.mo_list_top as f32 {
                     let filtered = self.fields.filtered_mo_indices(self.surf_win.spin_filter);
+                    let max_scroll = filtered.len().saturating_sub(vis_rows);
+                    self.surf_win.mo_scroll = self.surf_win.mo_scroll.min(max_scroll);
                     let row = ((pt.1 as i32 - lay.mo_list_top) / lay.mo_row_h.max(1)) as usize;
-                    if let Some(&mo_idx) = filtered.get(self.surf_win.mo_scroll + row) {
+                    if row < vis_rows
+                        && let Some(&mo_idx) = filtered.get(self.surf_win.mo_scroll + row)
+                    {
                         self.surf_win.selected_mo = Some(mo_idx);
                         let add = self.input.mods.control_key();
                         self.fields.request_orbital(mo_idx, add, self.mol.origin);
@@ -1482,8 +1498,12 @@ impl App {
             SurfaceTab::Densities => {
                 if rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
                     let opts = self.fields.density_options();
+                    let max_scroll = opts.len().saturating_sub(vis_rows);
+                    self.surf_win.dens_scroll = self.surf_win.dens_scroll.min(max_scroll);
                     let row = ((pt.1 as i32 - lay.fields_list_top) / lay.field_row_h.max(1)) as usize;
-                    if let Some(&(opt, _)) = opts.get(self.surf_win.dens_scroll + row) {
+                    if row < vis_rows
+                        && let Some(&(opt, _)) = opts.get(self.surf_win.dens_scroll + row)
+                    {
                         self.fields.request_density(opt, self.input.mods.control_key(), self.mol.origin);
                         return true;
                     }
@@ -1513,11 +1533,10 @@ impl App {
             SurfaceTab::Fields => {
                 if rect::contains(lay.fields_r, pt) && pt.1 >= lay.fields_list_top as f32 {
                     let row = ((pt.1 as i32 - lay.fields_list_top) / lay.field_row_h.max(1)) as usize;
-                    let vis_rows = self.surface_visible_list_rows();
                     let max_scroll = self.fields.grids.len().saturating_sub(vis_rows);
-                    let start = self.surf_win.field_scroll.min(max_scroll);
-                    let idx = start + row;
-                    if idx < self.fields.grids.len() {
+                    self.surf_win.field_scroll = self.surf_win.field_scroll.min(max_scroll);
+                    let idx = self.surf_win.field_scroll + row;
+                    if row < vis_rows && idx < self.fields.grids.len() {
                         let del_r = self.field_row_del_rect(&lay, scale, row);
                         if rect::contains(del_r, pt) {
                             return self.remove_loaded_field(idx);

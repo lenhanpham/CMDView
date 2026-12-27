@@ -66,7 +66,9 @@ impl App {
                             self.view.props_avail = None;
                             self.surf_win.tab = super::SurfaceTab::Orbitals;
                             self.surf_win.selected_mo = homo;
-                            self.surf_win.mo_scroll = homo.map_or(0, |h| h.saturating_sub(4));
+                            let max_scroll = nmo.saturating_sub(self.surface_visible_list_rows());
+                            self.surf_win.mo_scroll =
+                                homo.map_or(0, |h| h.saturating_sub(4)).min(max_scroll);
                             self.message = format!("Attached wavefunction from {fname} ({nbf} BF, {nmo} MOs)");
                             return;
                         }
@@ -177,7 +179,9 @@ impl App {
                         self.fields.wavefunction = Some(std::sync::Arc::new(wf));
                         self.surf_win.tab = super::SurfaceTab::Orbitals;
                         self.surf_win.selected_mo = homo;
-                        self.surf_win.mo_scroll = homo.map_or(0, |h| h.saturating_sub(4));
+                        let max_scroll = nmo.saturating_sub(self.surface_visible_list_rows());
+                        self.surf_win.mo_scroll =
+                            homo.map_or(0, |h| h.saturating_sub(4)).min(max_scroll);
                         self.message = format!(
                             "{}: {} atoms, {} BF, {} MOs",
                             path.display(),

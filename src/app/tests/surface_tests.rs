@@ -1937,3 +1937,100 @@ fn orbital_suggested_iso_and_box_produce_closed_full_shape_lobes() {
         new_sugg.iso
     );
 }
+
+#[test]
+fn molden_near_end_homo_hover_and_click_align_with_painted_rows() {
+    use crate::render::{Buffers, Canvas};
+    use std::path::Path;
+
+    // Load `1a1.rasscf.molden` (75 MOs, last occupied > 0.25 at index 71 near the end of the list)
+    // and open the Surfaces window WITHOUT scrolling first.
+    let mut app = App::new();
+    app.open(Path::new("tests/orbitals/1a1.rasscf.molden"));
+    app.surf_win.want = true;
+    app.surf_win.win.size = (840, 620);
+
+    let (w, h) = (840i32, 620i32);
+    let lay = app.surface_layout(w, h, 1.0);
+    let vis_rows = app.surface_visible_list_rows();
+    let total_mos = app.fields.wavefunction.as_ref().unwrap().orbitals.len();
+    assert_eq!(total_mos, 75);
+    let max_scroll = total_mos.saturating_sub(vis_rows);
+    // Initial load itself must already clamp `mo_scroll` to `max_scroll`
+    assert_eq!(app.surf_win.mo_scroll, max_scroll);
+    let start = app.surf_win.mo_scroll.min(max_scroll);
+    let end = (start + vis_rows).min(total_mos);
+
+    let mut px = vec![0xffffffu32; (w * h) as usize];
+    let mut buf = Buffers::default();
+
+    // Every visible orbital row (from top visible row 0 down to bottom visible row MO 75)
+    // must highlight directly under the cursor without requiring a prior wheel/scrollbar scroll.
+    let mx = (lay.fields_r.0 + 48) as f32;
+    for row_i in 0..(end - start) {
+        let expected_mo = start + row_i;
+        // Clear selection so hover highlight color `0xdbeafe` is drawn on the hovered row
+        app.surf_win.selected_mo = None;
+        let ry = lay.mo_list_top + row_i as i32 * lay.mo_row_h;
+        let my = (ry + lay.mo_row_h / 2) as f32;
+        app.surf_win.win.mouse = (mx, my);
+        app.surface_mouse_move();
+        assert_eq!(
+            app.surf_win.hover_mo,
+            Some(expected_mo),
+            "row {row_i} under cursor must hover MO index {expected_mo}, got {:?}",
+            app.surf_win.hover_mo
+        );
+
+        let mut canvas = Canvas {
+            px: &mut px,
+            buf: &mut buf,
+            w,
+            h,
+        };
+        app.paint_surfaces(&mut canvas, 1.0);
+        // Confirm the hover fill `#DBEAFE` appears right at cursor pixel `(mx + 12, my)`
+        let sample_x = (mx as i32 + 12) as usize;
+        let sample_y = (ry + 3) as usize;
+        assert_eq!(
+            px[sample_y * (w as usize) + sample_x],
+            0xdbeafe,
+            "hovered row {row_i} (MO {expected_mo}) must paint hover highlight directly at cursor row"
+        );
+    }
+
+    // Clicking the bottom-most visible row (MO 75, index 74) must select and request it immediately
+    let last_row = (end - start) - 1;
+    let last_y = (lay.mo_list_top + last_row as i32 * lay.mo_row_h + lay.mo_row_h / 2) as f32;
+    app.surf_win.win.mouse = (mx, last_y);
+    assert!(
+        app.surface_mouse_down(),
+        "clicking bottom visible orbital row must succeed without scrolling first"
+    );
+    assert_eq!(app.surf_win.selected_mo, Some(total_mos - 1));
+    app.fields.cancel_job();
+
+    // Enlarging the Surfaces window vertically shrinks `max_scroll` below `mo_scroll`:
+    // hover & wheel must respond immediately without dead-zone lag or row offset.
+    let mut stale_scroll = 67usize;
+    assert!(crate::ui::VerticalScrollbar::apply_wheel(
+        &mut stale_scroll,
+        -1,
+        total_mos,
+        vis_rows,
+    ));
+    assert_eq!(
+        stale_scroll,
+        max_scroll - 1,
+        "first upward wheel tick from an over-max scroll must move immediately without dead-zone lag"
+    );
+
+    app.surf_win.mo_scroll = 67;
+    app.surf_win.win.size = (840, 900);
+    let tall_lay = app.surface_layout(840, 900, 1.0);
+    let tall_vis = app.surface_visible_list_rows();
+    let tall_max = total_mos.saturating_sub(tall_vis);
+    app.surf_win.win.mouse = (mx, (tall_lay.mo_list_top + tall_lay.mo_row_h / 2) as f32);
+    app.surface_mouse_move();
+    assert_eq!(app.surf_win.hover_mo, Some(tall_max));
+}
