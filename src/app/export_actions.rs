@@ -828,18 +828,21 @@ impl App {
 
         let mat_table: Vec<_> = MaterialPreset::ALL.iter().map(|m| m.params()).collect();
         let bond_p = frame.look.bond_material.params();
-        let outlined = frame.atom_style != AtomRadiusStyle::Stick;
+        let outlined = frame.look.outlines;
+        let atom_radius = |a: &crate::render::scene::AtomInstance| -> f32 {
+            match frame.atom_style {
+                AtomRadiusStyle::BallAndStick => a.cov * 0.4,
+                AtomRadiusStyle::Sphere => a.vdw,
+                AtomRadiusStyle::Stick => 0.08,
+            }
+        };
 
         let mut atoms = Vec::with_capacity(frame.atoms.len());
         for (i, a) in frame.atoms.iter().enumerate() {
             if !a.visible {
                 continue;
             }
-            let radius = match frame.atom_style {
-                AtomRadiusStyle::BallAndStick => a.cov * 0.4,
-                AtomRadiusStyle::Sphere => a.vdw,
-                AtomRadiusStyle::Stick => 0.08,
-            };
+            let radius = atom_radius(a);
             let mp = mat_table
                 .get(a.material_id as usize)
                 .copied()
@@ -870,6 +873,9 @@ impl App {
                 metallic: mp.metallic,
                 roughness: mp.roughness,
                 outlined,
+                picked: a.picked,
+                cel_bands: mp.cel_bands as u8,
+                unlit: mp.unlit != 0,
             });
         }
 
@@ -905,11 +911,15 @@ impl App {
                     a: aa.pos,
                     b: ab.pos,
                     side: b.side,
+                    radius_a: atom_radius(aa),
+                    radius_b: atom_radius(ab),
                     color_a: ca,
                     color_b: cb,
                     kind,
                     metallic: bond_p.metallic,
                     roughness: bond_p.roughness,
+                    cel_bands: bond_p.cel_bands as u8,
+                    unlit: bond_p.unlit != 0,
                 });
             }
         }
@@ -922,14 +932,19 @@ impl App {
                 }
                 let s = frame.atoms[i].pos;
                 let tip = [s[0] + d[0] * arr.scale, s[1] + d[1] * arr.scale, s[2] + d[2] * arr.scale];
-                arrows.push(export::ExportArrow { start: s, tip, color: arr.color });
+                arrows.push(export::ExportArrow {
+                    start: s,
+                    tip,
+                    start_radius: atom_radius(&frame.atoms[i]),
+                    color: arr.color,
+                });
             }
         }
 
         let surfaces = frame
             .surfaces
             .iter()
-            .filter(|sd| !sd.pos.is_empty() && !sd.tri.is_empty())
+            .filter(|sd| !sd.pos.is_empty() && (!sd.tri.is_empty() || sd.dots))
             .map(|sd| export::ExportSurface {
                 pos: sd.pos.to_vec(),
                 nrm: sd.nrm.to_vec(),
@@ -937,6 +952,15 @@ impl App {
                 colors: sd.colors.to_vec(),
                 opacity: sd.material.opacity,
                 wireframe: sd.wireframe,
+                dots: sd.dots,
+                flat_shading: sd.material.flat_shading,
+                all_layers: sd.material.all_layers,
+                ambient: sd.material.ambient,
+                diffuse: sd.material.diffuse,
+                specular: sd.material.specular,
+                shininess: sd.material.shininess,
+                rim_strength: sd.material.rim_strength,
+                cel_bands: sd.material.cel_bands,
             })
             .collect();
 
@@ -945,6 +969,19 @@ impl App {
             BackgroundStyle::VerticalGradient { top, bottom } => export::ExportBg::VerticalGradient { top, bottom },
             BackgroundStyle::RadialVignette { center, edge } => export::ExportBg::RadialVignette { center, edge },
             BackgroundStyle::Transparent => export::ExportBg::Transparent,
+        };
+
+        let raw_kl = frame.look.key_light_dir();
+        let key_light = if frame.look.camera_fixed_lights {
+            raw_kl
+        } else {
+            let v = [
+                crate::chem::dot(cam.rot[0], raw_kl),
+                crate::chem::dot(cam.rot[1], raw_kl),
+                crate::chem::dot(cam.rot[2], raw_kl),
+            ];
+            let l = len(v);
+            if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l] } else { raw_kl }
         };
 
         let axes_origin = frame.show_axes.then(|| {
@@ -961,6 +998,11 @@ impl App {
             pan_y,
             perspective,
             background,
+            key_light,
+            depth_cue: frame.look.depth_cue,
+            depth_cue_strength: frame.look.depth_cue_strength,
+            outline_color: frame.look.outline_color,
+            outline_width: frame.look.outline_width,
             show_axes: frame.show_axes,
             axes_origin,
             axes_scale: scale,

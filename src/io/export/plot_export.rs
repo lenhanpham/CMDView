@@ -386,11 +386,15 @@ pub(crate) fn save_plot_glb(path: &Path, doc: &PlotDoc) -> Result<(), String> {
             a: corners[e],
             b: corners[(e + 1) % 4],
             side: [0.0, 0.0, 1.0],
+            radius_a: 0.0,
+            radius_b: 0.0,
             color_a: 0x64748b,
             color_b: 0x64748b,
             kind: ExportBondKind::Solid(1),
             metallic: 0.0,
             roughness: 0.5,
+            cel_bands: 0,
+            unlit: false,
         });
     }
     for l in &doc.sticks {
@@ -398,11 +402,15 @@ pub(crate) fn save_plot_glb(path: &Path, doc: &PlotDoc) -> Result<(), String> {
             a: to_3d(l.x0, l.y0, 0.02),
             b: to_3d(l.x1, l.y1, 0.02),
             side: [0.0, 0.0, 1.0],
+            radius_a: 0.0,
+            radius_b: 0.0,
             color_a: l.color,
             color_b: l.color,
             kind: ExportBondKind::Solid(1),
             metallic: 0.0,
             roughness: 0.45,
+            cel_bands: 0,
+            unlit: false,
         });
     }
     for seg in doc.curve.windows(2) {
@@ -410,11 +418,15 @@ pub(crate) fn save_plot_glb(path: &Path, doc: &PlotDoc) -> Result<(), String> {
             a: to_3d(seg[0].0, seg[0].1, 0.05),
             b: to_3d(seg[1].0, seg[1].1, 0.05),
             side: [0.0, 0.0, 1.0],
+            radius_a: 0.0,
+            radius_b: 0.0,
             color_a: doc.curve_color,
             color_b: doc.curve_color,
             kind: ExportBondKind::Solid(1),
             metallic: 0.0,
             roughness: 0.35,
+            cel_bands: 0,
+            unlit: false,
         });
     }
 
@@ -429,6 +441,9 @@ pub(crate) fn save_plot_glb(path: &Path, doc: &PlotDoc) -> Result<(), String> {
             metallic: 0.0,
             roughness: 0.35,
             outlined: false,
+            picked: false,
+            cel_bands: 0,
+            unlit: false,
         });
     }
 
@@ -441,6 +456,11 @@ pub(crate) fn save_plot_glb(path: &Path, doc: &PlotDoc) -> Result<(), String> {
         pan_y: 0.0,
         perspective: None,
         background: ExportBg::Solid(0xffffff),
+        key_light: [-0.371_390_7, 0.433_289_1, 0.821_125_2],
+        depth_cue: false,
+        depth_cue_strength: 0.0,
+        outline_color: 0x1e293b,
+        outline_width: 1.5,
         show_axes: false,
         axes_origin: None,
         axes_scale: 1.0,

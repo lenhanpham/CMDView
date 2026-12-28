@@ -796,6 +796,15 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
         colors: vec![0xff0000, 0x00ff00, 0x0000ff],
         opacity: 0.65,
         wireframe: false,
+        dots: false,
+        flat_shading: false,
+        all_layers: false,
+        ambient: 0.28,
+        diffuse: 0.72,
+        specular: 0.45,
+        shininess: 36.0,
+        rim_strength: 0.0,
+        cel_bands: 0,
     });
     let glb = crate::io::export::encode_glb(&scene);
     assert!(glb.len() > 100);
@@ -841,6 +850,32 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn build_export_scene_populates_radii_lighting_and_respects_outlines_flag() {
+    let mut app = App::new();
+    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.view.last_size = (640, 480);
+    app.render_settings.outlines = false;
+    app.render_settings.depth_cue = true;
+    app.render_settings.depth_cue_strength = 0.6;
+    let scene = app.build_export_scene();
+    assert!(!scene.atoms.is_empty() && !scene.bonds.is_empty());
+    assert!(
+        scene.atoms.iter().all(|a| !a.outlined),
+        "atoms must not be outlined when outlines=false"
+    );
+    assert!(scene.bonds.iter().all(|b| b.radius_a > 0.0 && b.radius_b > 0.0));
+    assert!(scene.depth_cue && (scene.depth_cue_strength - 0.6).abs() < 1e-4);
+    let kl_len =
+        (scene.key_light[0].powi(2) + scene.key_light[1].powi(2) + scene.key_light[2].powi(2))
+            .sqrt();
+    assert!((kl_len - 1.0).abs() < 1e-3);
+
+    app.render_settings.outlines = true;
+    let scene_out = app.build_export_scene();
+    assert!(scene_out.atoms.iter().all(|a| a.outlined));
 }
 
 #[test]

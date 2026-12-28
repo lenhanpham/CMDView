@@ -29,22 +29,38 @@ pub(crate) struct ExportAtom {
     pub(crate) metallic: f32,
     pub(crate) roughness: f32,
     pub(crate) outlined: bool,
+    #[allow(dead_code)]
+    pub(crate) picked: bool,
+    #[allow(dead_code)]
+    pub(crate) cel_bands: u8,
+    #[allow(dead_code)]
+    pub(crate) unlit: bool,
 }
 
 pub(crate) struct ExportBond {
     pub(crate) a: [f32; 3],
     pub(crate) b: [f32; 3],
     pub(crate) side: [f32; 3],
+    #[allow(dead_code)]
+    pub(crate) radius_a: f32,
+    #[allow(dead_code)]
+    pub(crate) radius_b: f32,
     pub(crate) color_a: u32,
     pub(crate) color_b: u32,
     pub(crate) kind: ExportBondKind,
     pub(crate) metallic: f32,
     pub(crate) roughness: f32,
+    #[allow(dead_code)]
+    pub(crate) cel_bands: u8,
+    #[allow(dead_code)]
+    pub(crate) unlit: bool,
 }
 
 pub(crate) struct ExportArrow {
     pub(crate) start: [f32; 3],
     pub(crate) tip: [f32; 3],
+    #[allow(dead_code)]
+    pub(crate) start_radius: f32,
     pub(crate) color: u32,
 }
 
@@ -55,6 +71,24 @@ pub(crate) struct ExportSurface {
     pub(crate) colors: Vec<u32>,
     pub(crate) opacity: f32,
     pub(crate) wireframe: bool,
+    #[allow(dead_code)]
+    pub(crate) dots: bool,
+    #[allow(dead_code)]
+    pub(crate) flat_shading: bool,
+    #[allow(dead_code)]
+    pub(crate) all_layers: bool,
+    #[allow(dead_code)]
+    pub(crate) ambient: f32,
+    #[allow(dead_code)]
+    pub(crate) diffuse: f32,
+    #[allow(dead_code)]
+    pub(crate) specular: f32,
+    #[allow(dead_code)]
+    pub(crate) shininess: f32,
+    #[allow(dead_code)]
+    pub(crate) rim_strength: f32,
+    #[allow(dead_code)]
+    pub(crate) cel_bands: u8,
 }
 
 pub(crate) struct ExportScene {
@@ -66,6 +100,16 @@ pub(crate) struct ExportScene {
     pub(crate) pan_y: f32,
     pub(crate) perspective: Option<f32>,
     pub(crate) background: ExportBg,
+    #[allow(dead_code)]
+    pub(crate) key_light: [f32; 3],
+    #[allow(dead_code)]
+    pub(crate) depth_cue: bool,
+    #[allow(dead_code)]
+    pub(crate) depth_cue_strength: f32,
+    #[allow(dead_code)]
+    pub(crate) outline_color: u32,
+    #[allow(dead_code)]
+    pub(crate) outline_width: f32,
     pub(crate) show_axes: bool,
     pub(crate) axes_origin: Option<(f32, f32)>,
     pub(crate) axes_scale: f32,
