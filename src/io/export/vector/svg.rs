@@ -1,9 +1,11 @@
 //! Pure-vector SVG 1.1 emitter for 3D molecular and volumetric surface visualizations.
 
 use super::shading::{
-    blend_rgb, compute_cylinder_shading, compute_sphere_shading, fit_triangle_gradient,
+    blend_rgb, compute_cylinder_shading, compute_sphere_shading, fit_triangle_gradient, pack_rgb,
 };
-use super::{collect_primitives, cylinder_cubic_path, DrawPrim, ExportBg, ExportScene};
+use super::{
+    collect_primitives, cylinder_cubic_path, DrawPrim, ExportBg, ExportScene, SurfaceTri,
+};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -39,35 +41,25 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn expand_tri(pts: [(f32, f32); 3], eps: f32) -> [(f32, f32); 3] {
-    let cx = (pts[0].0 + pts[1].0 + pts[2].0) / 3.0;
-    let cy = (pts[0].1 + pts[1].1 + pts[2].1) / 3.0;
-    pts.map(|(x, y)| {
-        let dx = x - cx;
-        let dy = y - cy;
-        let d = dx.hypot(dy);
-        if d > 1e-3 {
-            (x + dx * (eps / d), y + dy * (eps / d))
-        } else {
-            (x, y)
-        }
-    })
-}
-
 /// Format the current visualization as a standalone pure-vector SVG 1.1 document.
 pub(super) fn format_svg(scene: &ExportScene) -> String {
     let w = scene.width.max(1);
     let h = scene.height.max(1);
     let prims = collect_primitives(scene);
 
-    // Pre-pass: allocate deduplicated atom gradients and per-cylinder / per-triangle gradients
+    // Pre-pass: allocate deduplicated atom gradients, cylinder/triangle gradients, and Fresnel luminance masks
     let mut atom_grad_ids: HashMap<AtomGradKey, usize> = HashMap::new();
     let mut atom_grads: Vec<AtomGradKey> = Vec::new();
     let mut cyl_paths: Vec<Option<(usize, super::CylPath, super::shading::CylShading)>> =
         Vec::new();
     let mut tri_grads: Vec<Option<(usize, super::shading::TriGradient)>> = Vec::new();
+    let mut mask_grads: Vec<(usize, super::shading::TriGradient)> = Vec::new();
+    let mut mask_defs: Vec<(usize, Vec<(SurfaceTri, String)>)> = Vec::new();
+    let mut group_modes: Vec<Result<usize, f32>> = Vec::new();
     let mut next_cyl_id = 0usize;
     let mut next_tri_id = 0usize;
+    let mut next_mgrad_id = 0usize;
+    let mut next_mask_id = 0usize;
 
     for (_, p) in &prims {
         match *p {
@@ -123,13 +115,73 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
                     cyl_paths.push(None);
                 }
             }
-            DrawPrim::Tri { pts, cols, .. } => {
-                if let Some(tg) = fit_triangle_gradient(pts, cols) {
+            DrawPrim::Tri { tri, .. } => {
+                if let Some(tg) = fit_triangle_gradient(tri.pts, tri.cols) {
                     let id = next_tri_id;
                     next_tri_id += 1;
                     tri_grads.push(Some((id, tg)));
                 } else {
                     tri_grads.push(None);
+                }
+            }
+            DrawPrim::FrontSurface(ref grp) => {
+                let mut min_a = 1.0f32;
+                let mut max_a = 0.0f32;
+                let mut sum_a = 0.0f32;
+                let mut cnt_a = 0usize;
+                for t in &grp.tris {
+                    for &a in &t.alphas {
+                        min_a = min_a.min(a);
+                        max_a = max_a.max(a);
+                        sum_a += a;
+                        cnt_a += 1;
+                    }
+                    if let Some(tg) = fit_triangle_gradient(t.pts, t.cols) {
+                        let id = next_tri_id;
+                        next_tri_id += 1;
+                        tri_grads.push(Some((id, tg)));
+                    } else {
+                        tri_grads.push(None);
+                    }
+                }
+                if grp.has_fresnel_alpha && (max_a - min_a) > 0.015 {
+                    let mask_id = next_mask_id;
+                    next_mask_id += 1;
+                    let mut mtris = Vec::with_capacity(grp.tris.len());
+                    for &t in &grp.tris {
+                        let ta_min = t.alphas[0].min(t.alphas[1]).min(t.alphas[2]);
+                        let ta_max = t.alphas[0].max(t.alphas[1]).max(t.alphas[2]);
+                        let mfill = if (ta_max - ta_min) > 0.015 {
+                            let gcols = t.alphas.map(|a| pack_rgb(a, a, a));
+                            if let Some(mg) = fit_triangle_gradient(t.pts, gcols) {
+                                let mid = next_mgrad_id;
+                                next_mgrad_id += 1;
+                                mask_grads.push((mid, mg));
+                                format!("url(#m{mid})")
+                            } else {
+                                let avg = (t.alphas[0] + t.alphas[1] + t.alphas[2]) / 3.0;
+                                format!("#{:06x}", pack_rgb(avg, avg, avg))
+                            }
+                        } else {
+                            let avg = (t.alphas[0] + t.alphas[1] + t.alphas[2]) / 3.0;
+                            format!("#{:06x}", pack_rgb(avg, avg, avg))
+                        };
+                        mtris.push((t, mfill));
+                    }
+                    mask_defs.push((mask_id, mtris));
+                    group_modes.push(Ok(mask_id));
+                } else {
+                    let mean_a = if cnt_a > 0 {
+                        sum_a / cnt_a as f32
+                    } else {
+                        grp.base_opacity
+                    };
+                    let eff_op = if (mean_a - grp.base_opacity).abs() <= 0.005 {
+                        grp.base_opacity
+                    } else {
+                        mean_a
+                    };
+                    group_modes.push(Err(eff_op));
                 }
             }
             _ => {}
@@ -232,6 +284,39 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
         out.push_str("    </linearGradient>\n");
     }
 
+    for &(id, ref mg) in &mask_grads {
+        let _ = writeln!(
+            out,
+            "    <linearGradient id=\"m{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\">",
+            mg.x1, mg.y1, mg.x2, mg.y2
+        );
+        let _ = writeln!(out, "      <stop offset=\"0%\" stop-color=\"#{:06x}\"/>", mg.c0);
+        if let Some((tb, cb)) = mg.mid {
+            let _ = writeln!(
+                out,
+                "      <stop offset=\"{:.1}%\" stop-color=\"#{cb:06x}\"/>",
+                tb * 100.0
+            );
+        }
+        let _ = writeln!(out, "      <stop offset=\"100%\" stop-color=\"#{:06x}\"/>", mg.c1);
+        out.push_str("    </linearGradient>\n");
+    }
+
+    for &(mask_id, ref mtris) in &mask_defs {
+        let _ = writeln!(
+            out,
+            "    <mask id=\"sm{mask_id}\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" style=\"color-interpolation:sRGB\">"
+        );
+        for (t, mfill) in mtris {
+            let _ = writeln!(
+                out,
+                "      <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{mfill}\" stroke=\"{mfill}\" stroke-width=\"0.40\" stroke-linejoin=\"round\"/>",
+                t.pts[0].0, t.pts[0].1, t.pts[1].0, t.pts[1].1, t.pts[2].0, t.pts[2].1
+            );
+        }
+        out.push_str("    </mask>\n");
+    }
+
     out.push_str("  </defs>\n");
 
     match scene.background {
@@ -246,26 +331,9 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
 
     let mut cyl_cursor = 0usize;
     let mut tri_cursor = 0usize;
-    let mut open_group: Option<(usize, u32)> = None;
-
-    let close_group = |out: &mut String, grp: &mut Option<(usize, u32)>| {
-        if grp.take().is_some() {
-            out.push_str("  </g>\n");
-        }
-    };
+    let mut group_cursor = 0usize;
 
     for (_, p) in &prims {
-        if !matches!(
-            *p,
-            DrawPrim::Tri {
-                front_layer: true,
-                opacity,
-                ..
-            } if opacity < 0.995
-        ) {
-            close_group(&mut out, &mut open_group);
-        }
-
         match *p {
             DrawPrim::Seg {
                 x0,
@@ -321,48 +389,88 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
                     );
                 }
             }
-            DrawPrim::Tri {
-                pts,
-                cols,
-                opacity,
-                surface_idx,
-                front_layer,
-            } => {
+            DrawPrim::FrontSurface(ref grp) => {
+                let mode = group_modes[group_cursor];
+                group_cursor += 1;
+                match mode {
+                    Ok(mask_id) => {
+                        let _ = writeln!(out, "  <g mask=\"url(#sm{mask_id})\">");
+                    }
+                    Err(op) => {
+                        let _ = writeln!(out, "  <g opacity=\"{op:.3}\">");
+                    }
+                }
+                for t in &grp.tris {
+                    let tg_entry = &tri_grads[tri_cursor];
+                    tri_cursor += 1;
+                    let fill_str = if let Some((id, _)) = tg_entry {
+                        format!("url(#t{id})")
+                    } else {
+                        let avg =
+                            blend_rgb(blend_rgb(t.cols[0], t.cols[1], 0.5), t.cols[2], 1.0 / 3.0);
+                        format!("#{avg:06x}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{fill_str}\" stroke=\"{fill_str}\" stroke-width=\"0.40\" stroke-linejoin=\"round\"/>",
+                        t.pts[0].0, t.pts[0].1, t.pts[1].0, t.pts[1].1, t.pts[2].0, t.pts[2].1
+                    );
+                }
+                out.push_str("  </g>\n");
+            }
+            DrawPrim::Tri { tri, opaque } => {
                 let tg_entry = &tri_grads[tri_cursor];
                 tri_cursor += 1;
                 let fill_str = if let Some((id, _)) = tg_entry {
                     format!("url(#t{id})")
                 } else {
-                    let avg = blend_rgb(blend_rgb(cols[0], cols[1], 0.5), cols[2], 1.0 / 3.0);
+                    let avg = blend_rgb(
+                        blend_rgb(tri.cols[0], tri.cols[1], 0.5),
+                        tri.cols[2],
+                        1.0 / 3.0,
+                    );
                     format!("#{avg:06x}")
                 };
-
-                if front_layer && opacity < 0.995 {
-                    let want = (surface_idx, (opacity * 1000.0).round() as u32);
-                    if open_group != Some(want) {
-                        close_group(&mut out, &mut open_group);
-                        let _ = writeln!(out, "  <g opacity=\"{opacity:.3}\">");
-                        open_group = Some(want);
-                    }
-                    let ep = expand_tri(pts, 0.25);
+                if opaque {
                     let _ = writeln!(
                         out,
-                        "    <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{fill_str}\"/>",
-                        ep[0].0, ep[0].1, ep[1].0, ep[1].1, ep[2].0, ep[2].1
-                    );
-                } else if opacity >= 0.995 {
-                    let ep = expand_tri(pts, 0.25);
-                    let _ = writeln!(
-                        out,
-                        "  <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{fill_str}\"/>",
-                        ep[0].0, ep[0].1, ep[1].0, ep[1].1, ep[2].0, ep[2].1
+                        "  <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{fill_str}\" stroke=\"{fill_str}\" stroke-width=\"0.40\" stroke-linejoin=\"round\"/>",
+                        tri.pts[0].0, tri.pts[0].1, tri.pts[1].0, tri.pts[1].1, tri.pts[2].0, tri.pts[2].1
                     );
                 } else {
-                    let ep = expand_tri(pts, 0.15);
+                    let alpha = (tri.alphas[0] + tri.alphas[1] + tri.alphas[2]) / 3.0;
                     let _ = writeln!(
                         out,
-                        "  <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{fill_str}\" fill-opacity=\"{opacity:.3}\"/>",
-                        ep[0].0, ep[0].1, ep[1].0, ep[1].1, ep[2].0, ep[2].1
+                        "  <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{fill_str}\" fill-opacity=\"{alpha:.3}\"/>",
+                        tri.pts[0].0, tri.pts[0].1, tri.pts[1].0, tri.pts[1].1, tri.pts[2].0, tri.pts[2].1
+                    );
+                }
+            }
+            DrawPrim::Polyline {
+                ref pts,
+                width,
+                color,
+                opacity,
+                backdrop: _,
+                closed,
+            } => {
+                if pts.len() >= 2 {
+                    let mut d = String::with_capacity(pts.len() * 18);
+                    let _ = write!(d, "M {:.2},{:.2}", pts[0].0, pts[0].1);
+                    for &(x, y) in &pts[1..] {
+                        let _ = write!(d, " L {x:.2},{y:.2}");
+                    }
+                    if closed {
+                        d.push_str(" Z");
+                    }
+                    let op_attr = if opacity < 0.995 {
+                        format!(" stroke-opacity=\"{opacity:.3}\"")
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  <path d=\"{d}\" fill=\"none\" stroke=\"#{color:06x}\" stroke-width=\"{width:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{op_attr}/>"
                     );
                 }
             }
@@ -436,8 +544,6 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
         }
     }
 
-    close_group(&mut out, &mut open_group);
-
     if scene.show_axes {
         let u = scene.axes_scale.max(1.0);
         let (ox, oy) = scene.axes_origin.unwrap_or((60.0 * u, h as f32 - 60.0 * u));
@@ -487,6 +593,7 @@ mod tests {
             perspective: None,
             background: ExportBg::Solid(0xffffff),
             key_light: [-0.371_390_7, 0.433_289_1, 0.821_125_2],
+            surface_rig: None,
             depth_cue: false,
             depth_cue_strength: 0.0,
             outline_color: 0x1e293b,
@@ -570,12 +677,14 @@ mod tests {
     fn svg_front_layer_surface_uses_group_opacity_gouraud_gradients_and_no_stroke_grid() {
         let mut s = test_scene();
         s.surfaces.push(ExportSurface {
+            group_id: 0,
             pos: vec![[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.0, 1.2, 0.0]],
             nrm: vec![[0.0, 0.0, 1.0], [0.7, 0.0, 0.7], [-0.6, 0.5, 0.62]],
             tri: vec![[0, 1, 2]],
             colors: vec![0x2563eb],
             opacity: 0.85,
             wireframe: false,
+            mesh_overlay: false,
             dots: false,
             flat_shading: false,
             all_layers: false,
@@ -585,6 +694,9 @@ mod tests {
             shininess: 36.0,
             rim_strength: 0.15,
             cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
         });
         let svg = format_svg(&s);
         assert!(svg.contains("<g opacity=\"0.850\">"), "FrontLayer surface must group opacity");
@@ -592,8 +704,8 @@ mod tests {
         assert!(svg.contains("<linearGradient id=\"t"), "curved triangle must use Gouraud gradient");
         let poly = svg.lines().find(|l| l.contains("<polygon")).expect("polygon present");
         assert!(
-            !poly.contains("stroke-width="),
-            "translucent surface must not have stroke grid: {poly}"
+            poly.contains("stroke-width=\"0.40\"") && !poly.contains("stroke-opacity="),
+            "FrontLayer triangle inside opaque group must seal seams with matching opaque gradient stroke: {poly}"
         );
         assert!(
             !poly.contains("fill-opacity="),
@@ -607,12 +719,14 @@ mod tests {
         s.perspective = Some(10.0);
         s.atoms.push(atom([2.5, 0.5, 0.0], 0.6, 0x909090, false));
         s.surfaces.push(ExportSurface {
+            group_id: 0,
             pos: vec![[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [-0.5, 1.0, 0.0]],
             nrm: vec![[0.0, 0.0, 1.0]; 3],
             tri: vec![[0, 1, 2]],
             colors: vec![0xff0000, 0x00ff00, 0x0000ff],
             opacity: 1.0,
             wireframe: false,
+            mesh_overlay: false,
             dots: false,
             flat_shading: false,
             all_layers: false,
@@ -622,6 +736,9 @@ mod tests {
             shininess: 24.0,
             rim_strength: 0.0,
             cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
         });
         let svg = format_svg(&s);
         assert!(svg.contains("<ellipse "), "off-axis perspective sphere must emit <ellipse>");
@@ -649,6 +766,195 @@ mod tests {
             grads[0].split("fx=").nth(1),
             grads[1].split("fx=").nth(1),
             "left and right perspective ellipses must counter-rotate focal point"
+        );
+    }
+
+    #[test]
+    fn svg_two_lobe_satin_and_glass_emit_single_unbroken_group_with_fresnel_mask_and_seam_strokes() {
+        let mut s = test_scene();
+        s.atoms.push(atom([0.0, 0.0, 0.0], 0.30, 0xff0d0d, false));
+        s.atoms.push(atom([-0.76, 0.58, 0.0], 0.16, 0xffffff, false));
+        s.atoms.push(atom([0.76, 0.58, 0.0], 0.16, 0xffffff, false));
+        for x in [-0.76_f32, 0.76] {
+            s.bonds.push(ExportBond {
+                a: [0.0, 0.0, 0.0],
+                b: [x, 0.58, 0.0],
+                side: [0.0, 0.0, 1.0],
+                radius_a: 0.30,
+                radius_b: 0.16,
+                color_a: 0xff0d0d,
+                color_b: 0xffffff,
+                kind: ExportBondKind::Solid(1),
+                metallic: 0.0,
+                roughness: 0.25,
+                cel_bands: 0,
+                unlit: false,
+            });
+        }
+
+        let mk_lobe = |pos: Vec<[f32; 3]>, nrm: Vec<[f32; 3]>, color: u32, opacity: f32, rim: f32| {
+            ExportSurface {
+                group_id: 0,
+                pos,
+                nrm,
+                tri: vec![[0, 1, 2]],
+                colors: vec![color],
+                opacity,
+                wireframe: false,
+                mesh_overlay: false,
+                dots: false,
+                flat_shading: false,
+                all_layers: false,
+                ambient: 0.25,
+                diffuse: 0.65,
+                specular: 0.50,
+                shininess: 36.0,
+                rim_strength: rim,
+                cel_bands: 0,
+                outline: false,
+                outline_width: 1.5,
+                outline_color: 0x1e293b,
+            }
+        };
+
+        // 1. Uniform-alpha two-lobe orbital (rim_strength = 0.0, opacity = 0.85)
+        s.surfaces = vec![
+            mk_lobe(
+                vec![[0.0, 0.0, 0.8], [1.2, 0.0, 0.8], [0.0, 1.2, 0.8]],
+                vec![[0.0, 0.0, 1.0]; 3],
+                0x2563eb,
+                0.85,
+                0.0,
+            ),
+            mk_lobe(
+                vec![[1.5, -0.6, -0.4], [2.6, -0.6, -0.4], [2.0, 0.7, -0.4]],
+                vec![[0.0, 0.0, 1.0]; 3],
+                0xdc2626,
+                0.85,
+                0.0,
+            ),
+        ];
+        let svg_uni = format_svg(&s);
+        assert_eq!(
+            svg_uni.matches("<g opacity=\"0.850\">").count(),
+            1,
+            "two-lobe orbital must emit exactly 1 unbroken <g opacity> group"
+        );
+        // Exact un-expanded vertex (0,0,0.8) -> (320.00, 240.00) and matching stroke-width="0.40"
+        assert!(
+            svg_uni.contains("points=\"320.00,240.00 440.00,240.00 320.00,120.00\""),
+            "polygon vertices must not be distorted by expand_tri: {svg_uni}"
+        );
+        assert!(svg_uni.contains("stroke-width=\"0.40\" stroke-linejoin=\"round\""));
+
+        // 2. Glass two-lobe orbital (opacity = 0.35, rim_strength = 0.80, center -> grazing normals)
+        s.surfaces = vec![
+            mk_lobe(
+                vec![[-1.0, -0.8, 0.8], [1.0, -0.8, 0.8], [0.0, 1.0, 0.8]],
+                vec![[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                0x3b82f6,
+                0.35,
+                0.80,
+            ),
+            mk_lobe(
+                vec![[1.5, -0.6, -0.4], [2.6, -0.6, -0.4], [2.0, 0.7, -0.4]],
+                vec![[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+                0xef4444,
+                0.35,
+                0.80,
+            ),
+        ];
+        let svg_glass = format_svg(&s);
+        assert!(
+            svg_glass.contains("<mask id=\"sm0\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"640\" height=\"480\" style=\"color-interpolation:sRGB\">"),
+            "Glass must define an sRGB luminance Fresnel mask"
+        );
+        assert_eq!(
+            svg_glass.matches("<g mask=\"url(#sm0)\">").count(),
+            1,
+            "Glass two-lobe orbital must emit exactly 1 unbroken masked group"
+        );
+        // Verify grayscale stops in mask span from dark center (~0x59 = 35%) to bright rim (~0xde = 87%)
+        assert!(
+            svg_glass.contains("#595959") && svg_glass.contains("#dedede"),
+            "Fresnel mask must modulate grayscale from ~#595959 (0.35) to ~#dedede (0.87): {svg_glass}"
+        );
+    }
+
+    #[test]
+    fn svg_soft_outline_and_publication_emit_chained_silhouette_paths() {
+        let mut s = test_scene();
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![
+                [-1.0, -1.0, 0.5],
+                [1.0, -1.0, 0.5],
+                [1.0, 1.0, 0.5],
+                [-1.0, 1.0, 0.5],
+            ],
+            nrm: vec![[0.0, 0.0, 1.0]; 4],
+            tri: vec![[0, 1, 2], [0, 2, 3]],
+            colors: vec![0xf4c56c],
+            opacity: 0.90,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.45,
+            diffuse: 0.55,
+            specular: 0.15,
+            shininess: 18.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: true,
+            outline_width: 1.5,
+            outline_color: 0x27272a,
+        });
+        let svg = format_svg(&s);
+        let outline_line = svg
+            .lines()
+            .find(|l| l.contains("<path d=\"M ") && l.contains("stroke=\"#27272a\""))
+            .expect("SoftOutline must emit chained silhouette <path>");
+        assert!(
+            outline_line.contains(" Z\"")
+                && outline_line.contains("fill=\"none\"")
+                && outline_line.contains("stroke-width=\"1.50\"")
+                && outline_line.contains("stroke-linecap=\"round\" stroke-linejoin=\"round\""),
+            "unexpected outline path attributes: {outline_line}"
+        );
+    }
+
+    #[test]
+    fn svg_tilted_uniform_normal_glass_uses_fresnel_boosted_group_opacity() {
+        let mut s = test_scene();
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![[-0.8, -0.6, 0.4], [0.8, -0.6, 0.4], [0.0, 0.8, 0.4]],
+            // Uniform grazing normal: zero intra-group spread, but Fresnel alpha is ~0.468 (>> 0.35)
+            nrm: vec![[0.92, 0.0, 0.3919]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![0x3b82f6],
+            opacity: 0.35,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.20,
+            diffuse: 0.55,
+            specular: 0.90,
+            shininess: 72.0,
+            rim_strength: 0.80,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+        let svg = format_svg(&s);
+        assert!(
+            !svg.contains("<g opacity=\"0.350\">") && svg.contains("<g opacity=\"0.46"),
+            "uniform-normal tilted Glass patch must emit Fresnel-boosted mean alpha (~0.467), got: {svg}"
         );
     }
 }

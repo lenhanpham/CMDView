@@ -1,13 +1,13 @@
-//! Pure-Rust scalable 2D vector exporters (SVG 1.1 and EPS Level 2) from the live 3D visualization.
+//! Pure-Rust scalable 2D vector exporters (SVG 1.1 and EPSF 3.0) from the live 3D visualization.
 
 mod eps;
 mod shading;
 mod svg;
 
 use crate::chem::{cross, dot, len, sub};
-use shading::{apply_depth_cue, blend_rgb, shade_surface_vertex, SurfaceLightParams};
+use shading::{apply_depth_cue, blend_rgb, shade_surface_point, SurfaceLightParams};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,13 +61,32 @@ pub(crate) struct ExportArrow {
     pub(crate) color: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExportLight {
+    pub(crate) dir: [f32; 3],
+    pub(crate) color: [f32; 3],
+    pub(crate) intensity: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExportSurfaceRig {
+    pub(crate) lights: [ExportLight; 4],
+    pub(crate) ambient_sky: [f32; 3],
+    pub(crate) ambient_ground: [f32; 3],
+    pub(crate) ambient_strength: f32,
+    pub(crate) env_strength: f32,
+    pub(crate) exposure: f32,
+}
+
 pub(crate) struct ExportSurface {
+    pub(crate) group_id: usize,
     pub(crate) pos: Vec<[f32; 3]>,
     pub(crate) nrm: Vec<[f32; 3]>,
     pub(crate) tri: Vec<[u32; 3]>,
     pub(crate) colors: Vec<u32>,
     pub(crate) opacity: f32,
     pub(crate) wireframe: bool,
+    pub(crate) mesh_overlay: bool,
     pub(crate) dots: bool,
     pub(crate) flat_shading: bool,
     pub(crate) all_layers: bool,
@@ -77,6 +96,9 @@ pub(crate) struct ExportSurface {
     pub(crate) shininess: f32,
     pub(crate) rim_strength: f32,
     pub(crate) cel_bands: u8,
+    pub(crate) outline: bool,
+    pub(crate) outline_width: f32,
+    pub(crate) outline_color: u32,
 }
 
 pub(crate) struct ExportScene {
@@ -89,6 +111,7 @@ pub(crate) struct ExportScene {
     pub(crate) perspective: Option<f32>,
     pub(crate) background: ExportBg,
     pub(crate) key_light: [f32; 3],
+    pub(crate) surface_rig: Option<ExportSurfaceRig>,
     pub(crate) depth_cue: bool,
     pub(crate) depth_cue_strength: f32,
     pub(crate) outline_color: u32,
@@ -152,6 +175,22 @@ impl DepthKey {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SurfaceTri {
+    pub(super) pts: [(f32, f32); 3],
+    pub(super) cols: [u32; 3],
+    pub(super) alphas: [f32; 3],
+    pub(super) z: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FrontSurfaceGroup {
+    pub(super) group_id: usize,
+    pub(super) base_opacity: f32,
+    pub(super) has_fresnel_alpha: bool,
+    pub(super) tris: Vec<SurfaceTri>,
+}
+
 pub(super) enum DrawPrim<'a> {
     Atom {
         proj: SphereProj,
@@ -186,12 +225,18 @@ pub(super) enum DrawPrim<'a> {
         width: f32,
         color: u32,
     },
+    FrontSurface(FrontSurfaceGroup),
     Tri {
-        pts: [(f32, f32); 3],
-        cols: [u32; 3],
+        tri: SurfaceTri,
+        opaque: bool,
+    },
+    Polyline {
+        pts: Vec<(f32, f32)>,
+        width: f32,
+        color: u32,
         opacity: f32,
-        surface_idx: usize,
-        front_layer: bool,
+        backdrop: Option<u32>,
+        closed: bool,
     },
     Dot {
         x: f32,
@@ -407,11 +452,453 @@ fn scene_z_bounds(scene: &ExportScene) -> (f32, f32) {
     }
 }
 
+const OCC_GRID_N: usize = 32;
+
+struct OccTri {
+    surf_idx: usize,
+    group_id: usize,
+    tri_idx: usize,
+    front_translucent: bool,
+    v3d: [[f32; 3]; 3],
+    pts: [(f32, f32); 3],
+    zs: [f32; 3],
+    aabb: (f32, f32, f32, f32),
+}
+
+struct OccAtom {
+    proj: SphereProj,
+    vz: f32,
+    radius_3d: f32,
+}
+
+impl OccAtom {
+    #[inline]
+    fn z_at(&self, x: f32, y: f32) -> Option<f32> {
+        let dx = x - self.proj.cx;
+        let dy = y - self.proj.cy;
+        let rx = self.proj.rx.max(1e-3);
+        let ry = self.proj.ry.max(1e-3);
+        let (lx, ly) = if (rx - ry).abs() < 0.05 {
+            (dx, dy)
+        } else {
+            let rad = self.proj.rot_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            (dx * c + dy * s, -dx * s + dy * c)
+        };
+        let u2 = (lx / rx) * (lx / rx) + (ly / ry) * (ly / ry);
+        (u2 < 1.0).then(|| self.vz + self.radius_3d * (1.0 - u2).max(0.0).sqrt())
+    }
+}
+
+struct OccGrid {
+    w: f32,
+    h: f32,
+    tris: Vec<OccTri>,
+    atoms: Vec<OccAtom>,
+    tri_bins: Vec<Vec<usize>>,
+    atom_bins: Vec<Vec<usize>>,
+}
+
+impl OccGrid {
+    fn new(w: f32, h: f32) -> Self {
+        let n2 = OCC_GRID_N * OCC_GRID_N;
+        Self {
+            w: w.max(1.0),
+            h: h.max(1.0),
+            tris: Vec::new(),
+            atoms: Vec::new(),
+            tri_bins: vec![Vec::new(); n2],
+            atom_bins: vec![Vec::new(); n2],
+        }
+    }
+
+    #[inline]
+    fn bin_coord(v: f32, span: f32) -> Option<usize> {
+        if !v.is_finite() || v < 0.0 || v > span {
+            return None;
+        }
+        let b = ((v / span) * OCC_GRID_N as f32).floor() as isize;
+        Some(b.clamp(0, OCC_GRID_N as isize - 1) as usize)
+    }
+
+    #[inline]
+    fn bin_span(min_v: f32, max_v: f32, span: f32) -> Option<(usize, usize)> {
+        if !min_v.is_finite() || !max_v.is_finite() || max_v < 0.0 || min_v > span {
+            return None;
+        }
+        let b0 = (((min_v.max(0.0)) / span) * OCC_GRID_N as f32).floor() as isize;
+        let b1 = (((max_v.min(span)) / span) * OCC_GRID_N as f32).floor() as isize;
+        let lo = b0.clamp(0, OCC_GRID_N as isize - 1) as usize;
+        let hi = b1.clamp(0, OCC_GRID_N as isize - 1) as usize;
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    fn push_tri(&mut self, t: OccTri) {
+        let idx = self.tris.len();
+        if let (Some((x0, x1)), Some((y0, y1))) = (
+            Self::bin_span(t.aabb.0, t.aabb.2, self.w),
+            Self::bin_span(t.aabb.1, t.aabb.3, self.h),
+        ) {
+            for gy in y0..=y1 {
+                for gx in x0..=x1 {
+                    self.tri_bins[gy * OCC_GRID_N + gx].push(idx);
+                }
+            }
+        }
+        self.tris.push(t);
+    }
+
+    fn push_atom(&mut self, a: OccAtom) {
+        let r = a.proj.rx.max(a.proj.ry);
+        let idx = self.atoms.len();
+        if let (Some((x0, x1)), Some((y0, y1))) = (
+            Self::bin_span(a.proj.cx - r, a.proj.cx + r, self.w),
+            Self::bin_span(a.proj.cy - r, a.proj.cy + r, self.h),
+        ) {
+            for gy in y0..=y1 {
+                for gx in x0..=x1 {
+                    self.atom_bins[gy * OCC_GRID_N + gx].push(idx);
+                }
+            }
+        }
+        self.atoms.push(a);
+    }
+
+    fn is_silhouette_point_occluded(
+        &self,
+        surf_idx: usize,
+        incident_tri_idx: usize,
+        x: f32,
+        y: f32,
+        z: f32,
+    ) -> bool {
+        let (Some(gx), Some(gy)) = (Self::bin_coord(x, self.w), Self::bin_coord(y, self.h)) else {
+            return false;
+        };
+        let cell = gy * OCC_GRID_N + gx;
+        for &ti in &self.tri_bins[cell] {
+            let ot = &self.tris[ti];
+            if ot.surf_idx == surf_idx && ot.tri_idx == incident_tri_idx {
+                continue;
+            }
+            if x < ot.aabb.0 - 0.05
+                || x > ot.aabb.2 + 0.05
+                || y < ot.aabb.1 - 0.05
+                || y > ot.aabb.3 + 0.05
+            {
+                continue;
+            }
+            if let Some(zt) = barycentric_z(ot.pts, ot.zs, x, y)
+                && zt > z + 0.06
+            {
+                return true;
+            }
+        }
+        for &ai in &self.atom_bins[cell] {
+            if let Some(za) = self.atoms[ai].z_at(x, y)
+                && za > z + 0.05
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn barycentric_z(pts: [(f32, f32); 3], zs: [f32; 3], x: f32, y: f32) -> Option<f32> {
+    let (x0, y0) = pts[0];
+    let (x1, y1) = pts[1];
+    let (x2, y2) = pts[2];
+    let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / denom;
+    let w0 = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) * inv;
+    let w1 = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) * inv;
+    let w2 = 1.0 - w0 - w1;
+    if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+        Some(w0 * zs[0] + w1 * zs[1] + w2 * zs[2])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn segment_tri_hit(
+    orig: [f32; 3],
+    dir: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> Option<f32> {
+    let e1 = sub(b, a);
+    let e2 = sub(c, a);
+    let pvec = cross(dir, e2);
+    let det = dot(e1, pvec);
+    if det.abs() < 1e-7 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = sub(orig, a);
+    let u = dot(tvec, pvec) * inv_det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = cross(tvec, e1);
+    let v = dot(dir, qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = dot(e2, qvec) * inv_det;
+    (0.04..=0.96).contains(&t).then_some(t)
+}
+
+#[inline]
+fn rgb_max_channel_err(a: u32, b: u32) -> u32 {
+    let dr = ((a >> 16) & 255).abs_diff((b >> 16) & 255);
+    let dg = ((a >> 8) & 255).abs_diff((b >> 8) & 255);
+    let db = (a & 255).abs_diff(b & 255);
+    dr.max(dg).max(db)
+}
+
+#[inline]
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = len(v);
+    if l > 1e-6 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_phong_tris<F: Fn(u32, f32) -> u32>(
+    depth: u8,
+    scene: &ExportScene,
+    light_params: &SurfaceLightParams<'_>,
+    cue: &F,
+    v: [[f32; 3]; 3],
+    p: [(f32, f32, f32); 3],
+    n: [[f32; 3]; 3],
+    base_c: [u32; 3],
+    shaded: [(u32, f32); 3],
+    out: &mut Vec<SurfaceTri>,
+) {
+    let e01 = (p[0].0 - p[1].0).hypot(p[0].1 - p[1].1);
+    let e12 = (p[1].0 - p[2].0).hypot(p[1].1 - p[2].1);
+    let e20 = (p[2].0 - p[0].0).hypot(p[2].1 - p[0].1);
+    let max_edge = e01.max(e12).max(e20);
+    let min_edge = if depth == 0 { 4.0 } else { 6.0 };
+    let rgb_thresh = if depth == 0 { 6 } else { 10 };
+
+    if depth < 2 && max_edge >= min_edge {
+        let mid_edge = |a: usize, b: usize| {
+            let vm = [
+                0.5 * (v[a][0] + v[b][0]),
+                0.5 * (v[a][1] + v[b][1]),
+                0.5 * (v[a][2] + v[b][2]),
+            ];
+            let nm = norm3([
+                n[a][0] + n[b][0],
+                n[a][1] + n[b][1],
+                n[a][2] + n[b][2],
+            ]);
+            let pm_full = project_view(scene, vm);
+            let pm = (pm_full.0, pm_full.1, pm_full.2);
+            let cm = if base_c[a] == base_c[b] {
+                base_c[a]
+            } else {
+                blend_rgb(base_c[a], base_c[b], 0.5)
+            };
+            let (raw_col, alpha) = shade_surface_point(cm, nm, light_params);
+            let sh = (cue(raw_col, pm.2), alpha);
+            let g_col = blend_rgb(shaded[a].0, shaded[b].0, 0.5);
+            let g_alpha = 0.5 * (shaded[a].1 + shaded[b].1);
+            let err = rgb_max_channel_err(sh.0, g_col) > rgb_thresh
+                || (sh.1 - g_alpha).abs() > 0.035;
+            (vm, pm, nm, cm, sh, err)
+        };
+
+        let m01 = mid_edge(0, 1);
+        let m12 = mid_edge(1, 2);
+        let m20 = mid_edge(2, 0);
+        let mut need_split = m01.5 || m12.5 || m20.5;
+
+        if !need_split {
+            let vc_z = (p[0].2 + p[1].2 + p[2].2) / 3.0;
+            let nc = norm3([
+                n[0][0] + n[1][0] + n[2][0],
+                n[0][1] + n[1][1] + n[2][1],
+                n[0][2] + n[1][2] + n[2][2],
+            ]);
+            let cc = if base_c[0] == base_c[1] && base_c[1] == base_c[2] {
+                base_c[0]
+            } else {
+                blend_rgb(blend_rgb(base_c[0], base_c[1], 0.5), base_c[2], 1.0 / 3.0)
+            };
+            let (raw_cc, ac) = shade_surface_point(cc, nc, light_params);
+            let sc = cue(raw_cc, vc_z);
+            let gc = blend_rgb(blend_rgb(shaded[0].0, shaded[1].0, 0.5), shaded[2].0, 1.0 / 3.0);
+            let ga = (shaded[0].1 + shaded[1].1 + shaded[2].1) / 3.0;
+            need_split = rgb_max_channel_err(sc, gc) > rgb_thresh || (ac - ga).abs() > 0.035;
+        }
+
+        if need_split {
+            emit_phong_tris(
+                depth + 1,
+                scene,
+                light_params,
+                cue,
+                [v[0], m01.0, m20.0],
+                [p[0], m01.1, m20.1],
+                [n[0], m01.2, m20.2],
+                [base_c[0], m01.3, m20.3],
+                [shaded[0], m01.4, m20.4],
+                out,
+            );
+            emit_phong_tris(
+                depth + 1,
+                scene,
+                light_params,
+                cue,
+                [m01.0, v[1], m12.0],
+                [m01.1, p[1], m12.1],
+                [m01.2, n[1], m12.2],
+                [m01.3, base_c[1], m12.3],
+                [m01.4, shaded[1], m12.4],
+                out,
+            );
+            emit_phong_tris(
+                depth + 1,
+                scene,
+                light_params,
+                cue,
+                [m20.0, m12.0, v[2]],
+                [m20.1, m12.1, p[2]],
+                [m20.2, m12.2, n[2]],
+                [m20.3, m12.3, base_c[2]],
+                [m20.4, m12.4, shaded[2]],
+                out,
+            );
+            emit_phong_tris(
+                depth + 1,
+                scene,
+                light_params,
+                cue,
+                [m01.0, m12.0, m20.0],
+                [m01.1, m12.1, m20.1],
+                [m01.2, m12.2, m20.2],
+                [m01.3, m12.3, m20.3],
+                [m01.4, m12.4, m20.4],
+                out,
+            );
+            return;
+        }
+    }
+
+    out.push(SurfaceTri {
+        pts: [(p[0].0, p[0].1), (p[1].0, p[1].1), (p[2].0, p[2].1)],
+        cols: [shaded[0].0, shaded[1].0, shaded[2].0],
+        alphas: [shaded[0].1, shaded[1].1, shaded[2].1],
+        z: (p[0].2 + p[1].2 + p[2].2) / 3.0,
+    });
+}
+
+type RawSegment = ((f32, f32), (f32, f32), f32);
+type ChainedPolyline = (f32, Vec<(f32, f32)>, bool);
+
+fn chain_polyline_segments(segs: &[RawSegment]) -> Vec<ChainedPolyline> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let qpt = |p: (f32, f32)| -> (i32, i32) {
+        ((p.0 * 20.0).round() as i32, (p.1 * 20.0).round() as i32)
+    };
+    let mut adj: HashMap<(i32, i32), Vec<(usize, u8)>> = HashMap::with_capacity(segs.len() * 2);
+    for (i, &(p0, p1, _)) in segs.iter().enumerate() {
+        adj.entry(qpt(p0)).or_default().push((i, 0));
+        adj.entry(qpt(p1)).or_default().push((i, 1));
+    }
+    let mut used = vec![false; segs.len()];
+    let mut chains = Vec::new();
+
+    for start in 0..segs.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut pts: VecDeque<(f32, f32)> = VecDeque::with_capacity(16);
+        pts.push_back(segs[start].0);
+        pts.push_back(segs[start].1);
+        let mut z_sum = segs[start].2;
+        let mut cnt = 1usize;
+
+        loop {
+            let tail_q = qpt(*pts.back().unwrap());
+            if pts.len() >= 4 && tail_q == qpt(*pts.front().unwrap()) {
+                break;
+            }
+            let next = adj.get(&tail_q).and_then(|list| {
+                list.iter()
+                    .copied()
+                    .find(|&(idx, _)| !used[idx])
+            });
+            let Some((idx, end)) = next else {
+                break;
+            };
+            used[idx] = true;
+            let other = if end == 0 { segs[idx].1 } else { segs[idx].0 };
+            pts.push_back(other);
+            z_sum += segs[idx].2;
+            cnt += 1;
+        }
+
+        loop {
+            let head_q = qpt(*pts.front().unwrap());
+            if pts.len() >= 4 && head_q == qpt(*pts.back().unwrap()) {
+                break;
+            }
+            let prev = adj.get(&head_q).and_then(|list| {
+                list.iter()
+                    .copied()
+                    .find(|&(idx, _)| !used[idx])
+            });
+            let Some((idx, end)) = prev else {
+                break;
+            };
+            used[idx] = true;
+            let other = if end == 0 { segs[idx].1 } else { segs[idx].0 };
+            pts.push_front(other);
+            z_sum += segs[idx].2;
+            cnt += 1;
+        }
+
+        let closed = pts.len() >= 4 && qpt(*pts.front().unwrap()) == qpt(*pts.back().unwrap());
+        if closed {
+            pts.pop_back();
+        }
+        chains.push((z_sum / cnt as f32, Vec::from(pts), closed));
+    }
+    chains
+}
+
+struct BaseItem<'a> {
+    key: DepthKey,
+    test_z: f32,
+    atom_id: Option<usize>,
+    parent_atom_id: Option<usize>,
+    prim: DrawPrim<'a>,
+}
+
 pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, DrawPrim<'a>)> {
-    let mut list: Vec<(DepthKey, DrawPrim<'a>)> = Vec::with_capacity(
+    let mut base_items: Vec<BaseItem<'a>> = Vec::with_capacity(
         scene.atoms.len() * 2 + scene.bonds.len() * 2 + scene.arrows.len() * 2 + 16,
     );
 
+    let wf = scene.width.max(1) as f32;
+    let hf = scene.height.max(1) as f32;
     let bg_col = bg_approx(scene.background);
     let (z_min, z_max) = scene_z_bounds(scene);
     let z_span = (z_max - z_min).max(1e-3);
@@ -424,11 +911,21 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
         }
     };
 
+    let mut occ_grid = OccGrid::new(wf, hf);
+    let mut next_atom_id = 0usize;
+
     // 1. Atoms & front-cap labels
     for a in &scene.atoms {
         let Some((proj, vz)) = project_sphere(scene, a.pos, a.radius) else {
             continue;
         };
+        let aid = next_atom_id;
+        next_atom_id += 1;
+        occ_grid.push_atom(OccAtom {
+            proj,
+            vz,
+            radius_3d: a.radius,
+        });
         let (stroke_color, stroke_width) = if a.picked {
             (Some(0xf59e0b), 2.5)
         } else if a.outlined {
@@ -437,9 +934,12 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
             (None, 0.0)
         };
         let col = cue(a.color, vz);
-        list.push((
-            DepthKey { z: vz, priority: 1 },
-            DrawPrim::Atom {
+        base_items.push(BaseItem {
+            key: DepthKey { z: vz, priority: 1 },
+            test_z: vz,
+            atom_id: Some(aid),
+            parent_atom_id: None,
+            prim: DrawPrim::Atom {
                 proj,
                 color: col,
                 metallic: a.metallic,
@@ -449,26 +949,517 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
                 stroke_color,
                 stroke_width,
             },
-        ));
+        });
         if !a.label.is_empty() && proj.ry >= 4.0 {
             let fs = (proj.ry * 0.92).clamp(6.0, 48.0);
-            list.push((
-                DepthKey {
+            base_items.push(BaseItem {
+                key: DepthKey {
                     z: vz + a.radius + 0.01,
                     priority: 2,
                 },
-                DrawPrim::Label {
+                test_z: vz,
+                atom_id: None,
+                parent_atom_id: Some(aid),
+                prim: DrawPrim::Label {
                     x: proj.cx,
                     y: proj.cy,
                     font_size: fs,
                     color: cue(a.text_color, vz + a.radius),
                     text: &a.label,
                 },
-            ));
+            });
         }
     }
 
-    // 2. Bonds (ordered far-to-near, trimmed to atom sphere surfaces)
+    // 2. Volumetric surfaces pre-pass (builds OccGrid, FrontSurfaceGroups, Phong subdivision, silhouettes & mesh_overlay)
+    struct PreparedSurface {
+        view_pos: Vec<[f32; 3]>,
+        proj: Vec<(f32, f32, f32, f32)>,
+        view_nrm: Vec<[f32; 3]>,
+        front_flags: Vec<(bool, [f32; 3])>,
+    }
+
+    let mut prepared_surfaces: Vec<Option<PreparedSurface>> =
+        Vec::with_capacity(scene.surfaces.len());
+    for (surf_idx, s) in scene.surfaces.iter().enumerate() {
+        if s.pos.is_empty() || (!s.dots && s.tri.is_empty()) {
+            prepared_surfaces.push(None);
+            continue;
+        }
+        let view_pos: Vec<[f32; 3]> = s.pos.iter().map(|&p| to_view(&scene.rot, p)).collect();
+        let proj: Vec<_> = view_pos.iter().map(|&v| project_view(scene, v)).collect();
+        let view_nrm: Vec<[f32; 3]> = (0..s.pos.len())
+            .map(|i| {
+                let n = s.nrm.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+                to_view(&scene.rot, n)
+            })
+            .collect();
+
+        let opacity = s.opacity.clamp(0.05, 1.0);
+        let front_translucent = !s.all_layers && opacity < 0.995 && !s.dots && !s.wireframe;
+        let mut front_flags = Vec::with_capacity(s.tri.len());
+
+        if !s.dots && !s.wireframe {
+            for (tri_idx, &[i0, i1, i2]) in s.tri.iter().enumerate() {
+                let (ia, ib, ic) = (i0 as usize, i1 as usize, i2 as usize);
+                if ia >= proj.len() || ib >= proj.len() || ic >= proj.len() {
+                    front_flags.push((false, [0.0, 0.0, 1.0]));
+                    continue;
+                }
+                let (v0, v1, v2) = (view_pos[ia], view_pos[ib], view_pos[ic]);
+                let face_n = cross(sub(v1, v0), sub(v2, v0));
+                let facing = if let Some(d) = scene.perspective {
+                    let c = [
+                        (v0[0] + v1[0] + v2[0]) / 3.0,
+                        (v0[1] + v1[1] + v2[1]) / 3.0,
+                        (v0[2] + v1[2] + v2[2]) / 3.0,
+                    ];
+                    dot(face_n, [-c[0], -c[1], d - c[2]])
+                } else {
+                    face_n[2]
+                };
+                let is_front = facing > 0.0;
+                front_flags.push((is_front, face_n));
+
+                if is_front {
+                    let (p0, p1, p2) = (proj[ia], proj[ib], proj[ic]);
+                    let min_x = p0.0.min(p1.0).min(p2.0);
+                    let max_x = p0.0.max(p1.0).max(p2.0);
+                    let min_y = p0.1.min(p1.1).min(p2.1);
+                    let max_y = p0.1.max(p1.1).max(p2.1);
+                    occ_grid.push_tri(OccTri {
+                        surf_idx,
+                        group_id: s.group_id,
+                        tri_idx,
+                        front_translucent,
+                        v3d: [v0, v1, v2],
+                        pts: [(p0.0, p0.1), (p1.0, p1.1), (p2.0, p2.1)],
+                        zs: [p0.2, p1.2, p2.2],
+                        aabb: (min_x, min_y, max_x, max_y),
+                    });
+                }
+            }
+        }
+
+        prepared_surfaces.push(Some(PreparedSurface {
+            view_pos,
+            proj,
+            view_nrm,
+            front_flags,
+        }));
+    }
+
+    let mut front_group_map: HashMap<usize, usize> = HashMap::new();
+    let mut front_groups: Vec<(FrontSurfaceGroup, Vec<DrawPrim<'a>>)> = Vec::new();
+
+    for (surf_idx, s) in scene.surfaces.iter().enumerate() {
+        let Some(prep) = &prepared_surfaces[surf_idx] else {
+            continue;
+        };
+        let view_pos = &prep.view_pos;
+        let proj = &prep.proj;
+        let view_nrm = &prep.view_nrm;
+        let per_vert = s.colors.len() == s.pos.len();
+        let ucol = s.colors.first().copied().unwrap_or(0x2563eb);
+        let opacity = s.opacity.clamp(0.05, 1.0);
+        let light_params = SurfaceLightParams {
+            rig: scene.surface_rig.as_ref(),
+            opacity,
+            ambient: s.ambient,
+            diffuse: s.diffuse,
+            specular: s.specular,
+            shininess: s.shininess,
+            rim_strength: s.rim_strength,
+            cel_bands: s.cel_bands,
+        };
+
+        if s.dots {
+            for i in 0..s.pos.len() {
+                let base = if per_vert { s.colors[i] } else { ucol };
+                let col = cue(
+                    shade_surface_point(base, view_nrm[i], &light_params).0,
+                    proj[i].2,
+                );
+                base_items.push(BaseItem {
+                    key: DepthKey {
+                        z: proj[i].2,
+                        priority: 1,
+                    },
+                    test_z: proj[i].2,
+                    atom_id: None,
+                    parent_atom_id: None,
+                    prim: DrawPrim::Dot {
+                        x: proj[i].0,
+                        y: proj[i].1,
+                        r: 1.4,
+                        color: col,
+                    },
+                });
+            }
+            continue;
+        }
+
+        if s.wireframe {
+            let mut seen_edges: HashSet<(u32, u32)> = HashSet::with_capacity(s.tri.len() * 2);
+            let mut push_edge = |a: u32, b: u32| {
+                let (ia, ib) = (a as usize, b as usize);
+                if ia >= proj.len() || ib >= proj.len() || a == b {
+                    return;
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                if !seen_edges.insert(key) {
+                    return;
+                }
+                let u = proj[ia];
+                let v = proj[ib];
+                let z = 0.5 * (u.2 + v.2);
+                let base = if per_vert {
+                    blend_rgb(s.colors[ia], s.colors[ib], 0.5)
+                } else {
+                    ucol
+                };
+                base_items.push(BaseItem {
+                    key: DepthKey { z, priority: 1 },
+                    test_z: z,
+                    atom_id: None,
+                    parent_atom_id: None,
+                    prim: DrawPrim::Seg {
+                        x0: u.0,
+                        y0: u.1,
+                        x1: v.0,
+                        y1: v.1,
+                        width: 0.85,
+                        color: cue(base, z),
+                    },
+                });
+            };
+            let mut idx = 0;
+            while idx + 1 < s.tri.len() {
+                let t0 = s.tri[idx];
+                let t1 = s.tri[idx + 1];
+                if t0[0] == t1[0] && t0[2] == t1[1] {
+                    push_edge(t0[0], t0[1]);
+                    push_edge(t0[1], t0[2]);
+                    push_edge(t1[1], t1[2]);
+                    push_edge(t1[2], t1[0]);
+                    idx += 2;
+                } else if t0[1] == t1[0] && t0[2] == t1[2] {
+                    push_edge(t0[0], t0[1]);
+                    push_edge(t1[0], t1[1]);
+                    push_edge(t1[1], t1[2]);
+                    push_edge(t0[2], t0[0]);
+                    idx += 2;
+                } else {
+                    push_edge(t0[0], t0[1]);
+                    push_edge(t0[1], t0[2]);
+                    push_edge(t0[2], t0[0]);
+                    idx += 1;
+                }
+            }
+            if idx < s.tri.len() {
+                let t = s.tri[idx];
+                push_edge(t[0], t[1]);
+                push_edge(t[1], t[2]);
+                push_edge(t[2], t[0]);
+            }
+            continue;
+        }
+
+        let is_opaque = opacity >= 0.995;
+        let is_front_translucent = !s.all_layers && !is_opaque;
+        let cull_back = is_opaque || !s.all_layers;
+
+        let vert_shaded: Vec<(u32, f32)> = if !s.flat_shading {
+            (0..s.pos.len())
+                .map(|i| {
+                    let base = if per_vert { s.colors[i] } else { ucol };
+                    let (raw_c, alpha) = shade_surface_point(base, view_nrm[i], &light_params);
+                    (cue(raw_c, proj[i].2), alpha)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Extract mesh_overlay and silhouette polylines BEFORE adaptive Phong subdivision
+        let mut overlay_prims: Vec<(f32, DrawPrim<'a>)> = Vec::new();
+        if s.mesh_overlay {
+            let mut seen_edges: HashSet<(u32, u32)> = HashSet::with_capacity(s.tri.len() * 2);
+            let mut ov_segs = Vec::new();
+            let mut push_ov = |a: u32, b: u32| {
+                let (ia, ib) = (a as usize, b as usize);
+                if ia >= proj.len() || ib >= proj.len() || a == b {
+                    return;
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                if !seen_edges.insert(key) {
+                    return;
+                }
+                let u = proj[ia];
+                let v = proj[ib];
+                ov_segs.push(((u.0, u.1), (v.0, v.1), 0.5 * (u.2 + v.2)));
+            };
+            let mut idx = 0;
+            while idx + 1 < s.tri.len() {
+                let f0 = prep.front_flags[idx].0;
+                let f1 = prep.front_flags[idx + 1].0;
+                let t0 = s.tri[idx];
+                let t1 = s.tri[idx + 1];
+                if t0[0] == t1[0] && t0[2] == t1[1] {
+                    if f0 || f1 {
+                        push_ov(t0[0], t0[1]);
+                        push_ov(t0[1], t0[2]);
+                        push_ov(t1[1], t1[2]);
+                        push_ov(t1[2], t1[0]);
+                    }
+                    idx += 2;
+                } else if t0[1] == t1[0] && t0[2] == t1[2] {
+                    if f0 || f1 {
+                        push_ov(t0[0], t0[1]);
+                        push_ov(t1[0], t1[1]);
+                        push_ov(t1[1], t1[2]);
+                        push_ov(t0[2], t0[0]);
+                    }
+                    idx += 2;
+                } else {
+                    if f0 {
+                        push_ov(t0[0], t0[1]);
+                        push_ov(t0[1], t0[2]);
+                        push_ov(t0[2], t0[0]);
+                    }
+                    idx += 1;
+                }
+            }
+            if idx < s.tri.len() && prep.front_flags[idx].0 {
+                let t = s.tri[idx];
+                push_ov(t[0], t[1]);
+                push_ov(t[1], t[2]);
+                push_ov(t[2], t[0]);
+            }
+            let lobe_backdrop = if !vert_shaded.is_empty() {
+                let (mut rs, mut gs, mut bs) = (0u64, 0u64, 0u64);
+                for &(c, _) in &vert_shaded {
+                    rs += ((c >> 16) & 255) as u64;
+                    gs += ((c >> 8) & 255) as u64;
+                    bs += (c & 255) as u64;
+                }
+                let n = vert_shaded.len() as u64;
+                (((rs / n) as u32) << 16) | (((gs / n) as u32) << 8) | ((bs / n) as u32)
+            } else {
+                shade_surface_point(ucol, [0.0, 0.0, 1.0], &light_params).0
+            };
+            for (z_ch, pts, closed) in chain_polyline_segments(&ov_segs) {
+                overlay_prims.push((
+                    z_ch,
+                    DrawPrim::Polyline {
+                        pts,
+                        width: 0.55,
+                        color: cue(0x1e293b, z_ch),
+                        opacity: 0.38,
+                        backdrop: Some(cue(lobe_backdrop, z_ch)),
+                        closed,
+                    },
+                ));
+            }
+        }
+
+        if s.outline {
+            let mut edge_counts: HashMap<(u32, u32), (u8, usize)> =
+                HashMap::with_capacity(s.tri.len() * 2);
+            for (tri_idx, &[i0, i1, i2]) in s.tri.iter().enumerate() {
+                if !prep.front_flags[tri_idx].0 {
+                    continue;
+                }
+                for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+                    if a == b {
+                        continue;
+                    }
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    let entry = edge_counts.entry(key).or_insert((0, tri_idx));
+                    entry.0 = entry.0.saturating_add(1);
+                }
+            }
+            const TS: [f32; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+            let mut vis_segs = Vec::new();
+            for (&(u_idx, v_idx), &(cnt, inc_tri)) in &edge_counts {
+                if cnt != 1 {
+                    continue;
+                }
+                let ua = proj[u_idx as usize];
+                let vb = proj[v_idx as usize];
+                let (dx, dy, dz) = (vb.0 - ua.0, vb.1 - ua.1, vb.2 - ua.2);
+                if dx.hypot(dy) < 0.15 {
+                    continue;
+                }
+                let mut vis = [false; 5];
+                for (k, &t) in TS.iter().enumerate() {
+                    let sx = ua.0 + dx * t;
+                    let sy = ua.1 + dy * t;
+                    let sz = ua.2 + dz * t;
+                    vis[k] = !occ_grid.is_silhouette_point_occluded(surf_idx, inc_tri, sx, sy, sz);
+                }
+                if vis == [true; 5] {
+                    vis_segs.push(((ua.0, ua.1), (vb.0, vb.1), 0.5 * (ua.2 + vb.2)));
+                } else {
+                    let mut k = 0usize;
+                    while k < 5 {
+                        if !vis[k] {
+                            k += 1;
+                            continue;
+                        }
+                        let start_k = k;
+                        while k + 1 < 5 && vis[k + 1] {
+                            k += 1;
+                        }
+                        let end_k = k;
+                        let t0 = if start_k == 0 {
+                            0.0
+                        } else {
+                            0.5 * (TS[start_k - 1] + TS[start_k])
+                        };
+                        let t1 = if end_k == 4 {
+                            1.0
+                        } else {
+                            0.5 * (TS[end_k] + TS[end_k + 1])
+                        };
+                        let p0 = (ua.0 + dx * t0, ua.1 + dy * t0);
+                        let p1 = (ua.0 + dx * t1, ua.1 + dy * t1);
+                        let zm = ua.2 + dz * (0.5 * (t0 + t1));
+                        vis_segs.push((p0, p1, zm));
+                        k += 1;
+                    }
+                }
+            }
+            let out_w = s.outline_width.max(0.5);
+            for (z_ch, pts, closed) in chain_polyline_segments(&vis_segs) {
+                overlay_prims.push((
+                    z_ch,
+                    DrawPrim::Polyline {
+                        pts,
+                        width: out_w,
+                        color: cue(s.outline_color, z_ch),
+                        opacity: 1.0,
+                        backdrop: None,
+                        closed,
+                    },
+                ));
+            }
+        }
+
+        let mut surf_tris: Vec<SurfaceTri> = Vec::with_capacity(s.tri.len());
+        for (tri_idx, &[i0, i1, i2]) in s.tri.iter().enumerate() {
+            let (ia, ib, ic) = (i0 as usize, i1 as usize, i2 as usize);
+            if ia >= proj.len() || ib >= proj.len() || ic >= proj.len() {
+                continue;
+            }
+            let (is_front, face_n) = prep.front_flags[tri_idx];
+            if cull_back && !is_front {
+                continue;
+            }
+            let (p0, p1, p2) = (proj[ia], proj[ib], proj[ic]);
+            let z = (p0.2 + p1.2 + p2.2) / 3.0;
+            if s.flat_shading {
+                let c_base = if per_vert {
+                    blend_rgb(
+                        blend_rgb(s.colors[ia], s.colors[ib], 0.5),
+                        s.colors[ic],
+                        1.0 / 3.0,
+                    )
+                } else {
+                    ucol
+                };
+                let (raw_c, alpha) = shade_surface_point(c_base, face_n, &light_params);
+                let c = cue(raw_c, z);
+                surf_tris.push(SurfaceTri {
+                    pts: [(p0.0, p0.1), (p1.0, p1.1), (p2.0, p2.1)],
+                    cols: [c, c, c],
+                    alphas: [alpha, alpha, alpha],
+                    z,
+                });
+            } else {
+                let base_c = if per_vert {
+                    [s.colors[ia], s.colors[ib], s.colors[ic]]
+                } else {
+                    [ucol, ucol, ucol]
+                };
+                emit_phong_tris(
+                    0,
+                    scene,
+                    &light_params,
+                    &cue,
+                    [view_pos[ia], view_pos[ib], view_pos[ic]],
+                    [(p0.0, p0.1, p0.2), (p1.0, p1.1, p1.2), (p2.0, p2.1, p2.2)],
+                    [view_nrm[ia], view_nrm[ib], view_nrm[ic]],
+                    base_c,
+                    [vert_shaded[ia], vert_shaded[ib], vert_shaded[ic]],
+                    &mut surf_tris,
+                );
+            }
+        }
+
+        if is_front_translucent {
+            let entry_idx = *front_group_map.entry(s.group_id).or_insert_with(|| {
+                let idx = front_groups.len();
+                front_groups.push((
+                    FrontSurfaceGroup {
+                        group_id: s.group_id,
+                        base_opacity: opacity,
+                        has_fresnel_alpha: s.rim_strength > 0.01,
+                        tris: Vec::new(),
+                    },
+                    Vec::new(),
+                ));
+                idx
+            });
+            let (grp, grp_overlays) = &mut front_groups[entry_idx];
+            grp.has_fresnel_alpha |= s.rim_strength > 0.01;
+            grp.tris.extend(surf_tris);
+            for (_, op) in overlay_prims {
+                grp_overlays.push(op);
+            }
+        } else {
+            let max_tri_z = surf_tris
+                .iter()
+                .map(|t| t.z)
+                .fold(f32::NEG_INFINITY, f32::max);
+            for t in surf_tris {
+                base_items.push(BaseItem {
+                    key: DepthKey {
+                        z: t.z,
+                        priority: 1,
+                    },
+                    test_z: t.z,
+                    atom_id: None,
+                    parent_atom_id: None,
+                    prim: DrawPrim::Tri {
+                        tri: t,
+                        opaque: is_opaque,
+                    },
+                });
+            }
+            for (z_ch, op) in overlay_prims {
+                let ov_z = if is_opaque && max_tri_z.is_finite() {
+                    max_tri_z + 1e-3
+                } else {
+                    z_ch + 0.02
+                };
+                base_items.push(BaseItem {
+                    key: DepthKey {
+                        z: ov_z,
+                        priority: 2,
+                    },
+                    test_z: ov_z,
+                    atom_id: None,
+                    parent_atom_id: None,
+                    prim: op,
+                });
+            }
+        }
+    }
+
+    let has_front_translucent = !front_groups.is_empty();
+
+    // 3. Bonds (ordered far-to-near, trimmed to atom sphere surfaces, and split across piercing FrontLayer walls)
     for b in &scene.bonds {
         let mut va = to_view(&scene.rot, b.a);
         let mut vb = to_view(&scene.rot, b.b);
@@ -488,7 +1479,6 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
         let slant = u[2].clamp(0.0, 1.0);
         let coplanar = (vb[2] - va[2]).abs() <= 1e-4;
 
-        // Lateral view-space screen-plane offset vector perpendicular to projected axis
         let side_v = to_view(&scene.rot, b.side);
         let u_xy = u[0].hypot(u[1]);
         let (mut ox, mut oy) = if u_xy > 1e-3 {
@@ -506,68 +1496,148 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
             oy = -oy;
         }
 
-        let mut push_bar = |off: f32, width_ang: f32, t0: f32, t1: f32, col: u32, is_mid_join: bool| {
-            let r_b = 0.5 * width_ang;
-            let sa = sphere_trim_dist(ra, off, r_b);
-            let sb = sphere_trim_dist(rb, off, r_b);
-            let (s_start, s_end) = if coplanar {
-                ((sa - 0.03).max(0.0), (len_3d - (sb - 0.03).max(0.0)).min(len_3d))
-            } else {
-                ((sa - 0.015).max(0.0), (len_3d - (sb - 0.04).max(0.0)).min(len_3d))
-            };
-            let seg_a = (t0 * len_3d).max(s_start);
-            let seg_b = (t1 * len_3d).min(s_end);
-            if seg_b <= seg_a + 1e-4 {
-                return;
-            }
-            let v0 = [
-                va[0] + u[0] * seg_a + ox * off,
-                va[1] + u[1] * seg_a + oy * off,
-                va[2] + u[2] * seg_a,
-            ];
-            let v1 = [
-                va[0] + u[0] * seg_b + ox * off,
-                va[1] + u[1] * seg_b + oy * off,
-                va[2] + u[2] * seg_b,
-            ];
-            let (x0, y0, z0, k0) = project_view(scene, v0);
-            let (x1, y1, z1, k1) = project_view(scene, v1);
-            let r0 = (r_b * k0).max(0.6);
-            let r1 = (r_b * k1).max(0.6);
-            let z_mid = 0.5 * (z0 + z1);
-            let key = if coplanar {
-                DepthKey { z: va[2], priority: 0 }
-            } else {
-                DepthKey {
-                    z: z_mid.clamp(va[2] + 1e-5, vb[2] - 1e-5),
-                    priority: 1,
+        let mut push_bar =
+            |off: f32, width_ang: f32, t0: f32, t1: f32, col: u32, is_mid_join: bool| {
+                let r_b = 0.5 * width_ang;
+                let sa = sphere_trim_dist(ra, off, r_b);
+                let sb = sphere_trim_dist(rb, off, r_b);
+                let (s_start, s_end) = if coplanar {
+                    (
+                        (sa - 0.03).max(0.0),
+                        (len_3d - (sb - 0.03).max(0.0)).min(len_3d),
+                    )
+                } else {
+                    (
+                        (sa - 0.015).max(0.0),
+                        (len_3d - (sb - 0.04).max(0.0)).min(len_3d),
+                    )
+                };
+                let seg_a = (t0 * len_3d).max(s_start);
+                let seg_b = (t1 * len_3d).min(s_end);
+                if seg_b <= seg_a + 1e-4 {
+                    return;
+                }
+                let v0_full = [
+                    va[0] + u[0] * seg_a + ox * off,
+                    va[1] + u[1] * seg_a + oy * off,
+                    va[2] + u[2] * seg_a,
+                ];
+                let v1_full = [
+                    va[0] + u[0] * seg_b + ox * off,
+                    va[1] + u[1] * seg_b + oy * off,
+                    va[2] + u[2] * seg_b,
+                ];
+
+                let mut cuts: Vec<f32> = Vec::with_capacity(4);
+                cuts.push(0.0);
+                if has_front_translucent {
+                    let p0_f = project_view(scene, v0_full);
+                    let p1_f = project_view(scene, v1_full);
+                    let pad = (r_b * p0_f.3.max(p1_f.3)).max(2.0);
+                    let min_x = p0_f.0.min(p1_f.0) - pad;
+                    let max_x = p0_f.0.max(p1_f.0) + pad;
+                    let min_y = p0_f.1.min(p1_f.1) - pad;
+                    let max_y = p0_f.1.max(p1_f.1) + pad;
+                    let dir = sub(v1_full, v0_full);
+                    let mut hits = Vec::new();
+                    if let (Some((bx0, bx1)), Some((by0, by1))) = (
+                        OccGrid::bin_span(min_x, max_x, occ_grid.w),
+                        OccGrid::bin_span(min_y, max_y, occ_grid.h),
+                    ) {
+                        for gy in by0..=by1 {
+                            for gx in bx0..=bx1 {
+                                for &ti in &occ_grid.tri_bins[gy * OCC_GRID_N + gx] {
+                                    let ot = &occ_grid.tris[ti];
+                                    if !ot.front_translucent {
+                                        continue;
+                                    }
+                                    if let Some(th) = segment_tri_hit(
+                                        v0_full, dir, ot.v3d[0], ot.v3d[1], ot.v3d[2],
+                                    ) {
+                                        hits.push(th);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    hits.sort_by(|a, b| a.total_cmp(b));
+                    for th in hits {
+                        if cuts.last().is_none_or(|&prev| (th - prev).abs() >= 0.03)
+                            && (1.0 - th) >= 0.03
+                        {
+                            cuts.push(th);
+                        }
+                    }
+                }
+                cuts.push(1.0);
+
+                let n_pieces = cuts.len() - 1;
+                for piece_idx in 0..n_pieces {
+                    let fa = cuts[piece_idx];
+                    let fb = cuts[piece_idx + 1];
+                    let v0 = [
+                        v0_full[0] + (v1_full[0] - v0_full[0]) * fa,
+                        v0_full[1] + (v1_full[1] - v0_full[1]) * fa,
+                        v0_full[2] + (v1_full[2] - v0_full[2]) * fa,
+                    ];
+                    let v1 = [
+                        v0_full[0] + (v1_full[0] - v0_full[0]) * fb,
+                        v0_full[1] + (v1_full[1] - v0_full[1]) * fb,
+                        v0_full[2] + (v1_full[2] - v0_full[2]) * fb,
+                    ];
+                    let (x0, y0, z0, k0) = project_view(scene, v0);
+                    let (x1, y1, z1, k1) = project_view(scene, v1);
+                    let r0 = (r_b * k0).max(0.6);
+                    let r1 = (r_b * k1).max(0.6);
+                    let z_mid = 0.5 * (z0 + z1);
+                    let key = if coplanar && n_pieces == 1 {
+                        DepthKey {
+                            z: va[2],
+                            priority: 0,
+                        }
+                    } else {
+                        DepthKey {
+                            z: z_mid.clamp(va[2] + 1e-5, vb[2] - 1e-5),
+                            priority: 1,
+                        }
+                    };
+                    let is_last_piece = piece_idx + 1 == n_pieces;
+                    let cap_end =
+                        is_last_piece && t1 < 0.99 && !is_mid_join && seg_b < s_end - 1e-3;
+                    let extend_end_px = if !is_last_piece {
+                        0.50
+                    } else if is_mid_join {
+                        0.55
+                    } else {
+                        0.0
+                    };
+                    base_items.push(BaseItem {
+                        key,
+                        test_z: z_mid,
+                        atom_id: None,
+                        parent_atom_id: None,
+                        prim: DrawPrim::Cyl {
+                            geom: CylGeom {
+                                x0,
+                                y0,
+                                r0,
+                                x1,
+                                y1,
+                                r1,
+                                slant,
+                                cap_start: true,
+                                cap_end,
+                                extend_end_px,
+                            },
+                            color: cue(col, z_mid),
+                            metallic: b.metallic,
+                            roughness: b.roughness,
+                            cel_bands: b.cel_bands,
+                            unlit: b.unlit,
+                        },
+                    });
                 }
             };
-            let cap_end = t1 < 0.99 && !is_mid_join && seg_b < s_end - 1e-3;
-            let extend_end_px = if is_mid_join { 0.55 } else { 0.0 };
-            list.push((
-                key,
-                DrawPrim::Cyl {
-                    geom: CylGeom {
-                        x0,
-                        y0,
-                        r0,
-                        x1,
-                        y1,
-                        r1,
-                        slant,
-                        cap_start: true,
-                        cap_end,
-                        extend_end_px,
-                    },
-                    color: cue(col, z_mid),
-                    metallic: b.metallic,
-                    roughness: b.roughness,
-                    cel_bands: b.cel_bands,
-                    unlit: b.unlit,
-                },
-            ));
-        };
 
         let mut push_half = |off: f32, width_ang: f32| {
             push_bar(off, width_ang, 0.0, 0.5, ca, true);
@@ -610,7 +1680,7 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
         }
     }
 
-    // 3. Vibration arrows (shaft trimmed to atom ball surface)
+    // 4. Vibration arrows (shaft trimmed to atom ball surface)
     for arr in &scene.arrows {
         let va = to_view(&scene.rot, arr.start);
         let vb = to_view(&scene.rot, arr.tip);
@@ -643,9 +1713,15 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
         let col = cue(arr.color, z_mid);
         let r_shaft = (0.0375 * k0).max(1.0);
         let r_neck = (0.0375 * k1).max(1.0);
-        list.push((
-            DepthKey { z: z_mid, priority: 1 },
-            DrawPrim::Cyl {
+        base_items.push(BaseItem {
+            key: DepthKey {
+                z: z_mid,
+                priority: 1,
+            },
+            test_z: z_mid,
+            atom_id: None,
+            parent_atom_id: None,
+            prim: DrawPrim::Cyl {
                 geom: CylGeom {
                     x0,
                     y0,
@@ -664,10 +1740,16 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
                 cel_bands: 0,
                 unlit: false,
             },
-        ));
-        list.push((
-            DepthKey { z: z1 + 0.05, priority: 1 },
-            DrawPrim::Poly {
+        });
+        base_items.push(BaseItem {
+            key: DepthKey {
+                z: z1 + 0.05,
+                priority: 1,
+            },
+            test_z: z1 + 0.05,
+            atom_id: None,
+            parent_atom_id: None,
+            prim: DrawPrim::Poly {
                 pts: [
                     (x1, y1),
                     (nx + px * head_w, ny + py * head_w),
@@ -675,23 +1757,36 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
                 ],
                 color: cue(arr.color, z1),
             },
-        ));
+        });
     }
 
-    // 4. Unit cell edges
+    // 5. Unit cell edges
     if let Some(corners) = scene.cell_corners {
         const EDGES: [(usize, usize); 12] = [
-            (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3),
-            (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7),
+            (0, 1),
+            (0, 2),
+            (0, 4),
+            (1, 3),
+            (1, 5),
+            (2, 3),
+            (2, 6),
+            (3, 7),
+            (4, 5),
+            (4, 6),
+            (5, 7),
+            (6, 7),
         ];
         let proj: Vec<_> = corners.iter().map(|&c| project(scene, c)).collect();
         for (a, b) in EDGES {
             let (x0, y0, z0, _) = proj[a];
             let (x1, y1, z1, _) = proj[b];
             let z = 0.5 * (z0 + z1);
-            list.push((
-                DepthKey { z, priority: 1 },
-                DrawPrim::Seg {
+            base_items.push(BaseItem {
+                key: DepthKey { z, priority: 1 },
+                test_z: z,
+                atom_id: None,
+                parent_atom_id: None,
+                prim: DrawPrim::Seg {
                     x0,
                     y0,
                     x1,
@@ -699,183 +1794,273 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
                     width: 1.5,
                     color: cue(0x64748b, z),
                 },
-            ));
+            });
         }
     }
 
-    // 5. Volumetric surfaces (per-vertex shaded Gouraud triangles, backface culling, quad wireframe, dots)
-    for (surf_idx, s) in scene.surfaces.iter().enumerate() {
-        if s.pos.is_empty() || (!s.dots && s.tri.is_empty()) {
-            continue;
-        }
-        let view_pos: Vec<[f32; 3]> = s.pos.iter().map(|&p| to_view(&scene.rot, p)).collect();
-        let proj: Vec<_> = view_pos.iter().map(|&v| project_view(scene, v)).collect();
-        let view_nrm: Vec<[f32; 3]> = (0..s.pos.len())
-            .map(|i| {
-                let n = s.nrm.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
-                to_view(&scene.rot, n)
-            })
+    // Sort all non-FrontSurface items back-to-front by view-space Z, then tie-break priority
+    base_items.sort_by(|a, b| a.key.cmp_key(&b.key));
+
+    if front_groups.is_empty() {
+        return base_items
+            .into_iter()
+            .map(|it| (it.key, it.prim))
             .collect();
-        let per_vert = s.colors.len() == s.pos.len();
-        let ucol = s.colors.first().copied().unwrap_or(0x2563eb);
-        let light_params = SurfaceLightParams {
-            key_light: scene.key_light,
-            ambient: s.ambient,
-            diffuse: s.diffuse,
-            specular: s.specular,
-            shininess: s.shininess,
-            rim_strength: s.rim_strength,
-            cel_bands: s.cel_bands,
-        };
+    }
 
-        if s.dots {
-            for i in 0..s.pos.len() {
-                let base = if per_vert { s.colors[i] } else { ucol };
-                let col = cue(shade_surface_vertex(base, view_nrm[i], &light_params), proj[i].2);
-                list.push((
-                    DepthKey { z: proj[i].2, priority: 1 },
-                    DrawPrim::Dot {
-                        x: proj[i].0,
-                        y: proj[i].1,
-                        r: 1.4,
-                        color: col,
-                    },
-                ));
-            }
-            continue;
-        }
-
-        if s.wireframe {
-            let mut seen_edges: HashSet<(u32, u32)> = HashSet::with_capacity(s.tri.len() * 2);
-            let mut push_edge = |a: u32, b: u32| {
-                let (ia, ib) = (a as usize, b as usize);
-                if ia >= proj.len() || ib >= proj.len() || a == b {
-                    return;
-                }
-                let key = if a < b { (a, b) } else { (b, a) };
-                if !seen_edges.insert(key) {
-                    return;
-                }
-                let u = proj[ia];
-                let v = proj[ib];
-                let z = 0.5 * (u.2 + v.2);
-                let base = if per_vert {
-                    blend_rgb(s.colors[ia], s.colors[ib], 0.5)
-                } else {
-                    ucol
-                };
-                list.push((
-                    DepthKey { z, priority: 1 },
-                    DrawPrim::Seg {
-                        x0: u.0,
-                        y0: u.1,
-                        x1: v.0,
-                        y1: v.1,
-                        width: 0.85,
-                        color: cue(base, z),
-                    },
-                ));
-            };
-            let mut idx = 0;
-            while idx + 1 < s.tri.len() {
-                let t0 = s.tri[idx];
-                let t1 = s.tri[idx + 1];
-                if t0[0] == t1[0] && t0[2] == t1[1] {
-                    push_edge(t0[0], t0[1]);
-                    push_edge(t0[1], t0[2]);
-                    push_edge(t1[1], t1[2]);
-                    push_edge(t1[2], t1[0]);
-                    idx += 2;
-                } else if t0[1] == t1[0] && t0[2] == t1[2] {
-                    push_edge(t0[0], t0[1]);
-                    push_edge(t1[0], t1[1]);
-                    push_edge(t1[1], t1[2]);
-                    push_edge(t0[2], t0[0]);
-                    idx += 2;
-                } else {
-                    push_edge(t0[0], t0[1]);
-                    push_edge(t0[1], t0[2]);
-                    push_edge(t0[2], t0[0]);
-                    idx += 1;
-                }
-            }
-            if idx < s.tri.len() {
-                let t = s.tri[idx];
-                push_edge(t[0], t[1]);
-                push_edge(t[1], t[2]);
-                push_edge(t[2], t[0]);
-            }
-            continue;
-        }
-
-        let vert_shaded: Vec<u32> = if !s.flat_shading {
-            (0..s.pos.len())
-                .map(|i| {
-                    let base = if per_vert { s.colors[i] } else { ucol };
-                    cue(shade_surface_vertex(base, view_nrm[i], &light_params), proj[i].2)
-                })
-                .collect()
+    // Sort FrontSurfaceGroups back-to-front among distinct group_ids, and sort triangles within each group
+    for (grp, _) in &mut front_groups {
+        grp.tris.sort_by(|a, b| a.z.total_cmp(&b.z));
+    }
+    front_groups.sort_by(|(ga, _), (gb, _)| {
+        let za = if ga.tris.is_empty() {
+            0.0
         } else {
-            Vec::new()
+            ga.tris.iter().map(|t| t.z).sum::<f32>() / ga.tris.len() as f32
+        };
+        let zb = if gb.tris.is_empty() {
+            0.0
+        } else {
+            gb.tris.iter().map(|t| t.z).sum::<f32>() / gb.tris.len() as f32
+        };
+        za.total_cmp(&zb)
+    });
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OverlapRel {
+        Disjoint,
+        Behind,
+        InFront,
+    }
+
+    let classify_vs_group = |item: &BaseItem<'a>, group_id: usize| -> OverlapRel {
+        let mut pts_buf = [(0.0f32, 0.0f32); 5];
+        let n_pts = match item.prim {
+            DrawPrim::Atom { proj, .. } => {
+                pts_buf[0] = (proj.cx, proj.cy);
+                pts_buf[1] = (proj.cx - 0.55 * proj.rx, proj.cy);
+                pts_buf[2] = (proj.cx + 0.55 * proj.rx, proj.cy);
+                pts_buf[3] = (proj.cx, proj.cy - 0.55 * proj.ry);
+                pts_buf[4] = (proj.cx, proj.cy + 0.55 * proj.ry);
+                5
+            }
+            DrawPrim::Label { x, y, .. } | DrawPrim::Dot { x, y, .. } => {
+                pts_buf[0] = (x, y);
+                1
+            }
+            DrawPrim::Cyl { geom, .. } => {
+                pts_buf[0] = (0.5 * (geom.x0 + geom.x1), 0.5 * (geom.y0 + geom.y1));
+                pts_buf[1] = (
+                    0.75 * geom.x0 + 0.25 * geom.x1,
+                    0.75 * geom.y0 + 0.25 * geom.y1,
+                );
+                pts_buf[2] = (
+                    0.25 * geom.x0 + 0.75 * geom.x1,
+                    0.25 * geom.y0 + 0.75 * geom.y1,
+                );
+                3
+            }
+            DrawPrim::Seg { x0, y0, x1, y1, .. } => {
+                pts_buf[0] = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+                pts_buf[1] = (x0, y0);
+                pts_buf[2] = (x1, y1);
+                3
+            }
+            DrawPrim::Poly { pts, .. } => {
+                pts_buf[0] = (
+                    (pts[0].0 + pts[1].0 + pts[2].0) / 3.0,
+                    (pts[0].1 + pts[1].1 + pts[2].1) / 3.0,
+                );
+                pts_buf[1] = pts[0];
+                pts_buf[2] = pts[1];
+                pts_buf[3] = pts[2];
+                4
+            }
+            DrawPrim::Tri { tri, .. } => {
+                pts_buf[0] = (
+                    (tri.pts[0].0 + tri.pts[1].0 + tri.pts[2].0) / 3.0,
+                    (tri.pts[0].1 + tri.pts[1].1 + tri.pts[2].1) / 3.0,
+                );
+                pts_buf[1] = tri.pts[0];
+                pts_buf[2] = tri.pts[1];
+                pts_buf[3] = tri.pts[2];
+                4
+            }
+            DrawPrim::Polyline { ref pts, .. } => {
+                if pts.is_empty() {
+                    0
+                } else {
+                    pts_buf[0] = pts[0];
+                    pts_buf[1] = pts[pts.len() / 2];
+                    pts_buf[2] = *pts.last().unwrap();
+                    3
+                }
+            }
+            DrawPrim::FrontSurface(_) => 0,
         };
 
-        let opacity = s.opacity.clamp(0.05, 1.0);
-        let front_layer = !s.all_layers;
-        let cull_back = opacity >= 0.995 || front_layer;
-
-        for &[i0, i1, i2] in &s.tri {
-            let (ia, ib, ic) = (i0 as usize, i1 as usize, i2 as usize);
-            if ia >= proj.len() || ib >= proj.len() || ic >= proj.len() {
+        let mut any_behind = false;
+        let mut any_in_front = false;
+        for &(px, py) in &pts_buf[..n_pts] {
+            let (Some(gx), Some(gy)) = (
+                OccGrid::bin_coord(px, occ_grid.w),
+                OccGrid::bin_coord(py, occ_grid.h),
+            ) else {
                 continue;
-            }
-            let (v0, v1, v2) = (view_pos[ia], view_pos[ib], view_pos[ic]);
-            let face_n = cross(sub(v1, v0), sub(v2, v0));
-            if cull_back {
-                let facing = if let Some(d) = scene.perspective {
-                    let c = [
-                        (v0[0] + v1[0] + v2[0]) / 3.0,
-                        (v0[1] + v1[1] + v2[1]) / 3.0,
-                        (v0[2] + v1[2] + v2[2]) / 3.0,
-                    ];
-                    dot(face_n, [-c[0], -c[1], d - c[2]])
-                } else {
-                    face_n[2]
-                };
-                if facing <= 0.0 {
+            };
+            let mut max_zt: Option<f32> = None;
+            for &ti in &occ_grid.tri_bins[gy * OCC_GRID_N + gx] {
+                let ot = &occ_grid.tris[ti];
+                if !ot.front_translucent || ot.group_id != group_id {
                     continue;
                 }
+                if let Some(zt) = barycentric_z(ot.pts, ot.zs, px, py) {
+                    max_zt = Some(max_zt.map_or(zt, |prev| prev.max(zt)));
+                }
             }
-
-            let (p0, p1, p2) = (proj[ia], proj[ib], proj[ic]);
-            let z = (p0.2 + p1.2 + p2.2) / 3.0;
-            let cols = if s.flat_shading {
-                let c_base = if per_vert {
-                    blend_rgb(blend_rgb(s.colors[ia], s.colors[ib], 0.5), s.colors[ic], 1.0 / 3.0)
+            if let Some(mzt) = max_zt {
+                if item.test_z <= mzt + 0.03 {
+                    any_behind = true;
                 } else {
-                    ucol
-                };
-                let c = cue(shade_surface_vertex(c_base, face_n, &light_params), z);
-                [c, c, c]
-            } else {
-                [vert_shaded[ia], vert_shaded[ib], vert_shaded[ic]]
-            };
+                    any_in_front = true;
+                }
+            }
+        }
 
-            list.push((
-                DepthKey { z, priority: 1 },
-                DrawPrim::Tri {
-                    pts: [(p0.0, p0.1), (p1.0, p1.1), (p2.0, p2.1)],
-                    cols,
-                    opacity,
-                    surface_idx: surf_idx,
-                    front_layer,
-                },
-            ));
+        if !any_behind
+            && !any_in_front
+            && let DrawPrim::Atom { proj, .. } = item.prim
+        {
+            let r = proj.rx.max(proj.ry);
+            if let (Some((x0, x1)), Some((y0, y1))) = (
+                OccGrid::bin_span(proj.cx - r, proj.cx + r, occ_grid.w),
+                OccGrid::bin_span(proj.cy - r, proj.cy + r, occ_grid.h),
+            ) {
+                let oa = OccAtom {
+                    proj,
+                    vz: item.test_z,
+                    radius_3d: 0.0,
+                };
+                let mut max_zt: Option<f32> = None;
+                for gy in y0..=y1 {
+                    for gx in x0..=x1 {
+                        for &ti in &occ_grid.tri_bins[gy * OCC_GRID_N + gx] {
+                            let ot = &occ_grid.tris[ti];
+                            if !ot.front_translucent || ot.group_id != group_id {
+                                continue;
+                            }
+                            let c_pt = (
+                                (ot.pts[0].0 + ot.pts[1].0 + ot.pts[2].0) / 3.0,
+                                (ot.pts[0].1 + ot.pts[1].1 + ot.pts[2].1) / 3.0,
+                            );
+                            let c_z = (ot.zs[0] + ot.zs[1] + ot.zs[2]) / 3.0;
+                            for (qx, qy, qz) in [
+                                (ot.pts[0].0, ot.pts[0].1, ot.zs[0]),
+                                (ot.pts[1].0, ot.pts[1].1, ot.zs[1]),
+                                (ot.pts[2].0, ot.pts[2].1, ot.zs[2]),
+                                (c_pt.0, c_pt.1, c_z),
+                            ] {
+                                if oa.z_at(qx, qy).is_some() {
+                                    max_zt = Some(max_zt.map_or(qz, |prev| prev.max(qz)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(mzt) = max_zt {
+                    if item.test_z <= mzt + 0.03 {
+                        any_behind = true;
+                    } else {
+                        any_in_front = true;
+                    }
+                }
+            }
+        }
+
+        if any_behind {
+            OverlapRel::Behind
+        } else if any_in_front {
+            OverlapRel::InFront
+        } else {
+            OverlapRel::Disjoint
+        }
+    };
+
+    let mut atom_idx_by_id = vec![0usize; next_atom_id];
+    for (idx, it) in base_items.iter().enumerate() {
+        if let Some(aid) = it.atom_id {
+            atom_idx_by_id[aid] = idx;
         }
     }
 
-    // Painter's algorithm: back-to-front by view-space Z, then tie-break priority
-    list.sort_by(|a, b| a.0.cmp_key(&b.0));
-    list
+    let n_groups = front_groups.len();
+    let mut slots = vec![0usize; base_items.len()];
+    let mut rels = vec![OverlapRel::Disjoint; base_items.len()];
+
+    for (g_idx, (grp, _)) in front_groups.iter().enumerate() {
+        let mut min_front_z = f32::INFINITY;
+        for (i, it) in base_items.iter().enumerate() {
+            if it.parent_atom_id.is_some() {
+                continue;
+            }
+            rels[i] = classify_vs_group(it, grp.group_id);
+            if rels[i] == OverlapRel::InFront && it.test_z < min_front_z {
+                min_front_z = it.test_z;
+            }
+        }
+        for i in 0..base_items.len() {
+            if let Some(aid) = base_items[i].parent_atom_id {
+                rels[i] = rels[atom_idx_by_id[aid]];
+                continue;
+            }
+            if slots[i] == g_idx
+                && (rels[i] == OverlapRel::InFront
+                    || (rels[i] == OverlapRel::Disjoint && base_items[i].test_z >= min_front_z))
+            {
+                slots[i] = g_idx + 1;
+            }
+        }
+        for i in 0..base_items.len() {
+            if let Some(aid) = base_items[i].parent_atom_id {
+                slots[i] = slots[atom_idx_by_id[aid]];
+            }
+        }
+    }
+
+    let mut buckets: Vec<Vec<(DepthKey, DrawPrim<'a>)>> =
+        (0..=n_groups).map(|_| Vec::new()).collect();
+    for (it, slot) in base_items.into_iter().zip(slots) {
+        buckets[slot].push((it.key, it.prim));
+    }
+
+    let mut out = Vec::with_capacity(
+        buckets.iter().map(Vec::len).sum::<usize>() + n_groups * 2,
+    );
+    let mut bucket_iter = buckets.into_iter();
+    if let Some(first_b) = bucket_iter.next() {
+        out.extend(first_b);
+    }
+    for ((grp, overlays), after_b) in front_groups.into_iter().zip(bucket_iter) {
+        let gz = if grp.tris.is_empty() {
+            0.0
+        } else {
+            grp.tris.iter().map(|t| t.z).sum::<f32>() / grp.tris.len() as f32
+        };
+        if !grp.tris.is_empty() {
+            out.push((DepthKey { z: gz, priority: 1 }, DrawPrim::FrontSurface(grp)));
+        }
+        for op in overlays {
+            out.push((
+                DepthKey {
+                    z: gz + 0.02,
+                    priority: 2,
+                },
+                op,
+            ));
+        }
+        out.extend(after_b);
+    }
+    out
 }
 
 /// Format the current visualization as a standalone SVG 1.1 vector document.
@@ -913,6 +2098,7 @@ mod tests {
             perspective: None,
             background: ExportBg::Solid(0xffffff),
             key_light: [-0.371_390_7, 0.433_289_1, 0.821_125_2],
+            surface_rig: None,
             depth_cue: false,
             depth_cue_strength: 0.0,
             outline_color: 0x1e293b,
@@ -1111,6 +2297,7 @@ mod tests {
         let mut s = base_scene();
         // Quad split into 2 CCW front-facing triangles + 1 CW back-facing triangle
         let mk_surf = |wireframe: bool, dots: bool| ExportSurface {
+            group_id: 0,
             pos: vec![
                 [0.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
@@ -1122,6 +2309,7 @@ mod tests {
             colors: vec![0x2563eb],
             opacity: 1.0,
             wireframe,
+            mesh_overlay: false,
             dots,
             flat_shading: false,
             all_layers: false,
@@ -1131,6 +2319,9 @@ mod tests {
             shininess: 36.0,
             rim_strength: 0.0,
             cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
         };
 
         s.surfaces = vec![mk_surf(false, false)];
@@ -1202,5 +2393,410 @@ mod tests {
         );
         let expected_c = (0.304f32 * 0.304 - 0.08 * 0.08).sqrt();
         assert!((sphere_trim_dist(0.304, 0.0, 0.08) - expected_c).abs() < 1e-5);
+    }
+
+    #[test]
+    fn two_lobe_translucent_orbital_around_molecule_emits_single_front_surface_group() {
+        let mut s = base_scene();
+        // Enclosed H2O molecule near z = 0
+        s.atoms.push(mk_atom([0.0, 0.0, 0.0], 0.30, 0xff0d0d, "O"));
+        s.atoms.push(mk_atom([-0.76, 0.58, 0.0], 0.16, 0xffffff, ""));
+        s.atoms.push(mk_atom([0.76, 0.58, 0.0], 0.16, 0xffffff, ""));
+        s.bonds.push(mk_bond(
+            [0.0, 0.0, 0.0],
+            [-0.76, 0.58, 0.0],
+            0.30,
+            0.16,
+            0xff0d0d,
+            0xffffff,
+            ExportBondKind::Solid(1),
+        ));
+        s.bonds.push(mk_bond(
+            [0.0, 0.0, 0.0],
+            [0.76, 0.58, 0.0],
+            0.30,
+            0.16,
+            0xff0d0d,
+            0xffffff,
+            ExportBondKind::Solid(1),
+        ));
+
+        // Positive lobe in front of molecule (z = +0.8) and negative lobe off to side/rear (z = -0.4),
+        // both belonging to parent orbital group_id = 0.
+        let mk_lobe = |pos: Vec<[f32; 3]>, color: u32| ExportSurface {
+            group_id: 0,
+            pos,
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![color],
+            opacity: 0.72,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.32,
+            diffuse: 0.68,
+            specular: 0.35,
+            shininess: 12.0,
+            rim_strength: 0.15,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        };
+        s.surfaces.push(mk_lobe(
+            vec![[-1.2, -0.8, 0.8], [1.2, -0.8, 0.8], [0.0, 1.3, 0.8]],
+            0x2563eb,
+        ));
+        s.surfaces.push(mk_lobe(
+            vec![[1.5, -0.6, -0.4], [2.6, -0.6, -0.4], [2.0, 0.7, -0.4]],
+            0xea580c,
+        ));
+
+        let prims = collect_primitives(&s);
+        let surf_positions: Vec<usize> = prims
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (_, p))| matches!(p, DrawPrim::FrontSurface(_)).then_some(idx))
+            .collect();
+        assert_eq!(
+            surf_positions.len(),
+            1,
+            "both lobes sharing group_id=0 must unify into exactly 1 FrontSurfaceGroup"
+        );
+        let surf_pos = surf_positions[0];
+        if let DrawPrim::FrontSurface(grp) = &prims[surf_pos].1 {
+            assert_eq!(grp.group_id, 0);
+            assert!((grp.base_opacity - 0.72).abs() < 1e-5);
+            assert!(grp.has_fresnel_alpha);
+            assert!(grp.tris.len() >= 2);
+        } else {
+            unreachable!();
+        }
+        for (idx, (_, p)) in prims.iter().enumerate() {
+            if matches!(p, DrawPrim::Atom { .. } | DrawPrim::Cyl { .. } | DrawPrim::Label { .. }) {
+                assert!(
+                    idx < surf_pos,
+                    "enclosed molecule primitive at {idx} must sort before FrontSurface at {surf_pos}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn piercing_bond_splits_into_behind_and_front_segments_across_front_surface() {
+        let mut s = base_scene();
+        // Far atom inside orbital (z = -0.6), near atom protruding outside front wall (z = +1.0)
+        s.atoms.push(mk_atom([-0.5, 0.0, -0.6], 0.22, 0x909090, ""));
+        s.atoms.push(mk_atom([0.5, 0.0, 1.0], 0.22, 0x3050f8, ""));
+        s.bonds.push(mk_bond(
+            [-0.5, 0.0, -0.6],
+            [0.5, 0.0, 1.0],
+            0.22,
+            0.22,
+            0x909090,
+            0x3050f8,
+            ExportBondKind::Solid(1),
+        ));
+        // Translucent front-layer wall at z = -0.05 (piercing through the interior of the first half-bond)
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![[-1.5, -1.5, -0.05], [1.5, -1.5, -0.05], [0.0, 1.8, -0.05]],
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![0x2563eb],
+            opacity: 0.65,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.30,
+            diffuse: 0.70,
+            specular: 0.35,
+            shininess: 24.0,
+            rim_strength: 0.15,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+
+        let prims = collect_primitives(&s);
+        let surf_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::FrontSurface(_)))
+            .expect("FrontSurface present");
+        let cyls_before = prims[..surf_pos]
+            .iter()
+            .filter(|(_, p)| matches!(p, DrawPrim::Cyl { .. }))
+            .count();
+        let cyls_after = prims[surf_pos + 1..]
+            .iter()
+            .filter(|(_, p)| matches!(p, DrawPrim::Cyl { .. }))
+            .count();
+        assert_eq!(
+            (cyls_before, cyls_after),
+            (1, 2),
+            "piercing single bond (2 half-bonds) must split the pierced half-bond into 1 behind + 2 in-front cylinders"
+        );
+        let atoms_before = prims[..surf_pos]
+            .iter()
+            .filter(|(_, p)| matches!(p, DrawPrim::Atom { color: 0x909090, .. }))
+            .count();
+        let atoms_after = prims[surf_pos + 1..]
+            .iter()
+            .filter(|(_, p)| matches!(p, DrawPrim::Atom { color: 0x3050f8, .. }))
+            .count();
+        assert_eq!(atoms_before, 1, "interior atom must sort before FrontSurface");
+        assert_eq!(atoms_after, 1, "exterior front atom must sort after FrontSurface");
+    }
+
+    #[test]
+    fn phong_subdivision_refines_glossy_curved_triangle_and_bounds_depth() {
+        let mut s = base_scene();
+        let mk_glass = |nrm: Vec<[f32; 3]>| ExportSurface {
+            group_id: 0,
+            pos: vec![[-1.0, -0.8, 0.0], [1.0, -0.8, 0.0], [0.0, 1.0, 0.0]],
+            nrm,
+            tri: vec![[0, 1, 2]],
+            colors: vec![0x3b82f6],
+            opacity: 0.35,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.20,
+            diffuse: 0.55,
+            specular: 0.90,
+            shininess: 72.0,
+            rim_strength: 0.80,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        };
+
+        // Curved normals sweeping across the Headlight specular half-vector H1 = [-0.195, 0.227, 0.954]
+        s.surfaces = vec![mk_glass(vec![
+            [-0.65, -0.35, 0.67],
+            [0.45, -0.35, 0.82],
+            [-0.20, 0.80, 0.56],
+        ])];
+        let prims_curved = collect_primitives(&s);
+        let grp_curved = prims_curved
+            .iter()
+            .find_map(|(_, p)| match p {
+                DrawPrim::FrontSurface(g) => Some(g),
+                _ => None,
+            })
+            .expect("FrontSurface present");
+        assert!(
+            grp_curved.tris.len() > 1 && grp_curved.tris.len() <= 16,
+            "curved glossy triangle must subdivide within 2 levels (2..=16), got {}",
+            grp_curved.tris.len()
+        );
+        for t in &grp_curved.tris {
+            for (x, y) in t.pts {
+                assert!(x.is_finite() && y.is_finite());
+            }
+            for a in t.alphas {
+                assert!(a.is_finite() && (0.34..=1.0).contains(&a));
+            }
+        }
+
+        // Flat normals must not subdivide
+        s.surfaces = vec![mk_glass(vec![[0.0, 0.0, 1.0]; 3])];
+        let prims_flat = collect_primitives(&s);
+        let grp_flat = prims_flat
+            .iter()
+            .find_map(|(_, p)| match p {
+                DrawPrim::FrontSurface(g) => Some(g),
+                _ => None,
+            })
+            .expect("FrontSurface present");
+        assert_eq!(grp_flat.tris.len(), 1, "flat-normal triangle must stay un-subdivided");
+    }
+
+    #[test]
+    fn silhouette_extraction_chains_visible_boundary_and_culls_occluded_back_lobe() {
+        let mut s = base_scene();
+        let mk_quad_lobe = |group_id: usize, x0: f32, x1: f32, y0: f32, y1: f32, z: f32| ExportSurface {
+            group_id,
+            pos: vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
+            nrm: vec![[0.0, 0.0, 1.0]; 4],
+            tri: vec![[0, 1, 2], [0, 2, 3]],
+            colors: vec![0xf4c56c],
+            opacity: 0.90,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.45,
+            diffuse: 0.55,
+            specular: 0.15,
+            shininess: 18.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: true,
+            outline_width: 1.5,
+            outline_color: 0x27272a,
+        };
+
+        // Front lobe covering [-1.2..1.2, -1.2..1.2] at z = +1.0; completely hidden rear lobe at z = -1.0
+        s.surfaces = vec![
+            mk_quad_lobe(0, -1.2, 1.2, -1.2, 1.2, 1.0),
+            mk_quad_lobe(1, -0.6, 0.6, -0.6, 0.6, -1.0),
+        ];
+        let prims = collect_primitives(&s);
+        let polylines: Vec<_> = prims
+            .iter()
+            .filter_map(|(_, p)| match p {
+                DrawPrim::Polyline {
+                    pts,
+                    width,
+                    color,
+                    closed,
+                    ..
+                } => Some((pts, *width, *color, *closed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            polylines.len(),
+            1,
+            "fully occluded rear lobe silhouette must be culled and front quad chained into 1 loop, got {}",
+            polylines.len()
+        );
+        assert!(polylines[0].3, "front quad boundary must chain into a closed loop");
+        assert_eq!(polylines[0].2, 0x27272a);
+        assert!((polylines[0].1 - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn overlapping_front_and_rear_lobes_keep_enclosed_molecule_and_straddling_label_synced() {
+        let mut s = base_scene();
+        // Enclosed O atom at z = 0.0 sitting BETWEEN rear lobe (z = -0.8) and front lobe (z = +0.8)
+        s.atoms.push(mk_atom([0.0, 0.0, 0.0], 0.35, 0xff0d0d, "O"));
+        // Second atom straddling the sloped edge of a front lobe so outer sample is in front while center is behind
+        s.atoms.push(mk_atom([0.95, 0.0, 0.45], 0.40, 0x909090, "C"));
+
+        let mk_lobe = |pos: Vec<[f32; 3]>, color: u32| ExportSurface {
+            group_id: 0,
+            pos,
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![color],
+            opacity: 0.72,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.32,
+            diffuse: 0.68,
+            specular: 0.35,
+            shininess: 12.0,
+            rim_strength: 0.15,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        };
+        // Rear lobe directly behind O and C at z = -0.8
+        s.surfaces.push(mk_lobe(
+            vec![[-1.8, -1.5, -0.8], [1.8, -1.5, -0.8], [0.0, 1.8, -0.8]],
+            0xea580c,
+        ));
+        // Front lobe directly in front of O at z = +0.8, with right edge cutting across C
+        s.surfaces.push(mk_lobe(
+            vec![[-1.2, -1.2, 0.8], [1.05, -1.2, 0.8], [0.0, 1.5, 0.8]],
+            0x2563eb,
+        ));
+
+        let prims = collect_primitives(&s);
+        let surf_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::FrontSurface(_)))
+            .expect("FrontSurface present");
+
+        let o_atom_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::Atom { color: 0xff0d0d, .. }))
+            .unwrap();
+        let o_lbl_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::Label { text: "O", .. }))
+            .unwrap();
+        assert!(
+            o_atom_pos < surf_pos && o_lbl_pos < surf_pos,
+            "enclosed O atom ({o_atom_pos}) and label ({o_lbl_pos}) between overlapping +/- lobes must stay behind FrontSurface ({surf_pos})"
+        );
+
+        let c_atom_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::Atom { color: 0x909090, .. }))
+            .unwrap();
+        let c_lbl_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::Label { text: "C", .. }))
+            .unwrap();
+        assert_eq!(
+            c_atom_pos < surf_pos,
+            c_lbl_pos < surf_pos,
+            "straddling C atom ({c_atom_pos}) and its label ({c_lbl_pos}) must stay on the same side of FrontSurface ({surf_pos})"
+        );
+        assert!(c_lbl_pos > c_atom_pos, "label must never be buried behind its own opaque atom");
+    }
+
+    #[test]
+    fn opaque_toon_curved_lobe_emits_silhouette_after_all_same_lobe_triangles() {
+        let mut s = base_scene();
+        // Opaque Toon dome: 4 rim vertices at z = 0.0, raised center apex at z = +0.6
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+                [0.0, 0.0, 0.6],
+            ],
+            nrm: vec![[0.0, 0.0, 1.0]; 5],
+            tri: vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+            colors: vec![0x3b82f6],
+            opacity: 1.0,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.35,
+            diffuse: 0.65,
+            specular: 0.15,
+            shininess: 24.0,
+            rim_strength: 0.0,
+            cel_bands: 3,
+            outline: true,
+            outline_width: 2.0,
+            outline_color: 0x111827,
+        });
+
+        let prims = collect_primitives(&s);
+        let last_tri_pos = prims
+            .iter()
+            .rposition(|(_, p)| matches!(p, DrawPrim::Tri { .. }))
+            .expect("opaque triangles present");
+        let outline_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::Polyline { .. }))
+            .expect("Toon outline polyline present");
+        assert!(
+            outline_pos > last_tri_pos,
+            "opaque Toon silhouette ({outline_pos}) must sort after all triangles of its own lobe (last tri at {last_tri_pos})"
+        );
     }
 }
