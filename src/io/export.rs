@@ -9,7 +9,7 @@ pub(crate) mod png;
 pub(crate) mod save_dialog;
 pub(crate) mod vector;
 
-pub(crate) use coords::save_structure;
+pub(crate) use coords::{is_writable_coordinate_path, save_structure};
 #[cfg(test)]
 pub(crate) use coords::{format_cif, format_gro, format_mol, format_mol2, format_pdb, format_poscar, format_xyz};
 #[cfg(test)]

@@ -328,3 +328,25 @@ pub fn save_structure(
     };
     std::fs::write(path, content).map_err(|e| format!("Failed to write file: {e}"))
 }
+
+pub(crate) fn is_writable_coordinate_path(path: &Path) -> bool {
+    matches!(
+        format_id(path).as_str(),
+        "xyz"
+            | "mol"
+            | "sdf"
+            | "mol2"
+            | "cif"
+            | "mmcif"
+            | "pdb"
+            | "ent"
+            | "gro"
+            | "poscar"
+            | "contcar"
+            | "vasp"
+            | "com"
+            | "gjf"
+            | "inp"
+            | "gau"
+    )
+}

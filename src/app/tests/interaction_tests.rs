@@ -353,13 +353,16 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     // Khi chưa nạp cấu trúc: File -> Open bật, còn Save/Render/Export bị vô hiệu hóa
     let empty_app = App::new();
     let fitems_empty = empty_app.file_menu_items();
-    assert_eq!(fitems_empty.len(), 4);
+    assert_eq!(fitems_empty.len(), 5);
     assert!(fitems_empty[0].enabled, "File -> Open must always be enabled");
     assert!(!fitems_empty[1].enabled, "File -> Save should be disabled when no atoms loaded");
-    assert!(!fitems_empty[2].enabled, "File -> Render should be disabled when no atoms loaded");
-    assert!(!fitems_empty[3].enabled, "File -> Export should be disabled when no atoms loaded");
-    assert_eq!(fitems_empty[2].label, "Render");
-    assert_eq!(fitems_empty[3].label, "Export");
+    assert!(!fitems_empty[2].enabled, "File -> Save As should be disabled when no atoms loaded");
+    assert!(!fitems_empty[3].enabled, "File -> Render should be disabled when no atoms loaded");
+    assert!(!fitems_empty[4].enabled, "File -> Export should be disabled when no atoms loaded");
+    assert_eq!(fitems_empty[1].label, "Save");
+    assert_eq!(fitems_empty[2].label, "Save As");
+    assert_eq!(fitems_empty[3].label, "Render");
+    assert_eq!(fitems_empty[4].label, "Export");
     assert_eq!(empty_app.view_menu_items()[9].label, "Settings");
 
     let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
@@ -436,21 +439,34 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     let px_hover_active = render(&mut app, w, 460);
     assert_eq!(px_hover_active[((r2.1 + 4) * w + r2.0 + 4) as usize], 0x1d4ed8);
 
-    // File submenu: mở bằng nhấp chuột, đủ 4 mục Open/Save/Render/Export, nhấp Render mở hộp thoại Render
+    // File submenu: 5 items Open / Save / Save As / Render / Export
+    // With in-memory load_xyz (source_path = None), Save is disabled while Save As/Render/Export are enabled;
+    // once source_path points to a writable coordinate file, all 5 items are enabled.
+    let fitems_mem = app.file_menu_items();
+    assert!(!fitems_mem[1].enabled, "Save must be disabled when source_path is None");
+    assert!(fitems_mem[2].enabled, "Save As must be enabled whenever atoms are loaded");
+    app.mol.source_path = Some(std::path::PathBuf::from("tests/C2H4.xyz"));
+
     let file_r = app.menu_item_rect(FILE_MENU_ROW);
     app.input.mouse = ((file_r.0 + 12) as f32, (file_r.1 + 12) as f32);
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, Some(OpenSubmenu::File));
     let fsub = app.submenu_layout_at(OpenSubmenu::File, w, 460, 1.0);
-    assert_eq!(fsub.items.len(), 4);
+    assert_eq!(fsub.items.len(), 5);
     assert!(fsub.panel_r.0 > panel.0 + panel.2);
-    for item in app.file_menu_items() {
+    let fitems = app.file_menu_items();
+    assert_eq!(fitems[0].shortcut, "Ctrl+O");
+    assert_eq!(fitems[1].shortcut, "Ctrl+S");
+    assert_eq!(fitems[2].shortcut, "Ctrl+Shift+S");
+    assert_eq!(fitems[3].shortcut, "Ctrl+R");
+    assert_eq!(fitems[4].shortcut, "Ctrl+E");
+    for item in fitems {
         assert!(item.enabled);
         assert!(!item.label.contains(": "));
         assert!(!item.title.is_empty() && !item.shortcut.is_empty() && !item.desc.is_empty());
     }
-    // Nhấp File -> Render mở hộp thoại Render Publication Image và đóng submenu
-    app.input.mouse = ((fsub.items[2].0 + 8) as f32, (fsub.items[2].1 + 8) as f32);
+    // Click File -> Render (index 3) opens Render Publication Image and closes submenu
+    app.input.mouse = ((fsub.items[3].0 + 8) as f32, (fsub.items[3].1 + 8) as f32);
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, None);
     assert!(app.dialogs.export_prompt.is_some());
@@ -1509,6 +1525,106 @@ C H O 0
     export::save_structure(&ch3_path, &ch3, &[], [0.0; 3], None).expect("save methyl.gjf");
     let ch3_text = std::fs::read_to_string(&ch3_path).unwrap();
     assert!(ch3_text.contains("\n0 2\n"), "9-electron neutral CH3 should write 0 2:\n{ch3_text}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn save_overwrites_current_file_save_as_switches_target_and_hotkeys_match_spec() {
+    use std::path::Path;
+    use winit::keyboard::ModifiersState;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_save_inplace_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Open a writable coordinate file (.mol), mutate coordinates, and press Ctrl+S -> overwrites in place
+    let work_mol = tmp.join("editable.mol");
+    std::fs::copy("tests/mol.mol", &work_mol).unwrap();
+
+    let mut app = App::new();
+    app.open(&work_mol);
+    assert!(app.can_save_current_file());
+    assert!(app.file_menu_items()[1].enabled);
+    assert_eq!(app.file_menu_items()[1].shortcut, "Ctrl+S");
+    assert_eq!(app.file_menu_items()[2].shortcut, "Ctrl+Shift+S");
+    assert_eq!(app.file_menu_items()[3].shortcut, "Ctrl+R");
+
+    // Bare 'E' / 'e', bare 'P' / 'p', and Ctrl+P ('\u{0010}') are NOT active hotkeys
+    let orig_bytes = std::fs::read(&work_mol).unwrap();
+    app.mol.atoms[0].p[0] += 0.75;
+    assert!(!app.handle_main_key(&Key::Character("e".into())));
+    assert!(!app.handle_main_key(&Key::Character("E".into())));
+    assert_eq!(std::fs::read(&work_mol).unwrap(), orig_bytes, "bare E must not save");
+
+    assert!(!app.handle_main_key(&Key::Character("p".into())));
+    assert!(!app.handle_main_key(&Key::Character("P".into())));
+    assert!(!app.handle_main_key(&Key::Character("\u{0010}".into())));
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(!app.handle_main_key(&Key::Character("p".into())));
+    app.input.mods = ModifiersState::empty();
+    assert!(app.dialogs.export_prompt.is_none(), "P and Ctrl+P must not open Render");
+
+    // Ctrl+R opens Render Publication Image; bare R resets view without opening Render
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(app.handle_main_key(&Key::Character("r".into())));
+    app.input.mods = ModifiersState::empty();
+    assert!(app.dialogs.export_prompt.is_some(), "Ctrl+R must open Render");
+    app.close_export_prompt();
+    assert!(app.handle_main_key(&Key::Character("\u{0012}".into())));
+    assert!(app.dialogs.export_prompt.is_some(), "ASCII DC2 (Ctrl+R) must open Render");
+    app.close_export_prompt();
+
+    app.view.zoom = 2.5;
+    assert!(app.handle_main_key(&Key::Character("r".into())));
+    assert!(app.dialogs.export_prompt.is_none(), "bare R must only reset view, not open Render");
+    assert!((app.view.zoom - 1.0).abs() < 1e-5);
+
+    // Ctrl+S overwrites work_mol directly in place with the shifted atom coordinate
+    let expected_x = app.mol.atoms[0].p[0] + app.mol.origin[0];
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(app.handle_main_key(&Key::Character("s".into())));
+    app.input.mods = ModifiersState::empty();
+    assert!(app.message.contains("Saved coordinates"), "unexpected message: {}", app.message);
+
+    let reloaded = formats::open(&work_mol).expect("reloaded overwritten .mol");
+    assert!(
+        (reloaded.atoms[0].p[0] - expected_x).abs() < 1e-3,
+        "Ctrl+S must overwrite current file in place: got {} vs {expected_x}",
+        reloaded.atoms[0].p[0]
+    );
+
+    // 2. Read-only QM output (.out): Save is disabled and Ctrl+S refuses to overwrite the .out file
+    let work_out = tmp.join("raman.out");
+    std::fs::copy("tests/2-methyloxirane_Raman.out", &work_out).unwrap();
+    let out_bytes_before = std::fs::read(&work_out).unwrap();
+
+    app.open(&work_out);
+    assert!(!app.can_save_current_file());
+    assert!(!app.file_menu_items()[1].enabled, "Save must be disabled for .out files");
+    assert!(app.file_menu_items()[2].enabled, "Save As must remain enabled for .out files");
+
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(
+        app.message.contains("Save As (Ctrl+Shift+S)"),
+        "Ctrl+S on .out must advise Save As, got: {}",
+        app.message
+    );
+    assert_eq!(std::fs::read(&work_out).unwrap(), out_bytes_before, ".out must not be modified");
+
+    // 3. Save As to a new coordinate file (.xyz) updates source_path and re-enables in-place Ctrl+S
+    let saved_as_xyz = tmp.join("converted.xyz");
+    app.save_coordinates_to_new_path(saved_as_xyz.clone(), true);
+    assert_eq!(app.mol.source_path.as_deref(), Some(saved_as_xyz.as_path()));
+    assert!(app.can_save_current_file());
+    assert!(app.file_menu_items()[1].enabled);
+
+    app.mol.atoms[0].p[1] += 0.5;
+    let expected_y = app.mol.atoms[0].p[1] + app.mol.origin[1];
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    let reloaded_xyz = formats::open(Path::new(&saved_as_xyz)).expect("reload converted.xyz");
+    assert!((reloaded_xyz.atoms[0].p[1] - expected_y).abs() < 1e-4);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -642,14 +642,36 @@ impl App {
         }
     }
 
+    pub(crate) fn can_save_current_file(&self) -> bool {
+        !self.mol.atoms.is_empty()
+            && self.traj.trajectory.is_none()
+            && self
+                .mol
+                .source_path
+                .as_deref()
+                .is_some_and(export::is_writable_coordinate_path)
+    }
+
     pub(crate) fn save_coordinates(&mut self) {
         if self.mol.atoms.is_empty() {
             self.message = "No structure loaded to save".into();
             return;
         }
-        let Some(path) = export::pick_save_path(export::SaveDialog::Structure, self.mol.source_path.as_deref()) else {
+        if self.traj.trajectory.is_some() {
+            self.message =
+                "Cannot overwrite multi-frame trajectory in place; use Save As (Ctrl+Shift+S)"
+                    .into();
+            return;
+        }
+        let Some(path) = self.mol.source_path.clone() else {
+            self.message = "No current file on disk; use Save As (Ctrl+Shift+S)".into();
             return;
         };
+        if !export::is_writable_coordinate_path(&path) {
+            self.message =
+                "Current file cannot be overwritten in place; use Save As (Ctrl+Shift+S)".into();
+            return;
+        }
         self.message = match export::save_structure(
             &path,
             &self.mol.atoms,
@@ -660,6 +682,53 @@ impl App {
             Ok(()) => format!("Saved coordinates: {}", path.display()),
             Err(e) => e,
         };
+    }
+
+    pub(crate) fn save_coordinates_as(&mut self) {
+        if self.mol.atoms.is_empty() {
+            self.message = "No structure loaded to save".into();
+            return;
+        }
+        let Some(path) =
+            export::pick_save_path(export::SaveDialog::Structure, self.mol.source_path.as_deref())
+        else {
+            return;
+        };
+        let update_source = self.traj.trajectory.is_none();
+        self.save_coordinates_to_new_path(path, update_source);
+    }
+
+    pub(crate) fn save_coordinates_to_new_path(&mut self, path: PathBuf, update_source: bool) {
+        match export::save_structure(
+            &path,
+            &self.mol.atoms,
+            &self.mol.bonds,
+            self.mol.origin,
+            self.mol.cell,
+        ) {
+            Ok(()) => {
+                if update_source {
+                    self.mol.source_path = Some(path.clone());
+                }
+                self.message = format!("Saved coordinates: {}", path.display());
+            }
+            Err(e) => {
+                self.message = e;
+            }
+        }
+    }
+
+    pub(crate) fn export_vibrations_coordinates(&mut self) {
+        if self.mol.atoms.is_empty() {
+            self.message = "No structure loaded to save".into();
+            return;
+        }
+        let Some(path) =
+            export::pick_save_path(export::SaveDialog::Structure, self.mol.source_path.as_deref())
+        else {
+            return;
+        };
+        self.save_coordinates_to_new_path(path, false);
     }
 
     pub(crate) fn export_active_cube(&mut self) {

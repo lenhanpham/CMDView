@@ -472,7 +472,7 @@ impl App {
                 true
             }
             6 => {
-                self.save_coordinates();
+                self.export_vibrations_coordinates();
                 self.vib_win.win
                     .set_title(&format!("CMDView — Vibrational Frequencies | {}", self.message));
                 true

@@ -160,8 +160,9 @@ impl App {
         }
     }
 
-    pub(crate) fn file_menu_items(&self) -> [SubmenuItem; 4] {
+    pub(crate) fn file_menu_items(&self) -> [SubmenuItem; 5] {
         let has_atoms = !self.mol.atoms.is_empty();
+        let can_save_in_place = self.can_save_current_file();
         [
             SubmenuItem {
                 label: "Open".into(),
@@ -173,10 +174,32 @@ impl App {
             },
             SubmenuItem {
                 label: "Save".into(),
-                title: if has_atoms { "Save coordinates" } else { "Save (unavailable)" },
-                shortcut: if has_atoms { "E / Ctrl+S" } else { "" },
+                title: if can_save_in_place {
+                    "Save coordinates"
+                } else {
+                    "Save (unavailable)"
+                },
+                shortcut: if can_save_in_place { "Ctrl+S" } else { "" },
+                desc: if !has_atoms {
+                    "Open a structure file first to save coordinates."
+                } else if can_save_in_place {
+                    "Save all changes directly to the current coordinate file."
+                } else {
+                    "Current file cannot be overwritten in place; use Save As (Ctrl+Shift+S)."
+                },
+                active: false,
+                enabled: can_save_in_place,
+            },
+            SubmenuItem {
+                label: "Save As".into(),
+                title: if has_atoms {
+                    "Save coordinates as"
+                } else {
+                    "Save As (unavailable)"
+                },
+                shortcut: if has_atoms { "Ctrl+Shift+S" } else { "" },
                 desc: if has_atoms {
-                    "Save geometry to XYZ, MOL, MOL2, CIF, PDB, GRO, POSCAR, or Gaussian input."
+                    "Save geometry to a new XYZ, MOL, MOL2, CIF, PDB, GRO, POSCAR, or Gaussian input file."
                 } else {
                     "Open a structure file first to save coordinates."
                 },
@@ -185,8 +208,12 @@ impl App {
             },
             SubmenuItem {
                 label: "Render".into(),
-                title: if has_atoms { "Render publication image" } else { "Render (unavailable)" },
-                shortcut: if has_atoms { "P / Ctrl+P" } else { "" },
+                title: if has_atoms {
+                    "Render publication image"
+                } else {
+                    "Render (unavailable)"
+                },
+                shortcut: if has_atoms { "Ctrl+R" } else { "" },
                 desc: if has_atoms {
                     "Render a high-resolution PNG using Fast, HQ, or Path Traced engine."
                 } else {
@@ -197,7 +224,11 @@ impl App {
             },
             SubmenuItem {
                 label: "Export".into(),
-                title: if has_atoms { "Export visualization" } else { "Export (unavailable)" },
+                title: if has_atoms {
+                    "Export visualization"
+                } else {
+                    "Export (unavailable)"
+                },
                 shortcut: if has_atoms { "Ctrl+E" } else { "" },
                 desc: if has_atoms {
                     "Export the live view directly to PNG, SVG, EPS, or 3D glTF (.glb)."
@@ -415,8 +446,9 @@ impl App {
             OpenSubmenu::File => match idx {
                 0 => self.open_file_dialog(),
                 1 => self.save_coordinates(),
-                2 => self.open_export_prompt(),
-                3 => self.export_visualization(),
+                2 => self.save_coordinates_as(),
+                3 => self.open_export_prompt(),
+                4 => self.export_visualization(),
                 _ => return false,
             },
             OpenSubmenu::View => match idx {
