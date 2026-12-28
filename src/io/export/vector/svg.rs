@@ -13,6 +13,16 @@ struct AtomGradKey {
     metallic_q: u8,
     roughness_q: u8,
     cel_bands: u8,
+    rot_q: i16,
+}
+
+#[inline]
+fn ellipse_rot_bucket(proj: &super::SphereProj) -> i16 {
+    if (proj.rx - proj.ry).abs() < 0.05 {
+        0
+    } else {
+        ((proj.rot_deg.rem_euclid(360.0) / 2.0).round() as i16).rem_euclid(180)
+    }
 }
 
 fn xml_escape(s: &str) -> String {
@@ -62,6 +72,7 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
     for (_, p) in &prims {
         match *p {
             DrawPrim::Atom {
+                proj,
                 color,
                 metallic,
                 roughness,
@@ -75,6 +86,7 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
                         metallic_q: (metallic.clamp(0.0, 1.0) * 20.0).round() as u8,
                         roughness_q: (roughness.clamp(0.0, 1.0) * 20.0).round() as u8,
                         cel_bands,
+                        rot_q: ellipse_rot_bucket(&proj),
                     };
                     atom_grad_ids.entry(key).or_insert_with(|| {
                         let id = atom_grads.len();
@@ -156,8 +168,17 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
             key.cel_bands,
             false,
         );
-        let fx_pct = (50.0 + sh.focal.0 * 50.0).clamp(15.0, 85.0);
-        let fy_pct = (50.0 - sh.focal.1 * 50.0).clamp(15.0, 85.0);
+        let sx = sh.focal.0;
+        let sy = -sh.focal.1;
+        let (lx, ly) = if key.rot_q == 0 {
+            (sx, sy)
+        } else {
+            let rad = (key.rot_q as f32 * 2.0).to_radians();
+            let (sr, cr) = rad.sin_cos();
+            (sx * cr + sy * sr, -sx * sr + sy * cr)
+        };
+        let fx_pct = (50.0 + lx * 50.0).clamp(15.0, 85.0);
+        let fy_pct = (50.0 + ly * 50.0).clamp(15.0, 85.0);
         let _ = writeln!(
             out,
             "    <radialGradient id=\"a{id}\" cx=\"50%\" cy=\"50%\" r=\"50%\" fx=\"{fx_pct:.1}%\" fy=\"{fy_pct:.1}%\">"
@@ -376,6 +397,7 @@ pub(super) fn format_svg(scene: &ExportScene) -> String {
                         metallic_q: (metallic.clamp(0.0, 1.0) * 20.0).round() as u8,
                         roughness_q: (roughness.clamp(0.0, 1.0) * 20.0).round() as u8,
                         cel_bands,
+                        rot_q: ellipse_rot_bucket(&proj),
                     };
                     format!("url(#a{})", atom_grad_ids[&key])
                 };
@@ -605,5 +627,28 @@ mod tests {
         assert!(svg.contains("<ellipse "), "off-axis perspective sphere must emit <ellipse>");
         assert!(svg.contains("<linearGradient id=\"t"), "ESP-mapped triangle must emit Gouraud gradient");
         assert!(!svg.contains("NaN") && !svg.contains("inf"));
+    }
+
+    #[test]
+    fn svg_perspective_ellipse_unrotates_radial_gradient_focal() {
+        let mut s = test_scene();
+        s.perspective = Some(10.0);
+        s.atoms.push(atom([-3.0, 0.0, 0.0], 0.6, 0x909090, false));
+        s.atoms.push(atom([3.0, 0.0, 0.0], 0.6, 0x909090, false));
+        let svg = format_svg(&s);
+        let grads: Vec<&str> = svg
+            .lines()
+            .filter(|l| l.contains("<radialGradient id=\"a"))
+            .collect();
+        assert_eq!(
+            grads.len(),
+            2,
+            "opposite perspective ellipses must use distinct un-rotated radial gradients: {grads:?}"
+        );
+        assert_ne!(
+            grads[0].split("fx=").nth(1),
+            grads[1].split("fx=").nth(1),
+            "left and right perspective ellipses must counter-rotate focal point"
+        );
     }
 }

@@ -139,42 +139,39 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                _gx0 _gy0 translate\n\
                _gy1 _gy0 sub _gx1 _gx0 sub atan rotate\n\
                /_gw _gx1 _gx0 sub dup mul _gy1 _gy0 sub dup mul add sqrt def\n\
+               _c0 0 get _c0 1 get _c0 2 get setrgbcolor -8192 -8192 8192.5 16384 rectfill\n\
                _c0 _c1 0.00 0.14 l2stripseg\n\
                _c1 _c2 0.14 0.30 l2stripseg\n\
                _c2 _c3 0.30 0.50 l2stripseg\n\
                _c3 _c4 0.50 0.70 l2stripseg\n\
                _c4 _c5 0.70 0.86 l2stripseg\n\
                _c5 _c6 0.86 1.00 l2stripseg\n\
+               _c6 0 get _c6 1 get _c6 2 get setrgbcolor _gw -8192 8192 16384 rectfill\n\
              } ifelse\n\
            grestore\n\
            newpath\n\
          } bind def\n\
-         islevel3 {\n\
-           /gtri {\n\
-             /_b3 exch def /_g3 exch def /_r3 exch def /_y3 exch def /_x3 exch def\n\
-             /_b2 exch def /_g2 exch def /_r2 exch def /_y2 exch def /_x2 exch def\n\
-             /_b1 exch def /_g1 exch def /_r1 exch def /_y1 exch def /_x1 exch def\n\
+         /gmesh {\n\
+           /_ds exch def\n\
+           islevel3 {\n\
              gsave\n\
                /DeviceRGB setcolorspace\n\
-               <<\n\
-                 /ShadingType 4 /ColorSpace [/DeviceRGB]\n\
-                 /DataSource [ 0 _x1 _y1 _r1 _g1 _b1\n\
-                               0 _x2 _y2 _r2 _g2 _b2\n\
-                               0 _x3 _y3 _r3 _g3 _b3 ]\n\
-               >> shfill\n\
+               << /ShadingType 4 /ColorSpace [/DeviceRGB] /DataSource _ds >> shfill\n\
              grestore\n\
-           } bind def\n\
-         } {\n\
-           /gtri {\n\
-             /_b3 exch def /_g3 exch def /_r3 exch def /_y3 exch def /_x3 exch def\n\
-             /_b2 exch def /_g2 exch def /_r2 exch def /_y2 exch def /_x2 exch def\n\
-             /_b1 exch def /_g1 exch def /_r1 exch def /_y1 exch def /_x1 exch def\n\
-             _r1 _r2 add _r3 add 3 div\n\
-             _g1 _g2 add _g3 add 3 div\n\
-             _b1 _b2 add _b3 add 3 div setrgbcolor\n\
-             newpath _x1 _y1 moveto _x2 _y2 lineto _x3 _y3 lineto closepath fill\n\
-           } bind def\n\
-         } ifelse\n",
+           } {\n\
+             0 18 _ds length 18 sub {\n\
+               /_k exch def\n\
+               _ds _k 3 add get _ds _k 9 add get add _ds _k 15 add get add 3 div\n\
+               _ds _k 4 add get _ds _k 10 add get add _ds _k 16 add get add 3 div\n\
+               _ds _k 5 add get _ds _k 11 add get add _ds _k 17 add get add 3 div setrgbcolor\n\
+               newpath\n\
+                 _ds _k 1 add get _ds _k 2 add get moveto\n\
+                 _ds _k 7 add get _ds _k 8 add get lineto\n\
+                 _ds _k 13 add get _ds _k 14 add get lineto\n\
+               closepath fill\n\
+             } for\n\
+           } ifelse\n\
+         } bind def\n",
     );
 
     // Background fill
@@ -188,7 +185,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
             let (br, bg, bb) = rgb_f(bottom);
             let _ = writeln!(
                 out,
-                "islevel3 {{ gsave 0 0 {w} {h} rectclip /DeviceRGB setcolorspace << /ShadingType 2 /ColorSpace [/DeviceRGB] /Coords [0 0 0 {h}] /Function [{br:.4} {bg:.4} {bb:.4}] [{tr:.4} {tg:.4} {tb:.4}] mkseg /Extend [true true] >> shfill grestore }} {{"
+                "islevel3 {{ gsave 0 0 {w} {h} rectclip /DeviceRGB setcolorspace << /ShadingType 2 /ColorSpace [/DeviceRGB] /Coords [0 0 0 {h}] /Function [{br:.4} {bg:.4} {bb:.4}] [{tr:.4} {tg:.4} {tb:.4}] mkseg /Extend [true true] >> shfill grestore }} {{\n  gsave 0 0 {w} {h} rectclip"
             );
             let bands = 32;
             let bh = hf / bands as f32;
@@ -202,7 +199,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                     bh + 0.5
                 );
             }
-            out.push_str("} ifelse\n");
+            out.push_str("  grestore\n} ifelse\n");
         }
         ExportBg::RadialVignette { center, edge } => {
             let (cr, cg, cb) = rgb_f(center);
@@ -212,7 +209,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
             let cy = hf * 0.5;
             let _ = writeln!(
                 out,
-                "islevel3 {{ gsave 0 0 {w} {h} rectclip /DeviceRGB setcolorspace << /ShadingType 3 /ColorSpace [/DeviceRGB] /Coords [{cx:.2} {cy:.2} 0 {cx:.2} {cy:.2} {max_r:.2}] /Function [{cr:.4} {cg:.4} {cb:.4}] [{er:.4} {eg:.4} {eb:.4}] mkseg /Extend [true true] >> shfill grestore }} {{"
+                "islevel3 {{ gsave 0 0 {w} {h} rectclip /DeviceRGB setcolorspace << /ShadingType 3 /ColorSpace [/DeviceRGB] /Coords [{cx:.2} {cy:.2} 0 {cx:.2} {cy:.2} {max_r:.2}] /Function [{cr:.4} {cg:.4} {cb:.4}] [{er:.4} {eg:.4} {eb:.4}] mkseg /Extend [true true] >> shfill grestore }} {{\n  gsave 0 0 {w} {h} rectclip"
             );
             let _ = writeln!(out, "  {er:.4} {eg:.4} {eb:.4} setrgbcolor 0 0 {w} {h} rectfill");
             let rings = 24;
@@ -225,12 +222,24 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                     "  {r:.4} {g:.4} {b:.4} setrgbcolor newpath {cx:.2} {cy:.2} {rad:.2} 0 360 arc fill"
                 );
             }
-            out.push_str("} ifelse\n");
+            out.push_str("  grestore\n} ifelse\n");
         }
         ExportBg::Transparent => {}
     }
 
+    const MAX_GMESH_TRIS: usize = 1000;
+    let mut gmesh_count = 0usize;
+    let flush_gmesh = |out: &mut String, count: &mut usize| {
+        if *count > 0 {
+            out.push_str("] gmesh\n");
+            *count = 0;
+        }
+    };
+
     for (_, p) in &prims {
+        if !matches!(*p, DrawPrim::Tri { .. }) {
+            flush_gmesh(&mut out, &mut gmesh_count);
+        }
         match *p {
             DrawPrim::Seg {
                 x0,
@@ -315,12 +324,18 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 }
             }
             DrawPrim::Tri { pts, cols, .. } => {
+                if gmesh_count == MAX_GMESH_TRIS {
+                    flush_gmesh(&mut out, &mut gmesh_count);
+                }
+                if gmesh_count == 0 {
+                    out.push_str("[\n");
+                }
                 let (r0, g0, b0) = rgb_f(cols[0]);
                 let (r1, g1, b1) = rgb_f(cols[1]);
                 let (r2, g2, b2) = rgb_f(cols[2]);
                 let _ = writeln!(
                     out,
-                    "{:.2} {:.2} {r0:.4} {g0:.4} {b0:.4} {:.2} {:.2} {r1:.4} {g1:.4} {b1:.4} {:.2} {:.2} {r2:.4} {g2:.4} {b2:.4} gtri",
+                    "  0 {:.2} {:.2} {r0:.4} {g0:.4} {b0:.4} 0 {:.2} {:.2} {r1:.4} {g1:.4} {b1:.4} 0 {:.2} {:.2} {r2:.4} {g2:.4} {b2:.4}",
                     pts[0].0,
                     hf - pts[0].1,
                     pts[1].0,
@@ -328,6 +343,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                     pts[2].0,
                     hf - pts[2].1
                 );
+                gmesh_count += 1;
             }
             DrawPrim::Dot { x, y, r, color } => {
                 let (cr, cg, cb) = rgb_f(color);
@@ -423,6 +439,8 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
             }
         }
     }
+
+    flush_gmesh(&mut out, &mut gmesh_count);
 
     if scene.show_axes {
         let u = scene.axes_scale.max(1.0);
@@ -570,7 +588,7 @@ mod tests {
         let eps = format_eps(&s);
         assert!(eps.contains(" atom\n"), "atoms must invoke /atom");
         assert!(eps.contains(" cyl\n"), "bonds must invoke /cyl");
-        assert!(eps.contains(" gtri\n"), "surfaces must invoke /gtri Gouraud proc");
+        assert!(eps.contains("] gmesh\n"), "surfaces must invoke /gmesh Gouraud proc");
         assert!(!eps.contains("NaN") && !eps.contains("inf"));
         assert!(eps.contains(" 0.00 0 0 0 atom\n"));
     }
@@ -596,5 +614,86 @@ mod tests {
             assert!(eps.contains(r"(C\(1\)\\)"), "PostScript string escaping failed");
             assert!(!eps.contains("NaN") && !eps.contains("inf"));
         }
+    }
+
+    #[test]
+    fn eps_batches_contiguous_surface_triangles_into_gmesh_chunks() {
+        let mut s = test_scene();
+        s.surfaces.push(ExportSurface {
+            pos: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [2.0, 0.5, 0.0],
+            ],
+            nrm: vec![[0.0, 0.0, 1.0]; 5],
+            tri: vec![[0, 1, 2], [0, 2, 3], [1, 4, 2]],
+            colors: vec![0x2563eb],
+            opacity: 1.0,
+            wireframe: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.28,
+            diffuse: 0.72,
+            specular: 0.45,
+            shininess: 36.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+        });
+        let eps = format_eps(&s);
+        assert_eq!(
+            eps.matches("] gmesh\n").count(),
+            1,
+            "3 contiguous triangles must batch into 1 Type 4 gmesh call"
+        );
+
+        // Verify chunking stays safely below the 65,535-element PostScript array limit
+        let mut big = test_scene();
+        big.surfaces.push(ExportSurface {
+            pos: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]; 1005],
+            colors: vec![0x2563eb],
+            opacity: 1.0,
+            wireframe: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.28,
+            diffuse: 0.72,
+            specular: 0.45,
+            shininess: 36.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+        });
+        let big_eps = format_eps(&big);
+        assert_eq!(
+            big_eps.matches("] gmesh\n").count(),
+            2,
+            "1005 triangles must split into 2 safe <=1000-triangle gmesh chunks"
+        );
+    }
+
+    #[test]
+    fn eps_level2_fallbacks_clip_backgrounds_and_extend_cylinders() {
+        let mut s = test_scene();
+        s.background = ExportBg::RadialVignette {
+            center: 0xffffff,
+            edge: 0x94a3b8,
+        };
+        let eps = format_eps(&s);
+        // Both Level 3 and Level 2 branches of RadialVignette must clip to BoundingBox
+        assert!(
+            eps.matches("0 0 640 480 rectclip").count() >= 2,
+            "RadialVignette Level 2 branch must clip to BoundingBox"
+        );
+        // Level 2 cylinder branch must extend both ends to match /Extend [true true]
+        assert!(
+            eps.contains("-8192 -8192 8192.5 16384 rectfill")
+                && eps.contains("_gw -8192 8192 16384 rectfill"),
+            "/cyl Level 2 branch must pad both sides for perspective taper"
+        );
     }
 }

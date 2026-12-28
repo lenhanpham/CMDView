@@ -923,7 +923,7 @@ fn export_orbital_surface_emits_gouraud_svg_and_eps() {
     let eps = std::fs::read_to_string(&eps_path).unwrap();
     assert!(svg.contains("<g opacity=\"0.850\">") && svg.contains("<linearGradient id=\"t"));
     assert!(!svg.contains("stroke-width=\"0.35\""));
-    assert!(eps.contains("/ShadingType 4") && eps.contains(" gtri\n"));
+    assert!(eps.contains("/ShadingType 4") && eps.contains("] gmesh\n"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -335,7 +335,7 @@ pub(super) fn fit_triangle_gradient(pts: [(f32, f32); 3], cols: [u32; 3]) -> Opt
     if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
         return None;
     }
-    if (x2 - x1).hypot(y2 - y1) < 1e-3 {
+    if (x2 - x1).hypot(y2 - y1) < 0.25 {
         return None;
     }
 
@@ -448,5 +448,14 @@ mod tests {
         assert!((t_at(tri[0]) - 0.0).abs() < 1e-3);
         assert!((t_at(tri[1]) - 0.5).abs() < 1e-3);
         assert!((t_at(tri[2]) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fit_triangle_gradient_rejects_subpixel_sliver_rounding_to_zero() {
+        let sliver = [(100.0, 200.0), (150.0, 200.0), (125.0, 200.004)];
+        assert!(
+            fit_triangle_gradient(sliver, [0x202020, 0x202020, 0x808080]).is_none(),
+            "sub-quarter-pixel sliver gradient would round to x1==x2 && y1==y2 in SVG"
+        );
     }
 }

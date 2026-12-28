@@ -369,10 +369,8 @@ fn sphere_trim_dist(radius: f32, lateral_off: f32, cyl_r: f32) -> f32 {
     if radius <= 1e-4 {
         return 0.0;
     }
-    let eff_off = lateral_off.abs().min(radius * 0.78);
-    let eff_r = cyl_r.min(radius * 0.78);
-    let sq = radius * radius - eff_off * eff_off - eff_r * eff_r;
-    sq.max(0.0).sqrt()
+    let r_eff = lateral_off.abs() + cyl_r;
+    (radius * radius - r_eff * r_eff).max(0.0).sqrt()
 }
 
 fn scene_z_bounds(scene: &ExportScene) -> (f32, f32) {
@@ -1188,5 +1186,21 @@ mod tests {
             arrow_cyl.x0,
             atom_cx
         );
+    }
+
+    #[test]
+    fn stick_mode_and_small_h_multibond_trim_without_shoulders() {
+        assert_eq!(
+            sphere_trim_dist(0.08, 0.0, 0.08),
+            0.0,
+            "Stick-mode joint sphere (R == cyl_r) must meet cylinder tangentially at equator"
+        );
+        assert_eq!(
+            sphere_trim_dist(0.124, 0.10, 0.0425),
+            0.0,
+            "small H double bond where |off| + r_b > R must tuck cleanly without detaching"
+        );
+        let expected_c = (0.304f32 * 0.304 - 0.08 * 0.08).sqrt();
+        assert!((sphere_trim_dist(0.304, 0.0, 0.08) - expected_c).abs() < 1e-5);
     }
 }
