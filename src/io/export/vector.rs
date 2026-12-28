@@ -1,5 +1,7 @@
 //! Pure-Rust scalable 2D vector exporters (SVG 1.1 and EPS Level 2) from the live 3D visualization.
 
+mod shading;
+
 use crate::chem::{dot, len, sub};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -163,30 +165,7 @@ fn project(scene: &ExportScene, p: [f32; 3]) -> (f32, f32, f32, f32) {
     (sx, sy, v[2], k_eff)
 }
 
-fn rgb_f(c: u32) -> (f32, f32, f32) {
-    (
-        ((c >> 16) & 255) as f32 / 255.0,
-        ((c >> 8) & 255) as f32 / 255.0,
-        (c & 255) as f32 / 255.0,
-    )
-}
-
-fn scale_rgb(c: u32, f: f32) -> u32 {
-    let r = (((c >> 16) & 255) as f32 * f).round().clamp(0.0, 255.0) as u32;
-    let g = (((c >> 8) & 255) as f32 * f).round().clamp(0.0, 255.0) as u32;
-    let b = ((c & 255) as f32 * f).round().clamp(0.0, 255.0) as u32;
-    (r << 16) | (g << 8) | b
-}
-
-fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let (ar, ag, ab) = rgb_f(a);
-    let (br, bg, bb) = rgb_f(b);
-    let r = ((ar + (br - ar) * t) * 255.0).round().clamp(0.0, 255.0) as u32;
-    let g = ((ag + (bg - ag) * t) * 255.0).round().clamp(0.0, 255.0) as u32;
-    let bl = ((ab + (bb - ab) * t) * 255.0).round().clamp(0.0, 255.0) as u32;
-    (r << 16) | (g << 8) | bl
-}
+use shading::{blend_rgb, rgb_f, scale_rgb};
 
 fn shade_tri_color(base: u32, n_view: [f32; 3]) -> u32 {
     let mut n = n_view;
