@@ -10,6 +10,7 @@ impl App {
         self.view.show_info = false;
         self.close_export_prompt();
         self.dialogs.traj_prompt = None;
+        self.dialogs.save_warn_prompt = None;
         self.dialogs.error_prompt = Some(wrap_text(msg, 52));
         self.plot.win.set_title(&format!("CMDView — {kind} Trajectory | {msg}"));
     }

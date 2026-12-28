@@ -34,3 +34,44 @@ pub(crate) fn mol(text: &str) -> Option<Structure> {
     Some(Structure { atoms, bonds, cell: None })
 }
 
+pub(crate) fn count_mol_records(path: &std::path::Path) -> usize {
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut ctabs = 0usize;
+    let mut just_closed_v30 = false;
+    for l in text.lines() {
+        match l.trim() {
+            "M  V30 END CTAB" => {
+                ctabs += 1;
+                just_closed_v30 = true;
+            }
+            "M  END" => {
+                if just_closed_v30 {
+                    just_closed_v30 = false;
+                } else {
+                    ctabs += 1;
+                }
+            }
+            "" => {}
+            _ => just_closed_v30 = false,
+        }
+    }
+    if ctabs >= 2 {
+        return ctabs;
+    }
+    let mut saw_sep = false;
+    let mut records_by_sep = 0usize;
+    for l in text.lines() {
+        let t = l.trim();
+        if t == "$$$$" {
+            records_by_sep += 1;
+            saw_sep = true;
+        } else if saw_sep && !t.is_empty() {
+            return records_by_sep + 1;
+        }
+    }
+    ctabs.max(records_by_sep)
+}
+

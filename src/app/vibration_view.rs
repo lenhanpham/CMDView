@@ -16,7 +16,12 @@ use winit::keyboard::{Key, NamedKey};
 impl App {
     pub(crate) fn toggle_vibrations(&mut self) {
         if self.vib.vibrations.is_none() {
-            let loaded = self.mol.source_path.as_deref().and_then(Vibrations::from_file);
+            let loaded = self
+                .mol
+                .analysis_path
+                .as_deref()
+                .or(self.mol.source_path.as_deref())
+                .and_then(Vibrations::from_file);
             let Some(vib) = loaded else {
                 self.message = "No vibrational frequency data found in this file".into();
                 return;

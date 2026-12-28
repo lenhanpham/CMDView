@@ -4,12 +4,17 @@ pub(crate) mod coords;
 pub(crate) mod csv;
 pub(crate) mod cube;
 pub(crate) mod glb;
+pub(crate) mod inplace;
 pub(crate) mod plot_export;
 pub(crate) mod png;
 pub(crate) mod save_dialog;
 pub(crate) mod vector;
 
-pub(crate) use coords::{is_writable_coordinate_path, save_structure};
+pub(crate) use coords::{is_gaussian_input_path, save_gaussian_with_template, save_structure};
+pub(crate) use inplace::{
+    classify_source_file, fingerprint_bytes, fingerprint_file, splice_coordinates_in_file,
+    FileFingerprint, SaveTargetPolicy, SpliceOutcome,
+};
 #[cfg(test)]
 pub(crate) use coords::{format_cif, format_gro, format_mol, format_mol2, format_pdb, format_poscar, format_xyz};
 #[cfg(test)]

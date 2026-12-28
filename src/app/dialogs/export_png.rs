@@ -594,6 +594,7 @@ impl App {
         }
         self.view.show_info = false;
         self.dialogs.traj_prompt = None;
+        self.dialogs.save_warn_prompt = None;
         self.export_win.cached_bounds = Some(self.export_bounds());
         self.export_win.win.btn_focus = None;
         self.dialogs.export_prompt =

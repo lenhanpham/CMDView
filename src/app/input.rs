@@ -11,6 +11,19 @@ impl App {
             self.dialogs.error_prompt = None;
             return;
         }
+        if self.dialogs.save_warn_prompt.is_some() {
+            self.input.last_bond_click = None;
+            let lay = self.save_warn_box();
+            if rect::contains(lay.save_as_r, self.input.mouse) {
+                self.confirm_save_warn_prompt();
+            } else if rect::contains(lay.cancel_r, self.input.mouse)
+                || !rect::contains(lay.box_r, self.input.mouse)
+            {
+                self.dialogs.save_warn_prompt = None;
+                self.view.overlay_dirty = true;
+            }
+            return;
+        }
         if self.dialogs.traj_prompt.is_some() {
             self.input.last_bond_click = None;
             let lay = self.traj_box();
@@ -95,6 +108,13 @@ impl App {
     pub(crate) fn right_click(&mut self) {
         if self.dialogs.error_prompt.is_some() {
             self.dialogs.error_prompt = None;
+            return;
+        }
+        if self.dialogs.save_warn_prompt.is_some() {
+            if !rect::contains(self.save_warn_box().box_r, self.input.mouse) {
+                self.dialogs.save_warn_prompt = None;
+                self.view.overlay_dirty = true;
+            }
             return;
         }
         if self.dialogs.traj_prompt.is_some() {

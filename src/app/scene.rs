@@ -689,7 +689,8 @@ impl App {
                 }
                 let modal_clear = !self.view.show_info
                     && self.dialogs.traj_prompt.is_none()
-                    && self.dialogs.error_prompt.is_none();
+                    && self.dialogs.error_prompt.is_none()
+                    && self.dialogs.save_warn_prompt.is_none();
                 if modal_clear {
                     if let Some(kind) = self.view.open_submenu {
                         let sub = self.submenu_layout_at(kind, canvas.w, canvas.h, scale);
@@ -843,6 +844,7 @@ impl App {
                 }
                 crate::ui::widgets::draw_button_ex(canvas, ok_r, "OK", true, crate::ui::rect::contains(ok_r, self.input.mouse), scale);
             }
+            self.paint_save_warn_prompt(canvas, scale);
         }
     }
 

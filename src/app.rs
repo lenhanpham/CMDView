@@ -23,7 +23,7 @@ mod windows;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use dialogs::{PendingTraj, TrajPrompt};
+pub(crate) use dialogs::{PendingTraj, SaveWarnPrompt, TrajPrompt};
 pub(crate) use windows::SubWindow;
 
 use crate::chem::bonds::{Bond, Method};
@@ -79,6 +79,11 @@ struct Molecule {
     cell: Option<[f64; 6]>,
     origin: [f32; 3],
     source_path: Option<PathBuf>,
+    analysis_path: Option<PathBuf>,
+    source_fingerprint: Option<crate::io::export::FileFingerprint>,
+    source_record_count: usize,
+    save_policy: crate::io::export::SaveTargetPolicy,
+    gaussian_template: Option<String>,
 }
 
 struct ViewState {
@@ -383,6 +388,9 @@ struct Dialogs {
     pub_job: Option<PubExportJob>,
     traj_prompt: Option<TrajPrompt>,
     error_prompt: Option<Vec<String>>,
+    save_warn_prompt: Option<SaveWarnPrompt>,
+    #[cfg(test)]
+    pub(crate) test_next_save_path: Option<PathBuf>,
 }
 
 struct InputState {
@@ -483,6 +491,11 @@ impl App {
                 cell: None,
                 origin: [0.0; 3],
                 source_path: None,
+                analysis_path: None,
+                source_fingerprint: None,
+                source_record_count: 0,
+                save_policy: crate::io::export::SaveTargetPolicy::DirectSaveAs,
+                gaussian_template: None,
             },
             view: ViewState {
                 rot: [[0.0; 3]; 3],
@@ -639,6 +652,9 @@ impl App {
                 pub_job: None,
                 traj_prompt: None,
                 error_prompt: None,
+                save_warn_prompt: None,
+                #[cfg(test)]
+                test_next_save_path: None,
             },
             input: InputState {
                 mouse: (0.0, 0.0),

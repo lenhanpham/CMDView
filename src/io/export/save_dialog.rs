@@ -310,6 +310,32 @@ pub(crate) fn resolve_save_path(
     raw_path
 }
 
+pub(crate) fn needs_post_resolve_overwrite_confirm(raw_path: &Path, resolved_path: &Path) -> bool {
+    raw_path != resolved_path && std::fs::symlink_metadata(resolved_path).is_ok()
+}
+
+pub(crate) fn finalize_resolved_save_path<F>(
+    kind: SaveDialog,
+    raw_path: PathBuf,
+    selected_filter_1based: Option<usize>,
+    default_name: &str,
+    confirm_overwrite: F,
+) -> Option<PathBuf>
+where
+    F: FnOnce(&Path) -> bool,
+{
+    let resolved = resolve_save_path(
+        kind,
+        raw_path.clone(),
+        selected_filter_1based,
+        default_name,
+    );
+    if needs_post_resolve_overwrite_confirm(&raw_path, &resolved) && !confirm_overwrite(&resolved) {
+        return None;
+    }
+    Some(resolved)
+}
+
 pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
     let dir = source_path
         .and_then(|p| p.parent())
@@ -442,12 +468,44 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     }
     let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
     let raw_path = PathBuf::from(String::from_utf16_lossy(&file_buf[..end]));
-    Some(resolve_save_path(
+    finalize_resolved_save_path(
         kind,
         raw_path,
         Some(ofn.n_filter_index as usize),
         default_name,
-    ))
+        |resolved| confirm_overwrite(resolved, spec.title),
+    )
+}
+
+#[cfg(windows)]
+fn confirm_overwrite(path: &Path, title: &str) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let msg = wide(&format!(
+        "{display_name} already exists.\nDo you want to replace it?"
+    ));
+    let cap = wide(title);
+    // MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) => IDYES == 6
+    let res = unsafe {
+        MessageBoxW(std::ptr::null_mut(), msg.as_ptr(), cap.as_ptr(), 0x0000_0134)
+    };
+    res == 6
 }
 
 #[cfg(windows)]
@@ -596,11 +654,36 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     match std::process::Command::new("osascript").args(["-e", &script]).output() {
         Ok(out) if out.status.success() => {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!p.is_empty()).then(|| resolve_save_path(kind, PathBuf::from(p), None, default_name))
+            if p.is_empty() {
+                return None;
+            }
+            finalize_resolved_save_path(kind, PathBuf::from(p), None, default_name, |resolved| {
+                confirm_overwrite(resolved, save_dialog_spec(kind).title)
+            })
         }
         Ok(_) => None,
-        Err(_) => Some(dir.join(default_name)),
+        Err(_) => {
+            let fallback = dir.join(default_name);
+            std::fs::symlink_metadata(&fallback).is_err().then_some(fallback)
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn confirm_overwrite(path: &Path, title: &str) -> bool {
+    let escaped_path = path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display dialog \"\\\"{escaped_path}\\\" already exists. Do you want to replace it?\" with title \"{escaped_title}\" buttons {{\"Cancel\", \"Replace\"}} default button \"Cancel\" cancel button \"Cancel\" with icon caution"
+    );
+    std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 #[cfg(target_os = "macos")]
@@ -642,8 +725,16 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     if let Ok(out) = zenity.output() {
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (!p.is_empty())
-                .then(|| resolve_save_path(kind, PathBuf::from(p), None, default_name));
+            if p.is_empty() {
+                return None;
+            }
+            return finalize_resolved_save_path(
+                kind,
+                PathBuf::from(p),
+                None,
+                default_name,
+                |resolved| confirm_overwrite(resolved, spec.title, true),
+            );
         }
         return None;
     }
@@ -654,12 +745,57 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     {
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (!p.is_empty())
-                .then(|| resolve_save_path(kind, PathBuf::from(p), None, default_name));
+            if p.is_empty() {
+                return None;
+            }
+            return finalize_resolved_save_path(
+                kind,
+                PathBuf::from(p),
+                None,
+                default_name,
+                |resolved| confirm_overwrite(resolved, spec.title, false),
+            );
         }
         return None;
     }
-    Some(default_full)
+    std::fs::symlink_metadata(&default_full)
+        .is_err()
+        .then_some(default_full)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn confirm_overwrite(path: &Path, title: &str, prefer_zenity: bool) -> bool {
+    let msg = format!(
+        "\"{}\" already exists.\nDo you want to replace it?",
+        path.display()
+    );
+    let ask_zenity = || {
+        std::process::Command::new("zenity")
+            .args([
+                "--question",
+                "--no-markup",
+                "--icon-name=dialog-warning",
+                "--title",
+                title,
+                "--text",
+                &msg,
+            ])
+            .output()
+            .ok()
+            .map(|o| o.status.success())
+    };
+    let ask_kdialog = || {
+        std::process::Command::new("kdialog")
+            .args(["--warningyesno", &msg, "--title", title])
+            .output()
+            .ok()
+            .map(|o| o.status.success())
+    };
+    if prefer_zenity {
+        ask_zenity().or_else(ask_kdialog).unwrap_or(false)
+    } else {
+        ask_kdialog().or_else(ask_zenity).unwrap_or(false)
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -910,5 +1046,79 @@ mod tests {
             ),
             PathBuf::from("/tmp/c2h4.svg")
         );
+    }
+
+    #[test]
+    fn finalize_resolved_save_path_confirms_overwrite_when_resolver_changes_destination() {
+        let tmp = std::env::temp_dir().join(format!("cmdview_save_confirm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let existing_png = tmp.join("figure.png");
+        std::fs::write(&existing_png, b"old png").unwrap();
+
+        // 1. All Files (*) with extensionless "figure" resolves to existing "figure.png":
+        //    must ask confirm_overwrite(&figure.png); declining cancels (None), accepting returns Some(figure.png)
+        let mut prompted_path = None;
+        let denied = finalize_resolved_save_path(
+            SaveDialog::Png,
+            tmp.join("figure"),
+            Some(1),
+            "c2h4.png",
+            |p| {
+                prompted_path = Some(p.to_path_buf());
+                false
+            },
+        );
+        assert_eq!(prompted_path.as_deref(), Some(existing_png.as_path()));
+        assert_eq!(denied, None, "declining post-resolve overwrite must cancel");
+
+        let accepted = finalize_resolved_save_path(
+            SaveDialog::Png,
+            tmp.join("figure"),
+            Some(1),
+            "c2h4.png",
+            |_| true,
+        );
+        assert_eq!(accepted.as_deref(), Some(existing_png.as_path()));
+
+        // 2. Default suffixed name "c2h4_export.xyz" changed by dropdown filter (PDB = index 6)
+        //    to an existing "c2h4_export.pdb": must confirm overwrite on "c2h4_export.pdb"
+        let existing_pdb = tmp.join("c2h4_export.pdb");
+        std::fs::write(&existing_pdb, b"old pdb").unwrap();
+        let mut prompted_pdb = false;
+        let denied_pdb = finalize_resolved_save_path(
+            SaveDialog::Structure,
+            tmp.join("c2h4_export.xyz"),
+            Some(6),
+            "c2h4_export.xyz",
+            |p| {
+                assert_eq!(p, existing_pdb.as_path());
+                prompted_pdb = true;
+                false
+            },
+        );
+        assert!(prompted_pdb, "filter-changed suffix onto existing file must prompt");
+        assert_eq!(denied_pdb, None);
+
+        // 3. Unchanged path (e.g. existing POSCAR or explicitly typed existing figure.png) was
+        //    already checked by the native dialog, so post-resolve must NOT double-prompt
+        let existing_poscar = tmp.join("POSCAR");
+        std::fs::write(&existing_poscar, b"old poscar").unwrap();
+        let mut double_prompted = false;
+        let kept_poscar = finalize_resolved_save_path(
+            SaveDialog::Structure,
+            existing_poscar.clone(),
+            Some(1),
+            "c2h4_export.xyz",
+            |_| {
+                double_prompted = true;
+                false
+            },
+        );
+        assert!(!double_prompted, "unchanged POSCAR path must not trigger a second prompt");
+        assert_eq!(kept_poscar.as_deref(), Some(existing_poscar.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
