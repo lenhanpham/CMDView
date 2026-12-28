@@ -38,7 +38,7 @@ fn tokens(text: &str) -> Vec<String> {
 }
 
 /// Một phép đối xứng "-x+1/2,y,z": mỗi hàng gồm [hệ số x, y, z, tịnh tiến]
-fn symop(text: &str) -> Option<[[f32; 4]; 3]> {
+pub(crate) fn symop(text: &str) -> Option<[[f32; 4]; 3]> {
     let mut m = [[0.0f32; 4]; 3];
     let clean = text.replace(' ', "").to_lowercase();
     let parts: Vec<&str> = clean.split(',').collect();
@@ -60,7 +60,7 @@ fn symop(text: &str) -> Option<[[f32; 4]; 3]> {
     Some(m)
 }
 
-fn is_identity_op(m: &[[f32; 4]; 3]) -> bool {
+pub(crate) fn is_identity_op(m: &[[f32; 4]; 3]) -> bool {
     let id = [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
     (0..3).all(|r| (0..4).all(|c| (m[r][c] - id[r][c]).abs() < 1e-5))
 }

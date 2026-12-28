@@ -18,10 +18,10 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 
 ## Features
 
-- **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), **Gaussian** / **ORCA** output files (`.log`, `.out`), `.dcd` (CP2K and others), `.gro` / `.xtc` (GROMACS and others), **VASP** (`POSCAR`, `CONTCAR`, `*.vasp`, `XDATCAR`, `vasprun.xml`, `CHGCAR`, `CHG`, `PARCHG`, `LOCPOT`, `ELFCAR`, `AECCAR*`), volumetric scalar grids (`.cube`, `.cub`), and wavefunctions (`.fchk`, `.fch`, `.molden`, `.molf`).
+- **Supported Formats**: `XYZ`, `PDB`/`ENT`, `MOL`/`SDF` (V2000 & V3000), `MOL2`, `CIF`/`mmCIF` (with symmetry expansion), **Gaussian** inputs (`.com`, `.gjf`, `.inp`, `.gau`), **Gaussian** / **ORCA** output files (`.log`, `.out`), `.dcd` (CP2K and others), `.gro` / `.xtc` (GROMACS and others), **VASP** (`POSCAR`, `CONTCAR`, `*.vasp`, `XDATCAR`, `vasprun.xml`, `CHGCAR`, `CHG`, `PARCHG`, `LOCPOT`, `ELFCAR`, `AECCAR*`), volumetric scalar grids (`.cube`, `.cub`), and wavefunctions (`.fchk`, `.fch`, `.molden`, `.molf`).
 - **GPU-Accelerated 3D Rendering & Automatic CPU Fallback**: Smooth hardware-accelerated rendering across Windows, Linux, and macOS with automatic fallback to pure-CPU rendering on VPS, VM, or headless machines.
 - **Materials, Lighting, Effects & Camera (`G`)**: 19 material presets (plastic, metal, brushed metal, chrome, gold, wood, marble, glass, velvet, pearl, toon, and more), 7 studio lighting rigs, soft shadows, ambient occlusion, silhouette outlines, depth cue, perspective/orthographic projection, standard/crystal/bond/plane camera alignments, and 9 saved camera views.
-- **Publication Image Export (`P` / `Ctrl+P`)**: Export high-resolution PNG images with journal/slide presets, `Fast`, `HQ Raster`, and `Path Traced` modes, optional transparent backgrounds (RGBA), and 16-bit PNG output.
+- **Publication Image Render (`Ctrl+R`)**: Export high-resolution PNG images with journal/slide presets, `Fast`, `HQ Raster`, and `Path Traced` modes, optional transparent backgrounds (RGBA), and 16-bit PNG output.
 - **Orbitals & Surfaces (`F`)**: Isosurface plotting for molecular orbitals, electron/spin/post-SCF densities, density differences, ELF, and electrostatic/local potential (ESP/LOCPOT) with live isovalue slider preview.
 - **Bond Perception**: Single, double, triple, aromatic (dashed or Kekulé), and dative/transition-state (dashed) bonds via valence, bond-length, single-only, or file-defined algorithms.
 - **Energy Evolution & Trajectory Plot (`T`)**: Energy evolution vs geometry (Optimization, IRC, Scan, and MD trajectories).
@@ -80,8 +80,11 @@ Windows users can download prebuilt binaries directly from:
 | **`O`** | Open / close **UV-Vis / ECD** spectrum window |
 | **`F`** | Open / close **Surfaces & Orbitals** window |
 | **`←`** / **`→`** / **`Home`** / **`End`** / **`Space`** | Step backward / forward / first / last / play-pause trajectory or vibration |
-| **`P`** / **`Ctrl + P`** | Export publication PNG image |
-| **`E`** / **`Ctrl + S`** | Save coordinates (`XYZ`, `MOL`, `MOL2`, `CIF`, `PDB`, `GRO`, `VASP POSCAR`) |
+| **`Ctrl + O`** | Open structure, trajectory, output, or volumetric file |
+| **`Ctrl + S`** | Save coordinates in place (or open **Save As** for non-coordinate / multi-frame files) |
+| **`Ctrl + Shift + S`** | Save coordinates as (`XYZ`, `MOL`/`SDF`, `MOL2`, `CIF`, `PDB`, `GRO`, `VASP POSCAR`, `Gaussian` `.com`/`.gjf`/`.inp`/`.gau`) |
+| **`Ctrl + R`** | Render high-resolution publication PNG image |
+| **`Ctrl + E`** | Export live visualization (`PNG`, `SVG`, `EPS`, `glTF .glb`) |
 | **`I`** | Show / hide developer, renderer, and version info |
 | **`R`** / **`Esc`** | Reset view / clear selection or cancel active export |
 

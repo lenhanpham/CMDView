@@ -271,6 +271,77 @@ pub fn format_poscar(atoms: &[Atom], origin: [f32; 3], cell: Option<[f64; 6]>) -
     s
 }
 
+fn atomic_number(sym: &str) -> usize {
+    crate::chem::elements::TABLE
+        .iter()
+        .position(|e| e.0.eq_ignore_ascii_case(sym))
+        .map_or(0, |i| i + 1)
+}
+
+pub fn format_gaussian_input(
+    atoms: &[Atom],
+    origin: [f32; 3],
+    cell: Option<[f64; 6]>,
+    stem: &str,
+) -> String {
+    let chk_stem = if stem.trim().is_empty() {
+        "structure"
+    } else {
+        stem.trim()
+    };
+    let total_electrons: usize = atoms.iter().map(|a| atomic_number(&a.s)).sum();
+    let mult = if total_electrons.is_multiple_of(2) { 1 } else { 2 };
+    let mut s = format!(
+        "%chk={chk_stem}.chk\n# opt freq wb97xd/6-31G(d)\n\nOPT + Freq\n\n0 {mult}\n"
+    );
+    for a in atoms {
+        let p = world_pos(a, origin);
+        let _ = writeln!(s, "{:<4} {:14.8} {:14.8} {:14.8}", a.s, p[0], p[1], p[2]);
+    }
+    if let Some([va, vb, vc]) = cell.and_then(cell_vectors) {
+        for v in [va, vb, vc] {
+            let _ = writeln!(s, "Tv   {:14.8} {:14.8} {:14.8}", v[0], v[1], v[2]);
+        }
+    }
+    s.push('\n');
+    s
+}
+
+pub(crate) fn is_gaussian_input_path(path: &Path) -> bool {
+    matches!(format_id(path).as_str(), "com" | "gjf" | "inp" | "gau")
+}
+
+pub(crate) fn save_gaussian_with_template(
+    path: &Path,
+    atoms: &[Atom],
+    origin: [f32; 3],
+    cell: Option<[f64; 6]>,
+    template: Option<&str>,
+) -> Result<String, String> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("structure");
+    let content = if path.exists() {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Failed to read existing Gaussian input: {e}"))?;
+        let existing = String::from_utf8_lossy(&bytes);
+        crate::io::formats::gaussian_input::replace_coordinates(&existing, atoms, origin).ok_or_else(
+            || {
+                "Cannot replace coordinates in existing Gaussian input (unsupported non-Cartesian block); use Save As to a new file".to_string()
+            },
+        )?
+    } else if let Some(tpl) = template {
+        crate::io::formats::gaussian_input::replace_coordinates(tpl, atoms, origin)
+            .unwrap_or_else(|| format_gaussian_input(atoms, origin, cell, stem))
+    } else {
+        format_gaussian_input(atoms, origin, cell, stem)
+    };
+    atomic_write(path, content.as_bytes())?;
+    Ok(content)
+}
+
 pub fn save_structure(
     path: &Path,
     atoms: &[Atom],
@@ -279,14 +350,141 @@ pub fn save_structure(
     cell: Option<[f64; 6]>,
 ) -> Result<(), String> {
     let id = format_id(path);
+    if matches!(id.as_str(), "com" | "gjf" | "inp" | "gau") {
+        return save_gaussian_with_template(path, atoms, origin, cell, None).map(|_| ());
+    }
     let content = match id.as_str() {
+        "xyz" => format_xyz(atoms, origin),
         "mol" | "sdf" => format_mol(atoms, bonds, origin),
         "mol2" => format_mol2(atoms, bonds, origin),
         "cif" | "mmcif" => format_cif(atoms, origin),
         "pdb" | "ent" => format_pdb(atoms, bonds, origin),
         "gro" => format_gro(atoms, origin, cell),
         "poscar" | "contcar" | "vasp" => format_poscar(atoms, origin, cell),
-        _ => format_xyz(atoms, origin),
+        _ if path.extension().is_none() => format_xyz(atoms, origin),
+        other => {
+            return Err(format!(
+                "Unsupported coordinate format '.{other}' (supported: .xyz, .mol, .sdf, .mol2, .cif, .mmcif, .pdb, .ent, .gro, .vasp, POSCAR, CONTCAR, .com, .gjf, .inp, .gau)"
+            ));
+        }
     };
-    std::fs::write(path, content).map_err(|e| format!("Failed to write file: {e}"))
+    atomic_write(path, content.as_bytes())
 }
+
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_with(path, |f| std::io::Write::write_all(f, data))
+}
+
+pub(crate) fn atomic_write_with<W>(path: &Path, write_fn: W) -> Result<(), String>
+where
+    W: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("structure");
+    let pid = std::process::id();
+
+    let mut opened = None;
+    let mut last_err = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".cmdview_tmp_{base}_{pid}_{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                opened = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(format!("Failed to write file: {e}")),
+        }
+    }
+    let Some((tmp_path, mut tmp_file)) = opened else {
+        let msg = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "could not allocate temporary file".into());
+        return Err(format!("Failed to write file: {msg}"));
+    };
+
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(&target) {
+        let _ = tmp_file.set_permissions(meta.permissions());
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        write_fn(&mut tmp_file)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write file: {e}"));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write file: {e}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn atomic_write_leaves_existing_file_intact_on_mid_write_failure() {
+        let tmp = std::env::temp_dir().join(format!("cmdview_atomic_write_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let target = tmp.join("original.xyz");
+        let orig = "2\noriginal intact payload\nC 0.00000000 0.00000000 0.00000000\nO 1.21000000 0.00000000 0.00000000\n"
+            .repeat(8);
+        std::fs::write(&target, &orig).unwrap();
+
+        let res = atomic_write_with(&target, |f| {
+            f.write_all(b"partial truncated prefix")?;
+            Err(std::io::Error::other("simulated disk quota exceeded"))
+        });
+        assert!(res.is_err(), "mid-write error must propagate Err");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            orig,
+            "failed write must leave previous file completely intact"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["original.xyz".to_string()], "temp files must be cleaned up");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+

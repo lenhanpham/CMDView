@@ -17,20 +17,25 @@ impl App {
             }
             Key::Character("l" | "L") => self.view.symbols = !self.view.symbols,
             Key::Character("n" | "N") => self.view.numbers = !self.view.numbers,
+            Key::Character("\u{0013}") if self.input.mods.shift_key() => self.save_coordinates_as(),
             Key::Character("\u{0013}") => self.save_coordinates(),
+            Key::Character("s" | "S")
+                if self.input.mods.control_key() && self.input.mods.shift_key() =>
+            {
+                self.save_coordinates_as()
+            }
             Key::Character("s" | "S") if self.input.mods.control_key() => self.save_coordinates(),
             Key::Character("s" | "S") => self.cycle_style(),
             Key::Character("\u{0005}") => self.export_visualization(),
             Key::Character("e" | "E") if self.input.mods.control_key() => self.export_visualization(),
-            Key::Character("e" | "E") => self.save_coordinates(),
-            Key::Character("\u{0010}") => self.open_export_prompt(),
-            Key::Character("p" | "P") => self.open_export_prompt(),
             Key::Character("t" | "T") => self.toggle_energy_plot(),
             Key::Character("v" | "V") => self.toggle_vibrations(),
             Key::Character("\u{000f}") => self.open_file_dialog(),
             Key::Character("o" | "O") if self.input.mods.control_key() => self.open_file_dialog(),
             Key::Character("o" | "O") => self.toggle_uvvis(),
             Key::Character("f" | "F") => self.toggle_surfaces(),
+            Key::Character("\u{0012}") => self.open_export_prompt(),
+            Key::Character("r" | "R") if self.input.mods.control_key() => self.open_export_prompt(),
             Key::Character("r" | "R") => self.reset(),
             Key::Character("a" | "A") => self.view.axes = !self.view.axes,
             Key::Character("u" | "U") => self.view.show_cell = !self.view.show_cell,

@@ -44,7 +44,8 @@ impl App {
                 }
                 let Some(button) = self.input.drag else {
                     let modal_open = self.dialogs.traj_prompt.is_some()
-                        || self.dialogs.error_prompt.is_some();
+                        || self.dialogs.error_prompt.is_some()
+                        || self.dialogs.save_warn_prompt.is_some();
                     if self.update_menu_hover() || modal_open {
                         self.request_main_redraw_immediate();
                     }
@@ -89,7 +90,9 @@ impl App {
                         self.request_main_redraw_immediate();
                         return;
                     }
-                    if self.dialogs.traj_prompt.is_none() {
+                    if self.dialogs.traj_prompt.is_none()
+                        && self.dialogs.save_warn_prompt.is_none()
+                    {
                         self.input.drag = Some(button);
                     }
                     self.input.moved = 0.0;
@@ -141,6 +144,11 @@ impl App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.dismiss_error_on_key(&event.logical_key) {
+                    return;
+                }
+                if self.handle_save_warn_key(&event.logical_key) {
+                    self.sync_subwindows(el);
+                    self.request_redraw_all();
                     return;
                 }
                 if self.handle_traj_prompt_key(&event.logical_key) {

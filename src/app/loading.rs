@@ -3,7 +3,7 @@
 use super::{App, PendingTraj, TrajPrompt};
 use crate::chem::bonds::Method;
 use crate::chem::{len, sub};
-use crate::io::formats;
+use crate::io::{export, formats};
 use crate::io::trajectory::{Program, Trajectory};
 use crate::io::vibrations::SpectrumKind;
 use crate::io::volumetric::FieldSource;
@@ -84,10 +84,35 @@ impl App {
         for a in &mut atoms { a.p = sub(a.p, center); }
         self.mol.origin = center;
         self.mol.source_path = Some(path.to_path_buf());
+        self.mol.analysis_path = Some(path.to_path_buf());
+        let initial_policy = export::classify_source_file(path, atoms.len());
+        self.mol.save_policy = initial_policy;
+        self.mol.source_fingerprint =
+            if initial_policy == export::SaveTargetPolicy::InPlaceSingleSet {
+                export::fingerprint_file(path)
+            } else {
+                None
+            };
+        self.mol.source_record_count =
+            if initial_policy == export::SaveTargetPolicy::MultiSetWarnSaveAs {
+                2
+            } else {
+                1
+            };
+        self.mol.gaussian_template = if initial_policy == export::SaveTargetPolicy::InPlaceSingleSet
+            && export::is_gaussian_input_path(path)
+        {
+            std::fs::read(path)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        } else {
+            None
+        };
         self.traj.trajectory = None;
         self.traj.trajectory_path = None;
         self.dialogs.traj_prompt = None;
         self.dialogs.error_prompt = None;
+        self.dialogs.save_warn_prompt = None;
         self.traj.step_label = None;
         self.traj.current_step = 0;
         self.traj.stride = 1;
@@ -149,6 +174,8 @@ impl App {
         // Nếu định dạng đăng ký hỗ trợ quỹ đạo nhiều khung hình (>= 2 khung), mở hộp thoại chọn khoảng khung hình
         if let Some(load_traj) = formats::find_loader(path).and_then(|l| l.range_trajectory) {
             if let Some(traj) = load_traj(path) {
+                self.mol.source_record_count = self.mol.source_record_count.max(traj.len());
+                self.mol.save_policy = export::SaveTargetPolicy::MultiSetWarnSaveAs;
                 self.open_traj_prompt_indexed(path, traj);
             }
         }
@@ -207,6 +234,7 @@ impl App {
         };
         self.view.show_info = false;
         self.close_export_prompt();
+        self.dialogs.save_warn_prompt = None;
         self.dialogs.traj_prompt = Some(TrajPrompt {
             program,
             path: path.to_path_buf(),
@@ -245,6 +273,7 @@ impl App {
         };
         self.view.show_info = false;
         self.close_export_prompt();
+        self.dialogs.save_warn_prompt = None;
         self.dialogs.traj_prompt = Some(TrajPrompt {
             program: Program::Dcd,
             path: path.to_path_buf(),
@@ -286,6 +315,7 @@ impl App {
         let total_frames = reader.hdr.n_frames;
         self.view.show_info = false;
         self.close_export_prompt();
+        self.dialogs.save_warn_prompt = None;
         self.dialogs.traj_prompt = Some(TrajPrompt {
             program: Program::Xtc,
             path: path.to_path_buf(),

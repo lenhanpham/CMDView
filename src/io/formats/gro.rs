@@ -234,7 +234,7 @@ pub(crate) fn parse_gro_coords(line: &str) -> Option<[f32; 3]> {
     None
 }
 
-fn detect_coord_width(coords: &str) -> usize {
+pub(crate) fn detect_coord_width(coords: &str) -> usize {
     if let Some(d1) = coords.find('.') {
         if let Some(rel) = coords[d1 + 1..].find('.') {
             let w = rel + 1;

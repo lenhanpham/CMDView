@@ -64,7 +64,12 @@ impl App {
 
     pub(crate) fn toggle_energy_plot(&mut self) {
         if self.traj.trajectory.is_none() {
-            let Some(src_path) = self.mol.source_path.clone() else {
+            let Some(src_path) = self
+                .mol
+                .analysis_path
+                .clone()
+                .or_else(|| self.mol.source_path.clone())
+            else {
                 self.message = "No multi-step trajectory found in this file".into();
                 return;
             };

@@ -84,9 +84,9 @@ impl App {
         [
             MenuItem {
                 label: "File".into(),
-                title: "File operations",
-                shortcut: "Ctrl+O / S / P / E",
-                desc: "Open files, save coordinates, render publication PNG, or export SVG/EPS/GLB/PNG.",
+                title: "File",
+                shortcut: "Ctrl+O / S / Shift+S / R / E",
+                desc: "Open files, save or save as coordinates, render publication PNG, or export SVG/EPS/GLB/PNG.",
                 active: Some(
                     self.view.open_submenu == Some(OpenSubmenu::File)
                         || self.dialogs.export_prompt.is_some(),
@@ -154,14 +154,15 @@ impl App {
         }
         if self.view.show_info
             || self.dialogs.traj_prompt.is_some()
-            || self.dialogs.error_prompt.is_some()
+            || self.dialogs.error_prompt.is_some() || self.dialogs.save_warn_prompt.is_some()
         {
             self.clear_menu_tooltip();
         }
     }
 
-    pub(crate) fn file_menu_items(&self) -> [SubmenuItem; 4] {
+    pub(crate) fn file_menu_items(&self) -> [SubmenuItem; 5] {
         let has_atoms = !self.mol.atoms.is_empty();
+        let save_policy = self.save_target_policy();
         [
             SubmenuItem {
                 label: "Open".into(),
@@ -173,10 +174,40 @@ impl App {
             },
             SubmenuItem {
                 label: "Save".into(),
-                title: if has_atoms { "Save coordinates" } else { "Save (unavailable)" },
-                shortcut: if has_atoms { "E / Ctrl+S" } else { "" },
+                title: if has_atoms {
+                    "Save coordinates"
+                } else {
+                    "Save (unavailable)"
+                },
+                shortcut: if has_atoms { "Ctrl+S" } else { "" },
+                desc: if !has_atoms {
+                    "Open a structure file first to save coordinates."
+                } else {
+                    match save_policy {
+                        crate::io::export::SaveTargetPolicy::InPlaceSingleSet => {
+                            "Update coordinates in the current file while preserving all other text."
+                        }
+                        crate::io::export::SaveTargetPolicy::MultiSetWarnSaveAs => {
+                            "Multi-frame/multi-set file; warns and saves coordinates via Save As."
+                        }
+                        crate::io::export::SaveTargetPolicy::DirectSaveAs => {
+                            "Save current coordinates to a new supported file (Save As)."
+                        }
+                    }
+                },
+                active: self.dialogs.save_warn_prompt.is_some(),
+                enabled: has_atoms,
+            },
+            SubmenuItem {
+                label: "Save As".into(),
+                title: if has_atoms {
+                    "Save coordinates as"
+                } else {
+                    "Save As (unavailable)"
+                },
+                shortcut: if has_atoms { "Ctrl+Shift+S" } else { "" },
                 desc: if has_atoms {
-                    "Save geometry to XYZ, MOL, MOL2, CIF, PDB, GRO, or POSCAR."
+                    "Save geometry to a new XYZ, MOL, MOL2, CIF, PDB, GRO, POSCAR, or Gaussian input file."
                 } else {
                     "Open a structure file first to save coordinates."
                 },
@@ -185,8 +216,12 @@ impl App {
             },
             SubmenuItem {
                 label: "Render".into(),
-                title: if has_atoms { "Render publication image" } else { "Render (unavailable)" },
-                shortcut: if has_atoms { "P / Ctrl+P" } else { "" },
+                title: if has_atoms {
+                    "Render publication image"
+                } else {
+                    "Render (unavailable)"
+                },
+                shortcut: if has_atoms { "Ctrl+R" } else { "" },
                 desc: if has_atoms {
                     "Render a high-resolution PNG using Fast, HQ, or Path Traced engine."
                 } else {
@@ -197,7 +232,11 @@ impl App {
             },
             SubmenuItem {
                 label: "Export".into(),
-                title: if has_atoms { "Export visualization" } else { "Export (unavailable)" },
+                title: if has_atoms {
+                    "Export visualization"
+                } else {
+                    "Export (unavailable)"
+                },
                 shortcut: if has_atoms { "Ctrl+E" } else { "" },
                 desc: if has_atoms {
                     "Export the live view directly to PNG, SVG, EPS, or 3D glTF (.glb)."
@@ -218,10 +257,15 @@ impl App {
             self.view.props_avail = Some((has_vib, has_uv, has_surf));
             return (has_vib, has_uv, has_surf);
         }
-        let has_vib = self.vib.vibrations.is_some()
-            || self.mol.source_path.as_deref().and_then(Vibrations::from_file).is_some();
+        let analysis_src = self
+            .mol
+            .analysis_path
+            .as_deref()
+            .or(self.mol.source_path.as_deref());
+        let has_vib =
+            self.vib.vibrations.is_some() || analysis_src.and_then(Vibrations::from_file).is_some();
         let has_uv = self.uvvis.spectrum.is_some()
-            || self.mol.source_path.as_deref().and_then(UvVisSpectrum::from_file).is_some();
+            || analysis_src.and_then(UvVisSpectrum::from_file).is_some();
         let has_surf = self.fields.has_any();
         self.view.props_avail = Some((has_vib, has_uv, has_surf));
         (has_vib, has_uv, has_surf)
@@ -415,8 +459,9 @@ impl App {
             OpenSubmenu::File => match idx {
                 0 => self.open_file_dialog(),
                 1 => self.save_coordinates(),
-                2 => self.open_export_prompt(),
-                3 => self.export_visualization(),
+                2 => self.save_coordinates_as(),
+                3 => self.open_export_prompt(),
+                4 => self.export_visualization(),
                 _ => return false,
             },
             OpenSubmenu::View => match idx {
@@ -499,7 +544,7 @@ impl App {
     pub(crate) fn submenu_hover_at(&self, pt: (f32, f32)) -> Option<usize> {
         let kind = self.view.open_submenu?;
         if !self.view.show_menu
-            || self.dialogs.error_prompt.is_some()
+            || self.dialogs.error_prompt.is_some() || self.dialogs.save_warn_prompt.is_some()
             || self.dialogs.traj_prompt.is_some()
             || self.view.show_info
         {
@@ -614,7 +659,7 @@ impl App {
 
     pub(crate) fn menu_hover_at(&self, pt: (f32, f32)) -> Option<usize> {
         if !self.view.show_menu
-            || self.dialogs.error_prompt.is_some()
+            || self.dialogs.error_prompt.is_some() || self.dialogs.save_warn_prompt.is_some()
             || self.dialogs.traj_prompt.is_some()
             || self.view.show_info
         {
@@ -683,7 +728,7 @@ impl App {
         }
         let effective_hover = direct.or_else(|| {
             if !self.view.show_menu
-                || self.dialogs.error_prompt.is_some()
+                || self.dialogs.error_prompt.is_some() || self.dialogs.save_warn_prompt.is_some()
                 || self.dialogs.traj_prompt.is_some()
                 || self.view.show_info
             {
@@ -738,7 +783,7 @@ impl App {
     /// Điều hướng menu bằng phím Tab / Shift+Tab và hiện tooltip ngay cho mục đang chọn.
     pub(crate) fn step_menu_focus(&mut self, delta: isize) -> bool {
         if !self.view.show_menu
-            || self.dialogs.error_prompt.is_some()
+            || self.dialogs.error_prompt.is_some() || self.dialogs.save_warn_prompt.is_some()
             || self.dialogs.traj_prompt.is_some()
             || self.view.show_info
         {

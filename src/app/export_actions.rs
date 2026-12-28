@@ -94,6 +94,7 @@ impl App {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| "png".to_string());
         match ext.as_str() {
@@ -112,7 +113,7 @@ impl App {
                 export::save_plot_glb(path, &doc)?;
                 Ok(format!("Exported {label} glTF (.glb): {}", path.display()))
             }
-            _ => {
+            "png" => {
                 let (w, h) = (1600i32, 960i32);
                 let mut px = vec![0xffffffu32; (w * h) as usize];
                 let mut buf = Buffers::default();
@@ -121,6 +122,9 @@ impl App {
                 export::save_png(path, w as u32, h as u32, &px, 300)?;
                 Ok(format!("Exported {label} PNG: {}", path.display()))
             }
+            other => Err(format!(
+                "Unsupported spectrum export format '.{other}' (supported: .png, .svg, .eps, .glb)"
+            )),
         }
     }
 
@@ -160,6 +164,7 @@ impl App {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| "png".to_string());
         match ext.as_str() {
@@ -178,7 +183,7 @@ impl App {
                 export::save_plot_glb(path, &doc)?;
                 Ok(format!("Exported {label} glTF (.glb): {}", path.display()))
             }
-            _ => {
+            "png" => {
                 let (w, h) = (1600i32, 960i32);
                 let mut px = vec![0xffffffu32; (w * h) as usize];
                 let mut buf = Buffers::default();
@@ -187,6 +192,9 @@ impl App {
                 export::save_png(path, w as u32, h as u32, &px, 300)?;
                 Ok(format!("Exported {label} PNG: {}", path.display()))
             }
+            other => Err(format!(
+                "Unsupported spectrum export format '.{other}' (supported: .png, .svg, .eps, .glb)"
+            )),
         }
     }
 
@@ -216,6 +224,19 @@ impl App {
 
     /// Execute or launch the configured publication export (Fast Raster, Tiled HQ Raster, or GPU/CPU Path Traced).
     pub(crate) fn start_publication_export(&mut self, path: PathBuf, dpi: u32) {
+        if let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+        {
+            let low = ext.to_ascii_lowercase();
+            if low != "png" {
+                self.message = format!(
+                    "Unsupported publication render format '.{low}' (supported: .png; use File -> Export for .svg, .eps, .glb)"
+                );
+                return;
+            }
+        }
         let preset = self.dialogs.export_size_preset;
         let mode = self.dialogs.export_mode;
         let samples = self.dialogs.export_samples;
@@ -621,24 +642,234 @@ impl App {
         }
     }
 
+    pub(crate) fn save_target_policy(&self) -> export::SaveTargetPolicy {
+        if self.mol.atoms.is_empty() || self.mol.source_path.is_none() {
+            return export::SaveTargetPolicy::DirectSaveAs;
+        }
+        if self
+            .traj
+            .trajectory
+            .as_ref()
+            .is_some_and(|t| t.len() > 1)
+            || self.mol.source_record_count > 1
+        {
+            return export::SaveTargetPolicy::MultiSetWarnSaveAs;
+        }
+        self.mol.save_policy
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_multi_frame_source(&self) -> bool {
+        !self.mol.atoms.is_empty()
+            && self.save_target_policy() == export::SaveTargetPolicy::MultiSetWarnSaveAs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_save_current_file(&self) -> bool {
+        !self.mol.atoms.is_empty()
+            && self.save_target_policy() == export::SaveTargetPolicy::InPlaceSingleSet
+    }
+
+    pub(crate) fn pick_save_dialog_path(
+        &mut self,
+        kind: export::SaveDialog,
+        source_hint: Option<&std::path::Path>,
+    ) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            let _ = (kind, source_hint);
+            self.dialogs.test_next_save_path.take()
+        }
+        #[cfg(not(test))]
+        {
+            export::pick_save_path(kind, source_hint)
+        }
+    }
+
     pub(crate) fn save_coordinates(&mut self) {
         if self.mol.atoms.is_empty() {
             self.message = "No structure loaded to save".into();
             return;
         }
-        let Some(path) = export::pick_save_path(export::SaveDialog::Structure, self.mol.source_path.as_deref()) else {
+        match self.save_target_policy() {
+            export::SaveTargetPolicy::MultiSetWarnSaveAs => {
+                self.open_save_warn_prompt();
+            }
+            export::SaveTargetPolicy::DirectSaveAs => {
+                self.save_coordinates_as();
+            }
+            export::SaveTargetPolicy::InPlaceSingleSet => {
+                let Some(path) = self.mol.source_path.clone() else {
+                    self.save_coordinates_as();
+                    return;
+                };
+                match export::splice_coordinates_in_file(
+                    &path,
+                    self.mol.source_fingerprint,
+                    &self.mol.atoms,
+                    self.mol.origin,
+                ) {
+                    Ok(export::SpliceOutcome::Written(written)) => {
+                        self.mol.source_fingerprint =
+                            Some(export::fingerprint_bytes(written.as_bytes()));
+                        if export::is_gaussian_input_path(&path) {
+                            self.mol.gaussian_template = Some(written);
+                        }
+                        self.message = format!("Saved coordinates: {}", path.display());
+                    }
+                    Ok(export::SpliceOutcome::FallbackSaveAs) => {
+                        self.save_coordinates_as();
+                    }
+                    Ok(export::SpliceOutcome::ExternalConflict) => {
+                        self.open_external_change_warn_prompt();
+                    }
+                    Err(e) => {
+                        self.message = e;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn complete_multi_frame_save_as(&mut self, path: PathBuf) {
+        self.dialogs.save_warn_prompt = None;
+        self.view.overlay_dirty = true;
+        if self
+            .mol
+            .source_path
+            .as_deref()
+            .is_some_and(|src| paths_refer_to_same_file(src, &path))
+        {
+            self.message =
+                "Refused to overwrite multi-frame file; choose a different filename".into();
+            return;
+        }
+        self.save_coordinates_to_new_path(path, false);
+    }
+
+    pub(crate) fn complete_external_conflict_save_as(&mut self, path: PathBuf) {
+        self.dialogs.save_warn_prompt = None;
+        self.view.overlay_dirty = true;
+        if self
+            .mol
+            .source_path
+            .as_deref()
+            .is_some_and(|src| paths_refer_to_same_file(src, &path))
+        {
+            self.message =
+                "Refused to overwrite externally modified file; choose a different filename"
+                    .into();
+            return;
+        }
+        let update_source = self.traj.trajectory.is_none();
+        self.save_coordinates_to_new_path(path, update_source);
+    }
+
+    pub(crate) fn save_coordinates_as(&mut self) {
+        if self.mol.atoms.is_empty() {
+            self.message = "No structure loaded to save".into();
+            return;
+        }
+        let hint = self.mol.source_path.clone();
+        let Some(path) = self.pick_save_dialog_path(export::SaveDialog::Structure, hint.as_deref())
+        else {
             return;
         };
-        self.message = match export::save_structure(
+        let update_source = self.traj.trajectory.is_none();
+        self.save_coordinates_to_new_path(path, update_source);
+    }
+
+    pub(crate) fn save_coordinates_to_new_path(&mut self, path: PathBuf, update_source: bool) {
+        let policy = self.save_target_policy();
+        if policy != export::SaveTargetPolicy::InPlaceSingleSet
+            && self
+                .mol
+                .source_path
+                .as_deref()
+                .is_some_and(|src| paths_refer_to_same_file(src, &path))
+        {
+            self.message = if policy == export::SaveTargetPolicy::MultiSetWarnSaveAs {
+                "Refused to overwrite multi-frame file; choose a different filename".into()
+            } else {
+                "Refused to overwrite non-coordinate source file; choose a different filename"
+                    .into()
+            };
+            return;
+        }
+        if let Some(ap) = self.mol.analysis_path.as_deref()
+            && paths_refer_to_same_file(ap, &path)
+        {
+            let ap_policy = export::classify_source_file(ap, self.mol.atoms.len());
+            if ap_policy != export::SaveTargetPolicy::InPlaceSingleSet {
+                self.message =
+                    "Refused to overwrite original analysis file; choose a different filename"
+                        .into();
+                return;
+            }
+        }
+        if export::is_gaussian_input_path(&path) {
+            match export::save_gaussian_with_template(
+                &path,
+                &self.mol.atoms,
+                self.mol.origin,
+                self.mol.cell,
+                self.mol.gaussian_template.as_deref(),
+            ) {
+                Ok(written) => {
+                    if update_source {
+                        self.mol.source_fingerprint =
+                            Some(export::fingerprint_bytes(written.as_bytes()));
+                        self.mol.source_path = Some(path.clone());
+                        self.mol.source_record_count = 1;
+                        self.mol.save_policy = export::SaveTargetPolicy::InPlaceSingleSet;
+                        self.mol.gaussian_template = Some(written);
+                    }
+                    self.message = format!("Saved coordinates: {}", path.display());
+                }
+                Err(e) => {
+                    self.message = e;
+                }
+            }
+            return;
+        }
+        match export::save_structure(
             &path,
             &self.mol.atoms,
             &self.mol.bonds,
             self.mol.origin,
             self.mol.cell,
         ) {
-            Ok(()) => format!("Saved coordinates: {}", path.display()),
-            Err(e) => e,
+            Ok(()) => {
+                if update_source {
+                    let new_policy = export::classify_source_file(&path, self.mol.atoms.len());
+                    self.mol.source_fingerprint = (new_policy
+                        == export::SaveTargetPolicy::InPlaceSingleSet)
+                        .then(|| export::fingerprint_file(&path))
+                        .flatten();
+                    self.mol.source_path = Some(path.clone());
+                    self.mol.source_record_count = 1;
+                    self.mol.save_policy = new_policy;
+                    self.mol.gaussian_template = None;
+                }
+                self.message = format!("Saved coordinates: {}", path.display());
+            }
+            Err(e) => {
+                self.message = e;
+            }
+        }
+    }
+
+    pub(crate) fn export_vibrations_coordinates(&mut self) {
+        if self.mol.atoms.is_empty() {
+            self.message = "No structure loaded to save".into();
+            return;
+        }
+        let hint = self.mol.source_path.clone();
+        let Some(path) = self.pick_save_dialog_path(export::SaveDialog::Structure, hint.as_deref())
+        else {
+            return;
         };
+        self.save_coordinates_to_new_path(path, false);
     }
 
     pub(crate) fn export_active_cube(&mut self) {
@@ -1155,8 +1386,9 @@ impl App {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "png".to_string());
         match ext.as_str() {
             "svg" => {
                 let scene = self.build_export_scene();
@@ -1173,11 +1405,14 @@ impl App {
                 export::save_glb(path, &scene)?;
                 Ok(format!("Exported glTF 2.0 (.glb): {}", path.display()))
             }
-            _ => {
+            "png" => {
                 let (w, h, px) = self.capture_live_png_pixels();
                 export::save_png(path, w, h, &px, 96)?;
                 Ok(format!("Exported live PNG ({w}x{h}): {}", path.display()))
             }
+            other => Err(format!(
+                "Unsupported visualization format '.{other}' (supported: .png, .svg, .eps, .glb)"
+            )),
         }
     }
 
@@ -1207,4 +1442,14 @@ fn pub_format_tag(transparent: bool, bit16: bool) -> &'static str {
         (false, true) => "RGB16",
         (true, true) => "RGBA16",
     }
+}
+
+fn paths_refer_to_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    std::fs::canonicalize(a)
+        .ok()
+        .zip(std::fs::canonicalize(b).ok())
+        .is_some_and(|(ca, cb)| ca == cb)
 }

@@ -353,13 +353,16 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     // Khi chưa nạp cấu trúc: File -> Open bật, còn Save/Render/Export bị vô hiệu hóa
     let empty_app = App::new();
     let fitems_empty = empty_app.file_menu_items();
-    assert_eq!(fitems_empty.len(), 4);
+    assert_eq!(fitems_empty.len(), 5);
     assert!(fitems_empty[0].enabled, "File -> Open must always be enabled");
     assert!(!fitems_empty[1].enabled, "File -> Save should be disabled when no atoms loaded");
-    assert!(!fitems_empty[2].enabled, "File -> Render should be disabled when no atoms loaded");
-    assert!(!fitems_empty[3].enabled, "File -> Export should be disabled when no atoms loaded");
-    assert_eq!(fitems_empty[2].label, "Render");
-    assert_eq!(fitems_empty[3].label, "Export");
+    assert!(!fitems_empty[2].enabled, "File -> Save As should be disabled when no atoms loaded");
+    assert!(!fitems_empty[3].enabled, "File -> Render should be disabled when no atoms loaded");
+    assert!(!fitems_empty[4].enabled, "File -> Export should be disabled when no atoms loaded");
+    assert_eq!(fitems_empty[1].label, "Save");
+    assert_eq!(fitems_empty[2].label, "Save As");
+    assert_eq!(fitems_empty[3].label, "Render");
+    assert_eq!(fitems_empty[4].label, "Export");
     assert_eq!(empty_app.view_menu_items()[9].label, "Settings");
 
     let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
@@ -436,21 +439,31 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     let px_hover_active = render(&mut app, w, 460);
     assert_eq!(px_hover_active[((r2.1 + 4) * w + r2.0 + 4) as usize], 0x1d4ed8);
 
-    // File submenu: mở bằng nhấp chuột, đủ 4 mục Open/Save/Render/Export, nhấp Render mở hộp thoại Render
+    // File submenu: 5 items Open / Save / Save As / Render / Export (all enabled once atoms are loaded)
+    let fitems_mem = app.file_menu_items();
+    assert!(fitems_mem[1].enabled, "Save must be enabled when atoms are loaded (activates Save As when unsaved)");
+    assert!(fitems_mem[2].enabled, "Save As must be enabled whenever atoms are loaded");
+
     let file_r = app.menu_item_rect(FILE_MENU_ROW);
     app.input.mouse = ((file_r.0 + 12) as f32, (file_r.1 + 12) as f32);
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, Some(OpenSubmenu::File));
     let fsub = app.submenu_layout_at(OpenSubmenu::File, w, 460, 1.0);
-    assert_eq!(fsub.items.len(), 4);
+    assert_eq!(fsub.items.len(), 5);
     assert!(fsub.panel_r.0 > panel.0 + panel.2);
-    for item in app.file_menu_items() {
+    let fitems = app.file_menu_items();
+    assert_eq!(fitems[0].shortcut, "Ctrl+O");
+    assert_eq!(fitems[1].shortcut, "Ctrl+S");
+    assert_eq!(fitems[2].shortcut, "Ctrl+Shift+S");
+    assert_eq!(fitems[3].shortcut, "Ctrl+R");
+    assert_eq!(fitems[4].shortcut, "Ctrl+E");
+    for item in fitems {
         assert!(item.enabled);
         assert!(!item.label.contains(": "));
         assert!(!item.title.is_empty() && !item.shortcut.is_empty() && !item.desc.is_empty());
     }
-    // Nhấp File -> Render mở hộp thoại Render Publication Image và đóng submenu
-    app.input.mouse = ((fsub.items[2].0 + 8) as f32, (fsub.items[2].1 + 8) as f32);
+    // Click File -> Render (index 3) opens Render Publication Image and closes submenu
+    app.input.mouse = ((fsub.items[3].0 + 8) as f32, (fsub.items[3].1 + 8) as f32);
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, None);
     assert!(app.dialogs.export_prompt.is_some());
@@ -1249,6 +1262,1283 @@ fn export_all_eight_surface_presets_to_svg_and_eps_preserves_translucency_outlin
     let pbr_eps_s = std::fs::read_to_string(&pbr_eps).unwrap();
     assert!(pbr_svg_s.contains("stroke-opacity=\"0.380\"") && !pbr_svg_s.contains("NaN"));
     assert!(pbr_eps_s.contains("0.55 setlinewidth newpath") && !pbr_eps_s.contains("NaN"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn typed_extensions_under_all_files_dispatch_supported_formats_and_reject_unknown_extensions() {
+    use crate::chem::grid::{FieldKind, ScalarGrid};
+    use crate::io::trajectory::Trajectory;
+
+    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+    app.view.last_size = (320, 240);
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_all_files_save_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Coordinate save supports all documented extensions, aliases, and extensionless POSCAR/CONTCAR
+    let valid_coord_names = [
+        "mol.xyz",
+        "mol.mol",
+        "mol.sdf",
+        "mol.mol2",
+        "mol.cif",
+        "mol.mmcif",
+        "mol.pdb",
+        "mol.ent",
+        "mol.PDB",
+        "mol.gro",
+        "mol.vasp",
+        "POSCAR",
+        "CONTCAR",
+        "POSCAR_relaxed",
+    ];
+    for name in valid_coord_names {
+        let p = tmp.join(name);
+        export::save_structure(
+            &p,
+            &app.mol.atoms,
+            &app.mol.bonds,
+            app.mol.origin,
+            app.mol.cell,
+        )
+        .unwrap_or_else(|e| panic!("expected {name} to save cleanly, got: {e}"));
+        let loaded = formats::open(&p).unwrap_or_else(|| panic!("failed to reload saved {name}"));
+        assert_eq!(loaded.atoms.len(), app.mol.atoms.len(), "{name}: atom count mismatch");
+    }
+
+    // Unknown coordinate extension is rejected without creating a bogus XYZ file
+    let bad_coord = tmp.join("mol.doc");
+    let coord_err = export::save_structure(
+        &bad_coord,
+        &app.mol.atoms,
+        &app.mol.bonds,
+        app.mol.origin,
+        app.mol.cell,
+    )
+    .expect_err("mol.doc must be rejected");
+    assert!(coord_err.contains("Unsupported coordinate format"), "unexpected error: {coord_err}");
+    assert!(!bad_coord.exists(), "rejected coordinate path must not be written");
+
+    // 2. Visualization export supports case-insensitive .PNG/.SVG/.EPS/.GLB and rejects unknown extensions
+    let ok_png = tmp.join("live.PNG");
+    app.export_visualization_to_path(&ok_png).expect("uppercase .PNG should succeed");
+    assert!(ok_png.exists());
+
+    let bad_vis = tmp.join("live.jpg");
+    let vis_err = app
+        .export_visualization_to_path(&bad_vis)
+        .expect_err("live.jpg must be rejected");
+    assert!(vis_err.contains("Unsupported visualization format"), "unexpected error: {vis_err}");
+    assert!(!bad_vis.exists(), "rejected visualization path must not be written");
+
+    // 3. Publication PNG export validates extension before rendering
+    let bad_pub = tmp.join("pub.jpg");
+    app.start_publication_export(bad_pub.clone(), 150);
+    assert!(
+        app.message.contains("Unsupported publication render format"),
+        "unexpected message: {}",
+        app.message
+    );
+    assert!(!bad_pub.exists(), "rejected publication path must not be written");
+
+    // 4. Spectrum & UV-Vis plot exports reject unsupported extensions cleanly
+    let bad_spec = tmp.join("ir.pdf");
+    let spec_err = app
+        .export_spectrum_to_path(&bad_spec)
+        .expect_err("ir.pdf must be rejected");
+    assert!(spec_err.contains("Unsupported spectrum export format"), "unexpected error: {spec_err}");
+    assert!(!bad_spec.exists());
+
+    let bad_uv = tmp.join("uv.jpg");
+    let uv_err = app
+        .export_uvvis_to_path(&bad_uv)
+        .expect_err("uv.jpg must be rejected");
+    assert!(uv_err.contains("Unsupported spectrum export format"), "unexpected error: {uv_err}");
+    assert!(!bad_uv.exists());
+
+    // 5. Volumetric Cube (.cube/.cub) and CSV (.csv) reject unsupported typed extensions
+    let grid = ScalarGrid::new(
+        [0.0; 3],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [2, 2, 2],
+        vec![0.1; 8],
+        FieldKind::Density,
+        "test".into(),
+        false,
+    );
+    let ok_cub = tmp.join("rho.CUB");
+    export::save_cube(&ok_cub, &app.mol.atoms, app.mol.origin, &grid)
+        .expect("uppercase .CUB should succeed");
+    assert!(ok_cub.exists());
+
+    let bad_cub = tmp.join("rho.txt");
+    let cub_err = export::save_cube(&bad_cub, &app.mol.atoms, app.mol.origin, &grid)
+        .expect_err("rho.txt must be rejected");
+    assert!(cub_err.contains("Unsupported volumetric export format"), "unexpected error: {cub_err}");
+    assert!(!bad_cub.exists());
+
+    let traj = Trajectory::synthetic_uniform(2);
+    let ok_csv = tmp.join("energy.CSV");
+    export::save_trajectory_csv(&ok_csv, &traj).expect("uppercase .CSV should succeed");
+    assert!(ok_csv.exists());
+
+    let bad_csv = tmp.join("energy.xlsx");
+    let csv_err = export::save_trajectory_csv(&bad_csv, &traj)
+        .expect_err("energy.xlsx must be rejected");
+    assert!(csv_err.contains("Unsupported table export format"), "unexpected error: {csv_err}");
+    assert!(!bad_csv.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn gaussian_input_loads_fixtures_ignores_trailing_keywords_and_roundtrips_export() {
+    use crate::chem::Atom;
+    use std::path::Path;
+
+    // 1. Real fixtures in tests/gaussian-inputs (.com, .gau, .gjf) with ModRedundant ("B 102 108 F") & --link1--
+    for (fixture, expected_atoms) in [
+        ("tests/gaussian-inputs/gau-1.com", 131usize),
+        ("tests/gaussian-inputs/gau-2.gau", 131usize),
+        ("tests/gaussian-inputs/gau-3.gjf", 101usize),
+        ("tests/gaussian-inputs/gau-4.gjf", 131usize),
+    ] {
+        let s = formats::open(Path::new(fixture))
+            .unwrap_or_else(|| panic!("failed to load fixture {fixture}"));
+        assert_eq!(s.atoms.len(), expected_atoms, "{fixture}: wrong atom count");
+        assert!(
+            s.atoms.iter().any(|a| a.s == "Cu"),
+            "{fixture}: expected Cu center"
+        );
+        assert!(
+            !s.atoms.iter().any(|a| a.s == "B"),
+            "{fixture}: trailing ModRedundant 'B 102 108 F' must not be read as a Boron atom"
+        );
+    }
+
+    // 2. Edge cases: multi-line route, ! comments, atomic numbers, freeze flags (-1/0),
+    //    (Fragment=..., pdbName=...) with spaces, ONIOM layers, D exponents, X/Bq dummy skip,
+    //    3 Tv lattice vectors, trailing Gen basis block, and --Link1-- Geom=Check before real job
+    let complex_inp = "\
+! Leading comment
+%mem=8GB
+%nprocshared=8
+#p opt=(calcfc,ts)
+   wb97xd/gen
+
+First step reads checkpoint only
+
+0 1
+
+--Link1--
+%chk=step2.chk
+#p opt(modredundant) wb97xd/gen
+
+Second step with actual coordinates
+
+0, 1
+6(Fragment=1, Iso=13)   -1    0.000000D+00   0.000000   0.000000   H
+O-OW--0.834( pdbName=O, ResName=WAT )  0   1.210000   0.000000   0.000000   L
+X    0.5   0.5   0.5
+Bq   0.6   0.6   0.6
+1    -0.540000   0.935000   0.000000
+H     0.540000  -0.935000   0.000000
+Tv   10.0   0.0   0.0
+Tv    0.0  11.0   0.0
+Tv    0.0   0.0  12.0
+
+B 1 2 F
+C H O 0
+6-31G(d)
+****
+
+";
+    for ext in ["com", "gjf", "inp", "gau"] {
+        let s = formats::parse(ext, complex_inp)
+            .unwrap_or_else(|| panic!("failed to parse complex input as .{ext}"));
+        let syms: Vec<&str> = s.atoms.iter().map(|a| a.s.as_str()).collect();
+        assert_eq!(syms, vec!["C", "O", "H", "H"], ".{ext}: unexpected atoms");
+        let cell = s.cell.expect("3 Tv vectors should populate unit cell");
+        assert!((cell[0] - 10.0).abs() < 1e-4 && (cell[1] - 11.0).abs() < 1e-4 && (cell[2] - 12.0).abs() < 1e-4);
+    }
+
+    // 3. Export coordinates to .com, .gjf, .inp, .gau with wB97XD/6-31G(d) opt + freq template
+    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+    app.mol.origin = [1.25, -0.5, 0.75];
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_gau_inp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    for ext in ["com", "gjf", "inp", "gau"] {
+        let path = tmp.join(format!("ethene_job.{ext}"));
+        export::save_structure(
+            &path,
+            &app.mol.atoms,
+            &app.mol.bonds,
+            app.mol.origin,
+            app.mol.cell,
+        )
+        .unwrap_or_else(|e| panic!("failed to save .{ext}: {e}"));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("%chk=ethene_job.chk\n"), ".{ext}: missing %chk header");
+        assert!(
+            text.contains("# opt freq wb97xd/6-31G(d)\n"),
+            ".{ext}: missing opt freq wb97xd/6-31G(d) route"
+        );
+        assert!(text.contains("\n0 1\n"), ".{ext}: C2H4 (16 e-) should write 0 1");
+        assert!(text.ends_with("\n\n"), ".{ext}: must end with trailing blank line");
+
+        let reloaded = formats::open(&path)
+            .unwrap_or_else(|| panic!("failed to reload saved .{ext}"));
+        assert_eq!(reloaded.atoms.len(), app.mol.atoms.len());
+        for (orig, got) in app.mol.atoms.iter().zip(&reloaded.atoms) {
+            assert_eq!(orig.s, got.s);
+            let wp = [
+                orig.p[0] + app.mol.origin[0],
+                orig.p[1] + app.mol.origin[1],
+                orig.p[2] + app.mol.origin[2],
+            ];
+            assert!(len(sub(wp, got.p)) < 1e-4, ".{ext}: coordinate mismatch");
+        }
+    }
+
+    // Odd-electron neutral radical (CH3, 9 e-) defaults to doublet "0 2"
+    let ch3 = [
+        Atom { s: "C".into(), p: [0.0, 0.0, 0.0] },
+        Atom { s: "H".into(), p: [1.08, 0.0, 0.0] },
+        Atom { s: "H".into(), p: [-0.54, 0.935, 0.0] },
+        Atom { s: "H".into(), p: [-0.54, -0.935, 0.0] },
+    ];
+    let ch3_path = tmp.join("methyl.gjf");
+    export::save_structure(&ch3_path, &ch3, &[], [0.0; 3], None).expect("save methyl.gjf");
+    let ch3_text = std::fs::read_to_string(&ch3_path).unwrap();
+    assert!(ch3_text.contains("\n0 2\n"), "9-electron neutral CH3 should write 0 2:\n{ch3_text}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn save_overwrites_current_file_save_as_switches_target_and_hotkeys_match_spec() {
+    use std::path::Path;
+    use winit::keyboard::ModifiersState;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_save_inplace_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Open a writable coordinate file (.mol), mutate coordinates, and press Ctrl+S -> overwrites in place
+    let work_mol = tmp.join("editable.mol");
+    std::fs::copy("tests/mol.mol", &work_mol).unwrap();
+
+    let mut app = App::new();
+    app.open(&work_mol);
+    assert!(app.can_save_current_file());
+    assert!(app.file_menu_items()[1].enabled);
+    assert_eq!(app.file_menu_items()[1].shortcut, "Ctrl+S");
+    assert_eq!(app.file_menu_items()[2].shortcut, "Ctrl+Shift+S");
+    assert_eq!(app.file_menu_items()[3].shortcut, "Ctrl+R");
+
+    // Bare 'E' / 'e', bare 'P' / 'p', and Ctrl+P ('\u{0010}') are NOT active hotkeys
+    let orig_bytes = std::fs::read(&work_mol).unwrap();
+    app.mol.atoms[0].p[0] += 0.75;
+    assert!(!app.handle_main_key(&Key::Character("e".into())));
+    assert!(!app.handle_main_key(&Key::Character("E".into())));
+    assert_eq!(std::fs::read(&work_mol).unwrap(), orig_bytes, "bare E must not save");
+
+    assert!(!app.handle_main_key(&Key::Character("p".into())));
+    assert!(!app.handle_main_key(&Key::Character("P".into())));
+    assert!(!app.handle_main_key(&Key::Character("\u{0010}".into())));
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(!app.handle_main_key(&Key::Character("p".into())));
+    app.input.mods = ModifiersState::empty();
+    assert!(app.dialogs.export_prompt.is_none(), "P and Ctrl+P must not open Render");
+
+    // Ctrl+R opens Render Publication Image; bare R resets view without opening Render
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(app.handle_main_key(&Key::Character("r".into())));
+    app.input.mods = ModifiersState::empty();
+    assert!(app.dialogs.export_prompt.is_some(), "Ctrl+R must open Render");
+    app.close_export_prompt();
+    assert!(app.handle_main_key(&Key::Character("\u{0012}".into())));
+    assert!(app.dialogs.export_prompt.is_some(), "ASCII DC2 (Ctrl+R) must open Render");
+    app.close_export_prompt();
+
+    app.view.zoom = 2.5;
+    assert!(app.handle_main_key(&Key::Character("r".into())));
+    assert!(app.dialogs.export_prompt.is_none(), "bare R must only reset view, not open Render");
+    assert!((app.view.zoom - 1.0).abs() < 1e-5);
+
+    // Ctrl+S overwrites work_mol directly in place with the shifted atom coordinate
+    let expected_x = app.mol.atoms[0].p[0] + app.mol.origin[0];
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(app.handle_main_key(&Key::Character("s".into())));
+    app.input.mods = ModifiersState::empty();
+    assert!(app.message.contains("Saved coordinates"), "unexpected message: {}", app.message);
+
+    let reloaded = formats::open(&work_mol).expect("reloaded overwritten .mol");
+    assert!(
+        (reloaded.atoms[0].p[0] - expected_x).abs() < 1e-3,
+        "Ctrl+S must overwrite current file in place: got {} vs {expected_x}",
+        reloaded.atoms[0].p[0]
+    );
+
+    // 2. Read-only QM output (.out): Save activates Save As directly without modifying the .out file
+    let work_out = tmp.join("raman.out");
+    std::fs::copy("tests/2-methyloxirane_Raman.out", &work_out).unwrap();
+    let out_bytes_before = std::fs::read(&work_out).unwrap();
+
+    app.open(&work_out);
+    assert!(!app.can_save_current_file());
+    assert!(app.file_menu_items()[1].enabled, "Save remains enabled on .out to activate Save As");
+    assert!(app.file_menu_items()[2].enabled, "Save As remains enabled on .out");
+
+    let exported_from_out = tmp.join("from_out_ctrl_s.xyz");
+    app.dialogs.test_next_save_path = Some(exported_from_out.clone());
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert_eq!(std::fs::read(&work_out).unwrap(), out_bytes_before, ".out must not be modified");
+    assert!(exported_from_out.exists(), "Ctrl+S on .out must activate Save As and write the chosen new file");
+
+    // 3. Save As to a new coordinate file (.xyz) updates source_path and re-enables in-place Ctrl+S
+    let saved_as_xyz = tmp.join("converted.xyz");
+    app.save_coordinates_to_new_path(saved_as_xyz.clone(), true);
+    assert_eq!(app.mol.source_path.as_deref(), Some(saved_as_xyz.as_path()));
+    assert!(app.can_save_current_file());
+    assert!(app.file_menu_items()[1].enabled);
+
+    app.mol.atoms[0].p[1] += 0.5;
+    let expected_y = app.mol.atoms[0].p[1] + app.mol.origin[1];
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    let reloaded_xyz = formats::open(Path::new(&saved_as_xyz)).expect("reload converted.xyz");
+    assert!((reloaded_xyz.atoms[0].p[1] - expected_y).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
+    use winit::keyboard::ModifiersState;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_gau_preserve_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Untouched geometry: Ctrl+S on charged ModRedundant/--link1-- fixture & CRLF fixture preserves exact bytes
+    for fixture_rel in [
+        "tests/gaussian-inputs/gau-1.com",
+        "tests/gaussian-inputs/gau-3.gjf",
+    ] {
+        let fname = std::path::Path::new(fixture_rel).file_name().unwrap();
+        let work = tmp.join(fname);
+        std::fs::copy(fixture_rel, &work).unwrap();
+        let orig_bytes = std::fs::read(&work).unwrap();
+
+        let mut app = App::new();
+        app.open(&work);
+        app.input.mods = ModifiersState::CONTROL;
+        assert!(app.handle_main_key(&Key::Character("s".into())));
+        app.input.mods = ModifiersState::empty();
+
+        let after_bytes = std::fs::read(&work).unwrap();
+        assert_eq!(
+            after_bytes, orig_bytes,
+            "Ctrl+S with untouched geometry on {fixture_rel} must preserve the entire file verbatim"
+        );
+    }
+
+    // 2. Moved atom on gau-1.com: updates moved atom's coordinates while preserving %chk, route,
+    //    title, "1 1" charge/multiplicity, untouched atoms' 12-decimal coordinates, "B 102 108 F", and "--link1--"
+    let work_com = tmp.join("charged_modred.com");
+    std::fs::copy("tests/gaussian-inputs/gau-1.com", &work_com).unwrap();
+    let orig_had_crlf = std::fs::read_to_string(&work_com).unwrap().contains("\r\n");
+    let mut app = App::new();
+    app.open(&work_com);
+    app.mol.atoms[0].p[0] += 1.25;
+    let expected_x0 = app.mol.atoms[0].p[0] + app.mol.origin[0];
+
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    let saved_com_raw = std::fs::read_to_string(&work_com).unwrap();
+    assert_eq!(
+        saved_com_raw.contains("\r\n"),
+        orig_had_crlf,
+        "original line-ending style of gau-1.com must be preserved"
+    );
+
+    // Explicitly test both CRLF and LF preservation regardless of git core.autocrlf checkout OS
+    let lf_fixture = std::fs::read_to_string("tests/gaussian-inputs/gau-1.com")
+        .unwrap()
+        .replace("\r\n", "\n");
+    let crlf_fixture = lf_fixture.replace('\n', "\r\n");
+    for (fname, content, want_crlf) in [
+        ("explicit_lf.com", lf_fixture.as_str(), false),
+        ("explicit_crlf.com", crlf_fixture.as_str(), true),
+    ] {
+        let p = tmp.join(fname);
+        std::fs::write(&p, content).unwrap();
+        let mut a = App::new();
+        a.open(&p);
+        a.mol.atoms[0].p[0] += 1.25;
+        assert!(a.handle_main_key(&Key::Character("\u{0013}".into())));
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            out.contains("\r\n"),
+            want_crlf,
+            "{fname}: expected CRLF={want_crlf} after in-place Save"
+        );
+    }
+    let saved_com = saved_com_raw.replace("\r\n", "\n");
+    assert!(saved_com.starts_with(
+        "%chk=1t-CF3-attack-Cudap2SO2Cl-singlet-frozenOpt.chk\n\
+         # opt(maxcycles=500,Modredundant) scf(maxcycle=500,xqc) uwb97xd/6-31G(d) scrf=(pcm,solvent=acetonitrile)        \n\n\
+         OPT + Freq  \n\n\
+         1 1    \n"
+    ));
+    assert!(
+        saved_com.contains("F     2.753364690224      2.598347578003      4.057743584797\n\nB 102 108 F\n\n--link1--\n%OldChk=1t-CF3-attack-Cudap2SO2Cl-singlet-frozenOpt.chk"),
+        "trailing untouched coordinates, ModRedundant, and --link1-- job must be preserved verbatim:\n{saved_com}"
+    );
+    assert!(
+        saved_com.contains("Guess(read) Geom(AllCheck)"),
+        "second --link1-- route must be preserved"
+    );
+    let reloaded_com = formats::open(&work_com).expect("reload spliced charged_modred.com");
+    assert_eq!(reloaded_com.atoms.len(), 131);
+    assert!((reloaded_com.atoms[0].p[0] - expected_x0).abs() < 1e-4);
+
+    // Save As from an opened Gaussian input to a new .gjf file also preserves all non-coordinate job tasks
+    let save_as_gjf = tmp.join("charged_modred_copy.gjf");
+    app.save_coordinates_to_new_path(save_as_gjf.clone(), true);
+    let copy_text = std::fs::read_to_string(&save_as_gjf).unwrap().replace("\r\n", "\n");
+    assert!(copy_text.contains("%chk=1t-CF3-attack-Cudap2SO2Cl-singlet-frozenOpt.chk\n"));
+    assert!(copy_text.contains("\n1 1    \n"));
+    assert!(copy_text.contains("\nB 102 108 F\n\n--link1--\n"));
+
+    // Deleting an atom and pressing Ctrl+S updates the coordinate block while keeping header, "1 1", and tail
+    app.mol.atoms.pop();
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    let popped_text = std::fs::read_to_string(&save_as_gjf).unwrap().replace("\r\n", "\n");
+    assert!(popped_text.contains("\n1 1    \n"));
+    assert!(popped_text.contains("\nB 102 108 F\n\n--link1--\n"));
+    let reloaded_popped = formats::open(&save_as_gjf).expect("reload 130-atom spliced .gjf");
+    assert_eq!(reloaded_popped.atoms.len(), 130);
+
+    // 3. Per-atom modifiers, freeze flags (-1/0), ONIOM layers, dummies, Tv vectors, and earlier --Link1-- steps
+    let complex_path = tmp.join("oniom_pbc.inp");
+    let complex_src = "\
+! Leading comment
+%mem=8GB
+#p opt=(calcfc,ts) wb97xd/gen
+
+Step 1 checkpoint only
+
+0 1
+
+--Link1--
+%chk=step2.chk
+#p opt(modredundant) wb97xd/gen
+
+Step 2 ONIOM + PBC
+
+-1, 2
+6(Fragment=1, Iso=13)   -1    0.000000D+00   0.000000   0.000000   H ! frozen carbon
+O-OW--0.834( pdbName=O, ResName=WAT )  0   1.210000   0.000000   0.000000   L
+X    0.5   0.5   0.5
+Tv   10.0   0.0   0.0
+Tv    0.0  11.0   0.0
+Tv    0.0   0.0  12.0
+
+C O 0
+6-31G(d)
+****
+
+";
+    std::fs::write(&complex_path, complex_src).unwrap();
+    app.open(&complex_path);
+    app.mol.atoms[0].p[2] += 0.5;
+    let expected_z0 = app.mol.atoms[0].p[2] + app.mol.origin[2];
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    let saved_complex = std::fs::read_to_string(&complex_path).unwrap();
+    assert!(saved_complex.contains("--Link1--\n%chk=step2.chk\n#p opt(modredundant) wb97xd/gen\n"));
+    assert!(saved_complex.contains("\n-1, 2\n"));
+    assert!(saved_complex.contains("6(Fragment=1, Iso=13)   -1    "));
+    assert!(saved_complex.contains("   H ! frozen carbon\n"));
+    assert!(saved_complex.contains("O-OW--0.834( pdbName=O, ResName=WAT )  0   1.210000   0.000000   0.000000   L\n"));
+    assert!(saved_complex.contains("X    0.5   0.5   0.5\n"));
+    assert!(saved_complex.contains("Tv   10.0   0.0   0.0\n"));
+    assert!(saved_complex.contains("\n\nC O 0\n6-31G(d)\n****\n\n"));
+    let reloaded_complex = formats::open(&complex_path).expect("reload spliced oniom_pbc.inp");
+    assert!((reloaded_complex.atoms[0].p[2] - expected_z0).abs() < 1e-4);
+
+    // 4. Non-Cartesian / Z-matrix existing .com file on disk is never silently clobbered by save_structure
+    let zmat_path = tmp.join("zmat_only.com");
+    let zmat_src = "%chk=zmat.chk\n# hf/3-21g\n\nzmat\n\n0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5\n\n";
+    std::fs::write(&zmat_path, zmat_src).unwrap();
+    let err = export::save_structure(&zmat_path, &app.mol.atoms, &[], [0.0; 3], None)
+        .expect_err("existing non-Cartesian Gaussian input must not be overwritten with default template");
+    assert!(err.contains("Gaussian input"), "unexpected error: {err}");
+    assert_eq!(std::fs::read_to_string(&zmat_path).unwrap(), zmat_src);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn multi_frame_save_warns_and_routes_to_save_as_without_data_loss() {
+    use winit::keyboard::ModifiersState;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_traj_save_warn_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Active multi-frame GRO trajectory: File -> Save is enabled, Ctrl+S opens warning modal instead of overwriting
+    let work_gro = tmp.join("traj.gro");
+    std::fs::copy("tests/traj.gro", &work_gro).unwrap();
+    let orig_gro_bytes = std::fs::read(&work_gro).unwrap();
+
+    let mut app = App::new();
+    app.view.last_size = (640, 480);
+    app.open(&work_gro);
+    assert!(app.dialogs.traj_prompt.is_some());
+    app.confirm_traj_prompt();
+    assert!(app.traj.trajectory.is_some());
+    app.select_step(1);
+
+    assert!(app.is_multi_frame_source());
+    assert!(
+        app.file_menu_items()[1].enabled,
+        "File -> Save must stay clickable on multi-frame trajectories so it can show the warning"
+    );
+
+    // Pressing Ctrl+S opens SaveWarnPrompt without modifying work_gro
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(app.handle_main_key(&Key::Character("s".into())));
+    app.input.mods = ModifiersState::empty();
+    assert!(app.dialogs.save_warn_prompt.is_some(), "Ctrl+S must open multi-frame warning modal");
+    assert_eq!(std::fs::read(&work_gro).unwrap(), orig_gro_bytes);
+
+    // Render modal: primary "Save As..." button uses active blue (#2563EB)
+    let lay = app.save_warn_box();
+    let px = render(&mut app, 640, 480);
+    assert_eq!(
+        px[((lay.save_as_r.1 + 4) * 640 + lay.save_as_r.0 + 4) as usize],
+        0x2563eb,
+        "Save As... primary button should render in active #2563EB"
+    );
+
+    // Tab cycles focus to Cancel (index 1), and Enter on Cancel dismisses without saving
+    assert!(app.handle_save_warn_key(&Key::Named(NamedKey::Tab)));
+    assert_eq!(app.dialogs.save_warn_prompt.as_ref().unwrap().btn_focus, Some(1));
+    assert!(app.handle_save_warn_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.dialogs.save_warn_prompt.is_none());
+
+    // Re-open warning via Ctrl+S, test Escape dismissal, then re-open and confirm to a new path
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app.dialogs.save_warn_prompt.is_some());
+    assert!(app.handle_save_warn_key(&Key::Named(NamedKey::Escape)));
+    assert!(app.dialogs.save_warn_prompt.is_none());
+
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    let frame_info = app.dialogs.save_warn_prompt.as_ref().unwrap();
+    assert_eq!(frame_info.frame_1based, Some(2));
+
+    // Choosing the exact same multi-frame trajectory path is refused non-destructively
+    app.complete_multi_frame_save_as(work_gro.clone());
+    assert!(app.message.contains("Refused to overwrite multi-frame"));
+    assert_eq!(std::fs::read(&work_gro).unwrap(), orig_gro_bytes);
+
+    // Choosing a new filename saves frame 2 cleanly while keeping work_gro untouched
+    let frame2_xyz = tmp.join("traj_frame2.xyz");
+    app.complete_multi_frame_save_as(frame2_xyz.clone());
+    assert_eq!(std::fs::read(&work_gro).unwrap(), orig_gro_bytes);
+    let saved_f2 = formats::open(&frame2_xyz).expect("reload saved frame 2");
+    assert_eq!(saved_f2.atoms.len(), app.mol.atoms.len());
+    assert_eq!(app.mol.source_path.as_deref(), Some(work_gro.as_path()));
+
+    // 2. Canceled Start/Stop/Interval range prompt: trajectory is None, yet multi-frame file stays protected!
+    let mut app_canceled = App::new();
+    app_canceled.view.last_size = (640, 480);
+    app_canceled.open(&work_gro);
+    assert!(app_canceled.dialogs.traj_prompt.is_some());
+    assert!(app_canceled.handle_traj_prompt_key(&Key::Named(NamedKey::Escape)));
+    assert!(app_canceled.dialogs.traj_prompt.is_none());
+    assert!(app_canceled.traj.trajectory.is_none());
+    assert!(
+        app_canceled.is_multi_frame_source(),
+        "canceling the range prompt must still remember the file has multiple frames"
+    );
+
+    assert!(app_canceled.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(
+        app_canceled.dialogs.save_warn_prompt.is_some(),
+        "Ctrl+S after canceling range prompt must still warn instead of clobbering traj.gro"
+    );
+    assert_eq!(std::fs::read(&work_gro).unwrap(), orig_gro_bytes);
+
+    // Clicking Cancel button on the modal dismisses it
+    let cancel_r = app_canceled.save_warn_box().cancel_r;
+    app_canceled.input.mouse = ((cancel_r.0 + 6) as f32, (cancel_r.1 + 6) as f32);
+    app_canceled.click();
+    assert!(app_canceled.dialogs.save_warn_prompt.is_none());
+
+    // Once saved via Save As to a brand-new single-frame file, subsequent Ctrl+S saves directly to that new file
+    let single_xyz = tmp.join("frame1_single.xyz");
+    app_canceled.save_coordinates_to_new_path(single_xyz.clone(), true);
+    assert!(!app_canceled.is_multi_frame_source());
+    app_canceled.mol.atoms[0].p[0] += 0.5;
+    assert!(app_canceled.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app_canceled.dialogs.save_warn_prompt.is_none());
+    assert_eq!(std::fs::read(&work_gro).unwrap(), orig_gro_bytes);
+
+    // 3. Multi-record .sdf library (multiple $$$$ records) is also protected from single-record overwrite
+    let one_mol = std::fs::read_to_string("tests/mol.mol").unwrap();
+    let multi_sdf_text = format!("{one_mol}\n$$$$\n{one_mol}\n$$$$\n");
+    let multi_sdf_path = tmp.join("library.sdf");
+    std::fs::write(&multi_sdf_path, &multi_sdf_text).unwrap();
+
+    let mut app_sdf = App::new();
+    app_sdf.open(&multi_sdf_path);
+    assert!(app_sdf.is_multi_frame_source(), "multi-record .sdf must be flagged multi-record");
+    assert!(app_sdf.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app_sdf.dialogs.save_warn_prompt.is_some());
+    assert_eq!(std::fs::read_to_string(&multi_sdf_path).unwrap(), multi_sdf_text);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn single_frame_inplace_save_updates_only_coordinates_and_preserves_all_text_across_formats() {
+    let tmp = std::env::temp_dir().join(format!("cmdview_inplace_all_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Helper: open file, assert untouched Ctrl+S is byte-for-byte identical, then shift atom 0 x by +0.5 Å,
+    // press Ctrl+S, assert all non-coordinate substrings remain intact, and verify reloaded x0 shifted by +0.5 Å.
+    let check_format = |filename: &str, content: &str, must_keep: &[&str]| {
+        let path = tmp.join(filename);
+        std::fs::write(&path, content).unwrap();
+        let orig_bytes = std::fs::read(&path).unwrap();
+
+        let mut app = App::new();
+        app.open(&path);
+        assert!(
+            app.can_save_current_file(),
+            "{filename}: expected single-frame in-place save policy, got {:?}",
+            app.save_target_policy()
+        );
+
+        // Untouched Ctrl+S preserves exact bytes
+        assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            orig_bytes,
+            "{filename}: untouched Ctrl+S must keep exact bytes"
+        );
+
+        // Shift atom 0 x by +0.5 Å and press Ctrl+S
+        app.mol.atoms[0].p[0] += 0.5;
+        let expected_x0 = app.mol.atoms[0].p[0] + app.mol.origin[0];
+        assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        for needle in must_keep {
+            assert!(
+                updated.contains(needle),
+                "{filename}: in-place Save lost non-coordinate text {needle:?} in:\n{updated}"
+            );
+        }
+        let reloaded = formats::open(&path).unwrap_or_else(|| panic!("{filename}: failed to reload after Save"));
+        assert!(
+            (reloaded.atoms[0].p[0] - expected_x0).abs() < 1e-2,
+            "{filename}: reloaded atom 0 x={} != expected {}",
+            reloaded.atoms[0].p[0],
+            expected_x0
+        );
+    };
+
+    // 1. Extended XYZ with Lattice, energy metadata, and per-atom extra force columns
+    check_format(
+        "ext.xyz",
+        "2\n\
+         Lattice=\"10.0 0.0 0.0 0.0 10.0 0.0 0.0 0.0 10.0\" Properties=species:S:1:pos:R:3:forces:R:3 energy=-76.42\n\
+         O     0.00000000     0.00000000     0.11730000    0.010   -0.020    0.030\n\
+         H     0.00000000     0.75720000    -0.46920000   -0.005    0.015   -0.010\n",
+        &[
+            "Lattice=\"10.0 0.0 0.0 0.0 10.0 0.0 0.0 0.0 10.0\" Properties=species:S:1:pos:R:3:forces:R:3 energy=-76.42",
+            "   0.010   -0.020    0.030\n",
+            "H     0.00000000     0.75720000    -0.46920000   -0.005    0.015   -0.010\n",
+        ],
+    );
+
+    // 2. PDB with HEADER, TITLE, CRYST1, residue/chain/occupancy/B-factor, TER, CONECT, END
+    check_format(
+        "complex.pdb",
+        "HEADER    HYDROLASE                               01-JAN-26   9XYZ\n\
+         TITLE     ACTIVE SITE WATER\n\
+         CRYST1   12.000   13.000   14.000  90.00  90.00  90.00 P 1           1\n\
+         ATOM      1  O   HOH B  42       1.200   2.300   3.400  0.85 23.45           O\n\
+         HETATM    2  H1  HOH B  42       2.160   2.300   3.400  1.00 18.10           H\n\
+         TER       3      HOH B  42\n\
+         CONECT    1    2\n\
+         END\n",
+        &[
+            "HEADER    HYDROLASE                               01-JAN-26   9XYZ\n",
+            "TITLE     ACTIVE SITE WATER\n",
+            "CRYST1   12.000   13.000   14.000  90.00  90.00  90.00 P 1           1\n",
+            "ATOM      1  O   HOH B  42    ",
+            "  0.85 23.45           O\n",
+            "HETATM    2  H1  HOH B  42       2.160   2.300   3.400  1.00 18.10           H\n",
+            "TER       3      HOH B  42\nCONECT    1    2\nEND\n",
+        ],
+    );
+
+    // 3. GRO with custom title, residue/atom names, trailing velocities, and box vectors (CRLF too!)
+    check_format(
+        "solvated.gro",
+        concat!(
+            "MD of water in box, t= 100.0 ps\r\n",
+            "    2\r\n",
+            "   12SOL     OW    1   0.120   0.230   0.340  0.1234 -0.2345  0.3456\r\n",
+            "   12SOL    HW1    2   0.216   0.230   0.340 -0.0111  0.0222 -0.0333\r\n",
+            "   2.50000   2.60000   2.70000\r\n",
+        ),
+        &[
+            "MD of water in box, t= 100.0 ps\r\n",
+            "   12SOL     OW    1",
+            "  0.1234 -0.2345  0.3456\r\n",
+            "   12SOL    HW1    2   0.216   0.230   0.340 -0.0111  0.0222 -0.0333\r\n",
+            "   2.50000   2.60000   2.70000\r\n",
+        ],
+    );
+
+    // 4a. Single-record V2000 SDF with custom header, M  CHG, and SDF property data tags
+    check_format(
+        "ligand_v2000.sdf",
+        concat!(
+            "CMPD-9001\n",
+            "  MedChemLab01012612003D\n",
+            "Selective inhibitor lead\n",
+            "  2  1  0  0  0  0  0  0  0  0999 V2000\n",
+            "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n",
+            "    1.2100    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n",
+            "  1  2  2  0  0  0  0\n",
+            "M  CHG  1   2  -1\n",
+            "M  END\n",
+            ">  <IC50_nM>\n",
+            "14.2\n",
+            "\n",
+            "$$$$\n",
+        ),
+        &[
+            "CMPD-9001\n  MedChemLab01012612003D\nSelective inhibitor lead\n",
+            " C   0  0  0  0  0  0  0  0  0  0  0  0\n",
+            "    1.2100    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n",
+            "M  CHG  1   2  -1\nM  END\n>  <IC50_nM>\n14.2\n\n$$$$\n",
+        ],
+    );
+
+    // 4b. Single-record V3000 SDF with collection & property tags
+    check_format(
+        "ligand_v3000.sdf",
+        concat!(
+            "V3000-Lead\n",
+            "  ChemEngine          3D\n",
+            "V3000 test\n",
+            "  0  0  0  0  0  0            999 V3000\n",
+            "M  V30 BEGIN CTAB\n",
+            "M  V30 COUNTS 2 1 0 0 0\n",
+            "M  V30 BEGIN ATOM\n",
+            "M  V30 1 C 0.0000 0.0000 0.0000 0 CFG=2\n",
+            "M  V30 2 O 1.2100 0.0000 0.0000 0\n",
+            "M  V30 END ATOM\n",
+            "M  V30 BEGIN BOND\n",
+            "M  V30 1 2 1 2\n",
+            "M  V30 END BOND\n",
+            "M  V30 END CTAB\n",
+            "M  END\n",
+            "> <Source>\n",
+            "InternalScreen\n",
+            "\n",
+            "$$$$\n",
+        ),
+        &[
+            "V3000-Lead\n",
+            "M  V30 1 C ",
+            " 0 CFG=2\n",
+            "M  V30 2 O 1.2100 0.0000 0.0000 0\n",
+            "> <Source>\nInternalScreen\n\n$$$$\n",
+        ],
+    );
+
+    // 5. Tripos MOL2 with SYBYL atom types, partial charges, and @<TRIPOS>SUBSTRUCTURE
+    check_format(
+        "pocket.mol2",
+        concat!(
+            "# Custom comment header\n",
+            "@<TRIPOS>MOLECULE\n",
+            "Formaldehyde_AM1BCC\n",
+            " 2 1 1 0 0\n",
+            "SMALL\n",
+            "AM1_BCC_CHARGES\n",
+            "\n",
+            "@<TRIPOS>ATOM\n",
+            "      1 C1          0.0000    0.0000    0.0000 C.2       1 LIG1       0.4215\n",
+            "      2 O1          1.2100    0.0000    0.0000 O.2       1 LIG1      -0.4215\n",
+            "@<TRIPOS>BOND\n",
+            "     1     1     2 2\n",
+            "@<TRIPOS>SUBSTRUCTURE\n",
+            "     1 LIG1        1 TEMP              0 ****  ****    0 ROOT\n",
+        ),
+        &[
+            "# Custom comment header\n@<TRIPOS>MOLECULE\nFormaldehyde_AM1BCC\n",
+            "AM1_BCC_CHARGES\n",
+            " C.2       1 LIG1       0.4215\n",
+            "      2 O1          1.2100    0.0000    0.0000 O.2       1 LIG1      -0.4215\n",
+            "@<TRIPOS>SUBSTRUCTURE\n     1 LIG1        1 TEMP              0 ****  ****    0 ROOT\n",
+        ],
+    );
+
+    // 6. P1 CIF with fractional coordinates, ESD uncertainties on untouched atoms, comments, and extra tags
+    check_format(
+        "crystal_p1.cif",
+        concat!(
+            "# Crystallographic archive entry\n",
+            "data_custom_crystal\n",
+            "_citation_title 'High-pressure polymorph study'\n",
+            "_cell_length_a    10.0000\n",
+            "_cell_length_b    10.0000\n",
+            "_cell_length_c    10.0000\n",
+            "_cell_angle_alpha 90.0000\n",
+            "_cell_angle_beta  90.0000\n",
+            "_cell_angle_gamma 90.0000\n",
+            "loop_\n",
+            "_symmetry_equiv_pos_as_xyz\n",
+            "  'x, y, z'\n",
+            "loop_\n",
+            "_atom_site_label\n",
+            "_atom_site_type_symbol\n",
+            "_atom_site_fract_x\n",
+            "_atom_site_fract_y\n",
+            "_atom_site_fract_z\n",
+            "_atom_site_B_iso_or_equiv\n",
+            "  C1 C 0.10000 0.20000 0.30000 1.25\n",
+            "  O1 O 0.22100(4) 0.20000(4) 0.30000(4) 1.60\n",
+        ),
+        &[
+            "# Crystallographic archive entry\ndata_custom_crystal\n",
+            "_citation_title 'High-pressure polymorph study'\n",
+            " 1.25\n",
+            "  O1 O 0.22100(4) 0.20000(4) 0.30000(4) 1.60\n",
+        ],
+    );
+
+    // 7. VASP POSCAR with Selective dynamics (T T F) and trailing MD atomic velocities
+    check_format(
+        "POSCAR",
+        concat!(
+            "Pt(111) slab + CO adsorbate\n",
+            "   1.00000000000000\n",
+            "    10.0000000000000000    0.0000000000000000    0.0000000000000000\n",
+            "     0.0000000000000000   10.0000000000000000    0.0000000000000000\n",
+            "     0.0000000000000000    0.0000000000000000   15.0000000000000000\n",
+            "   C   O\n",
+            "   1   1\n",
+            "Selective dynamics\n",
+            "Direct\n",
+            "  0.5000000000000000  0.5000000000000000  0.5000000000000000   T   T   F\n",
+            "  0.5000000000000000  0.5000000000000000  0.5800000000000000   T   T   T\n",
+            "\n",
+            "  0.00012000 -0.00034000  0.00000000\n",
+            " -0.00009000  0.00021000  0.00015000\n",
+        ),
+        &[
+            "Pt(111) slab + CO adsorbate\n",
+            "Selective dynamics\nDirect\n",
+            "   T   T   F\n",
+            "  0.5000000000000000  0.5000000000000000  0.5800000000000000   T   T   T\n",
+            "  0.00012000 -0.00034000  0.00000000\n -0.00009000  0.00021000  0.00015000\n",
+        ],
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn non_coord_and_multi_set_files_route_save_to_save_as_without_modifying_original() {
+    use crate::io::export::SaveTargetPolicy;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_save_policy_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Non-coordinate / non-input formats (.fchk, .cub, .out) -> DirectSaveAs (never overwritten)
+    for src_rel in [
+        "tests/orbitals/ethene.fchk",
+        "tests/orbitals/homo-.cub",
+        "tests/2-methyloxirane_Raman.out",
+    ] {
+        let fname = std::path::Path::new(src_rel).file_name().unwrap();
+        let copy_path = tmp.join(fname);
+        std::fs::copy(src_rel, &copy_path).unwrap();
+        let before = std::fs::read(&copy_path).unwrap();
+
+        let mut app = App::new();
+        app.open(&copy_path);
+        assert_eq!(
+            app.save_target_policy(),
+            SaveTargetPolicy::DirectSaveAs,
+            "{src_rel}: expected DirectSaveAs"
+        );
+        assert!(app.file_menu_items()[1].enabled);
+
+        let target_out = tmp.join(format!("{}_saved.xyz", fname.to_string_lossy()));
+        app.dialogs.test_next_save_path = Some(target_out.clone());
+        assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+        assert_eq!(std::fs::read(&copy_path).unwrap(), before, "{src_rel} must not be modified");
+        assert!(target_out.exists(), "{src_rel}: Ctrl+S must write to the Save As target path");
+    }
+
+    // 2. Multi-MODEL PDB -> MultiSetWarnSaveAs
+    let multi_pdb = tmp.join("nmr_ensemble.pdb");
+    let multi_pdb_src = "\
+MODEL        1
+ATOM      1  C   MOL A   1       0.000   0.000   0.000  1.00  0.00           C
+ENDMDL
+MODEL        2
+ATOM      1  C   MOL A   1       0.500   0.000   0.000  1.00  0.00           C
+ENDMDL
+END
+";
+    std::fs::write(&multi_pdb, multi_pdb_src).unwrap();
+    let mut app = App::new();
+    app.open(&multi_pdb);
+    let _ = app.handle_traj_prompt_key(&Key::Named(NamedKey::Escape));
+    assert_eq!(app.save_target_policy(), SaveTargetPolicy::MultiSetWarnSaveAs);
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app.dialogs.save_warn_prompt.is_some());
+    assert_eq!(std::fs::read_to_string(&multi_pdb).unwrap(), multi_pdb_src);
+
+    // 3. Multi-molecule MOL2 -> MultiSetWarnSaveAs
+    let multi_mol2 = tmp.join("two_mols.mol2");
+    let multi_mol2_src = "\
+@<TRIPOS>MOLECULE
+MolA
+ 1 0 0 0 0
+SMALL
+NO_CHARGES
+
+@<TRIPOS>ATOM
+      1 C1  0.0000  0.0000  0.0000 C.3  1 M1  0.0000
+@<TRIPOS>MOLECULE
+MolB
+ 1 0 0 0 0
+SMALL
+NO_CHARGES
+
+@<TRIPOS>ATOM
+      1 O1  1.0000  0.0000  0.0000 O.2  1 M2  0.0000
+";
+    std::fs::write(&multi_mol2, multi_mol2_src).unwrap();
+    app.open(&multi_mol2);
+    assert_eq!(app.save_target_policy(), SaveTargetPolicy::MultiSetWarnSaveAs);
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app.dialogs.save_warn_prompt.is_some());
+    assert_eq!(std::fs::read_to_string(&multi_mol2).unwrap(), multi_mol2_src);
+
+    // 4. Symmetry-expanded non-P1 CIF -> MultiSetWarnSaveAs (protects asymmetric unit & symmetry ops)
+    let sym_cif = tmp.join("symm.cif");
+    let sym_cif_src = "\
+data_sym
+_cell_length_a 10.0
+_cell_length_b 10.0
+_cell_length_c 10.0
+_cell_angle_alpha 90.0
+_cell_angle_beta 90.0
+_cell_angle_gamma 90.0
+loop_
+_symmetry_equiv_pos_as_xyz
+ 'x, y, z'
+ '-x, -y, -z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+ C1 C 0.067 0.00 0.00
+";
+    std::fs::write(&sym_cif, sym_cif_src).unwrap();
+    app.open(&sym_cif);
+    assert_eq!(app.mol.atoms.len(), 2, "inversion symmetry should generate 2 atoms from 1 site");
+    assert_eq!(app.save_target_policy(), SaveTargetPolicy::MultiSetWarnSaveAs);
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app.dialogs.save_warn_prompt.is_some());
+    assert_eq!(std::fs::read_to_string(&sym_cif).unwrap(), sym_cif_src);
+
+    // 5. Multi-coordinate-set Gaussian input (two --Link1-- jobs BOTH having coordinate blocks) -> MultiSetWarnSaveAs
+    let multi_com = tmp.join("two_geoms.com");
+    let multi_com_src = "\
+%chk=a.chk
+# sp hf/3-21g
+
+job 1
+
+0 1
+H 0.0 0.0 0.0
+H 0.0 0.0 0.74
+
+--Link1--
+%chk=b.chk
+# sp hf/3-21g
+
+job 2 with its own coordinates
+
+0 1
+H 0.0 0.0 0.0
+H 0.0 0.0 0.80
+
+";
+    std::fs::write(&multi_com, multi_com_src).unwrap();
+    app.open(&multi_com);
+    assert_eq!(app.save_target_policy(), SaveTargetPolicy::MultiSetWarnSaveAs);
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app.dialogs.save_warn_prompt.is_some());
+    assert_eq!(std::fs::read_to_string(&multi_com).unwrap(), multi_com_src);
+
+    // 6. Multi-frame XYZ with cancelled trajectory range prompt still blocks destructive in-place Save
+    let multi_xyz = tmp.join("two_frames.xyz");
+    let multi_xyz_src = "1\nframe1\nH 0.0 0.0 0.0\n1\nframe2\nH 0.5 0.0 0.0\n";
+    std::fs::write(&multi_xyz, multi_xyz_src).unwrap();
+    let mut app_xyz = App::new();
+    app_xyz.open(&multi_xyz);
+    assert!(app_xyz.dialogs.traj_prompt.is_some());
+    assert!(app_xyz.handle_traj_prompt_key(&Key::Named(NamedKey::Escape)));
+    assert!(app_xyz.traj.trajectory.is_none());
+    assert!(!app_xyz.can_save_current_file());
+    assert!(app_xyz.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app_xyz.dialogs.save_warn_prompt.is_some());
+    assert_eq!(std::fs::read_to_string(&multi_xyz).unwrap(), multi_xyz_src);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn gaussian_input_handles_multibyte_utf8_at_byte_9_and_roundtrips_periodic_tv_cell() {
+    let tmp = std::env::temp_dir().join(format!("cmdview_gau_utf8_tv_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Multi-byte UTF-8 character ('é' = 2 bytes at index 8..10) straddles byte 9 in title and comment
+    let utf8_src = "\
+! 12345678é comment straddling byte 9
+%chk=utf8.chk
+# opt wb97xd/6-31G(d)
+
+12345678é
+
+0 1
+C   0.00000000   0.00000000   0.00000000
+O   1.21000000   0.00000000   0.00000000
+Tv 10.00000000   0.00000000   0.00000000
+Tv  0.00000000  11.00000000   0.00000000
+Tv  0.00000000   0.00000000  12.00000000
+
+";
+    let in_path = tmp.join("utf8_periodic.com");
+    std::fs::write(&in_path, utf8_src).unwrap();
+
+    let loaded = formats::open(&in_path).expect("UTF-8 title straddling byte 9 must not panic or fail");
+    assert_eq!(loaded.atoms.len(), 2);
+    let cell = loaded.cell.expect("3 Tv vectors must populate cell");
+    assert!((cell[0] - 10.0).abs() < 1e-4 && (cell[1] - 11.0).abs() < 1e-4 && (cell[2] - 12.0).abs() < 1e-4);
+
+    // Exporting a periodic structure to a brand-new .gjf must serialize Tv vectors and roundtrip cell
+    let out_gjf = tmp.join("exported_periodic.gjf");
+    export::save_structure(&out_gjf, &loaded.atoms, &[], [0.0; 3], loaded.cell)
+        .expect("save periodic .gjf");
+    let reopened = formats::open(&out_gjf).expect("reopen exported periodic .gjf");
+    let cell2 = reopened.cell.expect("exported periodic .gjf must preserve Tv unit cell");
+    assert!(
+        (cell2[0] - 10.0).abs() < 1e-4
+            && (cell2[1] - 11.0).abs() < 1e-4
+            && (cell2[2] - 12.0).abs() < 1e-4
+            && (cell2[3] - 90.0).abs() < 1e-4
+            && (cell2[4] - 90.0).abs() < 1e-4
+            && (cell2[5] - 90.0).abs() < 1e-4,
+        "unexpected cell after .gjf roundtrip: {cell2:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn save_as_from_qm_output_retains_deferred_vibrations_optical_and_trajectory_loaders() {
+    let tmp = std::env::temp_dir().join(format!("cmdview_analysis_path_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Open QM output with deferred vibrational data, Save As to converted.xyz BEFORE pressing V,
+    //    then press V and verify Vibrations still load from the original output while Ctrl+S updates converted.xyz.
+    let mut app = App::new();
+    app.open(std::path::Path::new("tests/2-methyloxirane_Raman.out"));
+    assert!(app.vib.vibrations.is_none(), "vibrations are deferred until requested");
+
+    let converted_xyz = tmp.join("converted.xyz");
+    app.save_coordinates_to_new_path(converted_xyz.clone(), true);
+    assert!(converted_xyz.exists());
+
+    // Properties menu availability and V hotkey must still discover the original QM output's vibrations
+    let (has_vib, _, _) = app.ensure_props_availability();
+    assert!(has_vib, "Properties -> Vibrations must remain available after Save As to .xyz");
+    assert!(app.handle_main_key(&Key::Character("v".into())));
+    assert!(
+        app.vib.vibrations.is_some(),
+        "pressing V after Save As to converted.xyz must still load vibrations from original .out"
+    );
+
+    // Close vibrations so normal mode displacement doesn't interfere, mutate atom 0, and press Ctrl+S -> updates converted.xyz
+    assert!(app.handle_main_key(&Key::Character("v".into())));
+    app.mol.atoms[0].p[0] += 0.5;
+    let expected_x0 = app.mol.atoms[0].p[0] + app.mol.origin[0];
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    let reloaded = formats::open(&converted_xyz).unwrap();
+    assert!((reloaded.atoms[0].p[0] - expected_x0).abs() < 1e-3);
+
+    // 2. Also verify deferred optical / trajectory loaders on an ORCA output after Save As
+    let mut app_orca = App::new();
+    app_orca.open(std::path::Path::new("tests/Orca_7/raman-orca_rhf.out"));
+    let orca_xyz = tmp.join("orca_geom.xyz");
+    app_orca.save_coordinates_to_new_path(orca_xyz, true);
+    assert!(app_orca.handle_main_key(&Key::Character("v".into())));
+    assert!(app_orca.vib.vibrations.is_some(), "ORCA vibrations must still load after Save As");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn inplace_save_detects_external_file_modification_and_protects_external_edits() {
+    let tmp = std::env::temp_dir().join(format!("cmdview_ext_conflict_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let work_xyz = tmp.join("shared.xyz");
+    std::fs::write(
+        &work_xyz,
+        "2\ninitial version\nC 0.00000000 0.00000000 0.00000000\nO 1.21000000 0.00000000 0.00000000\n",
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.open(&work_xyz);
+    app.mol.atoms[0].p[0] += 0.25;
+
+    // Another editor modifies shared.xyz on disk after CMDView opened it
+    let external_edit =
+        "2\nedited externally by another tool\nC -0.50000000 0.00000000 0.00000000\nO 1.35000000 0.00000000 0.00000000\n";
+    std::fs::write(&work_xyz, external_edit).unwrap();
+
+    // Pressing Ctrl+S must NOT overwrite the external edit; it must warn and route to Save As
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert_eq!(
+        std::fs::read_to_string(&work_xyz).unwrap(),
+        external_edit,
+        "Ctrl+S must not overwrite externally modified file on disk"
+    );
+    assert!(
+        app.dialogs.save_warn_prompt.is_some(),
+        "Ctrl+S on externally modified file should open conflict warning modal"
+    );
+
+    // Confirming Save As in the conflict modal writes cleanly to a new file without touching shared.xyz
+    let forked_xyz = tmp.join("shared_cmdview.xyz");
+    app.dialogs.test_next_save_path = Some(forked_xyz.clone());
+    assert!(app.handle_save_warn_key(&Key::Named(NamedKey::Enter)));
+    assert_eq!(std::fs::read_to_string(&work_xyz).unwrap(), external_edit);
+    assert!(forked_xyz.exists(), "confirming conflict modal must save to new path");
+
+    // Subsequent Ctrl+S on the newly saved file (with no further external changes) saves directly in place
+    app.mol.atoms[0].p[0] += 0.25;
+    let expected_x0 = app.mol.atoms[0].p[0] + app.mol.origin[0];
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app.dialogs.save_warn_prompt.is_none());
+    let reloaded = formats::open(&forked_xyz).unwrap();
+    assert!((reloaded.atoms[0].p[0] - expected_x0).abs() < 1e-3);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn file_menu_tooltip_advertises_updated_ctrl_r_and_save_as_shortcuts() {
+    let app = App::new();
+    let file_item = &app.menu_items()[0];
+    assert!(
+        !file_item.shortcut.contains('P'),
+        "File menu tooltip must not advertise obsolete P shortcut: {}",
+        file_item.shortcut
+    );
+    assert!(
+        file_item.shortcut.contains('R') && file_item.shortcut.contains("Shift+S"),
+        "File menu tooltip should advertise Ctrl+R and Shift+S: {}",
+        file_item.shortcut
+    );
+}
+
+#[test]
+fn opening_multi_frame_trajectory_skips_fingerprinting_before_range_selection() {
+    let tmp = std::env::temp_dir().join(format!("cmdview_stream_open_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Multi-frame trajectories and non-coordinate outputs must NOT fingerprint the whole file on open
+    let multi_xyz = tmp.join("big_traj.xyz");
+    std::fs::write(&multi_xyz, "1\nf1\nH 0.0 0.0 0.0\n1\nf2\nH 0.5 0.0 0.0\n").unwrap();
+
+    let mut app = App::new();
+    app.open(&multi_xyz);
+    assert!(
+        app.dialogs.traj_prompt.is_some(),
+        "range prompt should open before loading trajectory frames"
+    );
+    assert_eq!(
+        app.mol.source_fingerprint, None,
+        "multi-frame XYZ trajectory must not compute whole-file source_fingerprint on open"
+    );
+    assert_eq!(
+        app.save_target_policy(),
+        crate::io::export::SaveTargetPolicy::MultiSetWarnSaveAs
+    );
+
+    app.open(std::path::Path::new("tests/traj.gro"));
+    assert_eq!(
+        app.mol.source_fingerprint, None,
+        "multi-frame GRO trajectory must not compute whole-file source_fingerprint on open"
+    );
+
+    app.open(std::path::Path::new("tests/2-methyloxirane_Raman.out"));
+    assert_eq!(
+        app.mol.source_fingerprint, None,
+        "non-coordinate QM output must not compute source_fingerprint on open"
+    );
+
+    // Single-frame coordinate file still computes exact streaming fingerprint matching fingerprint_bytes
+    let single_xyz = tmp.join("single.xyz");
+    let single_bytes = b"1\nsingle\nH 0.0 0.0 0.0\n";
+    std::fs::write(&single_xyz, single_bytes).unwrap();
+    app.open(&single_xyz);
+    assert_eq!(
+        app.mol.source_fingerprint,
+        Some(crate::io::export::fingerprint_bytes(single_bytes))
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
