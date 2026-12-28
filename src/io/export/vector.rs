@@ -1,13 +1,13 @@
 //! Pure-Rust scalable 2D vector exporters (SVG 1.1 and EPS Level 2) from the live 3D visualization.
 
+mod eps;
 mod shading;
 mod svg;
 
 use crate::chem::{cross, dot, len, sub};
-use shading::{apply_depth_cue, blend_rgb, rgb_f, shade_surface_vertex, SurfaceLightParams};
+use shading::{apply_depth_cue, blend_rgb, shade_surface_vertex, SurfaceLightParams};
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,12 +109,10 @@ pub(super) struct SphereProj {
     pub(super) cy: f32,
     pub(super) rx: f32,
     pub(super) ry: f32,
-    #[allow(dead_code)]
     pub(super) rot_deg: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(super) struct CylGeom {
     pub(super) x0: f32,
     pub(super) y0: f32,
@@ -129,7 +127,6 @@ pub(super) struct CylGeom {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(super) struct CylPath {
     pub(super) l0: (f32, f32),
     pub(super) l1: (f32, f32),
@@ -155,7 +152,6 @@ impl DepthKey {
     }
 }
 
-#[allow(dead_code)]
 pub(super) enum DrawPrim<'a> {
     Atom {
         proj: SphereProj,
@@ -287,9 +283,8 @@ pub(super) fn project_sphere(
 
 /// Construct the closed cubic-Bezier cylinder silhouette path (with curved elliptical collar arcs)
 /// and perpendicular cross-section gradient endpoints. Set `flip_y = Some(height)` for EPS (+Y up).
-#[allow(dead_code)]
 pub(super) fn cylinder_cubic_path(geom: &CylGeom, flip_y: Option<f32>) -> Option<CylPath> {
-    const KAPPA: f32 = 0.552_284_75;
+    const KAPPA: f32 = 0.552_284_8;
     let dx = geom.x1 - geom.x0;
     let dy = geom.y1 - geom.y0;
     let l2d = dx.hypot(dy);
@@ -890,202 +885,9 @@ pub(crate) fn format_svg(scene: &ExportScene) -> String {
     svg::format_svg(scene)
 }
 
-fn ps_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '(' | ')' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            c if c.is_ascii() => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
 /// Format the current visualization as an Encapsulated PostScript (EPSF 3.0) vector file.
 pub(crate) fn format_eps(scene: &ExportScene) -> String {
-    let w = scene.width.max(1);
-    let h = scene.height.max(1);
-    let hf = h as f32;
-    let prims = collect_primitives(scene);
-
-    let mut out = String::with_capacity(16 * 1024);
-    let _ = writeln!(out, "%!PS-Adobe-3.0 EPSF-3.0");
-    let _ = writeln!(out, "%%BoundingBox: 0 0 {w} {h}");
-    let _ = writeln!(out, "%%Creator: CMDView");
-    let _ = writeln!(out, "%%Title: Molecular Visualization");
-    let _ = writeln!(out, "%%LanguageLevel: 2");
-    let _ = writeln!(out, "%%EndComments");
-    out.push_str(
-        "1 setlinecap 1 setlinejoin\n\
-         /seg { setrgbcolor setlinewidth newpath moveto lineto stroke } bind def\n\
-         /tri { setrgbcolor newpath moveto lineto lineto closepath fill } bind def\n\
-         /ball { /rim exch def /r exch def /cy exch def /cx exch def\n\
-           /b exch def /g exch def /rd exch def\n\
-           rd 0.58 mul g 0.58 mul b 0.58 mul setrgbcolor\n\
-           newpath cx cy r 0 360 arc fill\n\
-           rd g b setrgbcolor\n\
-           newpath cx r 0.14 mul sub cy r 0.14 mul add r 0.80 mul 0 360 arc fill\n\
-           rd 0.55 mul 0.45 add g 0.55 mul 0.45 add b 0.55 mul 0.45 add setrgbcolor\n\
-           newpath cx r 0.28 mul sub cy r 0.28 mul add r 0.36 mul 0 360 arc fill\n\
-           rim 0 gt { rd 0.45 mul g 0.45 mul b 0.45 mul setrgbcolor 1.0 setlinewidth newpath cx cy r 0 360 arc stroke } if\n\
-         } bind def\n",
-    );
-
-    // Background fill
-    match scene.background {
-        ExportBg::Solid(c) => {
-            let (r, g, b) = rgb_f(c);
-            let _ = writeln!(out, "{r:.4} {g:.4} {b:.4} setrgbcolor 0 0 {w} {h} rectfill");
-        }
-        ExportBg::VerticalGradient { top, bottom } => {
-            let bands = 32;
-            let bh = hf / bands as f32;
-            for i in 0..bands {
-                let t = i as f32 / (bands - 1) as f32;
-                let c = blend_rgb(bottom, top, t);
-                let (r, g, b) = rgb_f(c);
-                let y = i as f32 * bh;
-                let _ = writeln!(out, "{r:.4} {g:.4} {b:.4} setrgbcolor 0 {y:.2} {w} {:.2} rectfill", bh + 0.5);
-            }
-        }
-        ExportBg::RadialVignette { center, edge } => {
-            let (er, eg, eb) = rgb_f(edge);
-            let _ = writeln!(out, "{er:.4} {eg:.4} {eb:.4} setrgbcolor 0 0 {w} {h} rectfill");
-            let rings = 24;
-            let max_r = (w as f32).hypot(hf) * 0.55;
-            for i in (0..rings).rev() {
-                let t = i as f32 / (rings - 1) as f32;
-                let c = blend_rgb(center, edge, t * t);
-                let (r, g, b) = rgb_f(c);
-                let rad = max_r * (i + 1) as f32 / rings as f32;
-                let _ = writeln!(
-                    out,
-                    "{r:.4} {g:.4} {b:.4} setrgbcolor newpath {:.2} {:.2} {rad:.2} 0 360 arc fill",
-                    w as f32 * 0.5,
-                    hf * 0.5
-                );
-            }
-        }
-        ExportBg::Transparent => {}
-    }
-
-    let bg_col = bg_approx(scene.background);
-
-    for (_, p) in &prims {
-        match *p {
-            DrawPrim::Seg { x0, y0, x1, y1, width, color } => {
-                let (r, g, b) = rgb_f(color);
-                let _ = writeln!(
-                    out,
-                    "{x1:.2} {:.2} {x0:.2} {:.2} {width:.2} {r:.4} {g:.4} {b:.4} seg",
-                    hf - y1,
-                    hf - y0
-                );
-            }
-            DrawPrim::Cyl { geom, color, .. } => {
-                let (r, g, b) = rgb_f(color);
-                let w_px = (geom.r0 + geom.r1).max(1.2);
-                let _ = writeln!(
-                    out,
-                    "{:.2} {:.2} {:.2} {:.2} {w_px:.2} {r:.4} {g:.4} {b:.4} seg",
-                    geom.x1,
-                    hf - geom.y1,
-                    geom.x0,
-                    hf - geom.y0
-                );
-            }
-            DrawPrim::Tri { pts, cols, opacity, .. } => {
-                let color = blend_rgb(blend_rgb(cols[0], cols[1], 0.5), cols[2], 1.0 / 3.0);
-                let col = if opacity < 0.995 {
-                    blend_rgb(bg_col, color, opacity)
-                } else {
-                    color
-                };
-                let (r, g, b) = rgb_f(col);
-                let _ = writeln!(
-                    out,
-                    "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {r:.4} {g:.4} {b:.4} tri",
-                    pts[0].0,
-                    hf - pts[0].1,
-                    pts[1].0,
-                    hf - pts[1].1,
-                    pts[2].0,
-                    hf - pts[2].1
-                );
-            }
-            DrawPrim::Dot { x, y, r, color } => {
-                let (cr, cg, cb) = rgb_f(color);
-                let _ = writeln!(out, "{cr:.4} {cg:.4} {cb:.4} setrgbcolor newpath {x:.2} {:.2} {r:.2} 0 360 arc fill", hf - y);
-            }
-            DrawPrim::Poly { pts, color } => {
-                let (r, g, b) = rgb_f(color);
-                let _ = writeln!(
-                    out,
-                    "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {r:.4} {g:.4} {b:.4} tri",
-                    pts[0].0,
-                    hf - pts[0].1,
-                    pts[1].0,
-                    hf - pts[1].1,
-                    pts[2].0,
-                    hf - pts[2].1
-                );
-            }
-            DrawPrim::Atom { proj, color, stroke_color, .. } => {
-                let (cr, cg, cb) = rgb_f(color);
-                let rim_flag = if stroke_color.is_some() { 1 } else { 0 };
-                let _ = writeln!(
-                    out,
-                    "{cr:.4} {cg:.4} {cb:.4} {:.2} {:.2} {:.2} {rim_flag} ball",
-                    proj.cx,
-                    hf - proj.cy,
-                    proj.rx
-                );
-            }
-            DrawPrim::Label { x, y, font_size, color, text } => {
-                let (tr, tg, tb) = rgb_f(color);
-                let esc = ps_escape(text);
-                let _ = writeln!(
-                    out,
-                    "/Helvetica-Bold findfont {font_size:.1} scalefont setfont {tr:.4} {tg:.4} {tb:.4} setrgbcolor ({esc}) dup stringwidth pop 2 div {x:.2} exch sub {:.2} moveto show",
-                    hf - y - font_size * 0.34
-                );
-            }
-        }
-    }
-
-    if scene.show_axes {
-        let u = scene.axes_scale.max(1.0);
-        let (ox_s, oy_s) = scene.axes_origin.unwrap_or((60.0 * u, hf - 60.0 * u));
-        let ox = ox_s;
-        let oy = hf - oy_s;
-        let mut axes = [
-            ("X", 0xdc2626u32, [scene.rot[0][0], scene.rot[1][0], scene.rot[2][0]]),
-            ("Y", 0x16a34au32, [scene.rot[0][1], scene.rot[1][1], scene.rot[2][1]]),
-            ("Z", 0x2563ebu32, [scene.rot[0][2], scene.rot[1][2], scene.rot[2][2]]),
-        ];
-        axes.sort_by(|a, b| a.2[2].total_cmp(&b.2[2]));
-        for &(name, col, d) in &axes {
-            let (r, g, b) = rgb_f(col);
-            let ex = ox + d[0] * 38.0 * u;
-            let ey = oy + d[1] * 38.0 * u;
-            let lx = ox + d[0] * 50.0 * u;
-            let ly = oy + d[1] * 50.0 * u;
-            let _ = writeln!(out, "{ex:.1} {ey:.1} {ox:.1} {oy:.1} {:.1} {r:.4} {g:.4} {b:.4} seg", 2.4 * u);
-            let _ = writeln!(
-                out,
-                "/Helvetica-Bold findfont {:.1} scalefont setfont {r:.4} {g:.4} {b:.4} setrgbcolor ({name}) dup stringwidth pop 2 div {lx:.1} exch sub {:.1} moveto show",
-                11.0 * u,
-                ly - 3.8 * u
-            );
-        }
-    }
-
-    out.push_str("showpage\n%%EOF\n");
-    out
+    eps::format_eps(scene)
 }
 
 pub(crate) fn save_svg(path: &Path, scene: &ExportScene) -> Result<(), String> {
@@ -1096,12 +898,6 @@ pub(crate) fn save_svg(path: &Path, scene: &ExportScene) -> Result<(), String> {
 pub(crate) fn save_eps(path: &Path, scene: &ExportScene) -> Result<(), String> {
     let text = format_eps(scene);
     std::fs::write(path, text).map_err(|e| format!("Failed to write EPS {}: {e}", path.display()))
-}
-
-/// Helper to keep unused `sub` import clean when needed for vector math extensions.
-#[allow(dead_code)]
-fn _vec_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    sub(a, b)
 }
 
 #[cfg(test)]

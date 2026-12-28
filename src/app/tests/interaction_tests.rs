@@ -775,7 +775,12 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     assert!(msg_svg.contains("SVG"));
     let svg = std::fs::read_to_string(&svg_path).unwrap();
     assert!(svg.starts_with("<?xml") && svg.contains(&format!("viewBox=\"0 0 {exp_w} {exp_h}\"")) && svg.contains("</svg>"));
-    assert!(svg.contains("<radialGradient") && svg.contains("<circle") && svg.contains("<line"));
+    assert!(
+        svg.contains("<radialGradient")
+            && svg.contains("<circle")
+            && svg.contains("<path d=\"M ")
+            && svg.contains("<linearGradient")
+    );
     assert!(svg.contains(">C</text>"));
 
     // 2. EPS vector export (tightly cropped, keeping axes in their exact main-window position)
@@ -785,7 +790,13 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     let eps = std::fs::read_to_string(&eps_path).unwrap();
     assert!(eps.starts_with("%!PS-Adobe-3.0 EPSF-3.0"));
     assert!(eps.contains(&format!("%%BoundingBox: 0 0 {exp_w} {exp_h}")));
-    assert!(eps.contains("ball") && eps.contains("seg") && eps.contains("showpage") && eps.contains("%%EOF"));
+    assert!(
+        eps.contains("islevel3")
+            && eps.contains(" atom\n")
+            && eps.contains(" cyl\n")
+            && eps.contains("showpage")
+            && eps.contains("%%EOF")
+    );
 
     // 3. Binary glTF 2.0 (.glb) 3D export (with per-vertex colored surface too)
     let mut scene = app.build_export_scene();
@@ -876,6 +887,44 @@ fn build_export_scene_populates_radii_lighting_and_respects_outlines_flag() {
     app.render_settings.outlines = true;
     let scene_out = app.build_export_scene();
     assert!(scene_out.atoms.iter().all(|a| a.outlined));
+}
+
+#[test]
+fn export_orbital_surface_emits_gouraud_svg_and_eps() {
+    let mut app = App::new();
+    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.view.last_size = (640, 480);
+    app.render_settings.outlines = false;
+    let mut scene = app.build_export_scene();
+    scene.surfaces.push(crate::io::export::ExportSurface {
+        pos: vec![[0.0, 0.0, 0.2], [1.2, 0.0, 0.2], [0.0, 1.2, 0.4]],
+        nrm: vec![[0.0, 0.0, 1.0], [0.65, 0.0, 0.76], [-0.5, 0.6, 0.62]],
+        tri: vec![[0, 1, 2]],
+        colors: vec![0x2563eb],
+        opacity: 0.85,
+        wireframe: false,
+        dots: false,
+        flat_shading: false,
+        all_layers: false,
+        ambient: 0.28,
+        diffuse: 0.72,
+        specular: 0.45,
+        shininess: 36.0,
+        rim_strength: 0.15,
+        cel_bands: 0,
+    });
+    let tmp = std::env::temp_dir().join(format!("cmdview_orb_vec_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let svg_path = tmp.join("orb.svg");
+    let eps_path = tmp.join("orb.eps");
+    crate::io::export::save_svg(&svg_path, &scene).expect("save_svg");
+    crate::io::export::save_eps(&eps_path, &scene).expect("save_eps");
+    let svg = std::fs::read_to_string(&svg_path).unwrap();
+    let eps = std::fs::read_to_string(&eps_path).unwrap();
+    assert!(svg.contains("<g opacity=\"0.850\">") && svg.contains("<linearGradient id=\"t"));
+    assert!(!svg.contains("stroke-width=\"0.35\""));
+    assert!(eps.contains("/ShadingType 4") && eps.contains(" gtri\n"));
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

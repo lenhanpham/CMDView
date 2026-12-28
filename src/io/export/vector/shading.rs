@@ -1,7 +1,5 @@
 //! Pure-math 3D shading and color interpolation helpers for pure-vector SVG/EPS export.
 
-#![allow(dead_code)]
-
 use crate::chem::{dot, len};
 use std::f32::consts::FRAC_PI_2;
 
@@ -12,6 +10,7 @@ pub(super) struct SphereShading {
     /// Highlight focal offset `(fx, fy)` on the unit disk in view space (`+X` right, `+Y` up).
     pub(super) focal: (f32, f32),
     pub(super) stops: [(f32, u32); 7],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) unlit: bool,
 }
 
@@ -63,12 +62,6 @@ pub(super) fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
     let (ar, ag, ab) = rgb_f(a);
     let (br, bg, bb) = rgb_f(b);
     pack_rgb(ar + (br - ar) * t, ag + (bg - ag) * t, ab + (bb - ab) * t)
-}
-
-#[inline]
-pub(super) fn scale_rgb(c: u32, f: f32) -> u32 {
-    let (r, g, b) = rgb_f(c);
-    pack_rgb(r * f, g * f, b * f)
 }
 
 #[inline]
