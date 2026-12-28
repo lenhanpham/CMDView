@@ -1,11 +1,12 @@
 //! Pure-Rust scalable 2D vector exporters (SVG 1.1 and EPS Level 2) from the live 3D visualization.
 
 mod shading;
+mod svg;
 
 use crate::chem::{cross, dot, len, sub};
-use shading::{apply_depth_cue, blend_rgb, rgb_f, scale_rgb, shade_surface_vertex, SurfaceLightParams};
+use shading::{apply_depth_cue, blend_rgb, rgb_f, shade_surface_vertex, SurfaceLightParams};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -884,170 +885,9 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
     list
 }
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 /// Format the current visualization as a standalone SVG 1.1 vector document.
 pub(crate) fn format_svg(scene: &ExportScene) -> String {
-    let w = scene.width.max(1);
-    let h = scene.height.max(1);
-    let prims = collect_primitives(scene);
-
-    // Collect unique atom colors for reusable 3D radial gradients
-    let mut grad_ids: HashMap<u32, usize> = HashMap::new();
-    let mut grad_colors: Vec<u32> = Vec::new();
-    for (_, p) in &prims {
-        if let DrawPrim::Atom { color, .. } = *p {
-            grad_ids.entry(color).or_insert_with(|| {
-                let id = grad_colors.len();
-                grad_colors.push(color);
-                id
-            });
-        }
-    }
-
-    let mut out = String::with_capacity(16 * 1024);
-    let _ = writeln!(
-        out,
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
-    );
-    out.push_str("  <defs>\n");
-    match scene.background {
-        ExportBg::VerticalGradient { top, bottom } => {
-            let _ = writeln!(
-                out,
-                "    <linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\n      <stop offset=\"0%\" stop-color=\"#{top:06x}\"/>\n      <stop offset=\"100%\" stop-color=\"#{bottom:06x}\"/>\n    </linearGradient>"
-            );
-        }
-        ExportBg::RadialVignette { center, edge } => {
-            let _ = writeln!(
-                out,
-                "    <radialGradient id=\"bg\" cx=\"50%\" cy=\"50%\" r=\"72%\">\n      <stop offset=\"0%\" stop-color=\"#{center:06x}\"/>\n      <stop offset=\"100%\" stop-color=\"#{edge:06x}\"/>\n    </radialGradient>"
-            );
-        }
-        _ => {}
-    }
-    for (id, &col) in grad_colors.iter().enumerate() {
-        let hi = blend_rgb(col, 0xffffff, 0.58);
-        let mid = col;
-        let lo = scale_rgb(col, 0.52);
-        let _ = writeln!(
-            out,
-            "    <radialGradient id=\"a{id}\" cx=\"35%\" cy=\"32%\" r=\"68%\" fx=\"30%\" fy=\"28%\">\n      <stop offset=\"0%\" stop-color=\"#{hi:06x}\"/>\n      <stop offset=\"48%\" stop-color=\"#{mid:06x}\"/>\n      <stop offset=\"100%\" stop-color=\"#{lo:06x}\"/>\n    </radialGradient>"
-        );
-    }
-    out.push_str("  </defs>\n");
-
-    match scene.background {
-        ExportBg::Solid(c) => {
-            let _ = writeln!(out, "  <rect width=\"{w}\" height=\"{h}\" fill=\"#{c:06x}\"/>");
-        }
-        ExportBg::VerticalGradient { .. } | ExportBg::RadialVignette { .. } => {
-            let _ = writeln!(out, "  <rect width=\"{w}\" height=\"{h}\" fill=\"url(#bg)\"/>");
-        }
-        ExportBg::Transparent => {}
-    }
-
-    for (_, p) in &prims {
-        match *p {
-            DrawPrim::Seg { x0, y0, x1, y1, width, color } => {
-                let _ = writeln!(
-                    out,
-                    "  <line x1=\"{x0:.2}\" y1=\"{y0:.2}\" x2=\"{x1:.2}\" y2=\"{y1:.2}\" stroke=\"#{color:06x}\" stroke-width=\"{width:.2}\" stroke-linecap=\"round\"/>"
-                );
-            }
-            DrawPrim::Cyl { geom, color, .. } => {
-                let w_px = (geom.r0 + geom.r1).max(1.2);
-                let _ = writeln!(
-                    out,
-                    "  <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"#{color:06x}\" stroke-width=\"{w_px:.2}\" stroke-linecap=\"round\"/>",
-                    geom.x0, geom.y0, geom.x1, geom.y1
-                );
-            }
-            DrawPrim::Tri { pts, cols, opacity, .. } => {
-                let color = blend_rgb(blend_rgb(cols[0], cols[1], 0.5), cols[2], 1.0 / 3.0);
-                let _ = writeln!(
-                    out,
-                    "  <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"#{color:06x}\" fill-opacity=\"{opacity:.3}\"/>",
-                    pts[0].0, pts[0].1, pts[1].0, pts[1].1, pts[2].0, pts[2].1
-                );
-            }
-            DrawPrim::Dot { x, y, r, color } => {
-                let _ = writeln!(out, "  <circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"{r:.2}\" fill=\"#{color:06x}\"/>");
-            }
-            DrawPrim::Poly { pts, color } => {
-                let _ = writeln!(
-                    out,
-                    "  <polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"#{color:06x}\"/>",
-                    pts[0].0, pts[0].1, pts[1].0, pts[1].1, pts[2].0, pts[2].1
-                );
-            }
-            DrawPrim::Atom { proj, color, stroke_color, stroke_width, .. } => {
-                let gid = grad_ids[&color];
-                if let Some(sc) = stroke_color {
-                    let _ = writeln!(
-                        out,
-                        "  <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"url(#a{gid})\" stroke=\"#{sc:06x}\" stroke-width=\"{stroke_width:.2}\"/>",
-                        proj.cx, proj.cy, proj.rx
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "  <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"url(#a{gid})\"/>",
-                        proj.cx, proj.cy, proj.rx
-                    );
-                }
-            }
-            DrawPrim::Label { x, y, font_size, color, text } => {
-                let esc = xml_escape(text);
-                let _ = writeln!(
-                    out,
-                    "  <text x=\"{x:.2}\" y=\"{y:.2}\" fill=\"#{color:06x}\" font-family=\"sans-serif\" font-weight=\"bold\" font-size=\"{font_size:.1}\" text-anchor=\"middle\" dominant-baseline=\"central\">{esc}</text>"
-                );
-            }
-        }
-    }
-
-    if scene.show_axes {
-        let u = scene.axes_scale.max(1.0);
-        let (ox, oy) = scene.axes_origin.unwrap_or((60.0 * u, h as f32 - 60.0 * u));
-        let mut axes = [
-            (0usize, "X", 0xdc2626u32, [scene.rot[0][0], -scene.rot[1][0], scene.rot[2][0]]),
-            (1usize, "Y", 0x16a34au32, [scene.rot[0][1], -scene.rot[1][1], scene.rot[2][1]]),
-            (2usize, "Z", 0x2563ebu32, [scene.rot[0][2], -scene.rot[1][2], scene.rot[2][2]]),
-        ];
-        axes.sort_by(|a, b| a.3[2].total_cmp(&b.3[2]));
-        for &(_, name, col, d) in &axes {
-            let ex = ox + d[0] * 38.0 * u;
-            let ey = oy + d[1] * 38.0 * u;
-            let lx = ox + d[0] * 50.0 * u;
-            let ly = oy + d[1] * 50.0 * u;
-            let _ = writeln!(
-                out,
-                "  <line x1=\"{ox:.1}\" y1=\"{oy:.1}\" x2=\"{ex:.1}\" y2=\"{ey:.1}\" stroke=\"#{col:06x}\" stroke-width=\"{:.1}\" stroke-linecap=\"round\"/>",
-                2.4 * u
-            );
-            let _ = writeln!(
-                out,
-                "  <text x=\"{lx:.1}\" y=\"{ly:.1}\" fill=\"#{col:06x}\" font-family=\"sans-serif\" font-weight=\"bold\" font-size=\"{:.1}\" text-anchor=\"middle\" dominant-baseline=\"central\">{name}</text>",
-                11.0 * u
-            );
-        }
-    }
-
-    out.push_str("</svg>\n");
-    out
+    svg::format_svg(scene)
 }
 
 fn ps_escape(s: &str) -> String {

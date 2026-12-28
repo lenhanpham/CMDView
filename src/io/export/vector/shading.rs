@@ -109,11 +109,13 @@ pub(super) fn compute_sphere_shading(
 ) -> SphereShading {
     let l = normalize_or_default(key_light, [-0.371_390_7, 0.433_289_1, 0.821_125_2]);
     let h = normalize_or_default([l[0], l[1], l[2] + 1.0], [0.0, 0.0, 1.0]);
-    let mut fx = h[0] * 0.42;
-    let mut fy = h[1] * 0.42;
+    // On a unit sphere, normal H projects to disk coordinate (H.x, H.y); blend slightly toward L
+    // for natural top-left studio highlight placement while keeping the focal circle well inside r=1.
+    let mut fx = h[0] * 1.15;
+    let mut fy = h[1] * 1.15;
     let fl = fx.hypot(fy);
-    if fl > 0.44 {
-        let s = 0.44 / fl;
+    if fl > 0.48 {
+        let s = 0.48 / fl;
         fx *= s;
         fy *= s;
     }
