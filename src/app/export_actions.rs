@@ -842,7 +842,10 @@ impl App {
             Ok(()) => {
                 if update_source {
                     let new_policy = export::classify_source_file(&path, self.mol.atoms.len());
-                    self.mol.source_fingerprint = export::fingerprint_file(&path);
+                    self.mol.source_fingerprint = (new_policy
+                        == export::SaveTargetPolicy::InPlaceSingleSet)
+                        .then(|| export::fingerprint_file(&path))
+                        .flatten();
                     self.mol.source_path = Some(path.clone());
                     self.mol.source_record_count = 1;
                     self.mol.save_policy = new_policy;

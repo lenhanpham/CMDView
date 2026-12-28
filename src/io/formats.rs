@@ -59,8 +59,23 @@ fn load_gro_path(path: &Path) -> Option<Structure> {
 }
 
 fn load_mol_path(path: &Path) -> Option<Structure> {
-    let bytes = std::fs::read(path).ok()?;
-    validate_structure(mol::mol(&String::from_utf8_lossy(&bytes))?)
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut first_record = Vec::with_capacity(4096);
+    let mut raw = Vec::with_capacity(256);
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw).ok()?;
+        if n == 0 {
+            break;
+        }
+        if raw.trim_ascii() == b"$$$$" {
+            break;
+        }
+        first_record.extend_from_slice(&raw);
+    }
+    validate_structure(mol::mol(&String::from_utf8_lossy(&first_record))?)
 }
 
 fn load_mol2_path(path: &Path) -> Option<Structure> {

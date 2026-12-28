@@ -85,17 +85,23 @@ impl App {
         self.mol.origin = center;
         self.mol.source_path = Some(path.to_path_buf());
         self.mol.analysis_path = Some(path.to_path_buf());
-        self.mol.source_fingerprint = export::fingerprint_file(path);
         let initial_policy = export::classify_source_file(path, atoms.len());
         self.mol.save_policy = initial_policy;
-        self.mol.source_record_count = if matches!(formats::format_id(path).as_str(), "mol" | "sdf") {
-            formats::mol::count_mol_records(path).max(1)
-        } else if initial_policy == export::SaveTargetPolicy::MultiSetWarnSaveAs {
-            2
-        } else {
-            1
-        };
-        self.mol.gaussian_template = if export::is_gaussian_input_path(path) {
+        self.mol.source_fingerprint =
+            if initial_policy == export::SaveTargetPolicy::InPlaceSingleSet {
+                export::fingerprint_file(path)
+            } else {
+                None
+            };
+        self.mol.source_record_count =
+            if initial_policy == export::SaveTargetPolicy::MultiSetWarnSaveAs {
+                2
+            } else {
+                1
+            };
+        self.mol.gaussian_template = if initial_policy == export::SaveTargetPolicy::InPlaceSingleSet
+            && export::is_gaussian_input_path(path)
+        {
             std::fs::read(path)
                 .ok()
                 .map(|b| String::from_utf8_lossy(&b).into_owned())

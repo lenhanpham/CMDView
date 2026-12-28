@@ -2492,3 +2492,53 @@ fn file_menu_tooltip_advertises_updated_ctrl_r_and_save_as_shortcuts() {
         file_item.shortcut
     );
 }
+
+#[test]
+fn opening_multi_frame_trajectory_skips_fingerprinting_before_range_selection() {
+    let tmp = std::env::temp_dir().join(format!("cmdview_stream_open_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Multi-frame trajectories and non-coordinate outputs must NOT fingerprint the whole file on open
+    let multi_xyz = tmp.join("big_traj.xyz");
+    std::fs::write(&multi_xyz, "1\nf1\nH 0.0 0.0 0.0\n1\nf2\nH 0.5 0.0 0.0\n").unwrap();
+
+    let mut app = App::new();
+    app.open(&multi_xyz);
+    assert!(
+        app.dialogs.traj_prompt.is_some(),
+        "range prompt should open before loading trajectory frames"
+    );
+    assert_eq!(
+        app.mol.source_fingerprint, None,
+        "multi-frame XYZ trajectory must not compute whole-file source_fingerprint on open"
+    );
+    assert_eq!(
+        app.save_target_policy(),
+        crate::io::export::SaveTargetPolicy::MultiSetWarnSaveAs
+    );
+
+    app.open(std::path::Path::new("tests/traj.gro"));
+    assert_eq!(
+        app.mol.source_fingerprint, None,
+        "multi-frame GRO trajectory must not compute whole-file source_fingerprint on open"
+    );
+
+    app.open(std::path::Path::new("tests/2-methyloxirane_Raman.out"));
+    assert_eq!(
+        app.mol.source_fingerprint, None,
+        "non-coordinate QM output must not compute source_fingerprint on open"
+    );
+
+    // Single-frame coordinate file still computes exact streaming fingerprint matching fingerprint_bytes
+    let single_xyz = tmp.join("single.xyz");
+    let single_bytes = b"1\nsingle\nH 0.0 0.0 0.0\n";
+    std::fs::write(&single_xyz, single_bytes).unwrap();
+    app.open(&single_xyz);
+    assert_eq!(
+        app.mol.source_fingerprint,
+        Some(crate::io::export::fingerprint_bytes(single_bytes))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

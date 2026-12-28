@@ -93,57 +93,110 @@ fn unchanged_f32(wp: [f32; 3], orig: [f32; 3], min_tol: f32) -> bool {
     })
 }
 
-/// Classify an opened file path into `InPlaceSingleSet`, `MultiSetWarnSaveAs`, or `DirectSaveAs`.
+/// Classify an opened file path into `InPlaceSingleSet`, `MultiSetWarnSaveAs`, or `DirectSaveAs`
+/// using bounded streaming `BufReader` scans for trajectory-capable formats so multi-GB files
+/// never allocate whole-file buffers.
 pub(crate) fn classify_source_file(path: &Path, loaded_atom_count: usize) -> SaveTargetPolicy {
+    use std::io::BufReader;
+
     let id = format_id(path);
     match id.as_str() {
-        "xdatcar" => return SaveTargetPolicy::MultiSetWarnSaveAs,
-        "xyz" | "pdb" | "ent" | "gro" | "mol" | "sdf" | "mol2" | "cif" | "mmcif" | "poscar"
-        | "contcar" | "vasp" | "com" | "gjf" | "inp" | "gau" => {}
-        _ => return SaveTargetPolicy::DirectSaveAs,
-    }
-
-    let Ok(bytes) = std::fs::read(path) else {
-        return SaveTargetPolicy::DirectSaveAs;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-
-    match id.as_str() {
-        "xyz" => classify_xyz(&text),
-        "pdb" | "ent" => classify_pdb(&text),
-        "gro" => classify_gro(&text),
-        "mol" | "sdf" => {
-            if mol::count_mol_records(path) > 1 {
-                SaveTargetPolicy::MultiSetWarnSaveAs
-            } else {
+        "xdatcar" => SaveTargetPolicy::MultiSetWarnSaveAs,
+        "poscar" | "contcar" | "vasp" => {
+            if std::fs::metadata(path).is_ok() {
                 SaveTargetPolicy::InPlaceSingleSet
+            } else {
+                SaveTargetPolicy::DirectSaveAs
             }
         }
-        "mol2" => classify_mol2(&text),
-        "cif" | "mmcif" => classify_cif(&text, loaded_atom_count),
-        "poscar" | "contcar" | "vasp" => SaveTargetPolicy::InPlaceSingleSet,
-        "com" | "gjf" | "inp" | "gau" => match gaussian_input::count_coordinate_blocks(&text) {
+        "xyz" => {
+            let Ok(file) = std::fs::File::open(path) else {
+                return SaveTargetPolicy::DirectSaveAs;
+            };
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            classify_xyz_reader(&mut reader)
+        }
+        "pdb" | "ent" => {
+            let Ok(file) = std::fs::File::open(path) else {
+                return SaveTargetPolicy::DirectSaveAs;
+            };
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            classify_pdb_reader(&mut reader)
+        }
+        "gro" => {
+            let Ok(file) = std::fs::File::open(path) else {
+                return SaveTargetPolicy::DirectSaveAs;
+            };
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            classify_gro_reader(&mut reader)
+        }
+        "mol" | "sdf" => match mol::count_mol_records_up_to(path, 2) {
             0 => SaveTargetPolicy::DirectSaveAs,
             1 => SaveTargetPolicy::InPlaceSingleSet,
             _ => SaveTargetPolicy::MultiSetWarnSaveAs,
         },
+        "mol2" => {
+            let Ok(file) = std::fs::File::open(path) else {
+                return SaveTargetPolicy::DirectSaveAs;
+            };
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            classify_mol2_reader(&mut reader)
+        }
+        "cif" | "mmcif" => {
+            let Ok(bytes) = std::fs::read(path) else {
+                return SaveTargetPolicy::DirectSaveAs;
+            };
+            classify_cif(&String::from_utf8_lossy(&bytes), loaded_atom_count)
+        }
+        "com" | "gjf" | "inp" | "gau" => {
+            let Ok(bytes) = std::fs::read(path) else {
+                return SaveTargetPolicy::DirectSaveAs;
+            };
+            match gaussian_input::count_coordinate_blocks(&String::from_utf8_lossy(&bytes)) {
+                0 => SaveTargetPolicy::DirectSaveAs,
+                1 => SaveTargetPolicy::InPlaceSingleSet,
+                _ => SaveTargetPolicy::MultiSetWarnSaveAs,
+            }
+        }
         _ => SaveTargetPolicy::DirectSaveAs,
     }
 }
 
 pub(crate) type FileFingerprint = (u64, u128);
 
+const FNV1A_128_OFFSET: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+const FNV1A_128_PRIME: u128 = 0x0000000001000000_000000000000013b;
+
 pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> FileFingerprint {
-    let mut h: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+    let mut h = FNV1A_128_OFFSET;
     for &b in bytes {
         h ^= u128::from(b);
-        h = h.wrapping_mul(0x0000000001000000_000000000000013b);
+        h = h.wrapping_mul(FNV1A_128_PRIME);
     }
     (bytes.len() as u64, h)
 }
 
+pub(crate) fn fingerprint_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<FileFingerprint> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_len = 0u64;
+    let mut h = FNV1A_128_OFFSET;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_len += n as u64;
+        for &b in &buf[..n] {
+            h ^= u128::from(b);
+            h = h.wrapping_mul(FNV1A_128_PRIME);
+        }
+    }
+    Ok((total_len, h))
+}
+
 pub(crate) fn fingerprint_file(path: &Path) -> Option<FileFingerprint> {
-    std::fs::read(path).ok().map(|b| fingerprint_bytes(&b))
+    let mut file = std::fs::File::open(path).ok()?;
+    fingerprint_reader(&mut file).ok()
 }
 
 pub(crate) enum SpliceOutcome {
@@ -196,22 +249,51 @@ pub(crate) fn splice_coordinates_in_file(
 // 1. XYZ
 // ---------------------------------------------------------------------------
 
-fn classify_xyz(src: &str) -> SaveTargetPolicy {
-    let lines = lines_with_offsets(src);
-    let Some(first_idx) = lines.iter().position(|l| !l.text.trim().is_empty()) else {
-        return SaveTargetPolicy::DirectSaveAs;
+fn classify_xyz_reader<R: std::io::BufRead>(reader: &mut R) -> SaveTargetPolicy {
+    let mut raw = Vec::with_capacity(256);
+    let n = loop {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if read == 0 {
+            return SaveTargetPolicy::DirectSaveAs;
+        }
+        let s = String::from_utf8_lossy(&raw);
+        let t = s.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(count) = t.parse::<usize>() else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if count == 0 {
+            return SaveTargetPolicy::DirectSaveAs;
+        }
+        break count;
     };
-    let Ok(n) = lines[first_idx].text.trim().parse::<usize>() else {
-        return SaveTargetPolicy::DirectSaveAs;
-    };
-    if n == 0 || first_idx + 1 + n >= lines.len() {
-        return SaveTargetPolicy::DirectSaveAs;
+    // Skip comment line + n atom lines of frame 1
+    for _ in 0..=n {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if read == 0 {
+            return SaveTargetPolicy::DirectSaveAs;
+        }
     }
-    let after = &lines[first_idx + 2 + n..];
-    if after.iter().any(|l| !l.text.trim().is_empty()) {
-        SaveTargetPolicy::MultiSetWarnSaveAs
-    } else {
-        SaveTargetPolicy::InPlaceSingleSet
+    // Stop immediately on the first non-empty line after frame 1
+    loop {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if read == 0 {
+            return SaveTargetPolicy::InPlaceSingleSet;
+        }
+        if !String::from_utf8_lossy(&raw).trim().is_empty() {
+            return SaveTargetPolicy::MultiSetWarnSaveAs;
+        }
     }
 }
 
@@ -295,18 +377,34 @@ fn splice_xyz(src: &str, atoms: &[Atom], origin: [f32; 3]) -> Option<String> {
 // 2. PDB / ENT
 // ---------------------------------------------------------------------------
 
-fn classify_pdb(src: &str) -> SaveTargetPolicy {
+fn classify_pdb_reader<R: std::io::BufRead>(reader: &mut R) -> SaveTargetPolicy {
+    let mut raw = Vec::with_capacity(128);
     let mut saw_atoms = false;
     let mut ended_first_model = false;
-    for l in src.lines() {
-        if l.starts_with("ENDMDL") || (l.trim() == "END" && saw_atoms) {
+    loop {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if read == 0 {
+            break;
+        }
+        let mut slice = raw.as_slice();
+        if let Some(s) = slice.strip_suffix(b"\n") {
+            slice = s;
+        }
+        if let Some(s) = slice.strip_suffix(b"\r") {
+            slice = s;
+        }
+        if slice.starts_with(b"ENDMDL") || (slice.trim_ascii() == b"END" && saw_atoms) {
             ended_first_model = true;
             continue;
         }
-        if l.starts_with("ATOM") || l.starts_with("HETATM") {
+        if slice.starts_with(b"ATOM") || slice.starts_with(b"HETATM") {
             if ended_first_model {
                 return SaveTargetPolicy::MultiSetWarnSaveAs;
             }
+            let l = String::from_utf8_lossy(slice);
             if !matches!(l.get(16..17), Some(" " | "A" | "1") | None) {
                 return SaveTargetPolicy::MultiSetWarnSaveAs;
             }
@@ -318,6 +416,10 @@ fn classify_pdb(src: &str) -> SaveTargetPolicy {
     } else {
         SaveTargetPolicy::DirectSaveAs
     }
+}
+
+fn classify_pdb(src: &str) -> SaveTargetPolicy {
+    classify_pdb_reader(&mut std::io::Cursor::new(src.as_bytes()))
 }
 
 fn splice_pdb(src: &str, atoms: &[Atom], origin: [f32; 3]) -> Option<String> {
@@ -385,27 +487,64 @@ fn splice_pdb(src: &str, atoms: &[Atom], origin: [f32; 3]) -> Option<String> {
 // 3. GRO
 // ---------------------------------------------------------------------------
 
-fn classify_gro(src: &str) -> SaveTargetPolicy {
-    let lines = lines_with_offsets(src);
-    if lines.len() < 3 {
-        return SaveTargetPolicy::DirectSaveAs;
-    }
-    let Ok(n) = lines[1].text.trim().parse::<usize>() else {
+fn classify_gro_reader<R: std::io::BufRead>(reader: &mut R) -> SaveTargetPolicy {
+    let mut raw = Vec::with_capacity(256);
+    // Line 0: title
+    let Ok(r0) = reader.read_until(b'\n', &mut raw) else {
         return SaveTargetPolicy::DirectSaveAs;
     };
-    if n == 0 || lines.len() < 2 + n {
+    if r0 == 0 {
         return SaveTargetPolicy::DirectSaveAs;
     }
-    // Frame 1 consumes title (0), count (1), atoms (2..2+n), and optional box line (2+n)
-    let after_first = (3 + n).min(lines.len());
-    if lines[after_first..]
-        .iter()
-        .any(|l| !l.text.trim().is_empty())
-    {
-        SaveTargetPolicy::MultiSetWarnSaveAs
-    } else {
-        SaveTargetPolicy::InPlaceSingleSet
+    // Line 1: atom count
+    raw.clear();
+    let Ok(r1) = reader.read_until(b'\n', &mut raw) else {
+        return SaveTargetPolicy::DirectSaveAs;
+    };
+    if r1 == 0 {
+        return SaveTargetPolicy::DirectSaveAs;
     }
+    let Ok(n) = String::from_utf8_lossy(&raw).trim().parse::<usize>() else {
+        return SaveTargetPolicy::DirectSaveAs;
+    };
+    if n == 0 {
+        return SaveTargetPolicy::DirectSaveAs;
+    }
+    // Lines 2..2+n: atom records
+    for _ in 0..n {
+        raw.clear();
+        let Ok(rn) = reader.read_until(b'\n', &mut raw) else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if rn == 0 {
+            return SaveTargetPolicy::DirectSaveAs;
+        }
+    }
+    // Line 2+n: optional box vector line
+    raw.clear();
+    let Ok(rbox) = reader.read_until(b'\n', &mut raw) else {
+        return SaveTargetPolicy::DirectSaveAs;
+    };
+    if rbox == 0 {
+        return SaveTargetPolicy::InPlaceSingleSet;
+    }
+    // Stop immediately on the first non-empty line after frame 1
+    loop {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if read == 0 {
+            return SaveTargetPolicy::InPlaceSingleSet;
+        }
+        if !String::from_utf8_lossy(&raw).trim().is_empty() {
+            return SaveTargetPolicy::MultiSetWarnSaveAs;
+        }
+    }
+}
+
+fn classify_gro(src: &str) -> SaveTargetPolicy {
+    classify_gro_reader(&mut std::io::Cursor::new(src.as_bytes()))
 }
 
 fn splice_gro(src: &str, atoms: &[Atom], origin: [f32; 3]) -> Option<String> {
@@ -619,16 +758,33 @@ fn splice_mol(src: &str, atoms: &[Atom], origin: [f32; 3]) -> Option<String> {
 // 5. Tripos MOL2
 // ---------------------------------------------------------------------------
 
-fn classify_mol2(src: &str) -> SaveTargetPolicy {
-    let mol_count = src
-        .lines()
-        .filter(|l| l.trim().eq_ignore_ascii_case("@<TRIPOS>MOLECULE"))
-        .count();
+fn classify_mol2_reader<R: std::io::BufRead>(reader: &mut R) -> SaveTargetPolicy {
+    let mut raw = Vec::with_capacity(128);
+    let mut mol_count = 0usize;
+    loop {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            return SaveTargetPolicy::DirectSaveAs;
+        };
+        if read == 0 {
+            break;
+        }
+        if raw.trim_ascii().eq_ignore_ascii_case(b"@<TRIPOS>MOLECULE") {
+            mol_count += 1;
+            if mol_count > 1 {
+                return SaveTargetPolicy::MultiSetWarnSaveAs;
+            }
+        }
+    }
     match mol_count {
         0 => SaveTargetPolicy::DirectSaveAs,
         1 => SaveTargetPolicy::InPlaceSingleSet,
         _ => SaveTargetPolicy::MultiSetWarnSaveAs,
     }
+}
+
+fn classify_mol2(src: &str) -> SaveTargetPolicy {
+    classify_mol2_reader(&mut std::io::Cursor::new(src.as_bytes()))
 }
 
 fn splice_mol2(src: &str, atoms: &[Atom], origin: [f32; 3]) -> Option<String> {
@@ -1135,4 +1291,87 @@ fn splice_poscar(src: &str, atoms: &[Atom], origin: [f32; 3]) -> Option<String> 
 
     out.push_str(&rem[coord_lines[n - 1].next_start..]);
     Some(out)
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Read};
+
+    /// Simulates a multi-gigabyte trajectory stream whose prefix holds frame 1 + the header of
+    /// frame 2; reading past the prefix panics to prove O(frame_1) early-exit without whole-file scans.
+    struct PanickingTailReader<'a> {
+        prefix: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> PanickingTailReader<'a> {
+        fn new(prefix: &'a str) -> Self {
+            Self {
+                prefix: prefix.as_bytes(),
+                pos: 0,
+            }
+        }
+    }
+
+    impl Read for PanickingTailReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.prefix.len() {
+                panic!("whole-file scan detected: classifier read past frame-2 header into multi-GB tail");
+            }
+            let avail = &self.prefix[self.pos..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn streaming_classifiers_stop_at_frame_two_without_reading_large_trajectory_tail() {
+        let mut xyz_r = BufReader::with_capacity(
+            64,
+            PanickingTailReader::new("2\nframe 1\nH 0 0 0\nH 0 0 0.74\n2\nframe 2\n"),
+        );
+        assert_eq!(classify_xyz_reader(&mut xyz_r), SaveTargetPolicy::MultiSetWarnSaveAs);
+
+        let mut gro_r = BufReader::with_capacity(
+            64,
+            PanickingTailReader::new(
+                "frame 1\n    1\n    1MOL      H    1   0.000   0.000   0.000\n   1.0 1.0 1.0\nframe 2\n",
+            ),
+        );
+        assert_eq!(classify_gro_reader(&mut gro_r), SaveTargetPolicy::MultiSetWarnSaveAs);
+
+        let mut pdb_r = BufReader::with_capacity(
+            64,
+            PanickingTailReader::new(
+                "MODEL        1\nATOM      1  H   MOL A   1       0.000   0.000   0.000  1.00  0.00           H\nENDMDL\nMODEL        2\nATOM      1  H   MOL A   1       0.500   0.000   0.000  1.00  0.00           H\n",
+            ),
+        );
+        assert_eq!(classify_pdb_reader(&mut pdb_r), SaveTargetPolicy::MultiSetWarnSaveAs);
+
+        let mut mol2_r = BufReader::with_capacity(
+            64,
+            PanickingTailReader::new(
+                "@<TRIPOS>MOLECULE\nM1\n1 0 0 0 0\nSMALL\nNO_CHARGES\n\n@<TRIPOS>ATOM\n1 H1 0 0 0 H 1 M1 0.0\n@<TRIPOS>MOLECULE\nM2\n",
+            ),
+        );
+        assert_eq!(classify_mol2_reader(&mut mol2_r), SaveTargetPolicy::MultiSetWarnSaveAs);
+
+        let mut sdf_r = BufReader::with_capacity(
+            64,
+            PanickingTailReader::new(
+                "M1\n  CMDView\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\n    0.0 0.0 0.0 H   0  0\nM  END\n$$$$\nM2\n",
+            ),
+        );
+        assert_eq!(mol::count_mol_records_reader(&mut sdf_r, Some(2)), 2);
+
+        // Multi-chunk (> 64 KB) streaming fingerprint matches fingerprint_bytes identically
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let streamed_fp = fingerprint_reader(&mut std::io::Cursor::new(&payload)).unwrap();
+        assert_eq!(streamed_fp, fingerprint_bytes(&payload));
+    }
 }

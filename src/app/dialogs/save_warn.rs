@@ -38,6 +38,11 @@ impl App {
             .as_ref()
             .and_then(|t| t.range.map(|r| r.total_frames))
             .or_else(|| self.traj.trajectory.as_ref().map(Trajectory::len))
+            .or_else(|| {
+                let p = self.mol.source_path.as_deref()?;
+                matches!(crate::io::formats::format_id(p).as_str(), "mol" | "sdf")
+                    .then(|| crate::io::formats::mol::count_mol_records(p))
+            })
             .unwrap_or(self.mol.source_record_count)
             .max(2);
         let frame_1based = if self.traj.trajectory.is_some() {

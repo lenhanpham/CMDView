@@ -35,14 +35,43 @@ pub(crate) fn mol(text: &str) -> Option<Structure> {
 }
 
 pub(crate) fn count_mol_records(path: &std::path::Path) -> usize {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return 0;
     };
-    let text = String::from_utf8_lossy(&bytes);
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    count_mol_records_reader(&mut reader, None)
+}
+
+pub(crate) fn count_mol_records_up_to(path: &std::path::Path, limit: usize) -> usize {
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    count_mol_records_reader(&mut reader, Some(limit))
+}
+
+pub(crate) fn count_mol_records_reader<R: std::io::BufRead>(
+    reader: &mut R,
+    limit: Option<usize>,
+) -> usize {
+    let mut raw = Vec::with_capacity(256);
     let mut ctabs = 0usize;
     let mut just_closed_v30 = false;
-    for l in text.lines() {
-        match l.trim() {
+    let mut saw_sep = false;
+    let mut records_by_sep = 0usize;
+    let mut content_after_sep = false;
+
+    loop {
+        raw.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut raw) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let t = line.trim();
+        match t {
             "M  V30 END CTAB" => {
                 ctabs += 1;
                 just_closed_v30 = true;
@@ -57,21 +86,20 @@ pub(crate) fn count_mol_records(path: &std::path::Path) -> usize {
             "" => {}
             _ => just_closed_v30 = false,
         }
-    }
-    if ctabs >= 2 {
-        return ctabs;
-    }
-    let mut saw_sep = false;
-    let mut records_by_sep = 0usize;
-    for l in text.lines() {
-        let t = l.trim();
         if t == "$$$$" {
             records_by_sep += 1;
             saw_sep = true;
+            content_after_sep = false;
         } else if saw_sep && !t.is_empty() {
-            return records_by_sep + 1;
+            content_after_sep = true;
+        }
+        let current = ctabs.max(records_by_sep + usize::from(content_after_sep));
+        if let Some(lim) = limit
+            && current >= lim
+        {
+            return current;
         }
     }
-    ctabs.max(records_by_sep)
+    ctabs.max(records_by_sep + usize::from(content_after_sep))
 }
 
