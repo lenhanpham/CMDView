@@ -104,31 +104,20 @@ jobs:
           echo "Using binary name: $BINARY_NAME"
 
           SRC="target/${{ matrix.target }}/release/${BINARY_NAME}${BINARY_EXT}"
-          STAGING_DIR="staging"
-          STAGED_BIN="${STAGING_DIR}/${BINARY_NAME}${BINARY_EXT}"
-          ARCHIVE="artifacts/${BINARY_NAME}-${{ matrix.target }}.zip"
+          DEST="artifacts/${BINARY_NAME}-${{ matrix.target }}${BINARY_EXT}"
 
-          rm -rf "$STAGING_DIR" artifacts
-          mkdir -p "$STAGING_DIR" artifacts
+          mkdir -p artifacts
 
-          if [ ! -f "$SRC" ]; then
+          if [ -f "$SRC" ]; then
+            cp "$SRC" "$DEST"
+            if [[ "${{ matrix.binary_ext }}" == "" ]]; then
+              chmod +x "$DEST"
+            fi
+            echo "Successfully built: $DEST"
+          else
             echo "Expected binary not found at $SRC!"
             exit 1
           fi
-
-          cp "$SRC" "$STAGED_BIN"
-          if [[ "${{ matrix.binary_ext }}" == "" ]]; then
-            chmod +x "$STAGED_BIN"
-          fi
-
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            pwsh -NoProfile -Command "Compress-Archive -Path '$STAGED_BIN' -DestinationPath '$ARCHIVE' -CompressionLevel Optimal -Force"
-          else
-            (cd "$STAGING_DIR" && zip -9 "../$ARCHIVE" "${BINARY_NAME}${BINARY_EXT}")
-          fi
-
-          ls -lh "$ARCHIVE"
-          echo "Successfully packaged: $ARCHIVE"
         env:
           BINARY_EXT: ${{ matrix.binary_ext }}
 
@@ -136,8 +125,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.target }}
-          path: artifacts/*.zip
-          compression-level: 0
+          path: artifacts/*
           if-no-files-found: error
 
   publish-release:
@@ -155,6 +143,20 @@ jobs:
       - name: Show downloaded assets
         run: ls -lh release-artifacts
 
+      - name: Zip release binaries
+        run: |
+          mkdir -p release-zips
+          for file in release-artifacts/*; do
+            [ -f "$file" ] || continue
+            name=$(basename "$file")
+            base="${name%.exe}"
+            if [[ "$name" != *.exe ]]; then
+              chmod +x "$file"
+            fi
+            (cd release-artifacts && zip -9 "../release-zips/${base}.zip" "$name")
+          done
+          ls -lh release-zips
+
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -162,5 +164,5 @@ jobs:
           name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_name || github.ref_name }}
           body: ${{ github.event_name == 'workflow_dispatch' && inputs.release_notes || format('Release {0}', github.ref_name) }}
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
-          files: release-artifacts/*.zip
+          files: release-zips/*.zip
           fail_on_unmatched_files: true
