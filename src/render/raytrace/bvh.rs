@@ -595,7 +595,9 @@ pub(crate) struct RayHit {
     pub(crate) normal: [f32; 3],
     pub(crate) albedo: [f32; 3],
     pub(crate) mat_id: u32,
-    pub(crate) opacity: f32,
+    /// `0` = sphere, `1` = cylinder barrel, `2` = cylinder end-cap, `3` = surface triangle
+    pub(crate) prim_kind: u32,
+    pub(crate) prim_idx: u32,
 }
 
 #[inline]
@@ -612,8 +614,25 @@ pub(crate) fn intersect_aabb(ro: [f32; 3], inv_rd: [f32; 3], bmin: [f32; 3], bma
 }
 
 impl RtScene {
-    /// Closest-hit BVH traversal for primary and bounce rays.
-    pub(crate) fn intersect(&self, ro: [f32; 3], rd: [f32; 3], t_min: f32, mut t_max: f32) -> Option<RayHit> {
+    /// Closest-hit BVH traversal over all primitives (spheres, cylinders, and volumetric surface triangles).
+    pub(crate) fn intersect(&self, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
+        self.intersect_filtered(ro, rd, t_min, t_max, true)
+    }
+
+    /// Closest-hit BVH traversal over solid molecular geometry only (atoms, bonds, arrows, unit cell),
+    /// excluding volumetric field surface triangles (`kind == 2`).
+    pub(crate) fn intersect_atoms_only(&self, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
+        self.intersect_filtered(ro, rd, t_min, t_max, false)
+    }
+
+    fn intersect_filtered(
+        &self,
+        ro: [f32; 3],
+        rd: [f32; 3],
+        t_min: f32,
+        mut t_max: f32,
+        include_surfaces: bool,
+    ) -> Option<RayHit> {
         if self.prims.is_empty() {
             return None;
         }
@@ -637,6 +656,9 @@ impl RtScene {
             if node.count > 0 {
                 let first = node.left_or_first as usize;
                 for p in &self.prims[first..first + node.count as usize] {
+                    if !include_surfaces && p.kind == 2 {
+                        continue;
+                    }
                     if let Some(hit) = self.intersect_prim(*p, ro, rd, t_min, t_max) {
                         t_max = hit.t;
                         best = Some(hit);
@@ -659,17 +681,10 @@ impl RtScene {
         best
     }
 
-    /// Any-hit shadow occlusion test (returns transmittance in `[0, 1]`, allowing semi-transparent surfaces).
-    /// `seen_lobe_mask` tracks 3D surface lobes (`0..31`) already attenuated so a closed translucent lobe
-    /// attenuates a shadow ray once instead of twice across entry and exit walls.
-    pub(crate) fn shadow_transmittance_masked(
-        &self,
-        ro: [f32; 3],
-        rd: [f32; 3],
-        t_min: f32,
-        t_max: f32,
-        mut seen_lobe_mask: u32,
-    ) -> f32 {
+    /// Any-hit shadow occlusion test against solid molecular geometry (`kind != 2`).
+    /// Volumetric field isosurfaces (orbitals, density, ESP) never cast artificial tent shadows onto atoms or bonds,
+    /// matching Live GPU shadow-map behavior.
+    pub(crate) fn shadow_transmittance(&self, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> f32 {
         if self.prims.is_empty() {
             return 1.0;
         }
@@ -683,7 +698,6 @@ impl RtScene {
         stack[sp] = 0;
         sp += 1;
 
-        let mut trans = 1.0f32;
         while sp > 0 {
             sp -= 1;
             let node = &self.nodes[stack[sp] as usize];
@@ -693,26 +707,11 @@ impl RtScene {
             if node.count > 0 {
                 let first = node.left_or_first as usize;
                 for p in &self.prims[first..first + node.count as usize] {
-                    if let Some(hit) = self.intersect_prim(*p, ro, rd, t_min, t_max) {
-                        if hit.mat_id >= 100 {
-                            let lobe_id = ((hit.mat_id - 100) >> 4) & 31;
-                            let bit = 1u32 << lobe_id;
-                            if (seen_lobe_mask & bit) != 0 {
-                                continue;
-                            }
-                            if hit.opacity >= 0.995 {
-                                return 0.0;
-                            }
-                            seen_lobe_mask |= bit;
-                            trans *= 1.0 - hit.opacity * 0.55;
-                        } else if hit.opacity >= 0.995 {
-                            return 0.0;
-                        } else {
-                            trans *= 1.0 - hit.opacity * 0.75;
-                        }
-                        if trans < 0.02 {
-                            return 0.0;
-                        }
+                    if p.kind == 2 {
+                        continue;
+                    }
+                    if self.intersect_prim(*p, ro, rd, t_min, t_max).is_some() {
+                        return 0.0;
                     }
                 }
             } else {
@@ -725,23 +724,19 @@ impl RtScene {
                 }
             }
         }
-        trans
-    }
-
-    pub(crate) fn shadow_transmittance(&self, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> f32 {
-        self.shadow_transmittance_masked(ro, rd, t_min, t_max, 0)
+        1.0
     }
 
     fn intersect_prim(&self, p: PrimRef, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
         match p.kind {
-            0 => intersect_sphere(&self.spheres[p.index as usize], ro, rd, t_min, t_max),
-            1 => intersect_cylinder(&self.cylinders[p.index as usize], ro, rd, t_min, t_max),
-            _ => intersect_triangle(&self.triangles[p.index as usize], ro, rd, t_min, t_max),
+            0 => intersect_sphere(&self.spheres[p.index as usize], p.index, ro, rd, t_min, t_max),
+            1 => intersect_cylinder(&self.cylinders[p.index as usize], p.index, ro, rd, t_min, t_max),
+            _ => intersect_triangle(&self.triangles[p.index as usize], p.index, ro, rd, t_min, t_max),
         }
     }
 }
 
-fn intersect_sphere(s: &RtSphere, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
+fn intersect_sphere(s: &RtSphere, prim_idx: u32, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
     let oc = sub(ro, s.pos);
     let b = dot(oc, rd);
     let c = dot(oc, oc) - s.radius * s.radius;
@@ -760,10 +755,10 @@ fn intersect_sphere(s: &RtSphere, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max:
     let pos = [ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t];
     let inv_r = 1.0 / s.radius;
     let normal = [(pos[0] - s.pos[0]) * inv_r, (pos[1] - s.pos[1]) * inv_r, (pos[2] - s.pos[2]) * inv_r];
-    Some(RayHit { t, pos, normal, albedo: s.color, mat_id: s.mat_id, opacity: 1.0 })
+    Some(RayHit { t, pos, normal, albedo: s.color, mat_id: s.mat_id, prim_kind: 0, prim_idx })
 }
 
-fn intersect_cylinder(cy: &RtCylinder, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
+fn intersect_cylinder(cy: &RtCylinder, prim_idx: u32, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
     let ba = sub(cy.b, cy.a);
     let baba = dot(ba, ba);
     if baba < 1e-8 {
@@ -778,7 +773,6 @@ fn intersect_cylinder(cy: &RtCylinder, ro: [f32; 3], rd: [f32; 3], t_min: f32, t
 
     // Cone taper (flags bit 0) vs straight capped cylinder
     let (a_q, b_q, c_q) = if (cy.flags & 1) != 0 {
-        // Approximate tapered arrowhead as capsule/cylinder with 0.6x radius for fast clean hit
         let r2 = (r * 0.65) * (r * 0.65);
         (
             baba - bard * bard,
@@ -806,7 +800,7 @@ fn intersect_cylinder(cy: &RtCylinder, ro: [f32; 3], rd: [f32; 3], t_min: f32, t
                 let nl = len(n_raw).max(1e-6);
                 let normal = [n_raw[0] / nl, n_raw[1] / nl, n_raw[2] / nl];
                 let albedo = if frac < 0.5 { cy.color_a } else { cy.color_b };
-                return Some(RayHit { t, pos, normal, albedo, mat_id: cy.mat_id, opacity: 1.0 });
+                return Some(RayHit { t, pos, normal, albedo, mat_id: cy.mat_id, prim_kind: 1, prim_idx });
             }
         }
         // Flat end caps
@@ -819,14 +813,14 @@ fn intersect_cylinder(cy: &RtCylinder, ro: [f32; 3], rd: [f32; 3], t_min: f32, t
                 let sign = if y <= 0.0 { -1.0 } else { 1.0 };
                 let normal = [ba[0] / bl * sign, ba[1] / bl * sign, ba[2] / bl * sign];
                 let albedo = if y <= 0.0 { cy.color_a } else { cy.color_b };
-                return Some(RayHit { t: t_cap, pos, normal, albedo, mat_id: cy.mat_id, opacity: 1.0 });
+                return Some(RayHit { t: t_cap, pos, normal, albedo, mat_id: cy.mat_id, prim_kind: 2, prim_idx });
             }
         }
     }
     None
 }
 
-fn intersect_triangle(tr: &RtTriangle, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
+fn intersect_triangle(tr: &RtTriangle, prim_idx: u32, ro: [f32; 3], rd: [f32; 3], t_min: f32, t_max: f32) -> Option<RayHit> {
     let v0 = [tr.v0_op[0], tr.v0_op[1], tr.v0_op[2]];
     let v1 = [tr.v1_mat[0], tr.v1_mat[1], tr.v1_mat[2]];
     let v2 = [tr.v2_pad[0], tr.v2_pad[1], tr.v2_pad[2]];
@@ -886,7 +880,8 @@ fn intersect_triangle(tr: &RtTriangle, ro: [f32; 3], rd: [f32; 3], t_min: f32, t
         normal,
         albedo,
         mat_id: tr.v1_mat[3] as u32,
-        opacity: tr.v0_op[3],
+        prim_kind: 3,
+        prim_idx,
     })
 }
 

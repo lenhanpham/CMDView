@@ -1465,6 +1465,259 @@ fn path_tracer_preserves_exact_bg_surface_appearance_and_zero_nan_speckles() {
 }
 
 #[test]
+fn path_tracer_atoms_inside_and_outside_orbitals_match_live_materials_without_dots_or_bands() {
+    use crate::app::tests::load_xyz;
+    use crate::render::material::{LightPreset, MaterialPreset, RenderSettings};
+    use crate::render::mesh_raster::{MeshMaterial, OutlineSpec};
+    use crate::render::raytrace::bvh::RtScene;
+    use crate::render::raytrace::cpu_tracer::trace_cpu;
+    use crate::render::raytrace::PathTraceConfig;
+    use crate::render::scene::SurfaceDraw;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    // Reproduce NbSi3 nodal-plane geometry (`homo-.cub`):
+    // - Left Si at (-1.8, 0.0, 0.0): completely outside both orbital lobes
+    // - Top Si at (-0.1, +1.1, 0.0): enclosed inside top blue (+) closed lobe
+    // - Bottom Si at (-0.1, -1.1, 0.0): enclosed inside bottom pink (-) closed lobe
+    // - Right Nb at (+1.5, 0.0, 0.0): straddles the nodal gap y in [-0.14, +0.14] with its
+    //   equatorial strip exposed and its top/bottom caps enclosed inside the +/- closed lobes.
+    let mut app = load_xyz(
+        "4\n\nSi -1.8 0.0 0.0\nSi -0.1 1.1 0.0\nSi -0.1 -1.1 0.0\nNb 1.5 0.0 0.0\n",
+    );
+    app.mol.atoms[0].p = [-1.8, 0.0, 0.0];
+    app.mol.atoms[1].p = [-0.1, 1.1, 0.0];
+    app.mol.atoms[2].p = [-0.1, -1.1, 0.0];
+    app.mol.atoms[3].p = [1.5, 0.0, 0.0];
+    app.view.size = 3.2;
+    app.scene_cache.revs.geometry += 1;
+    app.scene_cache.revs.topology += 1;
+    app.view.show_menu = false;
+    app.view.axes = false;
+    app.render_settings = RenderSettings::default();
+
+    // Closed 6-face box mesh helper so every ray leaving an enclosed atom pierces the mesh in all 3D directions
+    let make_closed_box = |x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32| {
+        let p = [
+            [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], // front
+            [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], // back
+        ];
+        let n = [
+            [-0.577f32, -0.577, 0.577], [0.577, -0.577, 0.577], [0.577, 0.577, 0.577], [-0.577, 0.577, 0.577],
+            [-0.577, -0.577, -0.577], [0.577, -0.577, -0.577], [0.577, 0.577, -0.577], [-0.577, 0.577, -0.577],
+        ];
+        let t = [
+            [0u32, 1, 2], [0, 2, 3], // front (+z)
+            [5, 4, 7], [5, 7, 6], // back (-z)
+            [4, 0, 3], [4, 3, 7], // left (-x)
+            [1, 5, 6], [1, 6, 2], // right (+x)
+            [3, 2, 6], [3, 6, 7], // top (+y)
+            [4, 5, 1], [4, 1, 0], // bottom (-y)
+        ];
+        (p, n, t)
+    };
+
+    let (pos_p, nrm_p, tri_p) = make_closed_box(-0.9, 2.4, 0.14, 2.0, -0.95, 0.95);
+    let (pos_m, nrm_m, tri_m) = make_closed_box(-0.9, 2.4, -2.0, -0.14, -0.95, 0.95);
+    let col_pos = [0x93b5e1u32];
+    let col_neg = [0xe2a8a8u32];
+    let surf_mat = MeshMaterial {
+        opacity: 0.82,
+        ambient: 0.32,
+        diffuse: 0.68,
+        specular: 0.35,
+        shininess: 12.0,
+        rim_strength: 0.15,
+        cel_bands: 0,
+        flat_shading: false,
+        all_layers: false,
+        mesh_overlay: false,
+        surface_id: 0,
+    };
+    let draws = [
+        SurfaceDraw {
+            pos: &pos_p,
+            nrm: &nrm_p,
+            tri: &tri_p,
+            colors: &col_pos,
+            material: surf_mat,
+            outline: OutlineSpec::default(),
+            wireframe: false,
+            dots: false,
+        },
+        SurfaceDraw {
+            pos: &pos_m,
+            nrm: &nrm_m,
+            tri: &tri_m,
+            colors: &col_neg,
+            material: surf_mat,
+            outline: OutlineSpec::default(),
+            wireframe: false,
+            dots: false,
+        },
+    ];
+
+    let (w, h) = (128u32, 128u32);
+    app.sync_scene_cache(true);
+    let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+    let (k, pan_x, pan_y) = cam.ortho_params();
+    let world_to_px = |wx: f32, wy: f32| -> (usize, usize) {
+        let sx = ((w as f32 * 0.5 + pan_x) + wx * k).round() as usize;
+        let sy = ((h as f32 * 0.5 + pan_y) - wy * k).round() as usize;
+        (sx.min(w as usize - 1), sy.min(h as usize - 1))
+    };
+
+    let rt_no_surf = RtScene::from_frame(&app.build_frame(cam, &[], None));
+    let rt_with_surf = RtScene::from_frame(&app.build_frame(cam, &draws, None));
+
+    let done = AtomicUsize::new(0);
+    let cancel = AtomicBool::new(false);
+
+    // --- Case 1: Default Live settings (`Headlight + Plastic`, `!uses_pbr()`) ---
+    let cfg_default = PathTraceConfig {
+        width: w,
+        height: h,
+        samples: 16,
+        max_bounces: 3,
+        transparent_bg: false,
+        dof_aperture: 0.0,
+        dof_focus_dist: 0.0,
+        camera: cam,
+        look: RenderSettings::default(),
+    };
+    let cpu_def_no = trace_cpu(&rt_no_surf, &cfg_default, &done, &cancel).unwrap();
+    let cpu_def_ws = trace_cpu(&rt_with_surf, &cfg_default, &done, &cancel).unwrap();
+
+    let (nb_eq_x, nb_eq_y) = world_to_px(1.5, 0.0);
+    let (si_left_x, si_left_y) = world_to_px(-1.8, 0.0);
+    let (si_top_x, si_top_y) = world_to_px(-0.1, 1.1);
+
+    let verify_default = |label: &str, img_no: &[[f32; 4]], img_ws: &[[f32; 4]]| {
+        // 1a) Exposed Nb equatorial strip (in nodal gap between lobes) & left Si atom must NOT be
+        //     darkened or tinted by orbital shadows or orbital reflections when orbitals are shown
+        for &(tag, px_x, px_y) in &[
+            ("Nb equatorial strip", nb_eq_x, nb_eq_y),
+            ("Left Si center", si_left_x, si_left_y),
+            ("Left Si right side", si_left_x + 5, si_left_y),
+        ] {
+            let a = img_no[px_y * w as usize + px_x];
+            let b = img_ws[px_y * w as usize + px_x];
+            let d = (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+            assert!(
+                d < 0.01,
+                "{label}: {tag} ({px_x},{px_y}) changed when orbitals added ({a:?} vs {b:?}, diff={d})"
+            );
+        }
+        // 1b) Default Headlight sphere center must match Live Headlight sphere shading (no ACES graying or 2nd bullseye)
+        //     At sphere center (nx=0, ny=0): light = 0.35^2 + 0.35^2 = 0.245, gloss = 0, factor = 1.25 - 0.4*0.245 = 1.152.
+        //     Upper-left (-0.35*r, +0.35*r) must be brighter than center, and lower-right (+0.35*r, -0.35*r) dimmer than center.
+        let p_c = img_ws[si_left_y * w as usize + si_left_x];
+        let p_ul = img_ws[(si_left_y - 3) * w as usize + (si_left_x - 3)];
+        let p_lr = img_ws[(si_left_y + 3) * w as usize + (si_left_x + 3)];
+        let lum = |p: [f32; 4]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+        assert!(
+            lum(p_ul) > lum(p_c) && lum(p_c) > lum(p_lr),
+            "{label}: default Headlight sphere should decrease smoothly from upper-left highlight ({p_ul:?}) -> center ({p_c:?}) -> lower-right ({p_lr:?})"
+        );
+        // 1c) Zero Monte Carlo speckle dots on smooth interior atom surface
+        let p_n1 = img_ws[nb_eq_y * w as usize + nb_eq_x];
+        let p_n2 = img_ws[nb_eq_y * w as usize + (nb_eq_x + 1)];
+        let step_nb = ((p_n1[0] - p_n2[0]).abs() + (p_n1[1] - p_n2[1]).abs() + (p_n1[2] - p_n2[2]).abs()) / 3.0;
+        assert!(
+            step_nb < 0.03,
+            "{label}: adjacent Nb equatorial pixels have speckle noise ({p_n1:?} vs {p_n2:?}, step={step_nb})"
+        );
+    };
+    verify_default("CPU Default", &cpu_def_no, &cpu_def_ws);
+
+    // --- Case 2: PBR Studio Lighting + Shadows (`uses_pbr() == true`, `Plastic` atoms) ---
+    let pbr_look = RenderSettings {
+        light_preset: LightPreset::StudioThreePoint,
+        atom_material: MaterialPreset::Plastic,
+        shadows: true,
+        ..RenderSettings::default()
+    };
+    let cfg_pbr = PathTraceConfig {
+        look: pbr_look,
+        ..cfg_default
+    };
+    let cpu_pbr_no = trace_cpu(&rt_no_surf, &cfg_pbr, &done, &cancel).unwrap();
+    let cpu_pbr_ws = trace_cpu(&rt_with_surf, &cfg_pbr, &done, &cancel).unwrap();
+
+    let verify_pbr = |label: &str, img_no: &[[f32; 4]], img_ws: &[[f32; 4]]| {
+        // 2a) Exposed Nb equatorial strip & left Si right side must NOT receive dark tent shadows or
+        //     blue/pink oval reflections from volumetric orbital lobes
+        for &(tag, px_x, px_y) in &[
+            ("PBR Nb equatorial strip", nb_eq_x, nb_eq_y),
+            ("PBR Left Si right side", si_left_x + 5, si_left_y),
+        ] {
+            let a = img_no[px_y * w as usize + px_x];
+            let b = img_ws[px_y * w as usize + px_x];
+            let d = (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+            assert!(
+                d < 0.015,
+                "{label}: {tag} darkened/tinted by orbital mesh ({a:?} vs {b:?}, diff={d})"
+            );
+        }
+        // 2b) Enclosed top Si atom (inside 0.82-opacity blue lobe) must stay brightly lit underneath
+        //     the translucent lobe rather than darkened by 50-72% orbital shadow + trapped GI
+        let top_with_lobe = img_ws[si_top_y * w as usize + si_top_x];
+        let top_atom_only = img_no[si_top_y * w as usize + si_top_x];
+        // Blue lobe pixel away from atom (`x = +0.7, y = +1.1`)
+        let (lobe_x, lobe_y) = world_to_px(0.7, 1.1);
+        let pure_lobe_over_white = img_ws[lobe_y * w as usize + lobe_x];
+        // Since pure_lobe_over_white = a*C_lobe + (1-a)*1.0 and top_with_lobe = a*C_lobe + (1-a)*top_atom_only,
+        // `pure_lobe_over_white - top_with_lobe` must be approximately `(1 - a) * (1.0 - top_atom_only)`!
+        let a_est = 0.82f32;
+        for ch in 0..3 {
+            let expected_diff = (1.0 - a_est) * (1.0 - top_atom_only[ch]);
+            let actual_diff = pure_lobe_over_white[ch] - top_with_lobe[ch];
+            assert!(
+                (actual_diff - expected_diff).abs() < 0.06,
+                "{label}: enclosed top Si ch={ch} was overly darkened inside lobe (lobe_white={pure_lobe_over_white:?}, top_with_lobe={top_with_lobe:?}, atom_only={top_atom_only:?})"
+            );
+        }
+        // 2c) Smooth highlight neighborhood on PBR Plastic sphere (no white stipple firefly dots)
+        let mut max_step = 0.0f32;
+        for dx in -2i32..2 {
+            let i0 = (si_left_y as i32 * w as i32 + si_left_x as i32 + dx) as usize;
+            let i1 = i0 + 1;
+            let s = ((img_no[i0][0] - img_no[i1][0]).abs()
+                + (img_no[i0][1] - img_no[i1][1]).abs()
+                + (img_no[i0][2] - img_no[i1][2]).abs())
+                / 3.0;
+            max_step = max_step.max(s);
+        }
+        assert!(
+            max_step < 0.08,
+            "{label}: PBR Plastic sphere has high pixel-to-pixel stipple noise (max_step={max_step})"
+        );
+    };
+    verify_pbr("CPU PBR", &cpu_pbr_no, &cpu_pbr_ws);
+
+    #[cfg(feature = "gpu")]
+    if let Some((device, queue, crate::gpu::probe::GpuTier::TierA)) =
+        crate::render::gpu::create_headless_device()
+    {
+        let run_gpu = |rt: &RtScene, c: PathTraceConfig| -> Vec<[f32; 4]> {
+            let mut job =
+                crate::render::gpu::pathtrace::GpuPathTraceJob::new(&device, &queue, rt, c)
+                    .expect("GpuPathTraceJob init");
+            while !job.is_done() {
+                job.step(&device, &queue).expect("GpuPathTraceJob step");
+            }
+            job.take_output()
+        };
+        let gpu_def_no = run_gpu(&rt_no_surf, cfg_default);
+        let gpu_def_ws = run_gpu(&rt_with_surf, cfg_default);
+        verify_default("GPU Default", &gpu_def_no, &gpu_def_ws);
+
+        let gpu_pbr_no = run_gpu(&rt_no_surf, cfg_pbr);
+        let gpu_pbr_ws = run_gpu(&rt_with_surf, cfg_pbr);
+        verify_pbr("GPU PBR", &gpu_pbr_no, &gpu_pbr_ws);
+    }
+}
+
+#[test]
 fn publication_export_modal_options_and_size_presets_work() {
     use crate::app::tests::load_xyz;
     use crate::render::raytrace::{PubRenderMode, PubSizePreset};

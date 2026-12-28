@@ -4,7 +4,7 @@ use crate::gpu::block_on::block_on;
 use crate::gpu::bytes::{as_bytes, slice_as_bytes, PodBytes};
 use crate::render::camera::Projection;
 use crate::render::gpu::buffers::{unpack_rgb, MaterialGpu};
-use crate::render::material::MaterialPreset;
+use crate::render::material::{LightPreset, MaterialPreset};
 use crate::render::raytrace::bvh::{
     BvhNode, PrimRef, RtCylinder, RtScene, RtSphere, RtSurfaceMat, RtTriangle, MAX_RT_SURFACE_MATS,
 };
@@ -374,8 +374,16 @@ fn build_pt_uniform(
     for (i, &sm) in scene_surf_mats.iter().take(MAX_RT_SURFACE_MATS).enumerate() {
         surf_mats[i] = sm;
     }
-    let surface_use_rig = cfg.look.uses_pbr() && cfg.look.surface_uses_pbr_lighting();
-    let mode_flags = (cfg.look.background.mode_code() & 0xff) | (u32::from(surface_use_rig) << 8);
+    let use_pbr = cfg.look.uses_pbr();
+    let surface_use_rig = use_pbr && cfg.look.surface_uses_pbr_lighting();
+    let cam_fixed = cfg.look.camera_fixed_lights;
+    let cast_shadows = cfg.look.shadows || cfg.look.light_preset != LightPreset::Headlight;
+    let mode_flags = (cfg.look.background.mode_code() & 0xff)
+        | (u32::from(surface_use_rig) << 8)
+        | (u32::from(use_pbr) << 9)
+        | (u32::from(cam_fixed) << 10)
+        | (u32::from(cast_shadows) << 11)
+        | (u32::from(cfg.look.ambient_occlusion) << 12);
 
     PathTraceUniform {
         cam_right: [r[0][0], r[0][1], r[0][2], k_ortho],
