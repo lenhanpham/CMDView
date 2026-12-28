@@ -1,6 +1,7 @@
 //! Đọc file cấu trúc đơn qua bảng đăng ký `LOADERS` (dễ mở rộng sang GRO, POSCAR/CONTCAR, ...).
 
 pub(crate) mod cif;
+pub(crate) mod gaussian_input;
 pub(crate) mod gro;
 pub(crate) mod mol;
 pub(crate) mod mol2;
@@ -70,6 +71,11 @@ fn load_mol2_path(path: &Path) -> Option<Structure> {
 fn load_cif_path(path: &Path) -> Option<Structure> {
     let bytes = std::fs::read(path).ok()?;
     validate_structure(cif::cif(&String::from_utf8_lossy(&bytes))?)
+}
+
+fn load_gaussian_input_path(path: &Path) -> Option<Structure> {
+    let bytes = std::fs::read(path).ok()?;
+    validate_structure(gaussian_input::gaussian_input(&String::from_utf8_lossy(&bytes))?)
 }
 
 fn load_qm_output_path(path: &Path) -> Option<Structure> {
@@ -163,6 +169,13 @@ pub(crate) const LOADERS: &[Loader] = &[
         field_source: None,
     },
     Loader {
+        label: "com, gjf, inp, gau",
+        matches: |id| matches!(id, "com" | "gjf" | "inp" | "gau"),
+        load: load_gaussian_input_path,
+        range_trajectory: None,
+        field_source: None,
+    },
+    Loader {
         label: "log, out",
         matches: |id| matches!(id, "log" | "out"),
         load: load_qm_output_path,
@@ -244,6 +257,10 @@ pub fn format_id(path: &Path) -> String {
                 | "mol2"
                 | "cif"
                 | "mmcif"
+                | "com"
+                | "gjf"
+                | "inp"
+                | "gau"
                 | "log"
                 | "out"
                 | "vasp"
@@ -300,6 +317,7 @@ pub fn parse(ext: &str, text: &str) -> Option<Structure> {
         "mol" | "sdf" => mol::mol(text),
         "mol2" => mol2::mol2(text),
         "cif" | "mmcif" => cif::cif(text),
+        "com" | "gjf" | "inp" | "gau" => gaussian_input::gaussian_input(text),
         "log" | "out" => {
             let bytes = text.as_bytes();
             let mut cur = Cursor::new(bytes);

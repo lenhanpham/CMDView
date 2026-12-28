@@ -176,7 +176,7 @@ impl App {
                 title: if has_atoms { "Save coordinates" } else { "Save (unavailable)" },
                 shortcut: if has_atoms { "E / Ctrl+S" } else { "" },
                 desc: if has_atoms {
-                    "Save geometry to XYZ, MOL, MOL2, CIF, PDB, GRO, or POSCAR."
+                    "Save geometry to XYZ, MOL, MOL2, CIF, PDB, GRO, POSCAR, or Gaussian input."
                 } else {
                     "Open a structure file first to save coordinates."
                 },

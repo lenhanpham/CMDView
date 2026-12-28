@@ -151,6 +151,12 @@ const STRUCTURE_FILTERS: &[SaveFilter] = &[
         unix_pat: "*.vasp POSCAR* CONTCAR*",
         ext: Some("vasp"),
     },
+    SaveFilter {
+        desc: "Gaussian Input (*.com, *.gjf, *.inp, *.gau)",
+        win_pat: "*.com;*.gjf;*.inp;*.gau",
+        unix_pat: "*.com *.gjf *.inp *.gau",
+        ext: Some("com"),
+    },
 ];
 
 const CSV_FILTERS: &[SaveFilter] = &[
@@ -496,12 +502,12 @@ fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
         (
             &[
                 (
-                    "All Supported Files (*.xyz;*.pdb;*.gro;*.mol;*.mol2;*.cif;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.fchk;*.molden)",
-                    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;POSCAR*;CONTCAR*;XDATCAR*;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*",
+                    "All Supported Files (*.xyz;*.pdb;*.gro;*.mol;*.mol2;*.cif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.fchk;*.molden)",
+                    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;POSCAR*;CONTCAR*;XDATCAR*;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*",
                 ),
                 (
-                    "Structures (*.xyz;*.pdb;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.vasp;POSCAR*;CONTCAR*)",
-                    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.vasp;POSCAR*;CONTCAR*",
+                    "Structures (*.xyz;*.pdb;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.com;*.gjf;*.inp;*.gau;*.vasp;POSCAR*;CONTCAR*)",
+                    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.vasp;POSCAR*;CONTCAR*",
                 ),
                 ("QM Outputs (*.log;*.out;*.xml)", "*.log;*.out;*.xml"),
                 ("Trajectories (*.dcd;*.xtc;*.xyz;*.pdb;*.gro;XDATCAR*)", "*.dcd;*.xtc;*.xyz;*.pdb;*.gro;XDATCAR*"),
@@ -567,7 +573,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::Png => "Render Publication Image (.png)",
         SaveDialog::VisualExport => "Export Visualization (.png, .svg, .eps, .glb)",
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => {
-            "Save Coordinates (.xyz, .mol, .sdf, .mol2, .cif, .pdb, .gro, .vasp, POSCAR)"
+            "Save Coordinates (.xyz, .mol, .sdf, .mol2, .cif, .pdb, .gro, .vasp, POSCAR, .com, .gjf, .inp, .gau)"
         }
         SaveDialog::Csv => "Export Energy CSV (.csv)",
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
@@ -668,8 +674,8 @@ fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
     } else {
         (
             "Open File",
-            "Supported Files | *.xyz *.pdb *.ent *.gro *.mol *.sdf *.mol2 *.cif *.mmcif *.log *.out *.vasp *.xml *.dcd *.xtc *.cube *.cub *.fchk *.fch *.molden *.molf *.mold POSCAR* CONTCAR* XDATCAR* CHGCAR* CHG LOCPOT* ELFCAR* PARCHG* AECCAR*",
-            "*.xyz *.pdb *.gro *.mol *.mol2 *.cif *.log *.out *.vasp *.xml *.dcd *.xtc *.cube *.fchk *.molden|Supported Files",
+            "Supported Files | *.xyz *.pdb *.ent *.gro *.mol *.sdf *.mol2 *.cif *.mmcif *.com *.gjf *.inp *.gau *.log *.out *.vasp *.xml *.dcd *.xtc *.cube *.cub *.fchk *.fch *.molden *.molf *.mold POSCAR* CONTCAR* XDATCAR* CHGCAR* CHG LOCPOT* ELFCAR* PARCHG* AECCAR*",
+            "*.xyz *.pdb *.gro *.mol *.mol2 *.cif *.com *.gjf *.inp *.gau *.log *.out *.vasp *.xml *.dcd *.xtc *.cube *.fchk *.molden|Supported Files",
         )
     };
     if let Ok(out) = std::process::Command::new("zenity")

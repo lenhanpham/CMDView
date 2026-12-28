@@ -271,6 +271,32 @@ pub fn format_poscar(atoms: &[Atom], origin: [f32; 3], cell: Option<[f64; 6]>) -
     s
 }
 
+fn atomic_number(sym: &str) -> usize {
+    crate::chem::elements::TABLE
+        .iter()
+        .position(|e| e.0.eq_ignore_ascii_case(sym))
+        .map_or(0, |i| i + 1)
+}
+
+pub fn format_gaussian_input(atoms: &[Atom], origin: [f32; 3], stem: &str) -> String {
+    let chk_stem = if stem.trim().is_empty() {
+        "structure"
+    } else {
+        stem.trim()
+    };
+    let total_electrons: usize = atoms.iter().map(|a| atomic_number(&a.s)).sum();
+    let mult = if total_electrons.is_multiple_of(2) { 1 } else { 2 };
+    let mut s = format!(
+        "%chk={chk_stem}.chk\n# opt freq wb97xd/6-31G(d)\n\nOPT + Freq\n\n0 {mult}\n"
+    );
+    for a in atoms {
+        let p = world_pos(a, origin);
+        let _ = writeln!(s, "{:<4} {:14.8} {:14.8} {:14.8}", a.s, p[0], p[1], p[2]);
+    }
+    s.push('\n');
+    s
+}
+
 pub fn save_structure(
     path: &Path,
     atoms: &[Atom],
@@ -279,6 +305,11 @@ pub fn save_structure(
     cell: Option<[f64; 6]>,
 ) -> Result<(), String> {
     let id = format_id(path);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("structure");
     let content = match id.as_str() {
         "xyz" => format_xyz(atoms, origin),
         "mol" | "sdf" => format_mol(atoms, bonds, origin),
@@ -287,10 +318,11 @@ pub fn save_structure(
         "pdb" | "ent" => format_pdb(atoms, bonds, origin),
         "gro" => format_gro(atoms, origin, cell),
         "poscar" | "contcar" | "vasp" => format_poscar(atoms, origin, cell),
+        "com" | "gjf" | "inp" | "gau" => format_gaussian_input(atoms, origin, stem),
         _ if path.extension().is_none() => format_xyz(atoms, origin),
         other => {
             return Err(format!(
-                "Unsupported coordinate format '.{other}' (supported: .xyz, .mol, .sdf, .mol2, .cif, .mmcif, .pdb, .ent, .gro, .vasp, POSCAR, CONTCAR)"
+                "Unsupported coordinate format '.{other}' (supported: .xyz, .mol, .sdf, .mol2, .cif, .mmcif, .pdb, .ent, .gro, .vasp, POSCAR, CONTCAR, .com, .gjf, .inp, .gau)"
             ));
         }
     };

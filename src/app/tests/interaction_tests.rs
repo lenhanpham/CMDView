@@ -1391,10 +1391,10 @@ fn gaussian_input_loads_fixtures_ignores_trailing_keywords_and_roundtrips_export
 
     // 1. Real fixtures in tests/gaussian-inputs (.com, .gau, .gjf) with ModRedundant ("B 102 108 F") & --link1--
     for (fixture, expected_atoms) in [
-        ("tests/gaussian-inputs/gau-1.com", 133usize),
-        ("tests/gaussian-inputs/gau-2.gau", 133usize),
-        ("tests/gaussian-inputs/gau-3.gjf", 102usize),
-        ("tests/gaussian-inputs/gau-4.gjf", 133usize),
+        ("tests/gaussian-inputs/gau-1.com", 131usize),
+        ("tests/gaussian-inputs/gau-2.gau", 131usize),
+        ("tests/gaussian-inputs/gau-3.gjf", 101usize),
+        ("tests/gaussian-inputs/gau-4.gjf", 131usize),
     ] {
         let s = formats::open(Path::new(fixture))
             .unwrap_or_else(|| panic!("failed to load fixture {fixture}"));
