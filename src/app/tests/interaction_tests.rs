@@ -801,12 +801,14 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
     // 3. Binary glTF 2.0 (.glb) 3D export (with per-vertex colored surface too)
     let mut scene = app.build_export_scene();
     scene.surfaces.push(crate::io::export::ExportSurface {
+        group_id: 0,
         pos: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         nrm: vec![[0.0, 0.0, 1.0]; 3],
         tri: vec![[0, 1, 2]],
         colors: vec![0xff0000, 0x00ff00, 0x0000ff],
         opacity: 0.65,
         wireframe: false,
+        mesh_overlay: false,
         dots: false,
         flat_shading: false,
         all_layers: false,
@@ -816,6 +818,9 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
         shininess: 36.0,
         rim_strength: 0.0,
         cel_bands: 0,
+        outline: false,
+        outline_width: 1.5,
+        outline_color: 0x1e293b,
     });
     let glb = crate::io::export::encode_glb(&scene);
     assert!(glb.len() > 100);
@@ -897,12 +902,14 @@ fn export_orbital_surface_emits_gouraud_svg_and_eps() {
     app.render_settings.outlines = false;
     let mut scene = app.build_export_scene();
     scene.surfaces.push(crate::io::export::ExportSurface {
+        group_id: 0,
         pos: vec![[0.0, 0.0, 0.2], [1.2, 0.0, 0.2], [0.0, 1.2, 0.4]],
         nrm: vec![[0.0, 0.0, 1.0], [0.65, 0.0, 0.76], [-0.5, 0.6, 0.62]],
         tri: vec![[0, 1, 2]],
         colors: vec![0x2563eb],
         opacity: 0.85,
         wireframe: false,
+        mesh_overlay: false,
         dots: false,
         flat_shading: false,
         all_layers: false,
@@ -912,6 +919,9 @@ fn export_orbital_surface_emits_gouraud_svg_and_eps() {
         shininess: 36.0,
         rim_strength: 0.15,
         cel_bands: 0,
+        outline: false,
+        outline_width: 1.5,
+        outline_color: 0x1e293b,
     });
     let tmp = std::env::temp_dir().join(format!("cmdview_orb_vec_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -1055,6 +1065,190 @@ fn spectrum_export_icon_buttons_and_all_formats_png_svg_eps_glb() {
         assert_eq!(&glb[0..4], b"glTF");
         assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn build_export_scene_preserves_surface_group_outlines_and_lighting_rig_parity() {
+    use crate::render::material::LightPreset;
+    use crate::surface::{Appearance, Surface, SurfaceMesh, SurfacePreset};
+
+    let mut app = App::new();
+    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.view.last_size = (640, 480);
+
+    let mut appearance = Appearance::from_preset(SurfacePreset::SoftOutline);
+    appearance.mesh_overlay = true;
+    app.fields.surfaces.push(Surface {
+        id: 1,
+        field_idx: 0,
+        iso: 0.05,
+        meshes: vec![
+            SurfaceMesh {
+                pos: vec![[0.0, 0.0, 0.3], [0.8, 0.0, 0.3], [0.0, 0.8, 0.4]],
+                nrm: vec![[0.0, 0.0, 1.0]; 3],
+                val: Vec::new(),
+                tri: vec![[0, 1, 2]],
+                sign: 1,
+            },
+            SurfaceMesh {
+                pos: vec![[0.0, 0.0, -0.3], [-0.8, 0.0, -0.3], [0.0, -0.8, -0.4]],
+                nrm: vec![[0.0, 0.0, -1.0]; 3],
+                val: Vec::new(),
+                tri: vec![[0, 1, 2]],
+                sign: -1,
+            },
+        ],
+        mapped_field: None,
+        mapped_computed_esp: false,
+        appearance,
+        visible: true,
+    });
+
+    assert!(!app.render_settings.surface_uses_pbr_lighting());
+    let scene_headlight = app.build_export_scene();
+    assert!(
+        scene_headlight.surface_rig.is_none(),
+        "default Headlight must leave surface_rig as None"
+    );
+    assert_eq!(scene_headlight.surfaces.len(), 2);
+    assert_eq!(
+        scene_headlight.surfaces[0].group_id,
+        scene_headlight.surfaces[1].group_id,
+        "positive and negative lobes of one Surface must share group_id"
+    );
+    for lobe in &scene_headlight.surfaces {
+        assert!(lobe.outline);
+        assert!((lobe.outline_width - 1.5).abs() < 1e-5);
+        assert_eq!(lobe.outline_color, 0x27272a);
+        assert!(lobe.mesh_overlay);
+    }
+
+    app.render_settings.light_preset = LightPreset::StudioThreePoint;
+    app.render_settings.exposure = 1.25;
+    assert!(app.render_settings.surface_uses_pbr_lighting());
+    let scene_pbr = app.build_export_scene();
+    let rig = scene_pbr
+        .surface_rig
+        .expect("StudioThreePoint must populate surface_rig");
+    assert_eq!(rig.lights.len(), 4);
+    assert!(rig.lights.iter().all(|l| l.intensity > 0.0));
+    for l in &rig.lights {
+        let n = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2]).sqrt();
+        assert!((n - 1.0).abs() < 1e-3, "resolved light dir must be unit length");
+    }
+    assert!((rig.exposure - 1.25).abs() < 1e-5);
+}
+
+
+#[test]
+fn export_all_eight_surface_presets_to_svg_and_eps_preserves_translucency_outlines_and_seams() {
+    use crate::surface::{Appearance, Surface, SurfaceMesh, SurfacePreset};
+
+    let mut app = App::new();
+    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.view.last_size = (640, 480);
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_all8_surf_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let mut glass_eps = String::new();
+    let mut classic_eps = String::new();
+
+    for preset in SurfacePreset::ALL {
+        app.fields.surfaces.clear();
+        app.fields.surfaces.push(Surface {
+            id: 1,
+            field_idx: 0,
+            iso: 0.05,
+            meshes: vec![
+                SurfaceMesh {
+                    pos: vec![
+                        [-0.9, -0.7, 0.7],
+                        [0.9, -0.7, 0.7],
+                        [0.9, 0.7, 0.7],
+                        [-0.9, 0.7, 0.7],
+                    ],
+                    nrm: vec![
+                        [-0.4, -0.4, 0.82],
+                        [0.4, -0.4, 0.82],
+                        [0.4, 0.4, 0.82],
+                        [-0.4, 0.4, 0.82],
+                    ],
+                    val: Vec::new(),
+                    tri: vec![[0, 1, 2], [0, 2, 3]],
+                    sign: 1,
+                },
+                SurfaceMesh {
+                    pos: vec![
+                        [1.2, -0.6, -0.4],
+                        [2.2, -0.6, -0.4],
+                        [2.2, 0.6, -0.4],
+                        [1.2, 0.6, -0.4],
+                    ],
+                    nrm: vec![[0.0, 0.0, 1.0]; 4],
+                    val: Vec::new(),
+                    tri: vec![[0, 1, 2], [0, 2, 3]],
+                    sign: -1,
+                },
+            ],
+            mapped_field: None,
+            mapped_computed_esp: false,
+            appearance: Appearance::from_preset(preset),
+            visible: true,
+        });
+
+        let scene = app.build_export_scene();
+        let tag = preset.label().replace(' ', "_").to_lowercase();
+        let svg_p = tmp.join(format!("{tag}.svg"));
+        let eps_p = tmp.join(format!("{tag}.eps"));
+        crate::io::export::save_svg(&svg_p, &scene).expect("SVG export");
+        crate::io::export::save_eps(&eps_p, &scene).expect("EPS export");
+
+        let svg = std::fs::read_to_string(&svg_p).unwrap();
+        let eps = std::fs::read_to_string(&eps_p).unwrap();
+        assert!(!svg.contains("NaN") && !svg.contains("inf"));
+        assert!(!eps.contains("NaN") && !eps.contains("inf"));
+
+        if matches!(
+            preset,
+            SurfacePreset::SoftOutline | SurfacePreset::Toon | SurfacePreset::Publication
+        ) {
+            assert!(
+                svg.contains("fill=\"none\" stroke=\"#") && eps.contains("setlinewidth newpath"),
+                "{preset:?} must emit vector silhouette outlines in SVG and EPS"
+            );
+        }
+        if preset == SurfacePreset::Glass {
+            assert_eq!(svg.matches("<g ").count(), 1, "Glass two-lobe SVG must use 1 unbroken <g>");
+            glass_eps = eps;
+        } else if preset == SurfacePreset::Classic {
+            classic_eps = eps;
+        }
+    }
+
+    assert_ne!(glass_eps, classic_eps, "Glass and Classic EPS outputs must differ");
+
+    // Also verify end-to-end Glass export under 4-light StudioThreePoint + RadialVignette background
+    app.render_settings.light_preset = crate::render::material::LightPreset::StudioThreePoint;
+    app.render_settings.background = crate::render::material::BackgroundStyle::RadialVignette {
+        center: 0xffffff,
+        edge: 0xcbd5e1,
+    };
+    app.fields.surfaces[0].appearance = Appearance::from_preset(SurfacePreset::Glass);
+    app.fields.surfaces[0].appearance.mesh_overlay = true;
+    let pbr_scene = app.build_export_scene();
+    assert!(pbr_scene.surface_rig.is_some());
+    let pbr_svg = tmp.join("pbr_glass.svg");
+    let pbr_eps = tmp.join("pbr_glass.eps");
+    crate::io::export::save_svg(&pbr_svg, &pbr_scene).expect("PBR SVG");
+    crate::io::export::save_eps(&pbr_eps, &pbr_scene).expect("PBR EPS");
+    let pbr_svg_s = std::fs::read_to_string(&pbr_svg).unwrap();
+    let pbr_eps_s = std::fs::read_to_string(&pbr_eps).unwrap();
+    assert!(pbr_svg_s.contains("stroke-opacity=\"0.380\"") && !pbr_svg_s.contains("NaN"));
+    assert!(pbr_eps_s.contains("0.55 setlinewidth newpath") && !pbr_eps_s.contains("NaN"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

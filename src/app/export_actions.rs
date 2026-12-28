@@ -941,17 +941,42 @@ impl App {
             }
         }
 
+        let dragging_iso_surf = if self.backend.is_gpu()
+            && self.surf_win.drag == Some(super::SurfaceDrag::Iso)
+        {
+            self.fields.selected_surface
+        } else {
+            None
+        };
+        let mut draw_group_ids = Vec::with_capacity(frame.surfaces.len());
+        if show_surfaces {
+            for (surf_idx, surf) in self.fields.surfaces.iter().enumerate() {
+                if !surf.visible {
+                    continue;
+                }
+                for mesh in &surf.meshes {
+                    if mesh.is_empty() || dragging_iso_surf == Some(surf_idx) {
+                        continue;
+                    }
+                    draw_group_ids.push(surf_idx);
+                }
+            }
+        }
+
         let surfaces = frame
             .surfaces
             .iter()
-            .filter(|sd| !sd.pos.is_empty() && (!sd.tri.is_empty() || sd.dots))
-            .map(|sd| export::ExportSurface {
+            .enumerate()
+            .filter(|(_, sd)| !sd.pos.is_empty() && (!sd.tri.is_empty() || sd.dots))
+            .map(|(draw_idx, sd)| export::ExportSurface {
+                group_id: draw_group_ids.get(draw_idx).copied().unwrap_or(draw_idx),
                 pos: sd.pos.to_vec(),
                 nrm: sd.nrm.to_vec(),
                 tri: sd.tri.to_vec(),
                 colors: sd.colors.to_vec(),
                 opacity: sd.material.opacity,
                 wireframe: sd.wireframe,
+                mesh_overlay: sd.material.mesh_overlay,
                 dots: sd.dots,
                 flat_shading: sd.material.flat_shading,
                 all_layers: sd.material.all_layers,
@@ -961,6 +986,9 @@ impl App {
                 shininess: sd.material.shininess,
                 rim_strength: sd.material.rim_strength,
                 cel_bands: sd.material.cel_bands,
+                outline: sd.outline.enabled,
+                outline_width: sd.outline.width_px,
+                outline_color: sd.outline.color,
             })
             .collect();
 
@@ -971,18 +999,39 @@ impl App {
             BackgroundStyle::Transparent => export::ExportBg::Transparent,
         };
 
-        let raw_kl = frame.look.key_light_dir();
-        let key_light = if frame.look.camera_fixed_lights {
-            raw_kl
-        } else {
-            let v = [
-                crate::chem::dot(cam.rot[0], raw_kl),
-                crate::chem::dot(cam.rot[1], raw_kl),
-                crate::chem::dot(cam.rot[2], raw_kl),
-            ];
+        let to_view_dir = |raw_dir: [f32; 3]| -> [f32; 3] {
+            let v = if frame.look.camera_fixed_lights {
+                raw_dir
+            } else {
+                [
+                    crate::chem::dot(cam.rot[0], raw_dir),
+                    crate::chem::dot(cam.rot[1], raw_dir),
+                    crate::chem::dot(cam.rot[2], raw_dir),
+                ]
+            };
             let l = len(v);
-            if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l] } else { raw_kl }
+            if l > 1e-6 {
+                [v[0] / l, v[1] / l, v[2] / l]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
         };
+        let key_light = to_view_dir(frame.look.key_light_dir());
+        let surface_rig = frame.look.surface_uses_pbr_lighting().then(|| {
+            let rig = frame.look.build_light_rig();
+            export::vector::ExportSurfaceRig {
+                lights: rig.lights.map(|l| export::vector::ExportLight {
+                    dir: to_view_dir(l.dir),
+                    color: l.color,
+                    intensity: l.intensity,
+                }),
+                ambient_sky: rig.ambient_sky,
+                ambient_ground: rig.ambient_ground,
+                ambient_strength: rig.ambient_strength,
+                env_strength: rig.env_strength,
+                exposure: frame.look.exposure,
+            }
+        });
 
         let axes_origin = frame.show_axes.then(|| {
             let u = scale.max(1.0);
@@ -999,6 +1048,7 @@ impl App {
             perspective,
             background,
             key_light,
+            surface_rig,
             depth_cue: frame.look.depth_cue,
             depth_cue_strength: frame.look.depth_cue_strength,
             outline_color: frame.look.outline_color,

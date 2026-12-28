@@ -1,5 +1,6 @@
 //! Pure-math 3D shading and color interpolation helpers for pure-vector SVG/EPS export.
 
+use super::{ExportBg, ExportSurfaceRig};
 use crate::chem::{dot, len};
 use std::f32::consts::FRAC_PI_2;
 
@@ -19,8 +20,10 @@ pub(super) struct CylShading {
     pub(super) unlit: bool,
 }
 
-pub(super) struct SurfaceLightParams {
-    pub(super) key_light: [f32; 3],
+#[derive(Clone, Copy)]
+pub(super) struct SurfaceLightParams<'a> {
+    pub(super) rig: Option<&'a ExportSurfaceRig>,
+    pub(super) opacity: f32,
     pub(super) ambient: f32,
     pub(super) diffuse: f32,
     pub(super) specular: f32,
@@ -228,31 +231,133 @@ pub(super) fn compute_cylinder_shading(
     }
 }
 
-pub(super) fn shade_surface_vertex(
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(c: f32) -> f32 {
+    let cl = c.clamp(0.0, 1.0);
+    if cl <= 0.003_130_8 {
+        cl * 12.92
+    } else {
+        1.055 * cl.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+pub(super) fn bg_color_at(bg: ExportBg, w: f32, h: f32, sx: f32, sy: f32) -> u32 {
+    match bg {
+        ExportBg::Solid(c) => c,
+        ExportBg::Transparent => 0xffffff,
+        ExportBg::VerticalGradient { top, bottom } => {
+            blend_rgb(top, bottom, (sy / h.max(1.0)).clamp(0.0, 1.0))
+        }
+        ExportBg::RadialVignette { center, edge } => {
+            let max_r = (w.hypot(h) * 0.55).max(1.0);
+            let dist = (sx - w * 0.5).hypot(sy - h * 0.5);
+            blend_rgb(center, edge, (dist / max_r).clamp(0.0, 1.0))
+        }
+    }
+}
+
+pub(super) fn shade_surface_point(
     base: u32,
     n_view: [f32; 3],
-    params: &SurfaceLightParams,
-) -> u32 {
+    params: &SurfaceLightParams<'_>,
+) -> (u32, f32) {
     let mut n = normalize_or_default(n_view, [0.0, 0.0, 1.0]);
     if n[2] < 0.0 {
         n = [-n[0], -n[1], -n[2]];
     }
-    let l = normalize_or_default(params.key_light, [-0.371_390_7, 0.433_289_1, 0.821_125_2]);
-    let h = normalize_or_default([l[0], l[1], l[2] + 1.0], [0.0, 0.0, 1.0]);
-    let raw_diff = 0.72 * dot(n, l).max(0.0) + 0.28 * n[2];
-    let diff = quantize_cel(raw_diff, params.cel_bands);
-    let ndoth = dot(n, h).max(0.0);
-    let spec = if params.specular > 1e-3 && ndoth > 0.01 {
-        params.specular * ndoth.powf(params.shininess.max(1.0))
-    } else {
-        0.0
-    };
     let fresnel = (1.0 - n[2]).clamp(0.0, 1.0).powi(3);
-    let rim_glow = params.rim_strength * 0.28 * fresnel;
-    let lit = params.ambient + params.diffuse * diff;
-    let (r, g, b) = rgb_f(base);
-    let add = spec + rim_glow;
-    pack_rgb(r * lit + add, g * lit + add, b * lit + add)
+    let shininess = params.shininess.max(1.0);
+
+    let col = match params.rig {
+        None => {
+            const L1: [f32; 3] = [-0.371_390_7, 0.433_289_1, 0.821_125_2];
+            const H1: [f32; 3] = [-0.194_681_4, 0.227_128_3, 0.954_203_9];
+            let raw_diff = 0.72 * dot(n, L1).max(0.0) + 0.28 * n[2];
+            let diff = quantize_cel(raw_diff, params.cel_bands);
+            let ndoth = dot(n, H1).max(0.0);
+            let spec = if params.specular > 1e-3 && ndoth > 0.01 {
+                params.specular * ndoth.powf(shininess)
+            } else {
+                0.0
+            };
+            let rim_glow = params.rim_strength * 0.28 * fresnel;
+            let lit = params.ambient + params.diffuse * diff;
+            let (r, g, b) = rgb_f(base);
+            let add = spec + rim_glow;
+            pack_rgb(r * lit + add, g * lit + add, b * lit + add)
+        }
+        Some(rig) => {
+            let (sr, sg, sb) = rgb_f(base);
+            let albedo = [srgb_to_linear(sr), srgb_to_linear(sg), srgb_to_linear(sb)];
+            let mut lo = [0.0f32; 3];
+            for light in &rig.lights {
+                if light.intensity <= 1e-3 {
+                    continue;
+                }
+                let l_dir = normalize_or_default(light.dir, [0.0, 0.0, 1.0]);
+                let l_col = [
+                    light.color[0] * light.intensity,
+                    light.color[1] * light.intensity,
+                    light.color[2] * light.intensity,
+                ];
+                let mut ndotl = dot(n, l_dir).max(0.0);
+                if params.cel_bands > 0 {
+                    let b = params.cel_bands as f32;
+                    ndotl = (((ndotl * b).floor() + 0.5) / b).clamp(0.15, 1.0);
+                }
+                if ndotl > 1e-4 {
+                    let diff_k = params.diffuse * 0.48 * ndotl;
+                    let spec_k = if params.specular > 1e-3 {
+                        let h_vec = normalize_or_default(
+                            [l_dir[0], l_dir[1], l_dir[2] + 1.0],
+                            [0.0, 0.0, 1.0],
+                        );
+                        let ndoth = dot(n, h_vec).max(0.0);
+                        if ndoth > 0.01 {
+                            params.specular * 0.45 * ndoth.powf(shininess) * ndotl
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    for k in 0..3 {
+                        lo[k] += (albedo[k] * diff_k + spec_k) * l_col[k];
+                    }
+                }
+            }
+            let hemi_t = (n[1] * 0.5 + 0.5).clamp(0.0, 1.0);
+            let amb_scale = rig.ambient_strength * (0.45 + params.ambient * 1.1);
+            let rim_scale = params.rim_strength * 0.28 * fresnel * (0.4 + 0.6 * rig.env_strength);
+            let exp = rig.exposure.max(0.05);
+            let mut out_srgb = [0.0f32; 3];
+            for k in 0..3 {
+                let hemi = lerp(rig.ambient_ground[k], rig.ambient_sky[k], hemi_t) * amb_scale;
+                let rim = rig.ambient_sky[k] * rim_scale;
+                let x = (lo[k] + albedo[k] * hemi + rim).max(0.0) * exp;
+                let mapped = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+                out_srgb[k] = linear_to_srgb(mapped);
+            }
+            pack_rgb(out_srgb[0], out_srgb[1], out_srgb[2])
+        }
+    };
+
+    let alpha = if params.opacity >= 0.995 {
+        1.0
+    } else {
+        (params.opacity + params.rim_strength * (1.0 - params.opacity) * fresnel).clamp(0.0, 1.0)
+    };
+    (col, alpha)
 }
 
 #[inline]
@@ -412,7 +517,8 @@ mod tests {
         );
 
         let sp = SurfaceLightParams {
-            key_light: l,
+            rig: None,
+            opacity: 0.85,
             ambient: 0.28,
             diffuse: 0.72,
             specular: 0.45,
@@ -420,10 +526,11 @@ mod tests {
             rim_strength: 0.2,
             cel_bands: 0,
         };
-        let front = shade_surface_vertex(0x2563eb, [0.0, 0.0, 1.0], &sp);
-        let grazed = shade_surface_vertex(0x2563eb, [1.0, 0.0, 0.0], &sp);
-        assert_ne!(front, grazed);
-        let zero = shade_surface_vertex(0x2563eb, [0.0, 0.0, 0.0], &sp);
+        let front = shade_surface_point(0x2563eb, [0.0, 0.0, 1.0], &sp);
+        let grazed = shade_surface_point(0x2563eb, [1.0, 0.0, 0.0], &sp);
+        assert_ne!(front.0, grazed.0);
+        assert!(grazed.1 > front.1);
+        let zero = shade_surface_point(0x2563eb, [0.0, 0.0, 0.0], &sp);
         assert_eq!(zero, front);
     }
 
@@ -457,5 +564,139 @@ mod tests {
             fit_triangle_gradient(sliver, [0x202020, 0x202020, 0x808080]).is_none(),
             "sub-quarter-pixel sliver gradient would round to x1==x2 && y1==y2 in SVG"
         );
+    }
+
+    #[test]
+    fn headlight_surface_matches_canonical_live_shader_and_fresnel_alpha() {
+        let glass = SurfaceLightParams {
+            rig: None,
+            opacity: 0.35,
+            ambient: 0.20,
+            diffuse: 0.55,
+            specular: 0.90,
+            shininess: 72.0,
+            rim_strength: 0.80,
+            cel_bands: 0,
+        };
+        let (col_center, alpha_center) = shade_surface_point(0x3b82f6, [0.0, 0.0, 1.0], &glass);
+        assert!(
+            (alpha_center - 0.35).abs() < 1e-5,
+            "center normal must keep base opacity 0.35, got {alpha_center}"
+        );
+        let (col_rim, alpha_rim) = shade_surface_point(0x3b82f6, [1.0, 0.0, 0.0], &glass);
+        assert!(
+            alpha_rim > 0.80 && (alpha_rim - 0.87).abs() < 1e-4,
+            "grazing normal must boost Fresnel alpha to 0.87, got {alpha_rim}"
+        );
+        assert_ne!(col_center, col_rim);
+
+        // Exact match with mesh.wgsl canonical L1 / H1 at center normal [0, 0, 1]
+        let l1 = [-0.371_390_7_f32, 0.433_289_1, 0.821_125_2];
+        let h1 = [-0.194_681_4_f32, 0.227_128_3, 0.954_203_9];
+        let diff = 0.72 * l1[2] + 0.28 * 1.0;
+        let spec = 0.90 * h1[2].powf(72.0);
+        let lit = 0.20 + 0.55 * diff;
+        let (br, bg, bb) = rgb_f(0x3b82f6);
+        let expected = pack_rgb(br * lit + spec, bg * lit + spec, bb * lit + spec);
+        assert_eq!(col_center, expected);
+
+        let mut opaque = glass;
+        opaque.opacity = 1.0;
+        let (_, alpha_opaque) = shade_surface_point(0x3b82f6, [1.0, 0.0, 0.0], &opaque);
+        assert_eq!(alpha_opaque, 1.0);
+    }
+
+    #[test]
+    fn pbr_surface_rig_applies_multilight_hemisphere_and_aces_tonemap() {
+        use crate::io::export::vector::{ExportLight, ExportSurfaceRig};
+
+        let rig = ExportSurfaceRig {
+            lights: [
+                ExportLight {
+                    dir: [-0.371_390_7, 0.433_289_1, 0.821_125_2],
+                    color: [1.0, 0.97, 0.92],
+                    intensity: 2.2,
+                },
+                ExportLight {
+                    dir: [0.40, 0.22, 0.89],
+                    color: [0.80, 0.88, 1.0],
+                    intensity: 0.95,
+                },
+                ExportLight {
+                    dir: [0.25, 0.72, -0.65],
+                    color: [0.95, 0.98, 1.0],
+                    intensity: 1.35,
+                },
+                ExportLight {
+                    dir: [0.0, 0.98, 0.20],
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 0.35,
+                },
+            ],
+            ambient_sky: [0.94, 0.96, 1.0],
+            ambient_ground: [0.55, 0.58, 0.64],
+            ambient_strength: 0.28,
+            env_strength: 0.95,
+            exposure: 1.0,
+        };
+
+        let params_lo = SurfaceLightParams {
+            rig: Some(&rig),
+            opacity: 0.72,
+            ambient: 0.32,
+            diffuse: 0.68,
+            specular: 0.35,
+            shininess: 12.0,
+            rim_strength: 0.15,
+            cel_bands: 0,
+        };
+        let (c_exp1, a1) = shade_surface_point(0x2563eb, [0.35, 0.20, 0.91], &params_lo);
+        let (c_head, _) = shade_surface_point(
+            0x2563eb,
+            [0.35, 0.20, 0.91],
+            &SurfaceLightParams {
+                rig: None,
+                ..params_lo
+            },
+        );
+        assert_ne!(c_exp1, c_head, "4-light studio rig should differ from canonical Headlight");
+        assert!(a1 > 0.72 && a1 < 0.76);
+
+        let mut rig_hi = rig;
+        rig_hi.exposure = 1.6;
+        let params_hi = SurfaceLightParams {
+            rig: Some(&rig_hi),
+            ..params_lo
+        };
+        let (c_exp_hi, _) = shade_surface_point(0x2563eb, [0.35, 0.20, 0.91], &params_hi);
+        assert!(
+            rgb_f(c_exp_hi).2 > rgb_f(c_exp1).2,
+            "higher exposure must brighten tonemapped output"
+        );
+    }
+
+    #[test]
+    fn bg_color_at_evaluates_solid_vertical_gradient_and_radial_vignette() {
+        use crate::io::export::vector::ExportBg;
+
+        assert_eq!(bg_color_at(ExportBg::Solid(0x123456), 400.0, 300.0, 80.0, 90.0), 0x123456);
+        assert_eq!(bg_color_at(ExportBg::Transparent, 400.0, 300.0, 80.0, 90.0), 0xffffff);
+
+        let vg = ExportBg::VerticalGradient {
+            top: 0xffffff,
+            bottom: 0x000000,
+        };
+        assert_eq!(bg_color_at(vg, 400.0, 300.0, 200.0, 0.0), 0xffffff);
+        assert_eq!(bg_color_at(vg, 400.0, 300.0, 200.0, 300.0), 0x000000);
+        let mid = bg_color_at(vg, 400.0, 300.0, 200.0, 150.0);
+        assert!((rgb_f(mid).0 - 0.5).abs() < 0.01);
+
+        let rv = ExportBg::RadialVignette {
+            center: 0xffffff,
+            edge: 0x203040,
+        };
+        assert_eq!(bg_color_at(rv, 400.0, 300.0, 200.0, 150.0), 0xffffff);
+        let corner = bg_color_at(rv, 400.0, 300.0, 0.0, 0.0);
+        assert!(rgb_f(corner).0 < 0.35, "vignette corner must darken toward edge color");
     }
 }

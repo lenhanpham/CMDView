@@ -457,6 +457,7 @@ pub(crate) fn save_plot_glb(path: &Path, doc: &PlotDoc) -> Result<(), String> {
         perspective: None,
         background: ExportBg::Solid(0xffffff),
         key_light: [-0.371_390_7, 0.433_289_1, 0.821_125_2],
+        surface_rig: None,
         depth_cue: false,
         depth_cue_strength: 0.0,
         outline_color: 0x1e293b,
