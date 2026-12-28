@@ -11,8 +11,8 @@ use crate::chem::orbital_eval::{EvalControl, GridSpec};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const MAX_L_SUM: usize = 8; // Supports up to g-g shell pairs (4 + 4)
-const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 165
+const MAX_L_SUM: usize = 12; // Supports up to i-i shell pairs (6 + 6)
+const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 455
 
 /// One pre-contracted Gaussian primitive pair with Hermite Coulomb weights `D_{t,u,v}`.
 pub(crate) struct HermitePair {
@@ -369,8 +369,8 @@ const fn hermite_idx(t: usize, u: usize, v: usize) -> usize {
 }
 
 /// 1D McMurchie-Davidson Hermite expansion `e[i][j][t]` for `0 <= i <= la`, `0 <= j <= lb`, `0 <= t <= i+j`.
-fn hermite_e(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[[f64; 9]; 5]; 5] {
-    let mut e = [[[0.0f64; 9]; 5]; 5];
+fn hermite_e(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[[f64; 13]; 7]; 7] {
+    let mut e = [[[0.0f64; 13]; 7]; 7];
     let inv2g = 0.5 / gamma;
     e[0][0][0] = 1.0;
     for i in 0..la {
@@ -502,7 +502,7 @@ pub(crate) fn boys_vec(m_max: usize, t: f64, out: &mut [f64]) {
         }
         return;
     }
-    if t >= 36.0 {
+    if t >= 42.0 {
         out[0] = 0.5 * (PI / t).sqrt();
         let inv2t = 0.5 / t;
         for m in 0..m_max {
@@ -516,7 +516,7 @@ pub(crate) fn boys_vec(m_max: usize, t: f64, out: &mut [f64]) {
         let mut sum = 1.0 / (2 * m_max + 1) as f64;
         let mut term = sum;
         let two_t = 2.0 * t;
-        for k in 1..80 {
+        for k in 1..96 {
             term *= two_t / (2 * (m_max + k) + 1) as f64;
             sum += term;
             if term < 1e-16 * sum {
@@ -546,4 +546,124 @@ fn erfc_large(x: f64) -> f64 {
         cf = x + (0.5 * k as f64) / cf;
     }
     (-x * x).exp() / (PI.sqrt() * cf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chem::{
+        Atom,
+        basis::{Orbital, Shell, ShellConvention, Spin},
+    };
+
+    #[test]
+    fn esp_evaluator_handles_h_and_i_shell_pairs_up_to_l_sum_12() {
+        // Tight pure i-shell (l = 6) with 2 electrons in i_0 (l_sum = 12) + nuclear charge +2.0:
+        // Neutral system must screen to ~0 far from origin (if l_sum=12 pair were skipped, V = +2/5 = +0.4).
+        let sh_i = Shell::new(
+            [0.0, 0.0, 0.0],
+            6,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![35.0],
+            &[1.0],
+            true,
+            true,
+        );
+        let mut coefs = vec![0.0_f64; 13];
+        coefs[0] = 1.0;
+        let wf = Wavefunction {
+            atoms: vec![Atom {
+                s: "He".into(),
+                p: [0.0; 3],
+            }],
+            coords_bohr: vec![[0.0; 3]],
+            nuclear_charges: vec![2.0],
+            shells: vec![sh_i],
+            nbf: 13,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.5,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs,
+            }],
+            densities: Vec::new(),
+        };
+        let dm = wf.total_density_lower_tri();
+        let esp = EspEvaluator::new(&wf, &dm);
+        assert!(
+            !esp.pairs.is_empty(),
+            "EspEvaluator must retain i-i shell pairs (l_sum = 12)"
+        );
+        // At r = 5.0 Bohr along (3, 4, 0), tight alpha=35 2e- i_0 multipole expansion decays as O(1/r^13) +
+        // small quadrupole/hexadecapole O(alpha^-1 / r^3) < 0.005, cancelling +2/5 = +0.40 nuclear potential!
+        let v = esp.eval_point([3.0, 4.0, 0.0]);
+        assert!(
+            v.abs() < 0.005,
+            "neutral tight i-shell ESP at r=5 Bohr should cancel nuclear +0.40, got {v}"
+        );
+
+        // 2. Two-center off-axis h-i (l_sum = 11) + i-i (l_sum = 12) cationic system (Q_nuc = 5,
+        //    2 electrons in mixed h+3 / i+4 / i-6 MO -> net charge Q_net = +3.0) exercises
+        //    non-zero PA/PB odd Hermite terms and high-|m| components.
+        let c_a = [-0.25, 0.15, -0.10];
+        let c_b = [0.35, -0.20, 0.25];
+        let sh_h = Shell::new(c_a, 5, true, ShellConvention::MoldenFlipFg, vec![6.0], &[1.0], true, true);
+        let sh_i2 = Shell::new(c_b, 6, true, ShellConvention::MoldenFlipFg, vec![5.5], &[1.0], true, true);
+        let s2 = crate::chem::basis::compute_overlap_matrix(&[sh_h.clone(), sh_i2.clone()]);
+        // Normalize a mixed MO coupling h+3 (idx 5), h+5 (idx 9), i+4 (idx 11+7=18), i-6 (idx 11+12=23)
+        let mut raw_c = vec![0.0_f64; 24];
+        raw_c[5] = 0.5;
+        raw_c[9] = -0.35;
+        raw_c[18] = 0.6;
+        raw_c[23] = -0.45;
+        let mut norm2 = 0.0;
+        for i in 0..24 {
+            for j in 0..24 {
+                norm2 += raw_c[i] * s2[i * 24 + j] * raw_c[j];
+            }
+        }
+        for c in &mut raw_c {
+            *c /= norm2.sqrt();
+        }
+        let wf2 = Wavefunction {
+            atoms: vec![
+                Atom { s: "Li".into(), p: [0.0; 3] },
+                Atom { s: "He".into(), p: [0.0; 3] },
+            ],
+            coords_bohr: vec![c_a, c_b],
+            nuclear_charges: vec![3.0, 2.0],
+            shells: vec![sh_h, sh_i2],
+            nbf: 24,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.8,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs: raw_c,
+            }],
+            densities: Vec::new(),
+        };
+        let dm2 = wf2.total_density_lower_tri();
+        let esp2 = EspEvaluator::new(&wf2, &dm2);
+        assert!(esp2.pairs.iter().any(|p| p.l_sum >= 11));
+        // Antisymmetric average 0.5*(V(+R) + V(-R)) around charge centroid cancels O(1/R^2) dipole,
+        // matching Q_net / R = +3.0 / 30.0 = +0.10 to < 5e-5!
+        let r_far = 30.0_f64;
+        let v_sym = 0.5 * (esp2.eval_point([0.0, 0.0, r_far]) + esp2.eval_point([0.0, 0.0, -r_far]));
+        assert!(
+            (v_sym - (3.0 / r_far)).abs() < 5e-5,
+            "two-center h-i cationic far-field ESP = {v_sym}, expected {}",
+            3.0 / r_far
+        );
+    }
 }

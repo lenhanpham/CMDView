@@ -42,15 +42,18 @@ pub(crate) struct GpuPrim {
 unsafe impl PodBytes for GpuPrim {}
 
 /// Pack all wavefunction shells & Gaussian primitives into GPU storage arrays.
-/// Returns `Err` if any shell has `l > 4` (beyond g-functions).
+/// Supports pure spherical shells up to `i` (`l <= 6`) and Cartesian shells up to `g` (`l <= 4`).
 pub(crate) fn pack_wavefunction_shells(wf: &Wavefunction) -> Result<(Vec<GpuShell>, Vec<GpuPrim>), String> {
     let mut gpu_shells = Vec::with_capacity(wf.shells.len());
     let mut gpu_prims = Vec::new();
     let mut bf_off = 0u32;
 
     for sh in &wf.shells {
-        if sh.l > 4 {
-            return Err(format!("Unsupported angular momentum l={} for GPU compute", sh.l));
+        if sh.l > 6 || (sh.l >= 5 && !sh.pure) {
+            return Err(format!(
+                "Unsupported shell (l={}, pure={}) for GPU compute",
+                sh.l, sh.pure
+            ));
         }
         let prim_start = gpu_prims.len() as u32;
         for (&a, &c) in sh.exps.iter().zip(&sh.norm_coefs) {

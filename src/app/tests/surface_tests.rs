@@ -2094,19 +2094,19 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
     l5_bytes.extend_from_slice(&0_i32.to_le_bytes()); // atom_idx = 0
     l5_bytes.extend_from_slice(&1_i32.to_le_bytes()); // n_shells = 1
     let mut sh_rec = vec![0u8; 608];
-    sh_rec[0..4].copy_from_slice(&5_i32.to_le_bytes()); // l = 5 (h shell)
+    sh_rec[0..4].copy_from_slice(&7_i32.to_le_bytes()); // l = 7 (k shell, beyond supported s..i)
     sh_rec[8..12].copy_from_slice(&1_i32.to_le_bytes()); // n_prim = 1
     sh_rec[16..24].copy_from_slice(&1.0_f64.to_le_bytes()); // exp = 1.0
     sh_rec[16 + 37 * 8..24 + 37 * 8].copy_from_slice(&1.0_f64.to_le_bytes()); // coef = 1.0
     l5_bytes.extend_from_slice(&sh_rec);
     let mo_off = l5_bytes.len() as u64;
     l5_bytes.extend_from_slice(&1_i32.to_le_bytes());
-    l5_bytes.extend_from_slice(&11_i32.to_le_bytes());
+    l5_bytes.extend_from_slice(&15_i32.to_le_bytes());
     l5_bytes.extend_from_slice(&0_i32.to_le_bytes());
     l5_bytes[0x20..0x28].copy_from_slice(&geom_off.to_le_bytes());
     l5_bytes[0x28..0x30].copy_from_slice(&basis_off.to_le_bytes());
     l5_bytes[0x30..0x38].copy_from_slice(&mo_off.to_le_bytes());
-    let l5_path = tmp_dir.join("high_l5.gbw");
+    let l5_path = tmp_dir.join("high_l7.gbw");
     std::fs::write(&l5_path, &l5_bytes).unwrap();
 
     let mut app = App::new();
@@ -2128,16 +2128,16 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
 
     app.dialogs.error_prompt = None;
     app.open(&l5_path);
-    assert_eq!(app.mol.atoms.len(), 6, "failed l=5 .gbw open must preserve active molecule");
+    assert_eq!(app.mol.atoms.len(), 6, "failed l=7 .gbw open must preserve active molecule");
     assert!(
-        app.message.contains("l=5") && app.message.contains("h shell"),
-        "expected l=5 reason in status message, got: {}",
+        app.message.contains("l=7") && app.message.contains("k shell"),
+        "expected l=7 reason in status message, got: {}",
         app.message
     );
     assert_eq!(
         app.dialogs.error_prompt.as_ref().map(|p| p.title.as_str()),
         Some("Cannot Open File"),
-        "l=5 error modal must use Cannot Open File title"
+        "l=7 error modal must use Cannot Open File title"
     );
 
     // 4. Open-file dialog filter patterns must include every new wavefunction pattern (*.gbw, *.uno..*.uco, *.molden.input, *.molden.inp)
@@ -2546,4 +2546,156 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
+    use crate::chem::{
+        basis::{Spin, max_orthonormality_error},
+        esp::EspEvaluator,
+        orbital_eval::{
+            GridQuality, auto_grid_spec, eval_density_from_orbitals_on_grid, eval_orbital_on_grid,
+        },
+    };
+    use std::path::Path;
+
+    // 1. Real aug-cc-pV6Z RHF (322 AOs, incl. g, h, and i shells): .gbw vs .molden.input
+    let mut app_gbw = App::new();
+    app_gbw.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.gbw"));
+    let wf_gbw = app_gbw
+        .fields
+        .wavefunction
+        .clone()
+        .expect("load raman-orca_rhf-v6z.gbw");
+    assert_eq!(wf_gbw.atoms.len(), 3);
+    assert_eq!(wf_gbw.nbf, 322);
+    assert_eq!(wf_gbw.orbitals.len(), 322);
+    assert!(wf_gbw.shells.iter().any(|s| s.l == 4));
+    assert!(wf_gbw.shells.iter().any(|s| s.l == 5));
+    assert!(wf_gbw.shells.iter().any(|s| s.l == 6));
+
+    // Check C^T S C ≈ I across the full 322-MO spectrum (including high-l virtual orbitals!)
+    let err_gbw = max_orthonormality_error(&wf_gbw.shells, &wf_gbw.orbitals, Spin::Alpha, 322);
+    assert!(
+        err_gbw < 1e-8,
+        "aug-cc-pV6Z RHF .gbw full 322-MO C^T S C error = {err_gbw}"
+    );
+
+    let mut app_mol = App::new();
+    app_mol.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.molden.input"));
+    let wf_mol = app_mol
+        .fields
+        .wavefunction
+        .clone()
+        .expect("load raman-orca_rhf-v6z.molden.input");
+    assert_eq!(wf_mol.nbf, 322);
+    assert_eq!(wf_mol.orbitals.len(), 322);
+    let err_mol = max_orthonormality_error(&wf_mol.shells, &wf_mol.orbitals, Spin::Alpha, 80);
+    assert!(
+        err_mol < 1e-5,
+        "aug-cc-pV6Z RHF .molden.input C^T S C error = {err_mol}"
+    );
+
+    // Find a virtual MO with strong h/i shell weight and verify voxel-for-voxel .gbw vs .molden.input parity
+    let mut hi_ao_indices = Vec::new();
+    let mut off = 0usize;
+    for sh in &wf_gbw.shells {
+        let n = sh.nbf();
+        if sh.l >= 5 {
+            hi_ao_indices.extend(off..off + n);
+        }
+        off += n;
+    }
+    assert!(!hi_ao_indices.is_empty());
+    let hi_mo_idx = wf_gbw
+        .orbitals
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let wa: f64 = hi_ao_indices.iter().map(|&i| a.coefs[i].abs()).sum();
+            let wb: f64 = hi_ao_indices.iter().map(|&i| b.coefs[i].abs()).sum();
+            wa.partial_cmp(&wb).unwrap()
+        })
+        .map(|(idx, _)| idx)
+        .unwrap();
+
+    let spec = auto_grid_spec(&wf_gbw.coords_bohr, GridQuality::Coarse);
+    for mo_idx in [4usize, hi_mo_idx] {
+        let g_a = eval_orbital_on_grid(&wf_gbw, mo_idx, spec, "gbw".into(), None).unwrap();
+        let g_b = eval_orbital_on_grid(&wf_mol, mo_idx, spec, "mol".into(), None).unwrap();
+        let diff = g_a
+            .data
+            .iter()
+            .zip(&g_b.data)
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "v6z MO {mo_idx} .gbw vs .molden.input max diff = {diff}"
+        );
+    }
+
+    let rho_g = eval_density_from_orbitals_on_grid(&wf_gbw, false, spec, "rho".into(), None).unwrap();
+    let rho_m = eval_density_from_orbitals_on_grid(&wf_mol, false, spec, "rho".into(), None).unwrap();
+    let rho_diff = rho_g
+        .data
+        .iter()
+        .zip(&rho_m.data)
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(rho_diff < 1e-4, "v6z density max diff = {rho_diff}");
+
+    let dm_g = wf_gbw.total_density_lower_tri();
+    let dm_m = wf_mol.total_density_lower_tri();
+    let esp_g = EspEvaluator::new(&wf_gbw, &dm_g);
+    let esp_m = EspEvaluator::new(&wf_mol, &dm_m);
+    let o_pt = wf_gbw.coords_bohr[0];
+    let probe = [o_pt[0] + 1.6, o_pt[1] - 0.8, o_pt[2] + 1.1];
+    let v_probe_g = esp_g.eval_point(probe);
+    let v_probe_m = esp_m.eval_point(probe);
+    assert!(
+        (v_probe_g - v_probe_m).abs() < 1e-5,
+        "v6z ESP .gbw ({v_probe_g}) vs .molden.input ({v_probe_m}) mismatch"
+    );
+
+    // 2. Real aug-cc-pV6Z UHF (644 MOs: 322 Alpha + 322 Beta) attached onto .out vs .molden.input
+    let mut app_uhf = App::new();
+    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.out"));
+    assert_eq!(app_uhf.mol.atoms.len(), 3);
+    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.gbw"));
+    let wf_uhf = app_uhf
+        .fields
+        .wavefunction
+        .clone()
+        .expect("attach raman-orca_uhf-v6z.gbw");
+    assert!(wf_uhf.unrestricted);
+    assert_eq!(wf_uhf.nbf, 322);
+    assert_eq!(wf_uhf.orbitals.len(), 644);
+    let err_uhf_b = max_orthonormality_error(&wf_uhf.shells, &wf_uhf.orbitals, Spin::Beta, 322);
+    assert!(err_uhf_b < 1e-8, "aug-cc-pV6Z UHF full 322 Beta C^T S C error = {err_uhf_b}");
+
+    let mut app_uhf_mol = App::new();
+    app_uhf_mol.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.molden.input"));
+    let wf_uhf_mol = app_uhf_mol
+        .fields
+        .wavefunction
+        .clone()
+        .expect("load raman-orca_uhf-v6z.molden.input");
+    assert_eq!(wf_uhf_mol.orbitals.len(), 644);
+    // Check both Alpha and Beta high-l virtual MOs match voxel-for-voxel between UHF .gbw and .molden.input
+    for mo_idx in [322 + 4, 322 + hi_mo_idx] {
+        let g_u_gbw = eval_orbital_on_grid(&wf_uhf, mo_idx, spec, "u_gbw".into(), None).unwrap();
+        let g_u_mol =
+            eval_orbital_on_grid(&wf_uhf_mol, mo_idx, spec, "u_mol".into(), None).unwrap();
+        let u_diff = g_u_gbw
+            .data
+            .iter()
+            .zip(&g_u_mol.data)
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            u_diff < 1e-4,
+            "v6z UHF Beta MO {mo_idx} .gbw vs .molden.input max diff = {u_diff}"
+        );
+    }
 }

@@ -185,6 +185,77 @@ fn eval_shell_dot_mo(sh: GpuShell, dx: f32, dy: f32, dz: f32, rad: f32) -> f32 {
         }
     }
 
+    if (l == 5u && pure) {
+        let x4 = xx * xx;
+        let y4 = yy * yy;
+        let z4 = zz * zz;
+        let rxy2 = xx + yy;
+        let rxy4 = rxy2 * rxy2;
+        let dxy = xx - yy;
+        let q4 = x4 - 6.0 * xx * yy + y4;
+        let fg_sign = select(1.0, -1.0, conv == 2u);
+        let c1 = 0.48412292;
+        let c2p = 2.5617377;
+        let c2m = 5.1234756;
+        let c3 = 0.5229125 * fg_sign;
+        let c4p = 2.2185299 * fg_sign;
+        let c4m = 8.8741198 * fg_sign;
+        let c5 = 0.70156074;
+        var acc = 0.0;
+        acc = acc + mo_coefs[off +  0u] * (0.125 * dz * (8.0 * z4 - 40.0 * zz * rxy2 + 15.0 * rxy4));
+        acc = acc + mo_coefs[off +  1u] * (c1 * dx * (8.0 * z4 - 12.0 * zz * rxy2 + rxy4));
+        acc = acc + mo_coefs[off +  2u] * (c1 * dy * (8.0 * z4 - 12.0 * zz * rxy2 + rxy4));
+        acc = acc + mo_coefs[off +  3u] * (c2p * dz * dxy * (2.0 * zz - rxy2));
+        acc = acc + mo_coefs[off +  4u] * (c2m * dx * dy * dz * (2.0 * zz - rxy2));
+        acc = acc + mo_coefs[off +  5u] * (c3 * dx * (xx - 3.0 * yy) * (8.0 * zz - rxy2));
+        acc = acc + mo_coefs[off +  6u] * (c3 * dy * (3.0 * xx - yy) * (8.0 * zz - rxy2));
+        acc = acc + mo_coefs[off +  7u] * (c4p * dz * q4);
+        acc = acc + mo_coefs[off +  8u] * (c4m * dx * dy * dz * dxy);
+        acc = acc + mo_coefs[off +  9u] * (c5 * dx * (x4 - 10.0 * xx * yy + 5.0 * y4));
+        acc = acc + mo_coefs[off + 10u] * (c5 * dy * (5.0 * x4 - 10.0 * xx * yy + y4));
+        return acc * rad;
+    }
+
+    if (l == 6u && pure) {
+        let x4 = xx * xx;
+        let y4 = yy * yy;
+        let z4 = zz * zz;
+        let x6 = x4 * xx;
+        let y6 = y4 * yy;
+        let z6 = z4 * zz;
+        let rxy2 = xx + yy;
+        let rxy4 = rxy2 * rxy2;
+        let rxy6 = rxy4 * rxy2;
+        let dxy = xx - yy;
+        let q4 = x4 - 6.0 * xx * yy + y4;
+        let fg_sign = select(1.0, -1.0, conv == 2u);
+        let c1 = 0.57282197;
+        let c2p = 0.45285553;
+        let c2m = 0.90571105;
+        let c3 = 0.90571105 * fg_sign;
+        let c4p = 0.49607837 * fg_sign;
+        let c4m = 1.9843135 * fg_sign;
+        let c5 = 2.3268137;
+        let c6p = 0.6716933;
+        let c6m = 1.3433866;
+        let p2 = 16.0 * z4 - 16.0 * zz * rxy2 + rxy4;
+        var acc = 0.0;
+        acc = acc + mo_coefs[off +  0u] * (0.0625 * (16.0 * z6 - 120.0 * z4 * rxy2 + 90.0 * zz * rxy4 - 5.0 * rxy6));
+        acc = acc + mo_coefs[off +  1u] * (c1 * dx * dz * (8.0 * z4 - 20.0 * zz * rxy2 + 5.0 * rxy4));
+        acc = acc + mo_coefs[off +  2u] * (c1 * dy * dz * (8.0 * z4 - 20.0 * zz * rxy2 + 5.0 * rxy4));
+        acc = acc + mo_coefs[off +  3u] * (c2p * dxy * p2);
+        acc = acc + mo_coefs[off +  4u] * (c2m * dx * dy * p2);
+        acc = acc + mo_coefs[off +  5u] * (c3 * dx * dz * (xx - 3.0 * yy) * (8.0 * zz - 3.0 * rxy2));
+        acc = acc + mo_coefs[off +  6u] * (c3 * dy * dz * (3.0 * xx - yy) * (8.0 * zz - 3.0 * rxy2));
+        acc = acc + mo_coefs[off +  7u] * (c4p * q4 * (10.0 * zz - rxy2));
+        acc = acc + mo_coefs[off +  8u] * (c4m * dx * dy * dxy * (10.0 * zz - rxy2));
+        acc = acc + mo_coefs[off +  9u] * (c5 * dx * dz * (x4 - 10.0 * xx * yy + 5.0 * y4));
+        acc = acc + mo_coefs[off + 10u] * (c5 * dy * dz * (5.0 * x4 - 10.0 * xx * yy + y4));
+        acc = acc + mo_coefs[off + 11u] * (c6p * (x6 - 15.0 * x4 * yy + 15.0 * xx * y4 - y6));
+        acc = acc + mo_coefs[off + 12u] * (c6m * dx * dy * (3.0 * x4 - 10.0 * xx * yy + 3.0 * y4));
+        return acc * rad;
+    }
+
     return 0.0;
 }
 

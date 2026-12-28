@@ -18,7 +18,7 @@ const ATOM_RECORD_BYTES_V2: usize = 56;
 const SHELL_MAX_SLOTS: usize = 37;
 const SHELL_RECORD_BYTES: usize = 16 + SHELL_MAX_SLOTS * 8 * 2;
 const PREFIXED_HEADER_BYTES: usize = 24;
-const MAX_SUPPORTED_L: u32 = 4;
+const MAX_SUPPORTED_L: u32 = 6;
 const MAX_ATOMIC_NUMBER: i32 = 118;
 
 /// Structured load failure for binary `.gbw` checkpoint files.
@@ -52,7 +52,7 @@ impl fmt::Display for GbwError {
                 };
                 write!(
                     f,
-                    "unsupported basis angular momentum l={l} ({sym} shell); s..g shells (l <= 4) are currently supported"
+                    "unsupported basis angular momentum l={l} ({sym} shell); s..i shells (l <= 6) are currently supported"
                 )
             }
             Self::Corrupt(msg) => write!(f, "corrupt .gbw data: {msg}"),
@@ -300,6 +300,7 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
     }
     let mut shells_per_raw_atom = vec![0usize; n_atoms];
     let mut raw_shells: Vec<(usize, u8, Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut expected_first_ao = 0usize;
     let mut cursor = basis_offset + 8;
     for _ in 0..n_atoms {
         let atom_idx_i = r.i32_at(cursor)?;
@@ -322,6 +323,13 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
             if l_u > MAX_SUPPORTED_L {
                 return Err(GbwError::UnsupportedAngularMomentum { l: l_u });
             }
+            let first_ao_i = r.i32_at(cursor + 4)?;
+            let dim = 2 * (l_u as usize) + 1;
+            if first_ao_i < 0 || (first_ao_i as usize) != expected_first_ao {
+                return Err(GbwError::Corrupt(format!(
+                    "shell (atom {atom_idx}, l={l_u}) has stored first-AO index {first_ao_i}, expected {expected_first_ao}; only spherical-harmonic basis sets are supported"
+                )));
+            }
             let n_prim_i = r.i32_at(cursor + 8)?;
             if n_prim_i <= 0 || (n_prim_i as usize) > SHELL_MAX_SLOTS {
                 return Err(GbwError::Corrupt(format!(
@@ -338,6 +346,7 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
             let coefs = r.f64_vec(cursor + 16 + SHELL_MAX_SLOTS * 8, n_prim)?;
             shells_per_raw_atom[atom_idx] += 1;
             raw_shells.push((atom_idx, l_u as u8, exps, coefs));
+            expected_first_ao += dim;
             cursor += SHELL_RECORD_BYTES;
         }
     }
@@ -1115,23 +1124,26 @@ mod tests {
             GbwError::UnsupportedVersion(0x1494f)
         );
 
-        // 3. High angular momentum h-shell (l = 5)
-        let h_shell = [TestShellSpec {
+        // 3. High angular momentum k-shell (l = 7, beyond supported s..i l <= 6)
+        let k_shell = [TestShellSpec {
             atom_idx: 0,
-            l: 5,
+            l: 7,
             exps: vec![1.0],
             raw_unnorm_coefs: vec![1.0],
         }];
-        let h_mo = [TestSpinSpec {
-            coefs_cmd: vec![vec![0.0; 11]; 11],
-            occ: vec![0.0; 11],
-            ene: vec![0.0; 11],
+        let k_mo = [TestSpinSpec {
+            coefs_cmd: vec![vec![0.0; 15]; 15],
+            occ: vec![0.0; 15],
+            ene: vec![0.0; 15],
         }];
-        let h_bytes = encode_synthetic_gbw(0x3494f, &atom, &h_shell, &h_mo);
-        let h_err = parse_gbw_bytes(&h_bytes).unwrap_err();
-        assert_eq!(h_err, GbwError::UnsupportedAngularMomentum { l: 5 });
-        let h_msg = h_err.to_string();
-        assert!(h_msg.contains("l=5") && h_msg.contains("h shell"), "msg={h_msg}");
+        let k_bytes = encode_synthetic_gbw(0x3494f, &atom, &k_shell, &k_mo);
+        let k_err = parse_gbw_bytes(&k_bytes).unwrap_err();
+        assert_eq!(k_err, GbwError::UnsupportedAngularMomentum { l: 7 });
+        let k_msg = k_err.to_string();
+        assert!(
+            k_msg.contains("l=7") && k_msg.contains("k shell") && k_msg.contains("s..i"),
+            "msg={k_msg}"
+        );
 
         // 4. Truncated buffer
         let valid_bytes = encode_synthetic_gbw(0x3494f, &atom, &s_shell, &one_mo);
@@ -1253,5 +1265,156 @@ mod tests {
         huge_mo[mo_off..mo_off + 4].copy_from_slice(&2_i32.to_le_bytes());
         huge_mo[mo_off + 4..mo_off + 8].copy_from_slice(&i32::MAX.to_le_bytes());
         assert!(matches!(parse_gbw_bytes(&huge_mo), Err(GbwError::Corrupt(_))));
+    }
+
+    #[test]
+    fn gbw_supports_g_h_i_shells_and_rejects_cartesian_first_ao_mismatch() {
+        let atoms = vec![
+            TestAtomSpec {
+                z: 8,
+                nuclear_charge: 8.0,
+                mass: 15.999,
+                xyz_bohr: [0.12, -0.21, 0.08],
+            },
+            TestAtomSpec {
+                z: 1,
+                nuclear_charge: 1.0,
+                mass: 1.008,
+                xyz_bohr: [1.38, -1.04, 0.96],
+            },
+        ];
+        let shell_specs = vec![
+            TestShellSpec {
+                atom_idx: 0,
+                l: 0,
+                exps: vec![14.0, 2.2],
+                raw_unnorm_coefs: vec![0.35, 0.78],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 1,
+                exps: vec![3.6, 0.85],
+                raw_unnorm_coefs: vec![0.45, 0.68],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 2,
+                exps: vec![1.4],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 3,
+                exps: vec![1.15],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 4,
+                exps: vec![0.95],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 5,
+                exps: vec![0.82],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 6,
+                exps: vec![0.71],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 1,
+                l: 0,
+                exps: vec![2.9, 0.5],
+                raw_unnorm_coefs: vec![0.4, 0.72],
+            },
+            TestShellSpec {
+                atom_idx: 1,
+                l: 1,
+                exps: vec![0.8],
+                raw_unnorm_coefs: vec![1.0],
+            },
+        ];
+        let ref_shells: Vec<Shell> = shell_specs
+            .iter()
+            .map(|s| {
+                Shell::new(
+                    atoms[s.atom_idx].xyz_bohr,
+                    s.l as u8,
+                    s.l >= 2,
+                    ShellConvention::MoldenFlipFg,
+                    s.exps.clone(),
+                    &s.raw_unnorm_coefs,
+                    true,
+                    true,
+                )
+            })
+            .collect();
+        let alpha_mos = orthonormal_mos_from_shells(&ref_shells);
+        let nbf = alpha_mos.len();
+        assert_eq!(nbf, 1 + 3 + 5 + 7 + 9 + 11 + 13 + 1 + 3);
+
+        let mut beta_mos = alpha_mos.clone();
+        for k in (0..nbf - 1).step_by(2) {
+            let a = beta_mos[k].clone();
+            let b = beta_mos[k + 1].clone();
+            for j in 0..nbf {
+                beta_mos[k][j] = 0.6 * a[j] + 0.8 * b[j];
+                beta_mos[k + 1][j] = -0.8 * a[j] + 0.6 * b[j];
+            }
+        }
+
+        let occ_a: Vec<f64> = (0..nbf).map(|i| if i < 5 { 1.0 } else { 0.0 }).collect();
+        let occ_b: Vec<f64> = (0..nbf).map(|i| if i < 4 { 1.0 } else { 0.0 }).collect();
+        let ene: Vec<f64> = (0..nbf).map(|i| -19.5 + i as f64 * 0.4).collect();
+
+        for ver in [0x2494f_u64, 0x3494f_u64] {
+            let bytes = encode_synthetic_gbw(
+                ver,
+                &atoms,
+                &shell_specs,
+                &[
+                    TestSpinSpec {
+                        coefs_cmd: alpha_mos.clone(),
+                        occ: occ_a.clone(),
+                        ene: ene.clone(),
+                    },
+                    TestSpinSpec {
+                        coefs_cmd: beta_mos.clone(),
+                        occ: occ_b.clone(),
+                        ene: ene.clone(),
+                    },
+                ],
+            );
+            let wf = parse_gbw_bytes(&bytes).expect("parse g/h/i UHF .gbw");
+            assert_eq!(wf.nbf, nbf);
+            let err_a = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Alpha, nbf);
+            let err_b = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Beta, nbf);
+            assert!(err_a < 1e-10, "ver 0x{ver:X} Alpha C^T S C err = {err_a}");
+            assert!(err_b < 1e-10, "ver 0x{ver:X} Beta C^T S C err = {err_b}");
+
+            // Simulate a Cartesian 6D basis set where shell #3 (l=3, after s=1, p=3, 6D=6)
+            // stores `first_ao = 10` instead of spherical `1 + 3 + 5 = 9`.
+            let mut cart_mismatch = bytes.clone();
+            let basis_off =
+                u64::from_le_bytes(cart_mismatch[0x28..0x30].try_into().unwrap()) as usize;
+            // Atom 0 header is at basis_off + 8; shell #3 starts at basis_off + 16 + 3 * 608
+            let sh3_first_ao_off = basis_off + 16 + 3 * 608 + 4;
+            cart_mismatch[sh3_first_ao_off..sh3_first_ao_off + 4]
+                .copy_from_slice(&10_i32.to_le_bytes());
+            match parse_gbw_bytes(&cart_mismatch) {
+                Err(GbwError::Corrupt(msg)) => {
+                    assert!(
+                        msg.contains("first-AO") && msg.contains("spherical"),
+                        "expected spherical first-AO diagnostic, got: {msg}"
+                    );
+                }
+                other => panic!("expected Corrupt first-AO error, got: {}", other.is_ok()),
+            }
+        }
     }
 }
