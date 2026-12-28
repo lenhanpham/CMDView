@@ -1660,6 +1660,7 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
     //    title, "1 1" charge/multiplicity, untouched atoms' 12-decimal coordinates, "B 102 108 F", and "--link1--"
     let work_com = tmp.join("charged_modred.com");
     std::fs::copy("tests/gaussian-inputs/gau-1.com", &work_com).unwrap();
+    let orig_had_crlf = std::fs::read_to_string(&work_com).unwrap().contains("\r\n");
     let mut app = App::new();
     app.open(&work_com);
     app.mol.atoms[0].p[0] += 1.25;
@@ -1667,10 +1668,34 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
 
     assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
     let saved_com_raw = std::fs::read_to_string(&work_com).unwrap();
-    assert!(
+    assert_eq!(
         saved_com_raw.contains("\r\n"),
-        "original CRLF line endings of gau-1.com must be preserved"
+        orig_had_crlf,
+        "original line-ending style of gau-1.com must be preserved"
     );
+
+    // Explicitly test both CRLF and LF preservation regardless of git core.autocrlf checkout OS
+    let lf_fixture = std::fs::read_to_string("tests/gaussian-inputs/gau-1.com")
+        .unwrap()
+        .replace("\r\n", "\n");
+    let crlf_fixture = lf_fixture.replace('\n', "\r\n");
+    for (fname, content, want_crlf) in [
+        ("explicit_lf.com", lf_fixture.as_str(), false),
+        ("explicit_crlf.com", crlf_fixture.as_str(), true),
+    ] {
+        let p = tmp.join(fname);
+        std::fs::write(&p, content).unwrap();
+        let mut a = App::new();
+        a.open(&p);
+        a.mol.atoms[0].p[0] += 1.25;
+        assert!(a.handle_main_key(&Key::Character("\u{0013}".into())));
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            out.contains("\r\n"),
+            want_crlf,
+            "{fname}: expected CRLF={want_crlf} after in-place Save"
+        );
+    }
     let saved_com = saved_com_raw.replace("\r\n", "\n");
     assert!(saved_com.starts_with(
         "%chk=1t-CF3-attack-Cudap2SO2Cl-singlet-frozenOpt.chk\n\
