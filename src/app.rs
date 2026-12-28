@@ -377,6 +377,11 @@ pub(crate) enum PubExportJob {
     },
 }
 
+pub(crate) struct ErrorPrompt {
+    pub(crate) title: String,
+    pub(crate) lines: Vec<String>,
+}
+
 struct Dialogs {
     export_dpi: u32,
     export_mode: crate::render::raytrace::PubRenderMode,
@@ -387,7 +392,7 @@ struct Dialogs {
     export_prompt: Option<TextInput>,
     pub_job: Option<PubExportJob>,
     traj_prompt: Option<TrajPrompt>,
-    error_prompt: Option<Vec<String>>,
+    error_prompt: Option<ErrorPrompt>,
     save_warn_prompt: Option<SaveWarnPrompt>,
     #[cfg(test)]
     pub(crate) test_next_save_path: Option<PathBuf>,

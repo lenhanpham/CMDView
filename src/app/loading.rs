@@ -26,7 +26,11 @@ impl App {
             _ => {}
         }
         let Some(formats::Structure { mut atoms, bonds: file_bonds, cell }) = formats::open(path) else {
-            self.message = format!("Failed to read file: {}", path.display());
+            if let Some(reason) = formats::diagnose_open_error(path) {
+                self.show_open_error(&format!("Failed to read {}: {reason}", path.display()));
+            } else {
+                self.message = format!("Failed to read file: {}", path.display());
+            }
             return;
         };
 

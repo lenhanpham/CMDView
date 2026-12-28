@@ -2034,3 +2034,516 @@ fn molden_near_end_homo_hover_and_click_align_with_painted_rows() {
     app.surface_mouse_move();
     assert_eq!(app.surf_win.hover_mo, Some(tall_max));
 }
+
+#[test]
+fn gbw_format_routing_save_policy_and_error_reporting() {
+    use crate::io::{export, formats};
+    use std::path::Path;
+
+    // 1. Format identification & loader lookup for .gbw, companion orbital extensions, and .molden.input
+    for (fname, expected_id) in [
+        ("job.gbw", "gbw"),
+        ("job.GBW", "gbw"),
+        ("job.uno", "uno"),
+        ("job.qro", "qro"),
+        ("job.loc", "loc"),
+        ("job.uco", "uco"),
+        ("raman-orca.molden.input", "molden"),
+        ("raman-orca.molden.inp", "molden"),
+    ] {
+        let p = Path::new(fname);
+        assert_eq!(formats::format_id(p), expected_id, "format_id({fname})");
+        let loader = formats::find_loader(p).unwrap_or_else(|| panic!("missing loader for {fname}"));
+        assert!(loader.field_source.is_some(), "loader for {fname} must expose field_source");
+    }
+
+    // 2. Save policy: binary checkpoint & orbital files must always route Ctrl+S to Save As
+    for fname in ["job.gbw", "job.uno", "job.qro", "job.loc", "job.uco"] {
+        assert_eq!(
+            export::classify_source_file(Path::new(fname), 3),
+            export::SaveTargetPolicy::DirectSaveAs,
+            "classify_source_file({fname}) must be DirectSaveAs"
+        );
+    }
+
+    // 3. Opening an unsupported .gbw (pre-ORCA 6 version or l=5 h-shell) onto an active scene
+    // must keep the currently loaded molecule intact and surface an actionable error dialog.
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_gbw_err_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // Build minimal unsupported v1 (0x1494f) and minimal l=5 h-shell (0x3494f) binary .gbw files
+    let mut v1_bytes = vec![0u8; 0x80];
+    v1_bytes[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
+    v1_bytes[0x08..0x10].copy_from_slice(&0x1494f_u64.to_le_bytes());
+    let v1_path = tmp_dir.join("old_v1.gbw");
+    std::fs::write(&v1_path, &v1_bytes).unwrap();
+
+    let mut l5_bytes = vec![0u8; 0x80];
+    l5_bytes[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
+    l5_bytes[0x08..0x10].copy_from_slice(&0x2494f_u64.to_le_bytes());
+    let geom_off = l5_bytes.len() as u64;
+    l5_bytes.extend_from_slice(&1_i32.to_le_bytes()); // n_atoms = 1
+    let mut atom_rec = [0u8; 56];
+    atom_rec[24..32].copy_from_slice(&1.0_f64.to_le_bytes()); // nuclear_charge = 1.0
+    atom_rec[40..48].copy_from_slice(&1.008_f64.to_le_bytes()); // mass
+    atom_rec[48..52].copy_from_slice(&1_i32.to_le_bytes()); // Z = 1
+    l5_bytes.extend_from_slice(&atom_rec);
+    let basis_off = l5_bytes.len() as u64;
+    l5_bytes.extend_from_slice(&6_i32.to_le_bytes());
+    l5_bytes.extend_from_slice(&1_i32.to_le_bytes()); // basis_n_atoms = 1
+    l5_bytes.extend_from_slice(&0_i32.to_le_bytes()); // atom_idx = 0
+    l5_bytes.extend_from_slice(&1_i32.to_le_bytes()); // n_shells = 1
+    let mut sh_rec = vec![0u8; 608];
+    sh_rec[0..4].copy_from_slice(&5_i32.to_le_bytes()); // l = 5 (h shell)
+    sh_rec[8..12].copy_from_slice(&1_i32.to_le_bytes()); // n_prim = 1
+    sh_rec[16..24].copy_from_slice(&1.0_f64.to_le_bytes()); // exp = 1.0
+    sh_rec[16 + 37 * 8..24 + 37 * 8].copy_from_slice(&1.0_f64.to_le_bytes()); // coef = 1.0
+    l5_bytes.extend_from_slice(&sh_rec);
+    let mo_off = l5_bytes.len() as u64;
+    l5_bytes.extend_from_slice(&1_i32.to_le_bytes());
+    l5_bytes.extend_from_slice(&11_i32.to_le_bytes());
+    l5_bytes.extend_from_slice(&0_i32.to_le_bytes());
+    l5_bytes[0x20..0x28].copy_from_slice(&geom_off.to_le_bytes());
+    l5_bytes[0x28..0x30].copy_from_slice(&basis_off.to_le_bytes());
+    l5_bytes[0x30..0x38].copy_from_slice(&mo_off.to_le_bytes());
+    let l5_path = tmp_dir.join("high_l5.gbw");
+    std::fs::write(&l5_path, &l5_bytes).unwrap();
+
+    let mut app = App::new();
+    app.open(Path::new("tests/C2H4.xyz"));
+    assert_eq!(app.mol.atoms.len(), 6);
+
+    app.open(&v1_path);
+    assert_eq!(app.mol.atoms.len(), 6, "failed .gbw open must preserve active molecule");
+    assert!(
+        app.message.contains("format version") && app.message.contains("0x1494F"),
+        "expected version reason in status message, got: {}",
+        app.message
+    );
+    assert_eq!(
+        app.dialogs.error_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Cannot Open File"),
+        "open error modal must use file-open title rather than DCD trajectory title"
+    );
+
+    app.dialogs.error_prompt = None;
+    app.open(&l5_path);
+    assert_eq!(app.mol.atoms.len(), 6, "failed l=5 .gbw open must preserve active molecule");
+    assert!(
+        app.message.contains("l=5") && app.message.contains("h shell"),
+        "expected l=5 reason in status message, got: {}",
+        app.message
+    );
+    assert_eq!(
+        app.dialogs.error_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Cannot Open File"),
+        "l=5 error modal must use Cannot Open File title"
+    );
+
+    // 4. Open-file dialog filter patterns must include every new wavefunction pattern (*.gbw, *.uno..*.uco, *.molden.input, *.molden.inp)
+    for pat in [
+        "*.gbw",
+        "*.uno",
+        "*.qro",
+        "*.loc",
+        "*.uco",
+        "*.molden.input",
+        "*.molden.inp",
+    ] {
+        assert!(
+            export::save_dialog::OPEN_WAVEFUNC_FILTER_PATTERNS.contains(pat),
+            "OPEN_WAVEFUNC_FILTER_PATTERNS missing {pat}"
+        );
+        assert!(
+            export::save_dialog::OPEN_ALL_SUPPORTED_FILTER_PATTERNS.contains(pat),
+            "OPEN_ALL_SUPPORTED_FILTER_PATTERNS missing {pat}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
+    use crate::chem::{
+        basis::{ShellConvention, Spin, double_factorial},
+        esp::EspEvaluator,
+        orbital_eval::{
+            GridQuality, auto_grid_spec, eval_density_from_orbitals_on_grid, eval_orbital_on_grid,
+        },
+    };
+    use crate::io::{export::SaveTargetPolicy, volumetric::fchk::parse_fchk_str};
+    use std::path::Path;
+
+    // 1. Real ORCA 7 RHF .gbw vs ground-truth .molden.input parity (orbitals, density, ESP)
+    let mut app = App::new();
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    assert_eq!(app.mol.atoms.len(), 3);
+    assert!(!app.surf_win.want, "opening .gbw must not auto-pop Surfaces window");
+    assert_eq!(app.surf_win.selected_mo, Some(4), "Alpha HOMO must be selected");
+    assert_eq!(app.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+    assert!(app.ensure_props_availability().2, "Properties -> Surfaces must be enabled");
+
+    let wf_gbw_rhf = app.fields.wavefunction.clone().expect("RHF .gbw wavefunction");
+    assert_eq!(wf_gbw_rhf.nbf, 43);
+    assert_eq!(wf_gbw_rhf.orbitals.len(), 43);
+    assert!(!wf_gbw_rhf.unrestricted);
+
+    let mut app_molden = App::new();
+    app_molden.open(Path::new("tests/Orca_7/raman-orca_rhf.molden.input"));
+    let wf_mol_rhf = app_molden
+        .fields
+        .wavefunction
+        .clone()
+        .expect("RHF .molden.input wavefunction");
+
+    let spec = auto_grid_spec(&wf_gbw_rhf.coords_bohr, GridQuality::Medium);
+    for mo_idx in [1usize, 3, 4, 5] {
+        let g_gbw = eval_orbital_on_grid(&wf_gbw_rhf, mo_idx, spec, "gbw_mo".into(), None).unwrap();
+        let g_mol = eval_orbital_on_grid(&wf_mol_rhf, mo_idx, spec, "mol_mo".into(), None).unwrap();
+        let norm: f64 = g_gbw
+            .data
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            * g_gbw.voxel_volume();
+        assert!(
+            (norm - 1.0).abs() < 0.015,
+            "RHF .gbw MO {mo_idx} norm integral = {norm}"
+        );
+        let max_diff = g_gbw
+            .data
+            .iter()
+            .zip(&g_mol.data)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "RHF .gbw vs .molden.input MO {mo_idx} max grid diff = {max_diff}"
+        );
+    }
+
+    let rho_gbw =
+        eval_density_from_orbitals_on_grid(&wf_gbw_rhf, false, spec, "rho".into(), None).unwrap();
+    let rho_mol =
+        eval_density_from_orbitals_on_grid(&wf_mol_rhf, false, spec, "rho".into(), None).unwrap();
+    assert!((rho_gbw.integrate() - 10.0).abs() < 0.15);
+    let rho_diff = rho_gbw
+        .data
+        .iter()
+        .zip(&rho_mol.data)
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(rho_diff < 1e-5, "RHF density max diff = {rho_diff}");
+
+    let dm_gbw = wf_gbw_rhf.total_density_lower_tri();
+    let dm_mol = wf_mol_rhf.total_density_lower_tri();
+    let esp_gbw = EspEvaluator::new(&wf_gbw_rhf, &dm_gbw);
+    let esp_mol = EspEvaluator::new(&wf_mol_rhf, &dm_mol);
+    let o_pos = wf_gbw_rhf.coords_bohr[0];
+    for delta in [[1.8, 0.4, -0.7], [-1.5, -1.2, 0.9], [0.3, 2.1, 1.4]] {
+        let pt = [o_pos[0] + delta[0], o_pos[1] + delta[1], o_pos[2] + delta[2]];
+        let v_g = esp_gbw.eval_point(pt);
+        let v_m = esp_mol.eval_point(pt);
+        assert!(
+            (v_g - v_m).abs() < 1e-6,
+            "ESP mismatch at {pt:?}: gbw={v_g}, molden={v_m}"
+        );
+    }
+
+    // 2. Real ORCA 7 UHF: open .out structure first, then attach .gbw without resetting source_path
+    let mut app_uhf = App::new();
+    let uhf_out = Path::new("tests/Orca_7/raman-orca_uhf.out");
+    app_uhf.open(uhf_out);
+    assert_eq!(app_uhf.mol.atoms.len(), 3);
+    assert!(app_uhf.fields.wavefunction.is_none());
+
+    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf.gbw"));
+    assert_eq!(
+        app_uhf.mol.source_path.as_deref(),
+        Some(uhf_out),
+        "attaching .gbw onto matching .out must preserve source_path"
+    );
+    let wf_uhf = app_uhf.fields.wavefunction.clone().expect("attached UHF .gbw");
+    assert!(wf_uhf.unrestricted);
+    assert_eq!(wf_uhf.orbitals.len(), 86);
+    let dens_opts = app_uhf.fields.density_options();
+    assert!(
+        dens_opts.iter().any(|(_, l)| l.contains("Total Electron Density"))
+            && dens_opts.iter().any(|(_, l)| l.contains("Spin Density")),
+        "UHF .gbw must expose both Total and Spin Density options: {dens_opts:?}"
+    );
+
+    let mut app_uhf_mol = App::new();
+    app_uhf_mol.open(Path::new("tests/Orca_7/raman-orca_uhf.molden.input"));
+    let wf_uhf_mol = app_uhf_mol.fields.wavefunction.clone().unwrap();
+    for mo_idx in [4usize, 43 + 4] {
+        let g_a = eval_orbital_on_grid(&wf_uhf, mo_idx, spec, "uhf_mo".into(), None).unwrap();
+        let g_b = eval_orbital_on_grid(&wf_uhf_mol, mo_idx, spec, "uhf_mol".into(), None).unwrap();
+        let diff = g_a
+            .data
+            .iter()
+            .zip(&g_b.data)
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(diff < 1e-5, "UHF MO {mo_idx} (alpha/beta) diff = {diff}");
+    }
+
+    // 3. ORCA 6 (0x2494f) + open-shell .uno Spin Density integral + ECP effective nuclear charge ESP
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_gbw_e2e_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    let fch_txt = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let wf_fch = parse_fchk_str(&fch_txt).unwrap();
+
+    #[derive(Clone, Copy)]
+    struct V2Spin<'a> {
+        mos: &'a [Vec<f64>],
+        occ: &'a [f64],
+        ene: &'a [f64],
+    }
+
+    // Helper encoding a `Wavefunction` into ORCA 6 (`0x2494f`) unprefixed binary `.gbw` bytes.
+    let encode_wf_v2 = |wf: &crate::chem::Wavefunction,
+                        z_override: Option<&[i32]>,
+                        spins: &[V2Spin<'_>]|
+     -> Vec<u8> {
+        let mut buf = vec![0u8; 0x80];
+        buf[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
+        buf[0x08..0x10].copy_from_slice(&0x2494f_u64.to_le_bytes());
+        let geom_off = buf.len() as u64;
+        buf.extend_from_slice(&(wf.atoms.len() as i32).to_le_bytes());
+        for (i, (&xyz, &q)) in wf.coords_bohr.iter().zip(&wf.nuclear_charges).enumerate() {
+            for c in xyz {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            buf.extend_from_slice(&q.to_le_bytes());
+            buf.extend_from_slice(&0.0_f64.to_le_bytes());
+            buf.extend_from_slice(&12.0_f64.to_le_bytes());
+            let z = z_override.map_or(q.round() as i32, |zs| zs[i]);
+            buf.extend_from_slice(&z.to_le_bytes());
+            buf.extend_from_slice(&0_i32.to_le_bytes());
+        }
+        let basis_off = buf.len() as u64;
+        buf.extend_from_slice(&6_i32.to_le_bytes());
+        buf.extend_from_slice(&(wf.atoms.len() as i32).to_le_bytes());
+        let mut first_ao = 0_i32;
+        for (atom_idx, &center) in wf.coords_bohr.iter().enumerate() {
+            let atom_shells: Vec<_> = wf
+                .shells
+                .iter()
+                .filter(|s| {
+                    (s.center[0] - center[0]).abs() < 1e-8
+                        && (s.center[1] - center[1]).abs() < 1e-8
+                        && (s.center[2] - center[2]).abs() < 1e-8
+                })
+                .collect();
+            buf.extend_from_slice(&(atom_idx as i32).to_le_bytes());
+            buf.extend_from_slice(&(atom_shells.len() as i32).to_le_bytes());
+            for sh in atom_shells {
+                let np = sh.exps.len();
+                buf.extend_from_slice(&(sh.l as i32).to_le_bytes());
+                buf.extend_from_slice(&first_ao.to_le_bytes());
+                buf.extend_from_slice(&(np as i32).to_le_bytes());
+                buf.extend_from_slice(&0_i32.to_le_bytes());
+                first_ao += (2 * sh.l as i32) + 1;
+                for p in 0..37 {
+                    buf.extend_from_slice(&sh.exps.get(p).copied().unwrap_or(0.0).to_le_bytes());
+                }
+                let df_sqrt = double_factorial(2 * sh.l as i32 - 1).sqrt();
+                for p in 0..37 {
+                    let c = sh.norm_coefs.get(p).map_or(0.0, |&nc| nc * df_sqrt);
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        let mo_off = buf.len() as u64;
+        let n_mo = spins[0].mos.len();
+        buf.extend_from_slice(&(spins.len() as i32).to_le_bytes());
+        buf.extend_from_slice(&(n_mo as i32).to_le_bytes());
+        buf.extend_from_slice(&0_i32.to_le_bytes());
+        for &V2Spin { mos, occ, ene } in spins {
+            let mut flat = vec![0.0_f64; wf.nbf * n_mo];
+            for (mo_i, coefs) in mos.iter().enumerate() {
+                let mut ao = 0usize;
+                for sh in &wf.shells {
+                    let dim = 2 * sh.l as usize + 1;
+                    if sh.l == 1 {
+                        flat[ao * n_mo + mo_i] = coefs[ao + 2];
+                        flat[(ao + 1) * n_mo + mo_i] = coefs[ao];
+                        flat[(ao + 2) * n_mo + mo_i] = coefs[ao + 1];
+                    } else {
+                        for k in 0..dim {
+                            let mut v = coefs[ao + k];
+                            if sh.convention == ShellConvention::Fchk && sh.l == 3 && k >= 5 {
+                                v = -v;
+                            }
+                            flat[(ao + k) * n_mo + mo_i] = v;
+                        }
+                    }
+                    ao += dim;
+                }
+            }
+            for v in &flat {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in occ {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in ene {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.resize(buf.len() + 2 * n_mo * 4, 0);
+        }
+        buf[0x20..0x28].copy_from_slice(&geom_off.to_le_bytes());
+        buf[0x28..0x30].copy_from_slice(&basis_off.to_le_bytes());
+        buf[0x30..0x38].copy_from_slice(&mo_off.to_le_bytes());
+        buf
+    };
+
+    let fch_mos: Vec<Vec<f64>> = wf_fch.orbitals.iter().map(|o| o.coefs.clone()).collect();
+    let fch_occ: Vec<f64> = wf_fch.orbitals.iter().map(|o| o.occ).collect();
+    let fch_ene: Vec<f64> = wf_fch.orbitals.iter().map(|o| o.energy_eh).collect();
+
+    // 3a. ORCA 6 RHF parity against 4.fch
+    let v2_path = tmp_dir.join("water_v2.gbw");
+    std::fs::write(
+        &v2_path,
+        encode_wf_v2(
+            &wf_fch,
+            None,
+            &[V2Spin {
+                mos: &fch_mos,
+                occ: &fch_occ,
+                ene: &fch_ene,
+            }],
+        ),
+    )
+    .unwrap();
+    let mut app_v2 = App::new();
+    app_v2.open(&v2_path);
+    let wf_v2 = app_v2.fields.wavefunction.clone().unwrap();
+    let spec_fch = auto_grid_spec(&wf_fch.coords_bohr, GridQuality::Medium);
+    let homo_fch = eval_orbital_on_grid(&wf_fch, 4, spec_fch, "fch".into(), None).unwrap();
+    let homo_v2 = eval_orbital_on_grid(&wf_v2, 4, spec_fch, "v2".into(), None).unwrap();
+    let max_v2_diff = homo_fch
+        .data
+        .iter()
+        .zip(&homo_v2.data)
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_v2_diff < 1e-5, "ORCA 6 .gbw vs 4.fch HOMO diff = {max_v2_diff}");
+
+    // 3b. Companion .uno open-shell (5 Alpha, 4 Beta) attached onto matching .xyz -> Spin Density integral ≈ 1.0
+    let xyz_path = tmp_dir.join("water.xyz");
+    let mut xyz_txt = format!("{}\nwater\n", wf_fch.atoms.len());
+    for a in &wf_fch.atoms {
+        xyz_txt.push_str(&format!("{} {:.8} {:.8} {:.8}\n", a.s, a.p[0], a.p[1], a.p[2]));
+    }
+    std::fs::write(&xyz_path, xyz_txt).unwrap();
+
+    let mut a_occ = vec![0.0; wf_fch.orbitals.len()];
+    for o in a_occ.iter_mut().take(5) {
+        *o = 1.0;
+    }
+    let mut b_occ = vec![0.0; wf_fch.orbitals.len()];
+    for o in b_occ.iter_mut().take(4) {
+        *o = 1.0;
+    }
+    let uno_path = tmp_dir.join("water_cation.uno");
+    std::fs::write(
+        &uno_path,
+        encode_wf_v2(
+            &wf_fch,
+            None,
+            &[
+                V2Spin {
+                    mos: &fch_mos,
+                    occ: &a_occ,
+                    ene: &fch_ene,
+                },
+                V2Spin {
+                    mos: &fch_mos,
+                    occ: &b_occ,
+                    ene: &fch_ene,
+                },
+            ],
+        ),
+    )
+    .unwrap();
+
+    let mut app_uno = App::new();
+    app_uno.open(&xyz_path);
+    app_uno.open(&uno_path);
+    assert_eq!(app_uno.mol.source_path.as_deref(), Some(xyz_path.as_path()));
+    let wf_uno = app_uno.fields.wavefunction.clone().unwrap();
+    assert!(wf_uno.unrestricted && wf_uno.has_spin_density());
+    let spin_grid =
+        eval_density_from_orbitals_on_grid(&wf_uno, true, spec_fch, "spin".into(), None).unwrap();
+    let spin_int = spin_grid.integrate();
+    assert!(
+        (spin_int - 1.0).abs() < 0.02,
+        "open-shell .uno Spin Density integral = {spin_int}, expected ~1.0"
+    );
+
+    // 3c. ECP effective nuclear charge ESP check (Pd: Z = 46, nuclear_charge = 18.0, 2 valence e- -> Q_net = +16)
+    let ecp_shell = crate::chem::basis::Shell::new(
+        [0.0, 0.0, 0.0],
+        0,
+        false,
+        ShellConvention::MoldenStandard,
+        vec![4.0],
+        &[1.0],
+        true,
+        true,
+    );
+    let ecp_wf_src = crate::chem::Wavefunction {
+        atoms: vec![crate::chem::Atom {
+            s: "Pd".into(),
+            p: [0.0, 0.0, 0.0],
+        }],
+        coords_bohr: vec![[0.0, 0.0, 0.0]],
+        nuclear_charges: vec![18.0],
+        shells: vec![ecp_shell],
+        nbf: 1,
+        n_alpha: 1,
+        n_beta: 1,
+        unrestricted: false,
+        orbitals: vec![crate::chem::basis::Orbital {
+            index_1based: 1,
+            energy_eh: -0.5,
+            occ: 2.0,
+            spin: Spin::Alpha,
+            sym: "1a".into(),
+            coefs: vec![1.0],
+        }],
+        densities: Vec::new(),
+    };
+    let ecp_path = tmp_dir.join("pd_ecp.gbw");
+    let one_mo_vec = [vec![1.0]];
+    std::fs::write(
+        &ecp_path,
+        encode_wf_v2(
+            &ecp_wf_src,
+            Some(&[46]),
+            &[V2Spin {
+                mos: &one_mo_vec,
+                occ: &[2.0],
+                ene: &[-0.5],
+            }],
+        ),
+    )
+    .unwrap();
+    let wf_ecp = crate::io::volumetric::gbw::parse_gbw_file(&ecp_path).unwrap();
+    assert_eq!(wf_ecp.atoms[0].s, "Pd");
+    assert_eq!(wf_ecp.nuclear_charges, vec![18.0]);
+    let dm_ecp = wf_ecp.total_density_lower_tri();
+    let esp_ecp = EspEvaluator::new(&wf_ecp, &dm_ecp);
+    let v_far = esp_ecp.eval_point([0.0, 0.0, 20.0]);
+    assert!(
+        (v_far - (16.0 / 20.0)).abs() < 1e-5,
+        "ECP ESP must use effective nuclear_charge=18 (Q_net=16 -> V=0.8), got {v_far}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

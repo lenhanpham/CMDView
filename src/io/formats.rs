@@ -129,6 +129,10 @@ fn load_molden_path(path: &Path) -> Option<Structure> {
     validate_structure(volumetric::molden::load_molden_structure(path)?)
 }
 
+fn load_gbw_path(path: &Path) -> Option<Structure> {
+    validate_structure(volumetric::gbw::load_gbw_structure(path)?)
+}
+
 fn load_vasp_grid_path(path: &Path) -> Option<Structure> {
     validate_structure(volumetric::vasp_grid::load_vasp_grid_structure(path)?)
 }
@@ -240,6 +244,13 @@ pub(crate) const LOADERS: &[Loader] = &[
         field_source: Some(volumetric::molden::load_molden_fields),
     },
     Loader {
+        label: "gbw",
+        matches: |id| matches!(id, "gbw" | "uno" | "qro" | "loc" | "uco"),
+        load: load_gbw_path,
+        range_trajectory: None,
+        field_source: Some(volumetric::gbw::load_gbw_fields),
+    },
+    Loader {
         label: "CHGCAR, LOCPOT, ELFCAR, PARCHG",
         matches: volumetric::vasp_grid::is_vasp_grid_segment,
         load: load_vasp_grid_path,
@@ -255,6 +266,14 @@ pub(crate) fn supported_formats_label() -> String {
 
 /// Nhận diện định dạng từ đường dẫn (hỗ trợ cả đuôi mở rộng lẫn tên file đặc biệt như POSCAR/CONTCAR/XDATCAR)
 pub fn format_id(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".molden.input") || name.ends_with(".molden.inp") {
+        return "molden".to_string();
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -289,15 +308,15 @@ pub fn format_id(path: &Path) -> String {
                 | "molden"
                 | "molf"
                 | "mold"
+                | "gbw"
+                | "uno"
+                | "qro"
+                | "loc"
+                | "uco"
         ) {
             return e.clone();
         }
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
     for seg in name.split(['.', '_', '-']) {
         if matches!(seg, "poscar" | "contcar" | "xdatcar")
             || volumetric::vasp_grid::is_vasp_grid_segment(seg)
@@ -319,6 +338,14 @@ pub fn open(path: &Path) -> Option<Structure> {
         return (loader.load)(path);
     }
     load_xyz_path(path)
+}
+
+/// Return a format-specific failure explanation when opening `path` fails.
+pub(crate) fn diagnose_open_error(path: &Path) -> Option<String> {
+    match format_id(path).as_str() {
+        "gbw" | "uno" | "qro" | "loc" | "uco" => volumetric::gbw::diagnose_gbw_error(path),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

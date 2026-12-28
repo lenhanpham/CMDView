@@ -835,11 +835,11 @@ impl App {
                 crate::ui::widgets::draw_button_ex(canvas, lay.ok_r, "Load", true, crate::ui::rect::contains(lay.ok_r, m), scale);
                 crate::ui::widgets::draw_button_ex(canvas, lay.cancel_r, "Cancel", false, crate::ui::rect::contains(lay.cancel_r, m), scale);
             }
-            if let Some(lines) = &self.dialogs.error_prompt {
-                let (bx, by, box_w, box_h, ok_r) = self.error_box(lines);
+            if let Some(prompt) = &self.dialogs.error_prompt {
+                let (bx, by, box_w, box_h, ok_r) = self.error_box(prompt);
                 canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0xdc2626, 1.0);
-                canvas.text(bx + px(14, scale), by + px(12, scale), "Cannot Load DCD Trajectory", 0xb91c1c, scale);
-                for (i, line) in lines.iter().enumerate() {
+                canvas.text(bx + px(14, scale), by + px(12, scale), &prompt.title, 0xb91c1c, scale);
+                for (i, line) in prompt.lines.iter().enumerate() {
                     canvas.text(bx + px(14, scale), by + px(34, scale) + i as i32 * px(15, scale), line, 0x1e293b, scale);
                 }
                 crate::ui::widgets::draw_button_ex(canvas, ok_r, "OK", true, crate::ui::rect::contains(ok_r, self.input.mouse), scale);
