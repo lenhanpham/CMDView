@@ -62,7 +62,9 @@ impl GpuPathTraceJob {
         scene: &RtScene,
         cfg: PathTraceConfig,
     ) -> Result<Self, String> {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("CMDView PathTrace BGL"),
@@ -122,11 +124,11 @@ impl GpuPathTraceJob {
         let dummy_cyl = [RtCylinder { a: [0.0; 3], radius: 0.1, b: [0.0, 0.0, 0.1], mat_id: 0, color_a: [1.0; 3], flags: 0, color_b: [1.0; 3], _pad: 0.0 }];
         let dummy_tri = [RtTriangle { v0_op: [0.0; 4], v1_mat: [0.0; 4], v2_pad: [0.0; 4], n0_r: [0.0; 4], n1_g: [0.0; 4], n2_b: [0.0; 4] }];
 
-        let bvh_buf = make_storage(device, queue, if scene.nodes.is_empty() { slice_as_bytes(&dummy_node) } else { slice_as_bytes(&scene.nodes) }, "PT BVH");
-        let prim_buf = make_storage(device, queue, if scene.prims.is_empty() { slice_as_bytes(&dummy_prim) } else { slice_as_bytes(&scene.prims) }, "PT Prims");
-        let sph_buf = make_storage(device, queue, if scene.spheres.is_empty() { slice_as_bytes(&dummy_sph) } else { slice_as_bytes(&scene.spheres) }, "PT Spheres");
-        let cyl_buf = make_storage(device, queue, if scene.cylinders.is_empty() { slice_as_bytes(&dummy_cyl) } else { slice_as_bytes(&scene.cylinders) }, "PT Cylinders");
-        let tri_buf = make_storage(device, queue, if scene.triangles.is_empty() { slice_as_bytes(&dummy_tri) } else { slice_as_bytes(&scene.triangles) }, "PT Triangles");
+        let bvh_buf = make_storage(device, if scene.nodes.is_empty() { slice_as_bytes(&dummy_node) } else { slice_as_bytes(&scene.nodes) }, "PT BVH")?;
+        let prim_buf = make_storage(device, if scene.prims.is_empty() { slice_as_bytes(&dummy_prim) } else { slice_as_bytes(&scene.prims) }, "PT Prims")?;
+        let sph_buf = make_storage(device, if scene.spheres.is_empty() { slice_as_bytes(&dummy_sph) } else { slice_as_bytes(&scene.spheres) }, "PT Spheres")?;
+        let cyl_buf = make_storage(device, if scene.cylinders.is_empty() { slice_as_bytes(&dummy_cyl) } else { slice_as_bytes(&scene.cylinders) }, "PT Cylinders")?;
+        let tri_buf = make_storage(device, if scene.triangles.is_empty() { slice_as_bytes(&dummy_tri) } else { slice_as_bytes(&scene.triangles) }, "PT Triangles")?;
 
         let max_tile_px = (TILE_DIM * TILE_DIM) as u64;
         let accum_size = max_tile_px * 32; // 2 x vec4<f32> per pixel: (pbr_hdr, pbr_w) + (surf_srgb, bg_w)
@@ -142,9 +144,10 @@ impl GpuPathTraceJob {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let uniform_size = (std::mem::size_of::<PathTraceUniform>() as u64).next_multiple_of(256);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("CMDView PT Uniform"),
-            size: std::mem::size_of::<PathTraceUniform>() as u64,
+            size: uniform_size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -163,9 +166,13 @@ impl GpuPathTraceJob {
             ],
         });
 
-        if let Some(err) = block_on(scope.pop()) {
+        let err_oom = block_on(scope_oom.pop());
+        let err_int = block_on(scope_int.pop());
+        let err_val = block_on(scope_val.pop());
+        if let Some(err) = err_val.or(err_int).or(err_oom) {
             return Err(format!("GPU path tracer pipeline error: {err}"));
         }
+        let _ = queue;
 
         let mut tiles = Vec::new();
         let mut ty = 0u32;
@@ -213,6 +220,10 @@ impl GpuPathTraceJob {
         if self.is_done() {
             return Ok(());
         }
+        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+
         let (tx, ty, tw, th) = self.tiles[self.tile_idx];
         let total_spp = self.cfg.samples.max(1);
         let batch_n = SAMPLES_PER_BATCH.min(total_spp - self.sample_cur);
@@ -243,6 +254,13 @@ impl GpuPathTraceJob {
             encoder.copy_buffer_to_buffer(&self.accum_buf, 0, &self.staging_buf, 0, copy_bytes);
         }
         queue.submit(std::iter::once(encoder.finish()));
+
+        let err_oom = block_on(scope_oom.pop());
+        let err_int = block_on(scope_int.pop());
+        let err_val = block_on(scope_val.pop());
+        if let Some(err) = err_val.or(err_int).or(err_oom) {
+            return Err(format!("GPU path tracer step error: {err}"));
+        }
 
         if finished_tile {
             let slice = self.staging_buf.slice(..copy_bytes);
@@ -303,6 +321,10 @@ impl GpuPathTraceJob {
             self.staging_buf.unmap();
             self.tile_idx += 1;
             self.sample_cur = 0;
+        } else {
+            // Retire each batch cleanly before the next `uniform_buf` write so software DX12 (WARP)
+            // never races `write_buffer` or UAV accumulation across consecutive submits.
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         }
 
         Ok(())
@@ -422,14 +444,21 @@ fn storage_ro(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn make_storage(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8], label: &str) -> wgpu::Buffer {
-    let size = (bytes.len() as u64).max(16);
+fn make_storage(device: &wgpu::Device, bytes: &[u8], label: &str) -> Result<wgpu::Buffer, String> {
+    let size = (bytes.len() as u64).max(16).next_multiple_of(4);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: true,
     });
-    queue.write_buffer(&buf, 0, bytes);
-    buf
+    if !bytes.is_empty() {
+        let mut view = buf
+            .slice(..bytes.len() as u64)
+            .get_mapped_range_mut()
+            .map_err(|e| format!("{label} initial map failed: {e}"))?;
+        view.copy_from_slice(bytes);
+    }
+    buf.unmap();
+    Ok(buf)
 }

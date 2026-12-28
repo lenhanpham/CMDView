@@ -1524,6 +1524,9 @@ fn bg_clear_color(bg: BackgroundStyle, is_srgb: bool) -> wgpu::Color {
 pub(crate) fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue, GpuTier)> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::all();
+    // Keep WebGPU/API validation enabled in tests, but omit `DEBUG` so DX12 FXC/DXC does not
+    // pass `D3DCOMPILE_SKIP_OPTIMIZATION` + shader debug info (which breaks/stalls complex compute shaders on WARP).
+    desc.flags = wgpu::InstanceFlags::default().difference(wgpu::InstanceFlags::DEBUG);
     let instance = wgpu::Instance::new(desc);
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,

@@ -78,7 +78,9 @@ impl GpuContext {
             d.backends = expected.backend.to_wgpu();
             d
         };
-        desc.flags = wgpu::InstanceFlags::default();
+        // Keep validation in debug builds, but omit shader debug/no-opt flags (`InstanceFlags::DEBUG`)
+        // so DX12 FXC/DXC optimizes complex compute shaders identically to release builds.
+        desc.flags = wgpu::InstanceFlags::default().difference(wgpu::InstanceFlags::DEBUG);
 
         let instance = wgpu::Instance::new(desc);
         let surface = instance
