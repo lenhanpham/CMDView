@@ -47,7 +47,24 @@ pub fn format_trajectory_csv(traj: &Trajectory) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
+fn validate_csv_path(path: &Path) -> Result<(), String> {
+    if let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    {
+        let low = ext.to_ascii_lowercase();
+        if low != "csv" {
+            return Err(format!(
+                "Unsupported table export format '.{low}' (supported: .csv)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn save_trajectory_csv(path: &Path, traj: &Trajectory) -> Result<(), String> {
+    validate_csv_path(path)?;
     let file = std::fs::File::create(path).map_err(|e| format!("Failed to create CSV: {e}"))?;
     let mut writer = std::io::BufWriter::new(file);
     write_trajectory_csv(&mut writer, traj).map_err(|e| format!("Failed to write CSV: {e}"))
@@ -75,6 +92,7 @@ pub fn format_vibrations_csv(vib: &Vibrations, scale_factor: f32) -> String {
 }
 
 pub fn save_vibrations_csv(path: &Path, vib: &Vibrations, scale_factor: f32) -> Result<(), String> {
+    validate_csv_path(path)?;
     let content = format_vibrations_csv(vib, scale_factor);
     std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
 }
@@ -140,6 +158,7 @@ pub fn format_uvvis_csv(spec: &UvVisSpectrum) -> String {
 }
 
 pub fn save_uvvis_csv(path: &Path, spec: &UvVisSpectrum) -> Result<(), String> {
+    validate_csv_path(path)?;
     let content = format_uvvis_csv(spec);
     std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
 }

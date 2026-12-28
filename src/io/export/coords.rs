@@ -280,13 +280,19 @@ pub fn save_structure(
 ) -> Result<(), String> {
     let id = format_id(path);
     let content = match id.as_str() {
+        "xyz" => format_xyz(atoms, origin),
         "mol" | "sdf" => format_mol(atoms, bonds, origin),
         "mol2" => format_mol2(atoms, bonds, origin),
         "cif" | "mmcif" => format_cif(atoms, origin),
         "pdb" | "ent" => format_pdb(atoms, bonds, origin),
         "gro" => format_gro(atoms, origin, cell),
         "poscar" | "contcar" | "vasp" => format_poscar(atoms, origin, cell),
-        _ => format_xyz(atoms, origin),
+        _ if path.extension().is_none() => format_xyz(atoms, origin),
+        other => {
+            return Err(format!(
+                "Unsupported coordinate format '.{other}' (supported: .xyz, .mol, .sdf, .mol2, .cif, .mmcif, .pdb, .ent, .gro, .vasp, POSCAR, CONTCAR)"
+            ));
+        }
     };
     std::fs::write(path, content).map_err(|e| format!("Failed to write file: {e}"))
 }

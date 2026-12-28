@@ -12,6 +12,18 @@ pub(crate) fn save_cube(
     origin_ang: [f32; 3],
     grid: &ScalarGrid,
 ) -> Result<(), String> {
+    if let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    {
+        let low = ext.to_ascii_lowercase();
+        if !matches!(low.as_str(), "cube" | "cub") {
+            return Err(format!(
+                "Unsupported volumetric export format '.{low}' (supported: .cube, .cub)"
+            ));
+        }
+    }
     let text = format_cube(atoms, origin_ang, grid);
     std::fs::write(path, text).map_err(|e| format!("Failed to write cube: {e}"))
 }

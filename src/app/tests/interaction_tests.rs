@@ -1252,3 +1252,263 @@ fn export_all_eight_surface_presets_to_svg_and_eps_preserves_translucency_outlin
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[test]
+fn typed_extensions_under_all_files_dispatch_supported_formats_and_reject_unknown_extensions() {
+    use crate::chem::grid::{FieldKind, ScalarGrid};
+    use crate::io::trajectory::Trajectory;
+
+    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+    app.view.last_size = (320, 240);
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_all_files_save_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Coordinate save supports all documented extensions, aliases, and extensionless POSCAR/CONTCAR
+    let valid_coord_names = [
+        "mol.xyz",
+        "mol.mol",
+        "mol.sdf",
+        "mol.mol2",
+        "mol.cif",
+        "mol.mmcif",
+        "mol.pdb",
+        "mol.ent",
+        "mol.PDB",
+        "mol.gro",
+        "mol.vasp",
+        "POSCAR",
+        "CONTCAR",
+        "POSCAR_relaxed",
+    ];
+    for name in valid_coord_names {
+        let p = tmp.join(name);
+        export::save_structure(
+            &p,
+            &app.mol.atoms,
+            &app.mol.bonds,
+            app.mol.origin,
+            app.mol.cell,
+        )
+        .unwrap_or_else(|e| panic!("expected {name} to save cleanly, got: {e}"));
+        let loaded = formats::open(&p).unwrap_or_else(|| panic!("failed to reload saved {name}"));
+        assert_eq!(loaded.atoms.len(), app.mol.atoms.len(), "{name}: atom count mismatch");
+    }
+
+    // Unknown coordinate extension is rejected without creating a bogus XYZ file
+    let bad_coord = tmp.join("mol.doc");
+    let coord_err = export::save_structure(
+        &bad_coord,
+        &app.mol.atoms,
+        &app.mol.bonds,
+        app.mol.origin,
+        app.mol.cell,
+    )
+    .expect_err("mol.doc must be rejected");
+    assert!(coord_err.contains("Unsupported coordinate format"), "unexpected error: {coord_err}");
+    assert!(!bad_coord.exists(), "rejected coordinate path must not be written");
+
+    // 2. Visualization export supports case-insensitive .PNG/.SVG/.EPS/.GLB and rejects unknown extensions
+    let ok_png = tmp.join("live.PNG");
+    app.export_visualization_to_path(&ok_png).expect("uppercase .PNG should succeed");
+    assert!(ok_png.exists());
+
+    let bad_vis = tmp.join("live.jpg");
+    let vis_err = app
+        .export_visualization_to_path(&bad_vis)
+        .expect_err("live.jpg must be rejected");
+    assert!(vis_err.contains("Unsupported visualization format"), "unexpected error: {vis_err}");
+    assert!(!bad_vis.exists(), "rejected visualization path must not be written");
+
+    // 3. Publication PNG export validates extension before rendering
+    let bad_pub = tmp.join("pub.jpg");
+    app.start_publication_export(bad_pub.clone(), 150);
+    assert!(
+        app.message.contains("Unsupported publication render format"),
+        "unexpected message: {}",
+        app.message
+    );
+    assert!(!bad_pub.exists(), "rejected publication path must not be written");
+
+    // 4. Spectrum & UV-Vis plot exports reject unsupported extensions cleanly
+    let bad_spec = tmp.join("ir.pdf");
+    let spec_err = app
+        .export_spectrum_to_path(&bad_spec)
+        .expect_err("ir.pdf must be rejected");
+    assert!(spec_err.contains("Unsupported spectrum export format"), "unexpected error: {spec_err}");
+    assert!(!bad_spec.exists());
+
+    let bad_uv = tmp.join("uv.jpg");
+    let uv_err = app
+        .export_uvvis_to_path(&bad_uv)
+        .expect_err("uv.jpg must be rejected");
+    assert!(uv_err.contains("Unsupported spectrum export format"), "unexpected error: {uv_err}");
+    assert!(!bad_uv.exists());
+
+    // 5. Volumetric Cube (.cube/.cub) and CSV (.csv) reject unsupported typed extensions
+    let grid = ScalarGrid::new(
+        [0.0; 3],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [2, 2, 2],
+        vec![0.1; 8],
+        FieldKind::Density,
+        "test".into(),
+        false,
+    );
+    let ok_cub = tmp.join("rho.CUB");
+    export::save_cube(&ok_cub, &app.mol.atoms, app.mol.origin, &grid)
+        .expect("uppercase .CUB should succeed");
+    assert!(ok_cub.exists());
+
+    let bad_cub = tmp.join("rho.txt");
+    let cub_err = export::save_cube(&bad_cub, &app.mol.atoms, app.mol.origin, &grid)
+        .expect_err("rho.txt must be rejected");
+    assert!(cub_err.contains("Unsupported volumetric export format"), "unexpected error: {cub_err}");
+    assert!(!bad_cub.exists());
+
+    let traj = Trajectory::synthetic_uniform(2);
+    let ok_csv = tmp.join("energy.CSV");
+    export::save_trajectory_csv(&ok_csv, &traj).expect("uppercase .CSV should succeed");
+    assert!(ok_csv.exists());
+
+    let bad_csv = tmp.join("energy.xlsx");
+    let csv_err = export::save_trajectory_csv(&bad_csv, &traj)
+        .expect_err("energy.xlsx must be rejected");
+    assert!(csv_err.contains("Unsupported table export format"), "unexpected error: {csv_err}");
+    assert!(!bad_csv.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn gaussian_input_loads_fixtures_ignores_trailing_keywords_and_roundtrips_export() {
+    use crate::chem::Atom;
+    use std::path::Path;
+
+    // 1. Real fixtures in tests/gaussian-inputs (.com, .gau, .gjf) with ModRedundant ("B 102 108 F") & --link1--
+    for (fixture, expected_atoms) in [
+        ("tests/gaussian-inputs/gau-1.com", 133usize),
+        ("tests/gaussian-inputs/gau-2.gau", 133usize),
+        ("tests/gaussian-inputs/gau-3.gjf", 102usize),
+        ("tests/gaussian-inputs/gau-4.gjf", 133usize),
+    ] {
+        let s = formats::open(Path::new(fixture))
+            .unwrap_or_else(|| panic!("failed to load fixture {fixture}"));
+        assert_eq!(s.atoms.len(), expected_atoms, "{fixture}: wrong atom count");
+        assert!(
+            s.atoms.iter().any(|a| a.s == "Cu"),
+            "{fixture}: expected Cu center"
+        );
+        assert!(
+            !s.atoms.iter().any(|a| a.s == "B"),
+            "{fixture}: trailing ModRedundant 'B 102 108 F' must not be read as a Boron atom"
+        );
+    }
+
+    // 2. Edge cases: multi-line route, ! comments, atomic numbers, freeze flags (-1/0),
+    //    (Fragment=..., pdbName=...) with spaces, ONIOM layers, D exponents, X/Bq dummy skip,
+    //    3 Tv lattice vectors, trailing Gen basis block, and --Link1-- Geom=Check before real job
+    let complex_inp = "\
+! Leading comment
+%mem=8GB
+%nprocshared=8
+#p opt=(calcfc,ts)
+   wb97xd/gen
+
+First step reads checkpoint only
+
+0 1
+
+--Link1--
+%chk=step2.chk
+#p opt(modredundant) wb97xd/gen
+
+Second step with actual coordinates
+
+0, 1
+6(Fragment=1, Iso=13)   -1    0.000000D+00   0.000000   0.000000   H
+O-OW--0.834( pdbName=O, ResName=WAT )  0   1.210000   0.000000   0.000000   L
+X    0.5   0.5   0.5
+Bq   0.6   0.6   0.6
+1    -0.540000   0.935000   0.000000
+H     0.540000  -0.935000   0.000000
+Tv   10.0   0.0   0.0
+Tv    0.0  11.0   0.0
+Tv    0.0   0.0  12.0
+
+B 1 2 F
+C H O 0
+6-31G(d)
+****
+
+";
+    for ext in ["com", "gjf", "inp", "gau"] {
+        let s = formats::parse(ext, complex_inp)
+            .unwrap_or_else(|| panic!("failed to parse complex input as .{ext}"));
+        let syms: Vec<&str> = s.atoms.iter().map(|a| a.s.as_str()).collect();
+        assert_eq!(syms, vec!["C", "O", "H", "H"], ".{ext}: unexpected atoms");
+        let cell = s.cell.expect("3 Tv vectors should populate unit cell");
+        assert!((cell[0] - 10.0).abs() < 1e-4 && (cell[1] - 11.0).abs() < 1e-4 && (cell[2] - 12.0).abs() < 1e-4);
+    }
+
+    // 3. Export coordinates to .com, .gjf, .inp, .gau with wB97XD/6-31G(d) opt + freq template
+    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+    app.mol.origin = [1.25, -0.5, 0.75];
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_gau_inp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    for ext in ["com", "gjf", "inp", "gau"] {
+        let path = tmp.join(format!("ethene_job.{ext}"));
+        export::save_structure(
+            &path,
+            &app.mol.atoms,
+            &app.mol.bonds,
+            app.mol.origin,
+            app.mol.cell,
+        )
+        .unwrap_or_else(|e| panic!("failed to save .{ext}: {e}"));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("%chk=ethene_job.chk\n"), ".{ext}: missing %chk header");
+        assert!(
+            text.contains("# opt freq wb97xd/6-31G(d)\n"),
+            ".{ext}: missing opt freq wb97xd/6-31G(d) route"
+        );
+        assert!(text.contains("\n0 1\n"), ".{ext}: C2H4 (16 e-) should write 0 1");
+        assert!(text.ends_with("\n\n"), ".{ext}: must end with trailing blank line");
+
+        let reloaded = formats::open(&path)
+            .unwrap_or_else(|| panic!("failed to reload saved .{ext}"));
+        assert_eq!(reloaded.atoms.len(), app.mol.atoms.len());
+        for (orig, got) in app.mol.atoms.iter().zip(&reloaded.atoms) {
+            assert_eq!(orig.s, got.s);
+            let wp = [
+                orig.p[0] + app.mol.origin[0],
+                orig.p[1] + app.mol.origin[1],
+                orig.p[2] + app.mol.origin[2],
+            ];
+            assert!(len(sub(wp, got.p)) < 1e-4, ".{ext}: coordinate mismatch");
+        }
+    }
+
+    // Odd-electron neutral radical (CH3, 9 e-) defaults to doublet "0 2"
+    let ch3 = [
+        Atom { s: "C".into(), p: [0.0, 0.0, 0.0] },
+        Atom { s: "H".into(), p: [1.08, 0.0, 0.0] },
+        Atom { s: "H".into(), p: [-0.54, 0.935, 0.0] },
+        Atom { s: "H".into(), p: [-0.54, -0.935, 0.0] },
+    ];
+    let ch3_path = tmp.join("methyl.gjf");
+    export::save_structure(&ch3_path, &ch3, &[], [0.0; 3], None).expect("save methyl.gjf");
+    let ch3_text = std::fs::read_to_string(&ch3_path).unwrap();
+    assert!(ch3_text.contains("\n0 2\n"), "9-electron neutral CH3 should write 0 2:\n{ch3_text}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

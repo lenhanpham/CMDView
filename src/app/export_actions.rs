@@ -94,6 +94,7 @@ impl App {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| "png".to_string());
         match ext.as_str() {
@@ -112,7 +113,7 @@ impl App {
                 export::save_plot_glb(path, &doc)?;
                 Ok(format!("Exported {label} glTF (.glb): {}", path.display()))
             }
-            _ => {
+            "png" => {
                 let (w, h) = (1600i32, 960i32);
                 let mut px = vec![0xffffffu32; (w * h) as usize];
                 let mut buf = Buffers::default();
@@ -121,6 +122,9 @@ impl App {
                 export::save_png(path, w as u32, h as u32, &px, 300)?;
                 Ok(format!("Exported {label} PNG: {}", path.display()))
             }
+            other => Err(format!(
+                "Unsupported spectrum export format '.{other}' (supported: .png, .svg, .eps, .glb)"
+            )),
         }
     }
 
@@ -160,6 +164,7 @@ impl App {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| "png".to_string());
         match ext.as_str() {
@@ -178,7 +183,7 @@ impl App {
                 export::save_plot_glb(path, &doc)?;
                 Ok(format!("Exported {label} glTF (.glb): {}", path.display()))
             }
-            _ => {
+            "png" => {
                 let (w, h) = (1600i32, 960i32);
                 let mut px = vec![0xffffffu32; (w * h) as usize];
                 let mut buf = Buffers::default();
@@ -187,6 +192,9 @@ impl App {
                 export::save_png(path, w as u32, h as u32, &px, 300)?;
                 Ok(format!("Exported {label} PNG: {}", path.display()))
             }
+            other => Err(format!(
+                "Unsupported spectrum export format '.{other}' (supported: .png, .svg, .eps, .glb)"
+            )),
         }
     }
 
@@ -216,6 +224,19 @@ impl App {
 
     /// Execute or launch the configured publication export (Fast Raster, Tiled HQ Raster, or GPU/CPU Path Traced).
     pub(crate) fn start_publication_export(&mut self, path: PathBuf, dpi: u32) {
+        if let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+        {
+            let low = ext.to_ascii_lowercase();
+            if low != "png" {
+                self.message = format!(
+                    "Unsupported publication render format '.{low}' (supported: .png; use File -> Export for .svg, .eps, .glb)"
+                );
+                return;
+            }
+        }
         let preset = self.dialogs.export_size_preset;
         let mode = self.dialogs.export_mode;
         let samples = self.dialogs.export_samples;
@@ -1155,8 +1176,9 @@ impl App {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "png".to_string());
         match ext.as_str() {
             "svg" => {
                 let scene = self.build_export_scene();
@@ -1173,11 +1195,14 @@ impl App {
                 export::save_glb(path, &scene)?;
                 Ok(format!("Exported glTF 2.0 (.glb): {}", path.display()))
             }
-            _ => {
+            "png" => {
                 let (w, h, px) = self.capture_live_png_pixels();
                 export::save_png(path, w, h, &px, 96)?;
                 Ok(format!("Exported live PNG ({w}x{h}): {}", path.display()))
             }
+            other => Err(format!(
+                "Unsupported visualization format '.{other}' (supported: .png, .svg, .eps, .glb)"
+            )),
         }
     }
 
