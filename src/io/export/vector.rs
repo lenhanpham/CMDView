@@ -177,7 +177,9 @@ impl DepthKey {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SurfaceTri {
+    pub(super) surf_idx: usize,
     pub(super) pts: [(f32, f32); 3],
+    pub(super) zs: [f32; 3],
     pub(super) cols: [u32; 3],
     pub(super) alphas: [f32; 3],
     pub(super) z: f32,
@@ -676,6 +678,7 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
 #[allow(clippy::too_many_arguments)]
 fn emit_phong_tris<F: Fn(u32, f32) -> u32>(
     depth: u8,
+    surf_idx: usize,
     scene: &ExportScene,
     light_params: &SurfaceLightParams<'_>,
     cue: &F,
@@ -748,6 +751,7 @@ fn emit_phong_tris<F: Fn(u32, f32) -> u32>(
         if need_split {
             emit_phong_tris(
                 depth + 1,
+                surf_idx,
                 scene,
                 light_params,
                 cue,
@@ -760,6 +764,7 @@ fn emit_phong_tris<F: Fn(u32, f32) -> u32>(
             );
             emit_phong_tris(
                 depth + 1,
+                surf_idx,
                 scene,
                 light_params,
                 cue,
@@ -772,6 +777,7 @@ fn emit_phong_tris<F: Fn(u32, f32) -> u32>(
             );
             emit_phong_tris(
                 depth + 1,
+                surf_idx,
                 scene,
                 light_params,
                 cue,
@@ -784,6 +790,7 @@ fn emit_phong_tris<F: Fn(u32, f32) -> u32>(
             );
             emit_phong_tris(
                 depth + 1,
+                surf_idx,
                 scene,
                 light_params,
                 cue,
@@ -799,7 +806,9 @@ fn emit_phong_tris<F: Fn(u32, f32) -> u32>(
     }
 
     out.push(SurfaceTri {
+        surf_idx,
         pts: [(p[0].0, p[0].1), (p[1].0, p[1].1), (p[2].0, p[2].1)],
+        zs: [p[0].2, p[1].2, p[2].2],
         cols: [shaded[0].0, shaded[1].0, shaded[2].0],
         alphas: [shaded[0].1, shaded[1].1, shaded[2].1],
         z: (p[0].2 + p[1].2 + p[2].2) / 3.0,
@@ -1371,7 +1380,9 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
                 let (raw_c, alpha) = shade_surface_point(c_base, face_n, &light_params);
                 let c = cue(raw_c, z);
                 surf_tris.push(SurfaceTri {
+                    surf_idx,
                     pts: [(p0.0, p0.1), (p1.0, p1.1), (p2.0, p2.1)],
+                    zs: [p0.2, p1.2, p2.2],
                     cols: [c, c, c],
                     alphas: [alpha, alpha, alpha],
                     z,
@@ -1384,6 +1395,7 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
                 };
                 emit_phong_tris(
                     0,
+                    surf_idx,
                     scene,
                     &light_params,
                     &cue,
@@ -1590,14 +1602,16 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
                     let r0 = (r_b * k0).max(0.6);
                     let r1 = (r_b * k1).max(0.6);
                     let z_mid = 0.5 * (z0 + z1);
-                    let key = if coplanar && n_pieces == 1 {
+                    let key = if coplanar {
                         DepthKey {
                             z: va[2],
                             priority: 0,
                         }
                     } else {
+                        let lo = va[2] + 1e-5;
+                        let hi = (vb[2] - 1e-5).max(lo);
                         DepthKey {
-                            z: z_mid.clamp(va[2] + 1e-5, vb[2] - 1e-5),
+                            z: z_mid.clamp(lo, hi),
                             priority: 1,
                         }
                     };
@@ -1994,36 +2008,46 @@ pub(super) fn collect_primitives<'a>(scene: &'a ExportScene) -> Vec<(DepthKey, D
     }
 
     let n_groups = front_groups.len();
-    let mut slots = vec![0usize; base_items.len()];
-    let mut rels = vec![OverlapRel::Disjoint; base_items.len()];
+    let mut min_slots = vec![0usize; base_items.len()];
+    let mut max_slots = vec![n_groups; base_items.len()];
+    let mut min_front_z_per_group = vec![f32::INFINITY; n_groups];
 
     for (g_idx, (grp, _)) in front_groups.iter().enumerate() {
-        let mut min_front_z = f32::INFINITY;
         for (i, it) in base_items.iter().enumerate() {
             if it.parent_atom_id.is_some() {
                 continue;
             }
-            rels[i] = classify_vs_group(it, grp.group_id);
-            if rels[i] == OverlapRel::InFront && it.test_z < min_front_z {
-                min_front_z = it.test_z;
+            match classify_vs_group(it, grp.group_id) {
+                OverlapRel::InFront => {
+                    min_slots[i] = min_slots[i].max(g_idx + 1);
+                    if it.test_z < min_front_z_per_group[g_idx] {
+                        min_front_z_per_group[g_idx] = it.test_z;
+                    }
+                }
+                OverlapRel::Behind => {
+                    max_slots[i] = max_slots[i].min(g_idx);
+                }
+                OverlapRel::Disjoint => {}
             }
         }
-        for i in 0..base_items.len() {
-            if let Some(aid) = base_items[i].parent_atom_id {
-                rels[i] = rels[atom_idx_by_id[aid]];
-                continue;
-            }
-            if slots[i] == g_idx
-                && (rels[i] == OverlapRel::InFront
-                    || (rels[i] == OverlapRel::Disjoint && base_items[i].test_z >= min_front_z))
-            {
-                slots[i] = g_idx + 1;
+    }
+
+    let mut slots = vec![0usize; base_items.len()];
+    for i in 0..base_items.len() {
+        if base_items[i].parent_atom_id.is_some() {
+            continue;
+        }
+        let mut s = min_slots[i].min(max_slots[i]);
+        for (g_idx, &mfz) in min_front_z_per_group.iter().enumerate() {
+            if s <= g_idx && max_slots[i] > g_idx && base_items[i].test_z >= mfz {
+                s = g_idx + 1;
             }
         }
-        for i in 0..base_items.len() {
-            if let Some(aid) = base_items[i].parent_atom_id {
-                slots[i] = slots[atom_idx_by_id[aid]];
-            }
+        slots[i] = s;
+    }
+    for i in 0..base_items.len() {
+        if let Some(aid) = base_items[i].parent_atom_id {
+            slots[i] = slots[atom_idx_by_id[aid]];
         }
     }
 
@@ -2797,6 +2821,117 @@ mod tests {
         assert!(
             outline_pos > last_tri_pos,
             "opaque Toon silhouette ({outline_pos}) must sort after all triangles of its own lobe (last tri at {last_tri_pos})"
+        );
+    }
+
+    #[test]
+    fn split_coplanar_bond_at_zero_z_does_not_panic_and_keeps_coplanar_priority() {
+        let mut s = base_scene();
+        s.atoms.push(mk_atom([-1.0, 0.0, 0.0], 0.20, 0x909090, ""));
+        s.atoms.push(mk_atom([1.0, 0.0, 0.0], 0.20, 0x3050f8, ""));
+        s.bonds.push(mk_bond(
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            0.20,
+            0.20,
+            0x909090,
+            0x3050f8,
+            ExportBondKind::Solid(1),
+        ));
+        // Tilted front-facing plane z = x + 0.4 cutting the coplanar z=0 half-bond at x = -0.4
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![[-1.0, -1.0, -0.6], [0.2, -1.0, 0.6], [-0.4, 1.2, 0.0]],
+            nrm: vec![[-0.707, 0.0, 0.707]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![0x2563eb],
+            opacity: 0.65,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.30,
+            diffuse: 0.70,
+            specular: 0.20,
+            shininess: 24.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+
+        let prims = collect_primitives(&s);
+        let surf_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::FrontSurface(_)))
+            .expect("FrontSurface present");
+        let cyl_keys: Vec<(usize, DepthKey)> = prims
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (k, p))| matches!(p, DrawPrim::Cyl { .. }).then_some((idx, *k)))
+            .collect();
+        assert_eq!(cyl_keys.len(), 3, "tilted triangle must split first half-bond into 2 pieces + 1 second half-bond");
+        assert!(
+            cyl_keys.iter().all(|(_, k)| k.priority == 0 && k.z.abs() < 1e-6),
+            "all split coplanar bond pieces must preserve coplanar DepthKey priority 0: {cyl_keys:?}"
+        );
+        assert!(
+            cyl_keys.iter().any(|&(idx, _)| idx < surf_pos)
+                && cyl_keys.iter().any(|&(idx, _)| idx > surf_pos),
+            "split coplanar pieces must layer on both sides of tilted FrontSurface ({surf_pos}): {cyl_keys:?}"
+        );
+    }
+
+    #[test]
+    fn foreground_atom_passes_disjoint_earlier_front_surface_group() {
+        let mut s = base_scene();
+        // Foreground atom + label over the right surface group at Z = +2.0
+        s.atoms.push(mk_atom([1.8, 0.0, 2.0], 0.35, 0x10b981, "F"));
+
+        let mk_group = |group_id: usize, x0: f32, x1: f32, z: f32, col: u32| ExportSurface {
+            group_id,
+            pos: vec![[x0, -1.0, z], [x1, -1.0, z], [0.5 * (x0 + x1), 1.2, z]],
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![col],
+            opacity: 0.70,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.30,
+            diffuse: 0.70,
+            specular: 0.20,
+            shininess: 24.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        };
+        // Disjoint earlier group on the left at Z = -1.0, plus overlapping group on the right at Z = +1.0
+        s.surfaces.push(mk_group(0, -2.6, -1.0, -1.0, 0xdc2626));
+        s.surfaces.push(mk_group(1, 1.0, 2.6, 1.0, 0x2563eb));
+
+        let prims = collect_primitives(&s);
+        let last_surf_pos = prims
+            .iter()
+            .rposition(|(_, p)| matches!(p, DrawPrim::FrontSurface(_)))
+            .expect("two FrontSurface groups present");
+        let atom_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::Atom { .. }))
+            .unwrap();
+        let lbl_pos = prims
+            .iter()
+            .position(|(_, p)| matches!(p, DrawPrim::Label { text: "F", .. }))
+            .unwrap();
+        assert!(
+            atom_pos > last_surf_pos && lbl_pos > atom_pos,
+            "foreground atom ({atom_pos}) and label ({lbl_pos}) must render after both FrontSurface groups (last at {last_surf_pos})"
         );
     }
 }

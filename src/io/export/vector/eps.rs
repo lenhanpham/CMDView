@@ -100,7 +100,10 @@ enum BehindKind<'a> {
         text: &'a str,
     },
     OpaqueTri(SurfaceTri),
-    TranslucentTri(SurfaceTri),
+    TranslucentTri {
+        tri: SurfaceTri,
+        front_group_id: Option<usize>,
+    },
 }
 
 struct BehindEntry<'a> {
@@ -301,8 +304,306 @@ impl<'a> BehindEntry<'a> {
                     hf - t.pts[2].1
                 );
             }
-            BehindKind::TranslucentTri(_) => {}
+            BehindKind::TranslucentTri { .. } => {}
         }
+    }
+}
+
+const EPS_GRID_N: usize = 64;
+const MAX_EPS_CLIP_REPLAYS: usize = 24_000;
+
+struct BehindGrid<'a> {
+    w: f32,
+    h: f32,
+    entries: Vec<BehindEntry<'a>>,
+    surf_bins: Vec<Vec<usize>>,
+    prim_bins: Vec<Vec<usize>>,
+    first_prim_idx: Option<usize>,
+    seen_stamp: Vec<u32>,
+    stamp_gen: u32,
+}
+
+impl<'a> BehindGrid<'a> {
+    fn new(w: f32, h: f32) -> Self {
+        let n2 = EPS_GRID_N * EPS_GRID_N;
+        Self {
+            w: w.max(1.0),
+            h: h.max(1.0),
+            entries: Vec::new(),
+            surf_bins: vec![Vec::new(); n2],
+            prim_bins: vec![Vec::new(); n2],
+            first_prim_idx: None,
+            seen_stamp: Vec::new(),
+            stamp_gen: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn bin_coord(v: f32, span: f32) -> Option<usize> {
+        if !v.is_finite() || v < -0.05 || v > span + 0.05 {
+            return None;
+        }
+        let b = ((v.clamp(0.0, span) / span) * EPS_GRID_N as f32).floor() as isize;
+        Some(b.clamp(0, EPS_GRID_N as isize - 1) as usize)
+    }
+
+    #[inline]
+    fn bin_span(min_v: f32, max_v: f32, span: f32) -> Option<(usize, usize)> {
+        if !min_v.is_finite() || !max_v.is_finite() || max_v < -0.05 || min_v > span + 0.05 {
+            return None;
+        }
+        let b0 = (((min_v - 0.05).clamp(0.0, span) / span) * EPS_GRID_N as f32).floor() as isize;
+        let b1 = (((max_v + 0.05).clamp(0.0, span) / span) * EPS_GRID_N as f32).floor() as isize;
+        let lo = b0.clamp(0, EPS_GRID_N as isize - 1) as usize;
+        let hi = b1.clamp(0, EPS_GRID_N as isize - 1) as usize;
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    fn push(&mut self, entry: BehindEntry<'a>) {
+        let idx = self.entries.len();
+        let is_surf = matches!(
+            entry.kind,
+            BehindKind::OpaqueTri(_) | BehindKind::TranslucentTri { .. }
+        );
+        let is_prim = !matches!(entry.kind, BehindKind::TranslucentTri { .. });
+        if is_prim && self.first_prim_idx.is_none() {
+            self.first_prim_idx = Some(idx);
+        }
+        if let (Some((x0, x1)), Some((y0, y1))) = (
+            Self::bin_span(entry.aabb.0, entry.aabb.2, self.w),
+            Self::bin_span(entry.aabb.1, entry.aabb.3, self.h),
+        ) {
+            for gy in y0..=y1 {
+                let row = gy * EPS_GRID_N;
+                for gx in x0..=x1 {
+                    let cell = row + gx;
+                    if is_surf {
+                        self.surf_bins[cell].push(idx);
+                    }
+                    if is_prim {
+                        self.prim_bins[cell].push(idx);
+                    }
+                }
+            }
+        }
+        self.entries.push(entry);
+        self.seen_stamp.push(0);
+    }
+
+    fn backdrop_color_at(
+        &self,
+        bg: ExportBg,
+        limit: usize,
+        x: f32,
+        y: f32,
+        exclude_same_sheet: Option<(usize, f32)>,
+    ) -> u32 {
+        let mut col = bg_color_at(bg, self.w, self.h, x, y);
+        let lim = limit.min(self.entries.len());
+        if lim == 0 {
+            return col;
+        }
+        let (Some(gx), Some(gy)) = (Self::bin_coord(x, self.w), Self::bin_coord(y, self.h)) else {
+            return col;
+        };
+        let bin = &self.surf_bins[gy * EPS_GRID_N + gx];
+        if bin.is_empty() {
+            return col;
+        }
+        let end = bin.partition_point(|&idx| idx < lim);
+        let mut pending_group: Option<(usize, u32, f32)> = None;
+        let flush_pending = |col: &mut u32, pg: &mut Option<(usize, u32, f32)>| {
+            if let Some((_, gc, ga)) = pg.take() {
+                *col = blend_rgb(*col, gc, ga);
+            }
+        };
+
+        for &idx in &bin[..end] {
+            let b = &self.entries[idx];
+            if x < b.aabb.0 - 0.02
+                || x > b.aabb.2 + 0.02
+                || y < b.aabb.1 - 0.02
+                || y > b.aabb.3 + 0.02
+            {
+                continue;
+            }
+            match b.kind {
+                BehindKind::OpaqueTri(bt) => {
+                    if let Some(w) = tri_barycentric(bt.pts, x, y) {
+                        flush_pending(&mut col, &mut pending_group);
+                        col = interp_tri_col(bt.cols, w);
+                    }
+                }
+                BehindKind::TranslucentTri {
+                    tri: bt,
+                    front_group_id,
+                } => {
+                    if let Some(w) = tri_barycentric(bt.pts, x, y) {
+                        let s = (w[0] + w[1] + w[2]).max(1e-5);
+                        if let Some((curr_surf_idx, curr_z)) = exclude_same_sheet
+                            && front_group_id.is_none()
+                            && bt.surf_idx == curr_surf_idx
+                        {
+                            let bt_z =
+                                (bt.zs[0] * w[0] + bt.zs[1] * w[1] + bt.zs[2] * w[2]) / s;
+                            if curr_z <= bt_z + 0.015 {
+                                continue;
+                            }
+                        }
+                        let alpha =
+                            (bt.alphas[0] * w[0] + bt.alphas[1] * w[1] + bt.alphas[2] * w[2]) / s;
+                        let tc = interp_tri_col(bt.cols, w);
+                        if let Some(gid) = front_group_id {
+                            if pending_group.is_some_and(|(pgid, _, _)| pgid != gid) {
+                                flush_pending(&mut col, &mut pending_group);
+                            }
+                            pending_group = Some((gid, tc, alpha));
+                        } else {
+                            flush_pending(&mut col, &mut pending_group);
+                            col = blend_rgb(col, tc, alpha);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush_pending(&mut col, &mut pending_group);
+        col
+    }
+
+    fn emit_clipped_behind(
+        &mut self,
+        out: &mut String,
+        t: &SurfaceTri,
+        behind_limit: usize,
+        hf: f32,
+        replay_budget: &mut usize,
+    ) {
+        let lim = behind_limit.min(self.entries.len());
+        if *replay_budget == 0
+            || lim == 0
+            || self.first_prim_idx.is_none_or(|first| first >= lim)
+        {
+            return;
+        }
+        let min_x = t.pts[0].0.min(t.pts[1].0).min(t.pts[2].0);
+        let max_x = t.pts[0].0.max(t.pts[1].0).max(t.pts[2].0);
+        let min_y = t.pts[0].1.min(t.pts[1].1).min(t.pts[2].1);
+        let max_y = t.pts[0].1.max(t.pts[1].1).max(t.pts[2].1);
+        let (Some((bx0, bx1)), Some((by0, by1))) = (
+            Self::bin_span(min_x, max_x, self.w),
+            Self::bin_span(min_y, max_y, self.h),
+        ) else {
+            return;
+        };
+
+        self.stamp_gen = self.stamp_gen.wrapping_add(1);
+        if self.stamp_gen == 0 {
+            self.seen_stamp.fill(0);
+            self.stamp_gen = 1;
+        }
+        let stamp = self.stamp_gen;
+        let mut hits: Vec<usize> = Vec::new();
+        for gy in by0..=by1 {
+            let row = gy * EPS_GRID_N;
+            for gx in bx0..=bx1 {
+                let pbin = &self.prim_bins[row + gx];
+                let end = pbin.partition_point(|&idx| idx < lim);
+                for &bi in &pbin[..end] {
+                    if self.seen_stamp[bi] == stamp {
+                        continue;
+                    }
+                    self.seen_stamp[bi] = stamp;
+                    if self.entries[bi].overlaps_tri_aabb(min_x, min_y, max_x, max_y) {
+                        hits.push(bi);
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            return;
+        }
+        hits.sort_unstable();
+        if hits.len() > *replay_budget {
+            hits.truncate(*replay_budget);
+        }
+        *replay_budget -= hits.len();
+
+        let c_mean = blend_rgb(blend_rgb(t.cols[0], t.cols[1], 0.5), t.cols[2], 1.0 / 3.0);
+        let a_mean = ((t.alphas[0] + t.alphas[1] + t.alphas[2]) / 3.0).clamp(0.0, 1.0);
+        let cx = (t.pts[0].0 + t.pts[1].0 + t.pts[2].0) / 3.0;
+        let cy = (t.pts[0].1 + t.pts[1].1 + t.pts[2].1) / 3.0;
+        let c_cell = Self::bin_coord(cx, self.w)
+            .zip(Self::bin_coord(cy, self.h))
+            .map(|(gx, gy)| gy * EPS_GRID_N + gx);
+
+        let cp = expand_eps_clip_tri(t.pts, hf, 0.32);
+        let _ = writeln!(
+            out,
+            "gsave newpath {:.2} {:.2} moveto {:.2} {:.2} lineto {:.2} {:.2} lineto closepath clip",
+            cp[0].0, cp[0].1, cp[1].0, cp[1].1, cp[2].0, cp[2].1
+        );
+
+        for bi in hits {
+            let mut tint_acc: Option<(u32, f32)> = None;
+            if let Some(cell) = c_cell {
+                let sbin = &self.surf_bins[cell];
+                let lo = sbin.partition_point(|&idx| idx <= bi);
+                let hi = sbin.partition_point(|&idx| idx < lim);
+                let mut pending_group: Option<(usize, u32, f32)> = None;
+                let flush_tint = |acc: &mut Option<(u32, f32)>,
+                                  pg: &mut Option<(usize, u32, f32)>| {
+                    if let Some((_, gc, ga)) = pg.take() {
+                        *acc = Some(match *acc {
+                            Some(prev) => compose_tints(prev, (gc, ga)),
+                            None => (gc, ga),
+                        });
+                    }
+                };
+                for &mid_idx in &sbin[lo..hi] {
+                    let mid_b = &self.entries[mid_idx];
+                    if let BehindKind::TranslucentTri {
+                        tri: bt,
+                        front_group_id,
+                    } = mid_b.kind
+                        && cx >= mid_b.aabb.0 - 0.02
+                        && cx <= mid_b.aabb.2 + 0.02
+                        && cy >= mid_b.aabb.1 - 0.02
+                        && cy <= mid_b.aabb.3 + 0.02
+                        && let Some(w) = tri_barycentric(bt.pts, cx, cy)
+                    {
+                        let s = (w[0] + w[1] + w[2]).max(1e-5);
+                        let ba =
+                            (bt.alphas[0] * w[0] + bt.alphas[1] * w[1] + bt.alphas[2] * w[2]) / s;
+                        let bc = interp_tri_col(bt.cols, w);
+                        if let Some(gid) = front_group_id {
+                            if pending_group.is_some_and(|(pgid, _, _)| pgid != gid) {
+                                flush_tint(&mut tint_acc, &mut pending_group);
+                            }
+                            pending_group = Some((gid, bc, ba));
+                        } else {
+                            flush_tint(&mut tint_acc, &mut pending_group);
+                            tint_acc = Some(match tint_acc {
+                                Some(prev) => compose_tints(prev, (bc, ba)),
+                                None => (bc, ba),
+                            });
+                        }
+                    }
+                }
+                flush_tint(&mut tint_acc, &mut pending_group);
+            }
+            let final_tint = match tint_acc {
+                Some(prev) => compose_tints(prev, (c_mean, a_mean)),
+                None => (c_mean, a_mean),
+            };
+            self.entries[bi].emit(out, hf, Some(final_tint));
+        }
+        out.push_str("grestore newpath\n");
     }
 }
 
@@ -353,38 +654,7 @@ fn compose_tints(under: (u32, f32), over: (u32, f32)) -> (u32, f32) {
     )
 }
 
-fn backdrop_color_at(
-    bg: ExportBg,
-    wf: f32,
-    hf: f32,
-    behind: &[BehindEntry<'_>],
-    limit: usize,
-    x: f32,
-    y: f32,
-) -> u32 {
-    let mut col = bg_color_at(bg, wf, hf, x, y);
-    for b in &behind[..limit.min(behind.len())] {
-        if x < b.aabb.0 || x > b.aabb.2 || y < b.aabb.1 || y > b.aabb.3 {
-            continue;
-        }
-        match b.kind {
-            BehindKind::OpaqueTri(bt) => {
-                if let Some(w) = tri_barycentric(bt.pts, x, y) {
-                    col = interp_tri_col(bt.cols, w);
-                }
-            }
-            BehindKind::TranslucentTri(bt) => {
-                if let Some(w) = tri_barycentric(bt.pts, x, y) {
-                    let s = (w[0] + w[1] + w[2]).max(1e-5);
-                    let alpha = (bt.alphas[0] * w[0] + bt.alphas[1] * w[1] + bt.alphas[2] * w[2]) / s;
-                    col = blend_rgb(col, interp_tri_col(bt.cols, w), alpha);
-                }
-            }
-            _ => {}
-        }
-    }
-    col
-}
+
 
 /// Format the current visualization as an Encapsulated PostScript (EPSF 3.0) vector file.
 pub(super) fn format_eps(scene: &ExportScene) -> String {
@@ -596,7 +866,8 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
             DrawPrim::FrontSurface(_) | DrawPrim::Tri { opaque: false, .. }
         )
     });
-    let mut behind_entries: Vec<BehindEntry<'_>> = Vec::new();
+    let mut behind_grid = BehindGrid::new(wf, hf);
+    let mut replay_budget = MAX_EPS_CLIP_REPLAYS;
 
     const MAX_GMESH_TRIS: usize = 1000;
     let mut gmesh_count = 0usize;
@@ -629,77 +900,18 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
         *count += 1;
     };
 
-    let emit_clipped_behind =
-        |out: &mut String, t: &SurfaceTri, behind_limit: usize, behind: &[BehindEntry<'_>]| {
-            let lim = behind_limit.min(behind.len());
-            if lim == 0 {
-                return;
-            }
-            let min_x = t.pts[0].0.min(t.pts[1].0).min(t.pts[2].0);
-            let max_x = t.pts[0].0.max(t.pts[1].0).max(t.pts[2].0);
-            let min_y = t.pts[0].1.min(t.pts[1].1).min(t.pts[2].1);
-            let max_y = t.pts[0].1.max(t.pts[1].1).max(t.pts[2].1);
-            let mut hits: Vec<usize> = Vec::new();
-            for (bi, b) in behind[..lim].iter().enumerate() {
-                if !matches!(b.kind, BehindKind::TranslucentTri(_))
-                    && b.overlaps_tri_aabb(min_x, min_y, max_x, max_y)
-                {
-                    hits.push(bi);
-                }
-            }
-            if hits.is_empty() {
-                return;
-            }
-            let c_mean = blend_rgb(blend_rgb(t.cols[0], t.cols[1], 0.5), t.cols[2], 1.0 / 3.0);
-            let a_mean = ((t.alphas[0] + t.alphas[1] + t.alphas[2]) / 3.0).clamp(0.0, 1.0);
-            let cx = (t.pts[0].0 + t.pts[1].0 + t.pts[2].0) / 3.0;
-            let cy = (t.pts[0].1 + t.pts[1].1 + t.pts[2].1) / 3.0;
-            let cp = expand_eps_clip_tri(t.pts, hf, 0.32);
-            let _ = writeln!(
-                out,
-                "gsave newpath {:.2} {:.2} moveto {:.2} {:.2} lineto {:.2} {:.2} lineto closepath clip",
-                cp[0].0, cp[0].1, cp[1].0, cp[1].1, cp[2].0, cp[2].1
-            );
-            for bi in hits {
-                let mut tint_acc: Option<(u32, f32)> = None;
-                for mid_b in &behind[bi + 1..lim] {
-                    if let BehindKind::TranslucentTri(bt) = mid_b.kind
-                        && cx >= mid_b.aabb.0
-                        && cx <= mid_b.aabb.2
-                        && cy >= mid_b.aabb.1
-                        && cy <= mid_b.aabb.3
-                        && let Some(w) = tri_barycentric(bt.pts, cx, cy)
-                    {
-                        let s = (w[0] + w[1] + w[2]).max(1e-5);
-                        let ba =
-                            (bt.alphas[0] * w[0] + bt.alphas[1] * w[1] + bt.alphas[2] * w[2]) / s;
-                        let bc = interp_tri_col(bt.cols, w);
-                        tint_acc = Some(match tint_acc {
-                            Some(prev) => compose_tints(prev, (bc, ba)),
-                            None => (bc, ba),
-                        });
-                    }
-                }
-                let final_tint = match tint_acc {
-                    Some(prev) => compose_tints(prev, (c_mean, a_mean)),
-                    None => (c_mean, a_mean),
-                };
-                behind[bi].emit(out, hf, Some(final_tint));
-            }
-            out.push_str("grestore newpath\n");
-        };
-
     let mut pending_all_layers: Vec<(usize, SurfaceTri)> = Vec::new();
     let flush_all_layers = |out: &mut String,
                             count: &mut usize,
                             pending: &mut Vec<(usize, SurfaceTri)>,
-                            behind: &[BehindEntry<'_>]| {
+                            grid: &mut BehindGrid<'_>,
+                            budget: &mut usize| {
         if pending.is_empty() {
             return;
         }
         flush_gmesh(out, count);
         for &(lim, ref t) in pending.iter() {
-            emit_clipped_behind(out, t, lim, behind);
+            grid.emit_clipped_behind(out, t, lim, hf, budget);
         }
         pending.clear();
     };
@@ -710,7 +922,8 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 &mut out,
                 &mut gmesh_count,
                 &mut pending_all_layers,
-                &behind_entries,
+                &mut behind_grid,
+                &mut replay_budget,
             );
         }
         if !matches!(*p, DrawPrim::Tri { .. }) {
@@ -743,7 +956,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 };
                 entry.emit(&mut out, hf, None);
                 if has_translucent_surfaces {
-                    behind_entries.push(entry);
+                    behind_grid.push(entry);
                 }
             }
             DrawPrim::Cyl {
@@ -785,21 +998,19 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 };
                 entry.emit(&mut out, hf, None);
                 if has_translucent_surfaces {
-                    behind_entries.push(entry);
+                    behind_grid.push(entry);
                 }
             }
             DrawPrim::FrontSurface(ref grp) => {
-                let behind_limit = behind_entries.len();
+                let behind_limit = behind_grid.len();
                 for t in &grp.tris {
                     let blended = [0, 1, 2].map(|k| {
-                        let bg_k = backdrop_color_at(
+                        let bg_k = behind_grid.backdrop_color_at(
                             scene.background,
-                            wf,
-                            hf,
-                            &behind_entries,
                             behind_limit,
                             t.pts[k].0,
                             t.pts[k].1,
+                            None,
                         );
                         blend_rgb(bg_k, t.cols[k], t.alphas[k])
                     });
@@ -807,14 +1018,23 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 }
                 flush_gmesh(&mut out, &mut gmesh_count);
                 for &t in &grp.tris {
-                    emit_clipped_behind(&mut out, &t, behind_limit, &behind_entries);
+                    behind_grid.emit_clipped_behind(
+                        &mut out,
+                        &t,
+                        behind_limit,
+                        hf,
+                        &mut replay_budget,
+                    );
                     let min_x = t.pts[0].0.min(t.pts[1].0).min(t.pts[2].0);
                     let max_x = t.pts[0].0.max(t.pts[1].0).max(t.pts[2].0);
                     let min_y = t.pts[0].1.min(t.pts[1].1).min(t.pts[2].1);
                     let max_y = t.pts[0].1.max(t.pts[1].1).max(t.pts[2].1);
-                    behind_entries.push(BehindEntry {
+                    behind_grid.push(BehindEntry {
                         aabb: (min_x, min_y, max_x, max_y),
-                        kind: BehindKind::TranslucentTri(t),
+                        kind: BehindKind::TranslucentTri {
+                            tri: t,
+                            front_group_id: Some(grp.group_id),
+                        },
                     });
                 }
             }
@@ -826,22 +1046,20 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                         let max_x = tri.pts[0].0.max(tri.pts[1].0).max(tri.pts[2].0);
                         let min_y = tri.pts[0].1.min(tri.pts[1].1).min(tri.pts[2].1);
                         let max_y = tri.pts[0].1.max(tri.pts[1].1).max(tri.pts[2].1);
-                        behind_entries.push(BehindEntry {
+                        behind_grid.push(BehindEntry {
                             aabb: (min_x, min_y, max_x, max_y),
                             kind: BehindKind::OpaqueTri(tri),
                         });
                     }
                 } else {
-                    let lim = behind_entries.len();
+                    let lim = behind_grid.len();
                     let blended = [0, 1, 2].map(|k| {
-                        let bg_k = backdrop_color_at(
+                        let bg_k = behind_grid.backdrop_color_at(
                             scene.background,
-                            wf,
-                            hf,
-                            &behind_entries,
                             lim,
                             tri.pts[k].0,
                             tri.pts[k].1,
+                            Some((tri.surf_idx, tri.zs[k])),
                         );
                         blend_rgb(bg_k, tri.cols[k], tri.alphas[k])
                     });
@@ -850,9 +1068,12 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                     let max_x = tri.pts[0].0.max(tri.pts[1].0).max(tri.pts[2].0);
                     let min_y = tri.pts[0].1.min(tri.pts[1].1).min(tri.pts[2].1);
                     let max_y = tri.pts[0].1.max(tri.pts[1].1).max(tri.pts[2].1);
-                    behind_entries.push(BehindEntry {
+                    behind_grid.push(BehindEntry {
                         aabb: (min_x, min_y, max_x, max_y),
-                        kind: BehindKind::TranslucentTri(tri),
+                        kind: BehindKind::TranslucentTri {
+                            tri,
+                            front_group_id: None,
+                        },
                     });
                     pending_all_layers.push((lim, tri));
                 }
@@ -869,14 +1090,12 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                     let scol = if opacity < 0.995 {
                         let base_c = backdrop.unwrap_or_else(|| {
                             let mid = pts[pts.len() / 2];
-                            backdrop_color_at(
+                            behind_grid.backdrop_color_at(
                                 scene.background,
-                                wf,
-                                hf,
-                                &behind_entries,
-                                behind_entries.len(),
+                                behind_grid.len(),
                                 mid.0,
                                 mid.1,
+                                None,
                             )
                         });
                         blend_rgb(base_c, color, opacity)
@@ -906,7 +1125,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 };
                 entry.emit(&mut out, hf, None);
                 if has_translucent_surfaces {
-                    behind_entries.push(entry);
+                    behind_grid.push(entry);
                 }
             }
             DrawPrim::Poly { pts, color } => {
@@ -920,7 +1139,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 };
                 entry.emit(&mut out, hf, None);
                 if has_translucent_surfaces {
-                    behind_entries.push(entry);
+                    behind_grid.push(entry);
                 }
             }
             DrawPrim::Atom {
@@ -975,7 +1194,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 };
                 entry.emit(&mut out, hf, None);
                 if has_translucent_surfaces {
-                    behind_entries.push(entry);
+                    behind_grid.push(entry);
                 }
             }
             DrawPrim::Label {
@@ -999,7 +1218,7 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
                 };
                 entry.emit(&mut out, hf, None);
                 if has_translucent_surfaces {
-                    behind_entries.push(entry);
+                    behind_grid.push(entry);
                 }
             }
         }
@@ -1009,7 +1228,8 @@ pub(super) fn format_eps(scene: &ExportScene) -> String {
         &mut out,
         &mut gmesh_count,
         &mut pending_all_layers,
-        &behind_entries,
+        &mut behind_grid,
+        &mut replay_budget,
     );
     flush_gmesh(&mut out, &mut gmesh_count);
 
@@ -1516,5 +1736,254 @@ mod tests {
             ov_r < 0.35,
             "mesh_overlay over blue lobe must tint against lobe color, not white background (got r={ov_r}): {ov_line}"
         );
+    }
+
+    #[test]
+    fn eps_stacked_front_groups_apply_each_group_backdrop_once_using_frontmost_triangle() {
+        let mut s = test_scene();
+        // Pure white unlit behind-atom at z = -0.5 to verify emit_clipped_behind tint_acc as well
+        let mut bg_atom = atom([0.0, 0.0, -0.5], 0.35, 0xffffff, "", false);
+        bg_atom.unlit = true;
+        s.atoms.push(bg_atom);
+        // Group 0 (opacity 0.5): two overlapping triangles at screen center —
+        // rear green triangle at z = 0.1 covered by front-most red triangle at z = 0.2.
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![[-1.2, -1.0, 0.1], [1.2, -1.0, 0.1], [0.0, 1.2, 0.1]],
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![0x00ff00],
+            opacity: 0.50,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 1.0,
+            diffuse: 0.0,
+            specular: 0.0,
+            shininess: 16.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![[-1.2, -1.0, 0.2], [1.2, -1.0, 0.2], [0.0, 1.2, 0.2]],
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![0xff0000],
+            opacity: 0.50,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 1.0,
+            diffuse: 0.0,
+            specular: 0.0,
+            shininess: 16.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+        // Group 1 (opacity 0.5): pure blue triangle at z = 0.8 overlapping Group 0
+        s.surfaces.push(ExportSurface {
+            group_id: 1,
+            pos: vec![[-0.6, -0.5, 0.8], [0.6, -0.5, 0.8], [0.0, 0.6, 0.8]],
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            tri: vec![[0, 1, 2]],
+            colors: vec![0x0000ff],
+            opacity: 0.50,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 1.0,
+            diffuse: 0.0,
+            specular: 0.0,
+            shininess: 16.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+
+        let eps = format_eps(&s);
+        // Group 0 front-most red (0.5) over white -> [1.0, 0.5, 0.5].
+        // Group 1 blue (0.5) over [1.0, 0.5, 0.5] -> [0.50, 0.25, 0.75].
+        // (Buggy double-blend of Group 0 green+red gave [0.375, 0.375, 0.625] or [0.50, 0.125, 0.625]!)
+        let gmesh_tris: Vec<&str> = eps.lines().filter(|l| l.starts_with("  0 ")).collect();
+        assert_eq!(gmesh_tris.len(), 3);
+        let g1_toks: Vec<&str> = gmesh_tris[2].split_whitespace().collect();
+        let r: f32 = g1_toks[3].parse().unwrap();
+        let g: f32 = g1_toks[4].parse().unwrap();
+        let b: f32 = g1_toks[5].parse().unwrap();
+        assert!(
+            (r - 0.50).abs() < 0.02 && (g - 0.25).abs() < 0.02 && (b - 0.75).abs() < 0.02,
+            "Group 1 must see Group 0's front-most red triangle applied once ([0.50, 0.25, 0.75]), got [{r:.4}, {g:.4}, {b:.4}]"
+        );
+        // Verify the white behind-atom replayed under Group 1's clip ALSO received [0.50, 0.25, 0.75]
+        let last_atom_fill = eps
+            .lines()
+            .rfind(|l| l.contains("0 0 1 0 360 arc closepath fill"))
+            .expect("replayed unlit behind-atom present");
+        assert!(
+            last_atom_fill.contains("0.5020 0.2510 0.7490 setrgbcolor")
+                || last_atom_fill.contains("0.5020 0.2510 0.7529 setrgbcolor")
+                || last_atom_fill.contains("0.4980 0.2510 0.7490 setrgbcolor"),
+            "behind-atom replayed under Group 1 must also count Group 0 once via front-most red triangle: {last_atom_fill}"
+        );
+    }
+
+    #[test]
+    fn eps_all_layers_uniform_quad_does_not_double_blend_at_shared_vertices() {
+        let mut s = test_scene();
+        s.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+            ],
+            nrm: vec![[0.0, 0.0, 1.0]; 4],
+            tri: vec![[0, 1, 2], [0, 2, 3]],
+            colors: vec![0x0000ff],
+            opacity: 0.50,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: true,
+            ambient: 1.0,
+            diffuse: 0.0,
+            specular: 0.0,
+            shininess: 16.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+
+        let eps = format_eps(&s);
+        let gmesh_tris: Vec<&str> = eps.lines().filter(|l| l.starts_with("  0 ")).collect();
+        assert_eq!(gmesh_tris.len(), 2);
+        // Every vertex of both triangles in the uniform sheet must blend once: [0.50, 0.50, 1.00]
+        for (ti, line) in gmesh_tris.iter().enumerate() {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            for vi in 0..3 {
+                let r: f32 = toks[vi * 6 + 3].parse().unwrap();
+                let g: f32 = toks[vi * 6 + 4].parse().unwrap();
+                let b: f32 = toks[vi * 6 + 5].parse().unwrap();
+                assert!(
+                    (r - 0.50).abs() < 0.02 && (g - 0.50).abs() < 0.02 && (b - 1.00).abs() < 0.02,
+                    "tri {ti} vert {vi} double-blended shared boundary: got [{r:.4}, {g:.4}, {b:.4}], expected [0.50, 0.50, 1.00]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eps_spatial_grid_scales_on_dense_all_layers_and_caps_backdrop_replays() {
+        // 1. Dense AllLayers grid (3,200 triangles) must export quickly via 2D spatial lookup
+        let mut dense = test_scene();
+        let (nx, ny) = (40usize, 40usize);
+        let mut pos = Vec::with_capacity((nx + 1) * (ny + 1));
+        for iy in 0..=ny {
+            for ix in 0..=nx {
+                let x = -2.5 + 5.0 * (ix as f32 / nx as f32);
+                let y = -2.0 + 4.0 * (iy as f32 / ny as f32);
+                pos.push([x, y, 0.0]);
+            }
+        }
+        let mut tri = Vec::with_capacity(nx * ny * 2);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let i0 = (iy * (nx + 1) + ix) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + (nx + 1) as u32 + 1;
+                let i3 = i0 + (nx + 1) as u32;
+                tri.push([i0, i1, i2]);
+                tri.push([i0, i2, i3]);
+            }
+        }
+        dense.surfaces.push(ExportSurface {
+            group_id: 0,
+            nrm: vec![[0.0, 0.0, 1.0]; pos.len()],
+            pos,
+            tri,
+            colors: vec![0x2563eb],
+            opacity: 0.60,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: true,
+            ambient: 0.30,
+            diffuse: 0.70,
+            specular: 0.0,
+            shininess: 16.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+        let t0 = std::time::Instant::now();
+        let dense_eps = format_eps(&dense);
+        assert!(dense_eps.ends_with("end\nshowpage\n%%EOF\n"));
+        assert!(
+            t0.elapsed().as_secs_f32() < 1.5,
+            "spatial lookup should keep 3,200-tri AllLayers export sub-second, took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Repeated backdrop replay budget must bound total replayed /atom calls under heavy overlap
+        let mut heavy = test_scene();
+        for i in 0..40 {
+            let x = -0.3 + 0.015 * i as f32;
+            heavy.atoms.push(atom([x, 0.0, -0.5], 0.5, 0xff0d0d, "", false));
+        }
+        heavy.surfaces.push(ExportSurface {
+            group_id: 0,
+            pos: vec![[-1.2, -1.0, 0.5], [1.2, -1.0, 0.5], [0.0, 1.2, 0.5]],
+            nrm: vec![[0.0, 0.0, 1.0]; 3],
+            // 900 overlapping triangles x 40 behind-atoms = 36,000 potential replays (> MAX_EPS_CLIP_REPLAYS)
+            tri: vec![[0, 1, 2]; 900],
+            colors: vec![0x3b82f6],
+            opacity: 0.45,
+            wireframe: false,
+            mesh_overlay: false,
+            dots: false,
+            flat_shading: false,
+            all_layers: false,
+            ambient: 0.30,
+            diffuse: 0.70,
+            specular: 0.0,
+            shininess: 16.0,
+            rim_strength: 0.0,
+            cel_bands: 0,
+            outline: false,
+            outline_width: 1.5,
+            outline_color: 0x1e293b,
+        });
+        let heavy_eps = format_eps(&heavy);
+        let atom_calls = heavy_eps.matches(" atom\n").count();
+        assert_eq!(
+            atom_calls,
+            40 + MAX_EPS_CLIP_REPLAYS,
+            "aggregate EPS clip replay cap must bound repeated /atom emissions to exact budget"
+        );
+        let gsave_n = heavy_eps.split_whitespace().filter(|&w| w == "gsave").count();
+        let grestore_n = heavy_eps.split_whitespace().filter(|&w| w == "grestore").count();
+        assert_eq!(gsave_n, grestore_n);
     }
 }
