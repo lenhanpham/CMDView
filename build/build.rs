@@ -1,4 +1,4 @@
-// Nhúng icon vào file .exe khi biên dịch trên Windows
+// Embed icon into .exe file when compiling on Windows
 
 #[cfg(windows)]
 use std::path::PathBuf;
