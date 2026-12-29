@@ -121,6 +121,7 @@ impl App {
         let kind_title = traj.kind.title();
         let ref_e = traj.min_energy_eh();
         let energy_eh = traj.energy(idx);
+        let conv_step = traj.opt_conv(idx).copied();
         let label = extras.label.or_else(|| traj.label(idx).map(String::from));
         let need_rebuild_atoms = self.mol.atoms.len() != natom;
         if need_rebuild_atoms {
@@ -142,22 +143,30 @@ impl App {
         let tag = self.traj.step_label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
         let stride = self.stride();
         let stride_tag = if stride > 1 { format!(" (x{stride})") } else { String::new() };
+        let conv_tag = conv_step
+            .and_then(|c| match (c.max_force, c.rms_force) {
+                (Some(mf), Some(rf)) => Some(format!(" | maxF={mf:.2e} rmsF={rf:.2e}")),
+                (Some(mf), None) => Some(format!(" | maxF={mf:.2e}")),
+                (None, Some(rf)) => Some(format!(" | rmsF={rf:.2e}")),
+                (None, None) => None,
+            })
+            .unwrap_or_default();
         self.message = if !has_energy {
-            format!("{} {}/{}{}{}", kind_title, idx + 1, total, tag, stride_tag)
+            format!("{} {}/{}{}{}{}", kind_title, idx + 1, total, tag, stride_tag, conv_tag)
         } else {
             let rel = self.traj.energy_unit.convert(energy_eh, ref_e);
             match self.traj.energy_unit {
                 EnergyUnit::Hartree => format!(
-                    "{} {}/{}{} | E = {:.6} Eh",
-                    kind_title, idx + 1, total, tag, energy_eh
+                    "{} {}/{}{} | E = {:.6} Eh{}",
+                    kind_title, idx + 1, total, tag, energy_eh, conv_tag
                 ),
                 EnergyUnit::Ev => format!(
-                    "{} {}/{}{} | E = {:.6} Eh | dE = {:+.4} {}",
-                    kind_title, idx + 1, total, tag, energy_eh, rel, self.traj.energy_unit.label()
+                    "{} {}/{}{} | E = {:.6} Eh | dE = {:+.4} {}{}",
+                    kind_title, idx + 1, total, tag, energy_eh, rel, self.traj.energy_unit.label(), conv_tag
                 ),
                 _ => format!(
-                    "{} {}/{}{} | E = {:.6} Eh | dE = {:+.2} {}",
-                    kind_title, idx + 1, total, tag, energy_eh, rel, self.traj.energy_unit.label()
+                    "{} {}/{}{} | E = {:.6} Eh | dE = {:+.2} {}{}",
+                    kind_title, idx + 1, total, tag, energy_eh, rel, self.traj.energy_unit.label(), conv_tag
                 ),
             }
         };
@@ -424,6 +433,7 @@ impl App {
         let prog = match traj.program {
             Program::Gaussian => "Gaussian",
             Program::Orca => "ORCA",
+            Program::Molden => "Molden",
             Program::Vasp => "VASP",
             Program::Xyz => "XYZ",
             Program::Pdb => "PDB",
@@ -443,13 +453,17 @@ impl App {
         let tag = lbl_ref.map(|l| format!(" [{l}]")).unwrap_or_default();
         let stride = self.stride();
         let stride_tag = if stride > 1 { format!(" (stride x{stride})") } else { String::new() };
+        let conv_tag = traj
+            .opt_conv(idx)
+            .and_then(|c| c.max_force.map(|mf| format!(" | maxF={mf:.1e}")))
+            .unwrap_or_default();
         let status = if !traj.has_energy {
-            format!("Frame {}/{}{}{}", idx + 1, n, tag, stride_tag)
+            format!("Frame {}/{}{}{}{}", idx + 1, n, tag, stride_tag, conv_tag)
         } else {
             match self.traj.energy_unit {
-                EnergyUnit::Hartree => format!("Pt {}/{}{} | E={:.6} Eh", idx + 1, n, tag, energy_eh),
-                EnergyUnit::Ev => format!("Pt {}/{}{} | dE={:+.4} {}", idx + 1, n, tag, rel, self.traj.energy_unit.label()),
-                _ => format!("Pt {}/{}{} | dE={:+.2} {}", idx + 1, n, tag, rel, self.traj.energy_unit.label()),
+                EnergyUnit::Hartree => format!("Pt {}/{}{} | E={:.6} Eh{}", idx + 1, n, tag, energy_eh, conv_tag),
+                EnergyUnit::Ev => format!("Pt {}/{}{} | dE={:+.4} {}{}", idx + 1, n, tag, rel, self.traj.energy_unit.label(), conv_tag),
+                _ => format!("Pt {}/{}{} | dE={:+.2} {}{}", idx + 1, n, tag, rel, self.traj.energy_unit.label(), conv_tag),
             }
         };
         canvas.text(px(12, scale), px(26, scale), &status, 0x334155, scale);

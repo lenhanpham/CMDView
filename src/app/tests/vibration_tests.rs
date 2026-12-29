@@ -528,3 +528,46 @@ fn vasp_dynmat_vibrations_parse_and_animate() {
     app.paint_vib(&mut vcan, 1.0);
     assert!(vpx.iter().any(|&c| c != 0xffffff));
 }
+
+#[test]
+fn molden_vibrations_parse_openmolcas_and_molpro_with_bohr_fr_coord_and_zero_mode_filtering() {
+    // 1. OpenMolcas 2b1.freq.molden: 3 modes, IR intensities [3.2711, 4.1168, 3.0378], [FR-COORD] in Bohr
+    let v_om = Vibrations::from_file(Path::new("tests/molcas-molpro/2b1.freq.molden")).unwrap();
+    assert_eq!(v_om.program, Program::Molden);
+    assert_eq!(v_om.base_atoms.len(), 4);
+    assert!(
+        (v_om.base_atoms[0].p[2] - (-4.142621859350546e-2 * crate::chem::grid::BOHR_TO_ANG) as f32).abs() < 1e-6
+    );
+    assert_eq!(v_om.modes.len(), 3);
+    assert!((v_om.modes[0].freq_cm1 - 215.69862).abs() < 1e-2);
+    assert!((v_om.modes[0].ir_intensity.unwrap() - 3.271135).abs() < 1e-4);
+    assert!(v_om.has_ir_intensities());
+    assert!(!v_om.has_raman_activities());
+
+    // 2. Molpro h2co_freq.molden: 12 raw modes (6 leading 0.00 trans/rot modes filtered -> 6 real modes 1..=6),
+    // and [FR-COORD] (Bohr) matches [Atoms] Angs within 1e-5 A!
+    let v_mp = Vibrations::from_file(Path::new("tests/molcas-molpro/h2co_freq.molden")).unwrap();
+    assert_eq!(v_mp.program, Program::Molden);
+    assert_eq!(v_mp.base_atoms.len(), 4);
+    assert!((v_mp.base_atoms[0].p[2] - (-0.608_350_2)).abs() < 1e-5);
+    assert_eq!(v_mp.modes.len(), 6);
+    assert_eq!(v_mp.modes[0].index, 1);
+    assert!((v_mp.modes[0].freq_cm1 - 1325.11).abs() < 1e-2);
+    assert!((v_mp.modes[5].freq_cm1 - 3183.20).abs() < 1e-2);
+
+    // 3. Imaginary mode + 2-column [INT] (IR + Raman) + standalone [RAMAN] override
+    let syn = b"[Molden Format]\n[FREQ]\n-412.5\n0.00\n1520.0\n[INT]\n12.0 5.5\n0.0 0.0\n45.0 18.2\n[FR-COORD]\nC 0 0 0\nO 0 0 2.2\n[FR-NORM-COORD]\nvibration 1\n0 0 -0.5\n0 0 0.5\nvibration 2\n0 0 0\n0 0 0\nvibration 3\n0 0 0.4\n0 0 -0.4\n";
+    let v_syn = Vibrations::from_bytes(syn).unwrap();
+    assert_eq!(v_syn.modes.len(), 2);
+    assert_eq!(v_syn.imaginary_count(), 1);
+    assert!(v_syn.has_raman_activities());
+    assert!((v_syn.modes[1].raman_activity.unwrap() - 18.2).abs() < 1e-4);
+
+    // End-to-end App workflow on h2co_freq.molden: open -> toggle_vibrations -> paint_vib & paint_spectra
+    let mut app = App::new();
+    app.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
+    app.toggle_vibrations();
+    assert!(app.vib_win.want);
+    app.select_vib_mode(3);
+    assert!(app.message.contains("2012.94 cm-1"));
+}

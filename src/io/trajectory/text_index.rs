@@ -141,6 +141,7 @@ pub(super) fn index_xyz_file(mut file: File) -> Option<Trajectory> {
         xtc_info: None,
         range: Some(RangeSummary { total_frames: n_frames, start_frame: 1, stop_frame: n_frames, interval: 1 }),
         truncated_note,
+        conv: Vec::new(),
         meta: FrameMeta::Uniform { n: n_frames, start: 1, stride: 1 },
         frames: FrameSource::Indexed(TextFrameIndex {
             file,
@@ -254,6 +255,7 @@ pub(super) fn index_pdb_file(mut file: File) -> Option<Trajectory> {
         xtc_info: None,
         range: Some(RangeSummary { total_frames: n_frames, start_frame: 1, stop_frame: n_frames, interval: 1 }),
         truncated_note,
+        conv: Vec::new(),
         meta: FrameMeta::Uniform { n: n_frames, start: 1, stride: 1 },
         frames: FrameSource::Indexed(TextFrameIndex {
             file,
@@ -399,6 +401,7 @@ pub(super) fn index_gro_file(mut file: File) -> Option<Trajectory> {
         xtc_info: None,
         range: Some(RangeSummary { total_frames: n_frames, start_frame: 1, stop_frame: n_frames, interval: 1 }),
         truncated_note,
+        conv: Vec::new(),
         meta: FrameMeta::Uniform { n: n_frames, start: 1, stride: 1 },
         frames: FrameSource::Indexed(TextFrameIndex {
             file,
@@ -554,6 +557,7 @@ pub(super) fn index_xdatcar_file(mut file: File) -> Option<Trajectory> {
         xtc_info: None,
         range: Some(RangeSummary { total_frames: n_frames, start_frame: 1, stop_frame: n_frames, interval: 1 }),
         truncated_note,
+        conv: Vec::new(),
         meta: FrameMeta::Uniform { n: n_frames, start: 1, stride: 1 },
         frames: FrameSource::Indexed(TextFrameIndex {
             file,

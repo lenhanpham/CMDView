@@ -14,13 +14,13 @@ use std::time::Instant;
 pub(crate) const MENU_COUNT: usize = 5;
 pub(crate) const FILE_MENU_ROW: usize = 0;
 pub(crate) const VIEW_MENU_ROW: usize = 1;
-pub(crate) const PROPS_MENU_ROW: usize = 3;
+pub(crate) const ANALYSE_MENU_ROW: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OpenSubmenu {
     File,
     View,
-    Properties,
+    Analyse,
 }
 
 impl OpenSubmenu {
@@ -28,7 +28,7 @@ impl OpenSubmenu {
         match self {
             OpenSubmenu::File => FILE_MENU_ROW,
             OpenSubmenu::View => VIEW_MENU_ROW,
-            OpenSubmenu::Properties => PROPS_MENU_ROW,
+            OpenSubmenu::Analyse => ANALYSE_MENU_ROW,
         }
     }
 
@@ -36,7 +36,7 @@ impl OpenSubmenu {
         match row {
             FILE_MENU_ROW => Some(OpenSubmenu::File),
             VIEW_MENU_ROW => Some(OpenSubmenu::View),
-            PROPS_MENU_ROW => Some(OpenSubmenu::Properties),
+            ANALYSE_MENU_ROW => Some(OpenSubmenu::Analyse),
             _ => None,
         }
     }
@@ -107,22 +107,23 @@ impl App {
                 active: Some(self.plot.want),
             },
             MenuItem {
-                label: "Properties".into(),
-                title: "Properties & analysis",
-                shortcut: "V / O / F",
-                desc: "Open Vibrations, UV-Vis / ECD, and Orbitals / Surfaces.",
+                label: "Analyse".into(),
+                title: "Analyse",
+                shortcut: "P / V / O / F",
+                desc: "Open molecular Properties, Vibrations, UV-Vis / ECD, and Orbitals / Surfaces.",
                 active: Some(
-                    self.view.open_submenu == Some(OpenSubmenu::Properties)
+                    self.view.open_submenu == Some(OpenSubmenu::Analyse)
+                        || self.props_win.want
                         || self.vib_win.want
                         || self.uvvis.want
                         || self.surf_win.want,
                 ),
             },
             MenuItem {
-                label: "Info".into(),
-                title: "Help & info",
+                label: "About".into(),
+                title: "About CMDView",
                 shortcut: "I",
-                desc: "Show shortcuts, file formats, and version info.",
+                desc: "Show application info, active renderer, and loaded file summary.",
                 active: Some(self.view.show_info),
             },
         ]
@@ -145,7 +146,7 @@ impl App {
                 self.close_submenu();
                 self.toggle_energy_plot();
             }
-            PROPS_MENU_ROW => self.toggle_submenu(OpenSubmenu::Properties),
+            ANALYSE_MENU_ROW => self.toggle_submenu(OpenSubmenu::Analyse),
             4 => {
                 self.close_submenu();
                 self.view.show_info = !self.view.show_info;
@@ -249,26 +250,32 @@ impl App {
         ]
     }
 
-    pub(crate) fn ensure_props_availability(&mut self) -> (bool, bool, bool) {
-        if let Some(cached) = self.view.props_avail {
-            let has_vib = cached.0 || self.vib.vibrations.is_some();
-            let has_uv = cached.1 || self.uvvis.spectrum.is_some();
-            let has_surf = cached.2 || self.fields.has_any();
-            self.view.props_avail = Some((has_vib, has_uv, has_surf));
-            return (has_vib, has_uv, has_surf);
+    pub(crate) fn ensure_analyse_availability(&mut self) -> (bool, bool, bool, bool) {
+        if let Some(cached) = self.view.analyse_avail {
+            let has_props = cached.0 || self.props_win.data.is_some() || self.fields.wavefunction.is_some();
+            let has_vib = cached.1 || self.vib.vibrations.is_some();
+            let has_uv = cached.2 || self.uvvis.spectrum.is_some();
+            let has_surf = cached.3 || self.fields.has_any();
+            self.view.analyse_avail = Some((has_props, has_vib, has_uv, has_surf));
+            return (has_props, has_vib, has_uv, has_surf);
         }
         let analysis_src = self
             .mol
             .analysis_path
             .as_deref()
             .or(self.mol.source_path.as_deref());
+        let has_props = self.props_win.data.is_some()
+            || crate::io::properties::has_metadata_fast(
+                analysis_src.or(self.props_win.attached_wf_path.as_deref()),
+                self.fields.wavefunction.is_some(),
+            );
         let has_vib =
             self.vib.vibrations.is_some() || analysis_src.and_then(Vibrations::from_file).is_some();
         let has_uv = self.uvvis.spectrum.is_some()
             || analysis_src.and_then(UvVisSpectrum::from_file).is_some();
         let has_surf = self.fields.has_any();
-        self.view.props_avail = Some((has_vib, has_uv, has_surf));
-        (has_vib, has_uv, has_surf)
+        self.view.analyse_avail = Some((has_props, has_vib, has_uv, has_surf));
+        (has_props, has_vib, has_uv, has_surf)
     }
 
     pub(crate) fn view_menu_items(&self) -> [SubmenuItem; 10] {
@@ -367,16 +374,30 @@ impl App {
         ]
     }
 
-    pub(crate) fn props_menu_items(&self) -> [SubmenuItem; 3] {
-        let (has_vib, has_uv, has_surf) = self.view.props_avail.unwrap_or((
+    pub(crate) fn analyse_menu_items(&self) -> [SubmenuItem; 4] {
+        let (has_props, has_vib, has_uv, has_surf) = self.view.analyse_avail.unwrap_or((
+            self.props_win.data.is_some() || self.fields.wavefunction.is_some(),
             self.vib.vibrations.is_some(),
             self.uvvis.spectrum.is_some(),
             self.fields.has_any(),
         ));
+        let has_props = has_props || self.props_win.data.is_some() || self.fields.wavefunction.is_some();
         let has_vib = has_vib || self.vib.vibrations.is_some();
         let has_uv = has_uv || self.uvvis.spectrum.is_some();
         let has_surf = has_surf || self.fields.has_any();
         [
+            SubmenuItem {
+                label: "Properties".into(),
+                title: if has_props { "Molecular Properties" } else { "Properties (unavailable)" },
+                shortcut: if has_props { "P" } else { "" },
+                desc: if has_props {
+                    "View extracted calculation metadata, energies, thermochemistry, dipole, charges, and forces."
+                } else {
+                    "No calculation metadata found in this file."
+                },
+                active: self.props_win.want,
+                enabled: has_props,
+            },
             SubmenuItem {
                 label: "Vibrations".into(),
                 title: if has_vib { "Vibrations" } else { "Vibrations (unavailable)" },
@@ -406,9 +427,9 @@ impl App {
                 title: if has_surf { "Surfaces & Orbitals" } else { "Surfaces (unavailable)" },
                 shortcut: if has_surf { "F" } else { "" },
                 desc: if has_surf {
-                    "Orbitals, densities, and mapped potentials from cube / fchk / molden / VASP files."
+                    "Orbitals, densities, and mapped potentials from cube / fchk / gbw / molden / VASP files."
                 } else {
-                    "Drop a .cube / .fchk / .molden / CHGCAR / LOCPOT file to plot surfaces."
+                    "Drop a .cube / .fchk / .gbw / .molden / CHGCAR / LOCPOT file to plot surfaces."
                 },
                 active: self.surf_win.want,
                 enabled: has_surf,
@@ -420,7 +441,7 @@ impl App {
         match kind {
             OpenSubmenu::File => self.file_menu_items().into(),
             OpenSubmenu::View => self.view_menu_items().into(),
-            OpenSubmenu::Properties => self.props_menu_items().into(),
+            OpenSubmenu::Analyse => self.analyse_menu_items().into(),
         }
     }
 
@@ -428,8 +449,8 @@ impl App {
         if self.view.open_submenu == Some(kind) {
             self.close_submenu();
         } else {
-            if kind == OpenSubmenu::Properties {
-                self.ensure_props_availability();
+            if kind == OpenSubmenu::Analyse {
+                self.ensure_analyse_availability();
             }
             self.view.open_submenu = Some(kind);
             self.view.sub_hover = None;
@@ -477,10 +498,11 @@ impl App {
                 9 => self.toggle_render_window(),
                 _ => return false,
             },
-            OpenSubmenu::Properties => match idx {
-                0 => self.toggle_vibrations(),
-                1 => self.toggle_uvvis(),
-                2 => self.toggle_surfaces(),
+            OpenSubmenu::Analyse => match idx {
+                0 => self.toggle_properties_window(),
+                1 => self.toggle_vibrations(),
+                2 => self.toggle_uvvis(),
+                3 => self.toggle_surfaces(),
                 _ => return false,
             },
         }

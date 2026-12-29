@@ -803,3 +803,39 @@ Direct configuration=     3
     let md_ex1 = md_traj.load_frame(1, &mut md_buf).unwrap();
     assert!((md_ex1.cell.unwrap()[0] - 11.0).abs() < 1e-4);
 }
+
+#[test]
+fn molden_geoconv_and_geometries_load_energy_evolution_and_convergence() {
+    use crate::io::trajectory::CalcKind;
+
+    let mut app = App::new();
+    app.open(Path::new("tests/molcas-molpro/7a2.geo.molden"));
+    app.toggle_energy_plot();
+    assert!(app.plot.want);
+    let traj = app.traj.trajectory.as_ref().unwrap();
+    assert_eq!(traj.program, Program::Molden);
+    assert_eq!(traj.kind, CalcKind::Optimization);
+    assert_eq!(traj.len(), 53);
+    assert_eq!(app.traj.current_step, 52); // Opens at final optimization step
+    assert!((traj.energy(0) - (-4106.8107358577454)).abs() < 1e-8);
+    assert!((traj.energy(52) - (-4106.8149056414668)).abs() < 1e-8);
+    let c0 = traj.opt_conv(0).unwrap();
+    assert!((c0.max_force.unwrap() - 0.0351618).abs() < 1e-6);
+    assert!((c0.rms_force.unwrap() - 0.0248632).abs() < 1e-6);
+
+    // Selecting step 0 updates 3D Nb-Si distance to frame 1 (2.2780747 - 0.0 = 2.2780747 A)
+    app.select_step(0);
+    let dz = app.mol.atoms[1].p[2] - app.mol.atoms[0].p[2];
+    assert!((dz - 2.2780747).abs() < 1e-4);
+    assert!(app.message.contains("maxF="));
+
+    // AU geometries + comment-line fallback energies + truncated 3rd frame
+    let au_molden = b"[Molden Format]\n[GEOMETRIES] (AU)\n2\n-1.100\nH 0 0 0\nH 0 0 1.4\n2\n-1.150\nH 0 0 0\nH 0 0 1.5\n2\n-1.160\nH 0 0 0\n";
+    let mut t2 = Trajectory::from_bytes(au_molden).unwrap();
+    assert_eq!(t2.len(), 2);
+    assert!(t2.has_energy);
+    assert!((t2.energy(1) - (-1.150)).abs() < 1e-6);
+    let mut buf = vec![[0.0; 3]; 2];
+    t2.load_frame(1, &mut buf).unwrap();
+    assert!((buf[1][2] - (1.5 * crate::chem::grid::BOHR_TO_ANG) as f32).abs() < 1e-5);
+}

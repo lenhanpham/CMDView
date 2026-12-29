@@ -4,6 +4,7 @@ pub(crate) mod cell;
 pub(crate) mod dcd;
 pub(crate) mod export;
 pub(crate) mod formats;
+pub(crate) mod properties;
 pub(crate) mod text;
 pub(crate) mod trajectory;
 pub(crate) mod uvvis;

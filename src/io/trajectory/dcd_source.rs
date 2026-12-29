@@ -65,6 +65,7 @@ impl Trajectory {
             xtc_info: None,
             range: None,
             truncated_note: None,
+            conv: Vec::new(),
             meta: FrameMeta::Uniform { n, start: 0, stride: 1 },
             frames: FrameSource::Dcd { reader, start_idx: 0, interval: 1 },
             min_energy: 0.0,

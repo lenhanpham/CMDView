@@ -5,6 +5,7 @@
 
 mod dcd_source;
 mod gaussian;
+mod molden;
 mod orca;
 mod text_index;
 mod vasp;
@@ -27,6 +28,7 @@ pub const HARTREE_TO_EV: f64 = 27.211386245988;
 pub enum Program {
     Gaussian,
     Orca,
+    Molden,
     Vasp,
     Xyz,
     Pdb,
@@ -119,6 +121,14 @@ impl RangeSummary {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OptConvStep {
+    pub max_force: Option<f64>,
+    pub rms_force: Option<f64>,
+    pub max_step: Option<f64>,
+    pub rms_step: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FrameExtras {
     pub cell: Option<[f64; 6]>,
@@ -170,6 +180,7 @@ pub struct Trajectory {
     pub xtc_info: Option<XtcSummary>,
     pub range: Option<RangeSummary>,
     pub truncated_note: Option<String>,
+    conv: Vec<OptConvStep>,
     meta: FrameMeta,
     frames: FrameSource,
     min_energy: f64,
@@ -212,6 +223,10 @@ impl Trajectory {
             FrameMeta::Explicit(v) => v.get(i).and_then(|m| m.label.as_deref()),
             FrameMeta::Uniform { .. } => None,
         }
+    }
+
+    pub fn opt_conv(&self, i: usize) -> Option<&OptConvStep> {
+        self.conv.get(i)
     }
 
     pub fn min_energy_eh(&self) -> f64 {
@@ -302,6 +317,10 @@ impl Trajectory {
         let mut file = File::open(path).ok()?;
         match id.as_str() {
             "log" | "out" => Self::from_reader(&mut file),
+            "molden" | "molf" | "mold" => {
+                let mut reader = BufReader::with_capacity(64 * 1024, file);
+                molden::parse_molden(&mut reader)
+            }
             "xml" => {
                 let mut reader = BufReader::with_capacity(256 * 1024, file);
                 vasp::parse_vasprun(&mut reader)
@@ -402,6 +421,7 @@ impl Trajectory {
             xtc_info: None,
             range: None,
             truncated_note: None,
+            conv: Vec::new(),
             meta: FrameMeta::Uniform { n, start: 0, stride: 1 },
             frames: FrameSource::Memory { coords: vec![[0.0; 3]; 1], cells: Vec::new() },
             min_energy: 0.0,
@@ -418,6 +438,7 @@ impl Trajectory {
         let traj = match program {
             Program::Gaussian => gaussian::parse_gaussian(&mut reader)?,
             Program::Orca => orca::parse_orca(&mut reader)?,
+            Program::Molden => molden::parse_molden(&mut reader)?,
             Program::Vasp => vasp::parse_vasprun(&mut reader)?,
             _ => return None,
         };
@@ -433,7 +454,40 @@ impl Trajectory {
         meta: Vec<StepMeta>,
         coords: Vec<[f32; 3]>,
     ) -> Option<Self> {
-        Self::from_memory_with_cells(program, kind, x_label, has_energy, symbols, meta, coords, Vec::new())
+        Self::from_memory_with_cells_and_conv(
+            program,
+            kind,
+            x_label,
+            has_energy,
+            symbols,
+            meta,
+            coords,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn from_memory_with_conv(
+        program: Program,
+        kind: CalcKind,
+        x_label: String,
+        has_energy: bool,
+        symbols: Vec<String>,
+        meta: Vec<StepMeta>,
+        coords: Vec<[f32; 3]>,
+        conv: Vec<OptConvStep>,
+    ) -> Option<Self> {
+        Self::from_memory_with_cells_and_conv(
+            program,
+            kind,
+            x_label,
+            has_energy,
+            symbols,
+            meta,
+            coords,
+            Vec::new(),
+            conv,
+        )
     }
 
     fn from_memory_with_cells(
@@ -445,6 +499,31 @@ impl Trajectory {
         meta: Vec<StepMeta>,
         coords: Vec<[f32; 3]>,
         cells: Vec<Option<[f64; 6]>>,
+    ) -> Option<Self> {
+        Self::from_memory_with_cells_and_conv(
+            program,
+            kind,
+            x_label,
+            has_energy,
+            symbols,
+            meta,
+            coords,
+            cells,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_memory_with_cells_and_conv(
+        program: Program,
+        kind: CalcKind,
+        x_label: String,
+        has_energy: bool,
+        symbols: Vec<String>,
+        meta: Vec<StepMeta>,
+        coords: Vec<[f32; 3]>,
+        cells: Vec<Option<[f64; 6]>>,
+        conv: Vec<OptConvStep>,
     ) -> Option<Self> {
         let natom = symbols.len();
         if natom == 0 || meta.len() < 2 || coords.len() != meta.len() * natom {
@@ -471,6 +550,7 @@ impl Trajectory {
             xtc_info: None,
             range: None,
             truncated_note: None,
+            conv,
             meta: FrameMeta::Explicit(meta),
             frames: FrameSource::Memory { coords, cells },
             min_energy: min_e,
@@ -487,6 +567,13 @@ fn detect_program<R: Read + Seek>(file: &mut R) -> Option<Program> {
     let mut buf = Vec::new();
     for _ in 0..2000 {
         let Some(line) = read_lossy_line(&mut reader, &mut buf) else { break };
+        let t_low = line.trim().to_ascii_lowercase();
+        if t_low.starts_with("[molden format]")
+            || t_low.starts_with("[geometries]")
+            || t_low.starts_with("[geoconv]")
+        {
+            return Some(Program::Molden);
+        }
         if line.contains("<modeling>") {
             return Some(Program::Vasp);
         }

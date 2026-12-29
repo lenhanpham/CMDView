@@ -233,6 +233,7 @@ impl App {
         let prog = match vib.program {
             Program::Gaussian => "Gaussian",
             Program::Orca => "ORCA",
+            Program::Molden => "Molden",
             Program::Vasp => "VASP",
             _ => "",
         };

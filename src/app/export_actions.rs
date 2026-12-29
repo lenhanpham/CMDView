@@ -143,6 +143,43 @@ impl App {
         self.message = msg;
     }
 
+    pub(crate) fn export_properties_csv(&mut self) {
+        if self.props_win.data.is_none() {
+            return;
+        }
+        let csv_tab = match self.props_win.tab {
+            super::PropsTab::Summary => export::PropsCsvTab::Summary,
+            super::PropsTab::Charges => export::PropsCsvTab::Charges,
+            super::PropsTab::Forces => export::PropsCsvTab::Forces,
+        };
+        let hint = self
+            .mol
+            .analysis_path
+            .clone()
+            .or_else(|| self.mol.source_path.clone())
+            .or_else(|| self.props_win.attached_wf_path.clone());
+        let Some(path) =
+            self.pick_save_dialog_path(export::SaveDialog::PropsCsv(csv_tab), hint.as_deref())
+        else {
+            return;
+        };
+        let Some(data) = &self.props_win.data else {
+            return;
+        };
+        let msg = match export::save_properties_csv(
+            &path,
+            data,
+            csv_tab,
+            self.props_win.charge_scheme,
+        ) {
+            Ok(()) => format!("Exported CSV: {}", path.display()),
+            Err(e) => e,
+        };
+        let base_title = self.properties_window_title();
+        self.props_win.win.set_title(&format!("{base_title} | {msg}"));
+        self.message = msg;
+    }
+
     pub(crate) fn export_uvvis_png(&mut self) {
         if self.uvvis.spectrum.is_none() { return; }
         let kind = self.uvvis.kind;

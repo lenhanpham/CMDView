@@ -58,6 +58,7 @@ impl Trajectory {
             xtc_info: Some(xtc_info),
             range: Some(RangeSummary { total_frames: n, start_frame: 1, stop_frame: n, interval: 1 }),
             truncated_note,
+            conv: Vec::new(),
             meta: FrameMeta::Uniform { n, start: 1, stride: 1 },
             frames: FrameSource::Xtc { reader, start_idx: 0, interval: 1 },
             min_energy: 0.0,

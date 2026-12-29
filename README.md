@@ -24,8 +24,9 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 - **Publication Image Render (`Ctrl+R`)**: Export high-resolution PNG images with journal/slide presets, `Fast`, `HQ Raster`, and `Path Traced` modes, optional transparent backgrounds (RGBA), and 16-bit PNG output.
 - **Orbitals & Surfaces (`F`)**: Isosurface plotting for molecular orbitals (`s`–`i` shells), electron/spin/post-SCF densities, density differences, ELF, and electrostatic/local potential (ESP/LOCPOT) directly from `.fchk`, `.gbw`, `.molden`, `.cube`, and **VASP** grid files with live isovalue slider preview.
 - **Bond Perception**: Single, double, triple, aromatic (dashed or Kekulé), and dative/transition-state (dashed) bonds via valence, bond-length, single-only, or file-defined algorithms.
-- **Energy Evolution & Trajectory Plot (`T`)**: Energy evolution vs geometry (Optimization, IRC, Scan, and MD trajectories).
-- **Vibrational Frequencies & IR / Raman Spectra (`V`)**: Normal mode animation, 3D displacement vectors, and IR / Raman spectra.
+- **Energy Evolution & Trajectory Plot (`T`)**: Energy evolution vs geometry (Optimization, IRC, Scan, and MD trajectories, including Molden `[GEOCONV]` / `[GEOMETRIES]`).
+- **Molecular & Calculation Properties (`P`, `Analyse` → `Properties`)**: Summary metadata (program, method, basis, energies, thermochemistry, dipole, polarizability, symmetry, rotational constants, convergence), atomic partial charge schemes, and Cartesian forces from **Gaussian** / **ORCA** (`.log`, `.out`), **Molden**, and wavefunction files with CSV export.
+- **Vibrational Frequencies & IR / Raman Spectra (`V`)**: Normal mode animation, 3D displacement vectors, and IR / Raman spectra from **Gaussian**, **ORCA**, **VASP** (`vasprun.xml`), and **Molden** files.
 - **UV-Vis & ECD Spectra (`O`)**: Excited-state analysis and optical spectrum plotting from **Gaussian**, **ORCA** (5 & 6), and **VASP** (`vasprun.xml`).
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
 
@@ -76,6 +77,7 @@ Windows users can download prebuilt binaries directly from:
 | **`K`** | Toggle Kekulé / aromatic ring display |
 | **`U`** | Toggle periodic unit cell box |
 | **`T`** | Open / close **Energy Evolution / Trajectory** window |
+| **`P`** | Open / close **Molecular Properties** window (`Analyse` → `Properties`) |
 | **`V`** | Open / close **Vibrational Frequencies** window |
 | **`O`** | Open / close **UV-Vis / ECD** spectrum window |
 | **`F`** | Open / close **Surfaces & Orbitals** window |
@@ -85,7 +87,7 @@ Windows users can download prebuilt binaries directly from:
 | **`Ctrl + Shift + S`** | Save coordinates as (`XYZ`, `MOL`/`SDF`, `MOL2`, `CIF`, `PDB`, `GRO`, `VASP POSCAR`, `Gaussian` `.com`/`.gjf`/`.inp`/`.gau`) |
 | **`Ctrl + R`** | Render high-resolution publication PNG image |
 | **`Ctrl + E`** | Export live visualization (`PNG`, `SVG`, `EPS`, `glTF .glb`) |
-| **`I`** | Show / hide developer, renderer, and version info |
+| **`I`** | Show / hide **About** dialog (developer, renderer, and version info) |
 | **`R`** / **`Esc`** | Reset view / clear selection or cancel active export |
 
 ## License

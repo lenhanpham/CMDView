@@ -29,7 +29,7 @@ pub struct Structure {
     pub cell: Option<[f64; 6]>,
 }
 
-pub(crate) type FieldSnapshotResult = Result<(Structure, FieldSource), Option<String>>;
+pub(crate) type FieldSnapshotResult = Result<(Structure, Option<FieldSource>), Option<String>>;
 
 /// Một bộ nạp định dạng cấu trúc (đăng ký trong `LOADERS` để tự động tích hợp vào kéo-thả, DCD topology và gợi ý UI)
 pub(crate) struct Loader {
@@ -144,12 +144,12 @@ fn load_vasp_grid_path(path: &Path) -> Option<Structure> {
 
 fn load_cube_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::cube::load_cube_snapshot(path)?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn load_fchk_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::fchk::load_fchk_snapshot(path)?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn load_molden_snapshot_path(path: &Path) -> FieldSnapshotResult {
@@ -159,12 +159,12 @@ fn load_molden_snapshot_path(path: &Path) -> FieldSnapshotResult {
 
 fn load_gbw_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::gbw::load_gbw_snapshot(path).map_err(|e| Some(e.to_string()))?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn load_vasp_grid_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::vasp_grid::load_vasp_grid_snapshot(path)?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn validate_structure(s: Structure) -> Option<Structure> {

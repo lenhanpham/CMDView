@@ -259,10 +259,10 @@ fn grid_arithmetic_and_cube_export_round_trip() {
 #[test]
 fn esp_workflow_attach_rule_and_properties_menu() {
     let mut app = App::new();
-    // Before loading a cube, Surfaces in Properties is disabled
-    let pitems0 = app.props_menu_items();
-    assert_eq!(pitems0.len(), 3);
-    assert!(!pitems0[2].enabled);
+    // Before loading a cube, Surfaces in Analyse is disabled
+    let pitems0 = app.analyse_menu_items();
+    assert_eq!(pitems0.len(), 4);
+    assert!(!pitems0[3].enabled);
 
     // Load SCF density cube — Surfaces subwindow stays closed until explicitly opened via Surfaces menu
     app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube"));
@@ -272,9 +272,9 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     assert!(!app.surf_win.want);
     let orig_origin = app.mol.origin;
 
-    // Properties -> Surfaces is now enabled
-    let pitems1 = app.props_menu_items();
-    assert!(pitems1[2].enabled);
+    // Analyse -> Surfaces is now enabled
+    let pitems1 = app.analyse_menu_items();
+    assert!(pitems1[3].enabled);
 
     // Drop matching potential cube -> attaches as second field WITHOUT resetting molecule or auto-opening Surfaces
     app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-potential.cube"));
@@ -2185,7 +2185,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     assert!(!app.surf_win.want, "opening .gbw must not auto-pop Surfaces window");
     assert_eq!(app.surf_win.selected_mo, Some(4), "Alpha HOMO must be selected");
     assert_eq!(app.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
-    assert!(app.ensure_props_availability().2, "Properties -> Surfaces must be enabled");
+    assert!(app.ensure_analyse_availability().3, "Analyse -> Surfaces must be enabled");
 
     let wf_gbw_rhf = app.fields.wavefunction.clone().expect("RHF .gbw wavefunction");
     assert_eq!(wf_gbw_rhf.nbf, 43);
@@ -3251,7 +3251,7 @@ fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
     app.open(unso_path);
     assert_eq!(app.mol.atoms.len(), 3, "orca_uno.unso must load 3-atom H2O geometry");
     assert_eq!(app.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
-    assert!(app.ensure_props_availability().2, "Properties -> Surfaces must be enabled for .unso");
+    assert!(app.ensure_analyse_availability().3, "Analyse -> Surfaces must be enabled for .unso");
 
     let wf = app
         .fields
@@ -3282,8 +3282,8 @@ fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
         "UNSO orbital #5 L2 norm integral = {norm}, expected ~1.0"
     );
 
-    // 2. Attach `.unso` (and companion `.uno` / `.qro` / `.loc` / `.uco`) onto `orca_uno.out`
-    let out_path = Path::new("tests/Orca_7/orca_uno.out");
+    // 2. Attach `.unso` (and companion `.uno` / `.qro` / `.loc` / `.uco`) onto `orca_uno.log`
+    let out_path = Path::new("tests/Orca_7/orca_uno.log");
     let mut app_attach = App::new();
     app_attach.open(out_path);
     assert_eq!(app_attach.mol.atoms.len(), 3);
@@ -3293,10 +3293,96 @@ fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
     assert_eq!(
         app_attach.mol.source_path.as_deref(),
         Some(out_path),
-        "attaching .unso onto matching .out must preserve source_path"
+        "attaching .unso onto matching .log must preserve source_path"
     );
     assert_eq!(
         app_attach.fields.wavefunction.as_ref().map(|w| w.orbitals.len()),
         Some(322)
     );
+}
+
+#[test]
+fn molden_app_open_loads_geo_only_freq_only_and_wavefunction_variants() {
+    use crate::io::export::SaveTargetPolicy;
+    use std::path::Path;
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_molden_nonwf_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Geo-only Molden opens at final frame (53) with DirectSaveAs and no wavefunction
+    let mut app_geo = App::new();
+    app_geo.open(Path::new("tests/molcas-molpro/7a2.geo.molden"));
+    assert_eq!(app_geo.mol.atoms.len(), 2);
+    assert!(app_geo.fields.wavefunction.is_none());
+    assert_eq!(app_geo.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+
+    // 2. Freq-only Molden (including when named *.molden.inp) opens [FR-COORD] in Angstroms with DirectSaveAs
+    let freq_inp = tmp_dir.join("2b1_freq.molden.inp");
+    std::fs::copy("tests/molcas-molpro/2b1.freq.molden", &freq_inp).unwrap();
+    let mut app_freq = App::new();
+    app_freq.open(&freq_inp);
+    assert_eq!(app_freq.mol.atoms.len(), 4);
+    assert!(app_freq.fields.wavefunction.is_none());
+    assert_eq!(app_freq.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+
+    // 3. Wavefunction + frequency Molden (h2co_freq.molden) loads [Atoms] Angs AND 38 MOs / 40 BF
+    let mut app_wf = App::new();
+    app_wf.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
+    assert_eq!(app_wf.mol.atoms.len(), 4);
+    let wf = app_wf.fields.wavefunction.as_ref().expect("h2co_freq.molden wavefunction");
+    assert_eq!(wf.nbf, 40);
+    assert_eq!(wf.orbitals.len(), 38);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn attaching_noncanonical_wavefunction_onto_xyz_refreshes_open_properties_window() {
+    use crate::app::PropsTab;
+    use crate::io::export::SaveTargetPolicy;
+    use std::path::Path;
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_attach_props_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Create single-frame H2CO .xyz matching h2co_boys.molden geometry
+    let h2co_xyz = tmp_dir.join("h2co.xyz");
+    std::fs::write(
+        &h2co_xyz,
+        "4\nh2co\nC 0.0000000000 0.0000000000 -0.6203930707\nO 0.0000000000 0.0000000000 0.5925090134\nH 0.9360096420 0.0000000000 -1.1985794735\nH -0.9360096420 0.0000000000 -1.1985794735\n",
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.open(&h2co_xyz);
+    assert_eq!(app.mol.save_policy, SaveTargetPolicy::InPlaceSingleSet);
+    assert!(!app.ensure_analyse_availability().0, "plain .xyz has no QM metadata yet");
+
+    // Attach canonical h2co_can.molden first and open Properties window
+    app.open(Path::new("tests/molcas-molpro/h2co_can.molden"));
+    assert_eq!(app.mol.source_path.as_deref(), Some(h2co_xyz.as_path()));
+    assert_eq!(app.mol.save_policy, SaveTargetPolicy::InPlaceSingleSet);
+    assert!(app.ensure_analyse_availability().0);
+    app.toggle_properties_window();
+    assert!(app.props_win.want);
+    assert!(app.props_win.data.as_ref().unwrap().homo_eh.is_some());
+
+    // Now attach localized h2co_boys.molden while Properties window is already open:
+    // must refresh immediately, preserve dipole, and suppress non-canonical HOMO/LUMO!
+    app.open(Path::new("tests/molcas-molpro/h2co_boys.molden"));
+    let d = app.props_win.data.as_ref().unwrap();
+    assert!(d.homo_eh.is_none() && d.lumo_eh.is_none(), "LOCALI attached onto .xyz must suppress HOMO/LUMO");
+    assert!(d.dipole_total_debye.is_some());
+
+    // Opening a file with charges, switching to Charges tab, then opening a file without charges resets tab to Summary
+    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.toggle_properties_window();
+    app.props_win.tab = PropsTab::Charges;
+    app.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
+    app.toggle_properties_window();
+    assert_eq!(app.props_win.tab, PropsTab::Summary);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
