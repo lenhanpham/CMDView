@@ -652,9 +652,9 @@ fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
 }
 
-#[cfg(target_os = "macos")]
-fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
-    let prompt = match kind {
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_save_prompt(kind: SaveDialog) -> &'static str {
+    match kind {
         SaveDialog::Png => "Render Publication Image (.png)",
         SaveDialog::VisualExport => "Export Visualization (.png, .svg, .eps, .glb)",
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => {
@@ -672,8 +672,22 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
         SaveDialog::UvVisPng(OpticalKind::Ecd) => "Export ECD Spectrum (.png, .svg, .eps, .glb)",
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => "Export UV-Vis CSV (.csv)",
         SaveDialog::UvVisCsv(OpticalKind::Ecd) => "Export ECD CSV (.csv)",
+        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Summary) => {
+            "Export Properties CSV (.csv)"
+        }
+        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Charges) => {
+            "Export Atomic Charges CSV (.csv)"
+        }
+        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Forces) => {
+            "Export Forces CSV (.csv)"
+        }
         SaveDialog::Cube => "Export Volumetric Cube (.cube, .cub)",
-    };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
+    let prompt = macos_save_prompt(kind);
     let script = format!(
         "POSIX path of (choose file name with prompt \"{prompt}\" default name \"{default_name}\" default location POSIX file \"{}\")",
         dir.display().to_string().replace('"', "\\\"")
@@ -896,10 +910,14 @@ mod tests {
             SaveDialog::UvVisPng(OpticalKind::Ecd),
             SaveDialog::UvVisCsv(OpticalKind::UvVis),
             SaveDialog::UvVisCsv(OpticalKind::Ecd),
+            SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Summary),
+            SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Charges),
+            SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Forces),
             SaveDialog::Cube,
         ];
         for kind in all_kinds {
             let spec = save_dialog_spec(kind);
+            assert!(!macos_save_prompt(kind).is_empty());
             assert!(
                 spec.filters.len() >= 2,
                 "dialog {kind:?} should list All Files (*) plus format filters"
