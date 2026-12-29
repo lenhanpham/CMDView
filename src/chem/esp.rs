@@ -5,14 +5,29 @@
 
 #[cfg(test)]
 use crate::chem::basis::Shell;
-use crate::chem::basis::Wavefunction;
+use crate::chem::basis::{Wavefunction, prim_norm_axial};
 use crate::chem::grid::{FieldKind, ScalarGrid};
 use crate::chem::orbital_eval::{EvalControl, GridSpec};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const MAX_L_SUM: usize = 8; // Supports up to g-g shell pairs (4 + 4)
-const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 165
+const MAX_L_SUM: usize = 12; // Supports up to i-i shell pairs (6 + 6)
+const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 455
+const FACTORIAL: [f64; MAX_L_SUM + 1] = [
+    1.0,
+    1.0,
+    2.0,
+    6.0,
+    24.0,
+    120.0,
+    720.0,
+    5_040.0,
+    40_320.0,
+    362_880.0,
+    3_628_800.0,
+    39_916_800.0,
+    479_001_600.0,
+];
 
 /// One pre-contracted Gaussian primitive pair with Hermite Coulomb weights `D_{t,u,v}`.
 pub(crate) struct HermitePair {
@@ -35,11 +50,22 @@ impl EspEvaluator {
     pub(crate) fn new(wf: &Wavefunction, lower_tri: &[f64]) -> Self {
         let mut offsets = Vec::with_capacity(wf.shells.len());
         let mut cart_all = Vec::with_capacity(wf.shells.len());
+        let mut prim_weights_all = Vec::with_capacity(wf.shells.len());
         let mut acc = 0usize;
         for sh in &wf.shells {
             offsets.push(acc);
             acc += sh.nbf();
             cart_all.push(sh.basis_cart_terms());
+            prim_weights_all.push(
+                sh.exps
+                    .iter()
+                    .zip(&sh.norm_coefs)
+                    .map(|(&e, &c)| {
+                        let pn = prim_norm_axial(e, sh.l);
+                        if pn > 0.0 { c.abs() / pn } else { 0.0 }
+                    })
+                    .collect::<Vec<f64>>(),
+            );
         }
 
         let mut pairs = Vec::new();
@@ -47,12 +73,14 @@ impl EspEvaluator {
             let sha = &wf.shells[sa];
             let off_a = offsets[sa];
             let ta = &cart_all[sa];
+            let pwa = &prim_weights_all[sa];
             let la = sha.l as usize;
 
             for sb in sa..wf.shells.len() {
                 let shb = &wf.shells[sb];
                 let off_b = offsets[sb];
                 let tb = &cart_all[sb];
+                let pwb = &prim_weights_all[sb];
                 let lb = shb.l as usize;
                 let l_sum = la + lb;
                 if l_sum > MAX_L_SUM {
@@ -116,18 +144,26 @@ impl EspEvaluator {
                     continue;
                 }
 
-                for (&ea, &ca) in sha.exps.iter().zip(&sha.norm_coefs) {
-                    for (&eb, &cb) in shb.exps.iter().zip(&shb.norm_coefs) {
+                for ((&ea, &ca), &wa) in sha.exps.iter().zip(&sha.norm_coefs).zip(pwa) {
+                    for ((&eb, &cb), &wb) in shb.exps.iter().zip(&shb.norm_coefs).zip(pwb) {
                         let gamma = ea + eb;
                         let mu = ea * eb / gamma;
                         let arg = mu * rab2;
-                        if arg > 36.0 {
+                        if arg > 64.0 {
                             continue;
                         }
-                        let pref = (2.0 * PI / gamma) * ca * cb * (-arg).exp();
-                        if (pref * p_max).abs() < 1e-12 {
+                        let exp_neg_arg = (-arg).exp();
+                        let pair_bound_eh = wa
+                            * wb
+                            * p_max
+                            * 2.0
+                            * gamma.sqrt()
+                            * (1.0 + 2.0 * arg).powi((l_sum / 2 + 1) as i32)
+                            * exp_neg_arg;
+                        if pair_bound_eh < 1e-14 {
                             continue;
                         }
+                        let pref = (2.0 * PI / gamma) * ca * cb * exp_neg_arg;
                         let p = [
                             (ea * sha.center[0] + eb * shb.center[0]) / gamma,
                             (ea * sha.center[1] + eb * shb.center[1]) / gamma,
@@ -146,17 +182,17 @@ impl EspEvaluator {
                             let v_max = (ka[2] + kb[2]) as usize;
                             for t in 0..=t_max {
                                 let wt = pw * ex[ka[0] as usize][kb[0] as usize][t];
-                                if wt.abs() < 1e-15 {
+                                if wt == 0.0 {
                                     continue;
                                 }
                                 for u in 0..=u_max {
                                     let wtu = wt * ey[ka[1] as usize][kb[1] as usize][u];
-                                    if wtu.abs() < 1e-15 {
+                                    if wtu == 0.0 {
                                         continue;
                                     }
                                     for v in 0..=v_max {
                                         let w_all = wtu * ez[ka[2] as usize][kb[2] as usize][v];
-                                        if w_all.abs() > 1e-15 {
+                                        if w_all != 0.0 {
                                             d_herm[hermite_idx(t, u, v)] += w_all;
                                         }
                                     }
@@ -164,14 +200,25 @@ impl EspEvaluator {
                             }
                         }
 
+                        // Scale-invariant Indritz-Cramer upper bound on sup_R |R^0_{t,u,v}(gamma, R)|:
+                        // |R^0_{t,u,v}| <= (2*gamma)^((t+u+v)/2) * sqrt(t! u! v!) / (t + u + v + 1).
+                        let sqrt_2g = (2.0 * gamma).sqrt();
+                        let mut two_g_half_pow = [1.0f64; MAX_L_SUM + 1];
+                        for ord in 1..=l_sum {
+                            two_g_half_pow[ord] = two_g_half_pow[ord - 1] * sqrt_2g;
+                        }
+
                         let mut terms = Vec::new();
                         let mut eff_l = 0usize;
                         for ord in 0..=l_sum {
+                            let ord_scale = two_g_half_pow[ord] / (ord + 1) as f64;
                             for t in (0..=ord).rev() {
                                 for u in (0..=(ord - t)).rev() {
                                     let v = ord - t - u;
                                     let val = d_herm[hermite_idx(t, u, v)];
-                                    if val.abs() > 1e-13 {
+                                    let r_bound = ord_scale
+                                        * (FACTORIAL[t] * FACTORIAL[u] * FACTORIAL[v]).sqrt();
+                                    if val.abs() * r_bound > 1e-14 {
                                         terms.push((t as u8, u as u8, v as u8, val));
                                         eff_l = eff_l.max(ord);
                                     }
@@ -369,8 +416,8 @@ const fn hermite_idx(t: usize, u: usize, v: usize) -> usize {
 }
 
 /// 1D McMurchie-Davidson Hermite expansion `e[i][j][t]` for `0 <= i <= la`, `0 <= j <= lb`, `0 <= t <= i+j`.
-fn hermite_e(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[[f64; 9]; 5]; 5] {
-    let mut e = [[[0.0f64; 9]; 5]; 5];
+fn hermite_e(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[[f64; 13]; 7]; 7] {
+    let mut e = [[[0.0f64; 13]; 7]; 7];
     let inv2g = 0.5 / gamma;
     e[0][0][0] = 1.0;
     for i in 0..la {
@@ -502,7 +549,7 @@ pub(crate) fn boys_vec(m_max: usize, t: f64, out: &mut [f64]) {
         }
         return;
     }
-    if t >= 36.0 {
+    if t >= 42.0 {
         out[0] = 0.5 * (PI / t).sqrt();
         let inv2t = 0.5 / t;
         for m in 0..m_max {
@@ -516,7 +563,7 @@ pub(crate) fn boys_vec(m_max: usize, t: f64, out: &mut [f64]) {
         let mut sum = 1.0 / (2 * m_max + 1) as f64;
         let mut term = sum;
         let two_t = 2.0 * t;
-        for k in 1..80 {
+        for k in 1..96 {
             term *= two_t / (2 * (m_max + k) + 1) as f64;
             sum += term;
             if term < 1e-16 * sum {
@@ -546,4 +593,177 @@ fn erfc_large(x: f64) -> f64 {
         cf = x + (0.5 * k as f64) / cf;
     }
     (-x * x).exp() / (PI.sqrt() * cf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chem::{
+        Atom,
+        basis::{Orbital, Shell, ShellConvention, Spin},
+    };
+
+    #[test]
+    fn esp_evaluator_handles_h_and_i_shell_pairs_up_to_l_sum_12() {
+        // Tight pure i-shell (l = 6) with 2 electrons in i_0 (l_sum = 12) + nuclear charge +2.0:
+        // Neutral system must screen to ~0 far from origin (if l_sum=12 pair were skipped, V = +2/5 = +0.4).
+        let sh_i = Shell::new(
+            [0.0, 0.0, 0.0],
+            6,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![35.0],
+            &[1.0],
+            true,
+            true,
+        );
+        let mut coefs = vec![0.0_f64; 13];
+        coefs[0] = 1.0;
+        let wf = Wavefunction {
+            atoms: vec![Atom {
+                s: "He".into(),
+                p: [0.0; 3],
+            }],
+            coords_bohr: vec![[0.0; 3]],
+            nuclear_charges: vec![2.0],
+            shells: vec![sh_i],
+            nbf: 13,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.5,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs,
+            }],
+            densities: Vec::new(),
+        };
+        let dm = wf.total_density_lower_tri();
+        let esp = EspEvaluator::new(&wf, &dm);
+        assert!(
+            !esp.pairs.is_empty(),
+            "EspEvaluator must retain i-i shell pairs (l_sum = 12)"
+        );
+        // At r = 5.0 Bohr along (3, 4, 0), tight alpha=35 2e- i_0 multipole expansion decays as O(1/r^13) +
+        // small quadrupole/hexadecapole O(alpha^-1 / r^3) < 0.005, cancelling +2/5 = +0.40 nuclear potential!
+        let v = esp.eval_point([3.0, 4.0, 0.0]);
+        assert!(
+            v.abs() < 0.005,
+            "neutral tight i-shell ESP at r=5 Bohr should cancel nuclear +0.40, got {v}"
+        );
+
+        // 2. Two-center off-axis h-i (l_sum = 11) + i-i (l_sum = 12) cationic system (Q_nuc = 5,
+        //    2 electrons in mixed h+3 / i+4 / i-6 MO -> net charge Q_net = +3.0) exercises
+        //    non-zero PA/PB odd Hermite terms and high-|m| components.
+        let c_a = [-0.25, 0.15, -0.10];
+        let c_b = [0.35, -0.20, 0.25];
+        let sh_h = Shell::new(c_a, 5, true, ShellConvention::MoldenFlipFg, vec![6.0], &[1.0], true, true);
+        let sh_i2 = Shell::new(c_b, 6, true, ShellConvention::MoldenFlipFg, vec![5.5], &[1.0], true, true);
+        let s2 = crate::chem::basis::compute_overlap_matrix(&[sh_h.clone(), sh_i2.clone()]);
+        // Normalize a mixed MO coupling h+3 (idx 5), h+5 (idx 9), i+4 (idx 11+7=18), i-6 (idx 11+12=23)
+        let mut raw_c = vec![0.0_f64; 24];
+        raw_c[5] = 0.5;
+        raw_c[9] = -0.35;
+        raw_c[18] = 0.6;
+        raw_c[23] = -0.45;
+        let mut norm2 = 0.0;
+        for i in 0..24 {
+            for j in 0..24 {
+                norm2 += raw_c[i] * s2[i * 24 + j] * raw_c[j];
+            }
+        }
+        for c in &mut raw_c {
+            *c /= norm2.sqrt();
+        }
+        let wf2 = Wavefunction {
+            atoms: vec![
+                Atom { s: "Li".into(), p: [0.0; 3] },
+                Atom { s: "He".into(), p: [0.0; 3] },
+            ],
+            coords_bohr: vec![c_a, c_b],
+            nuclear_charges: vec![3.0, 2.0],
+            shells: vec![sh_h, sh_i2],
+            nbf: 24,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.8,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs: raw_c,
+            }],
+            densities: Vec::new(),
+        };
+        let dm2 = wf2.total_density_lower_tri();
+        let esp2 = EspEvaluator::new(&wf2, &dm2);
+        assert!(esp2.pairs.iter().any(|p| p.l_sum >= 11));
+        // Antisymmetric average 0.5*(V(+R) + V(-R)) around charge centroid cancels O(1/R^2) dipole,
+        // matching Q_net / R = +3.0 / 30.0 = +0.10 to < 5e-5!
+        let r_far = 30.0_f64;
+        let v_sym = 0.5 * (esp2.eval_point([0.0, 0.0, r_far]) + esp2.eval_point([0.0, 0.0, -r_far]));
+        assert!(
+            (v_sym - (3.0 / r_far)).abs() < 5e-5,
+            "two-center h-i cationic far-field ESP = {v_sym}, expected {}",
+            3.0 / r_far
+        );
+    }
+
+    #[test]
+    fn esp_near_center_matches_analytic_for_tight_and_diffuse_high_l_shells() {
+        // For any normalized pure spherical harmonic shell (l, m) with single exponent alpha,
+        // <phi_{l,m} | 1/r | phi_{l,m}> = (2^(l+1) * l! / (2l+1)!!) * sqrt(2 * alpha / pi).
+        // Electronic ESP at the shell center (with 0 nuclear charge and P_{m,m} = 1) is -<1/r>.
+        for &(l, alpha, analytic_coeff) in &[
+            (6u8, 35.0_f64, 2048.0 / 3003.0), // 2^7 * 6! / 13!! = 92160 / 135135 = 2048 / 3003
+            (6u8, 6.0_f64, 2048.0 / 3003.0),
+            (6u8, 0.01_f64, 2048.0 / 3003.0), // diffuse aug-cc-pV6Z regime
+            (5u8, 35.0_f64, 512.0 / 693.0),   // 2^6 * 5! / 11!! = 7680 / 10395 = 512 / 693
+        ] {
+            let sh = Shell::new(
+                [0.0, 0.0, 0.0],
+                l,
+                true,
+                ShellConvention::MoldenFlipFg,
+                vec![alpha],
+                &[1.0],
+                true,
+                true,
+            );
+            let expected = -analytic_coeff * (2.0 * alpha / PI).sqrt();
+            let v_m0 = eval_single_shell_esp(&sh, [0.0, 0.0, 0.0]);
+            assert!(
+                (v_m0 - expected).abs() < 1e-11,
+                "near-center ESP mismatch for l={l}, alpha={alpha} (m=0): got {v_m0:.12}, expected {expected:.12}"
+            );
+
+            // Also verify highest-|m| component (index nbf - 1) at the origin
+            let nbf = sh.nbf();
+            let wf = Wavefunction {
+                atoms: Vec::new(),
+                coords_bohr: Vec::new(),
+                nuclear_charges: Vec::new(),
+                shells: vec![sh],
+                nbf,
+                n_alpha: 0,
+                n_beta: 0,
+                unrestricted: false,
+                orbitals: Vec::new(),
+                densities: Vec::new(),
+            };
+            let mut dm = vec![0.0f64; nbf * (nbf + 1) / 2];
+            let last = nbf - 1;
+            dm[last * (last + 1) / 2 + last] = 1.0;
+            let v_hi_m = EspEvaluator::new(&wf, &dm).eval_point([0.0, 0.0, 0.0]);
+            assert!(
+                (v_hi_m - expected).abs() < 1e-11,
+                "near-center ESP mismatch for l={l}, alpha={alpha} (highest |m|): got {v_hi_m:.12}, expected {expected:.12}"
+            );
+        }
+    }
 }

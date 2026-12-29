@@ -811,6 +811,7 @@ mod gpu_unit_tests {
             label: "p-orbital".into(),
             periodic: false,
             native_ev: false,
+            wf_gen: None,
             min_val: -1.0,
             max_val: 1.0,
         };
@@ -944,6 +945,170 @@ mod gpu_unit_tests {
             .expect("GPU ESP + CPU f64 validation")
             .expect("not cancelled");
         assert_eq!(g_esp.len(), pts.len());
+    }
+
+    #[test]
+    fn gpu_compute_packs_and_evaluates_pure_h_and_i_shells_and_guards_high_l_esp() {
+        use crate::chem::Atom;
+        use crate::chem::basis::{Orbital, Shell, ShellConvention, Spin, Wavefunction};
+        use crate::chem::esp::EspEvaluator;
+        use crate::chem::grid::FieldKind;
+        use crate::chem::orbital_eval::{GridQuality, auto_grid_spec};
+        use crate::gpu::compute::density::{
+            eval_density_from_orbitals_gpu, eval_density_matrix_gpu,
+        };
+        use crate::gpu::compute::esp::eval_esp_points_gpu;
+        use crate::gpu::compute::orbitals::eval_orbital_on_grid_gpu;
+        use crate::gpu::compute::pack_wavefunction_shells;
+        use crate::render::gpu::create_headless_device;
+
+        // 1. Pure h (l=5, 11 AOs) and pure i (l=6, 13 AOs) shells must pack cleanly for GPU compute
+        let shells = vec![
+            Shell::new(
+                [0.0, 0.0, 0.0],
+                5,
+                true,
+                ShellConvention::MoldenFlipFg,
+                vec![0.85],
+                &[1.0],
+                true,
+                true,
+            ),
+            Shell::new(
+                [0.2, -0.3, 1.1],
+                6,
+                true,
+                ShellConvention::MoldenFlipFg,
+                vec![0.72],
+                &[1.0],
+                true,
+                true,
+            ),
+        ];
+        let nbf: usize = shells.iter().map(Shell::nbf).sum();
+        assert_eq!(nbf, 11 + 13);
+        // Populate non-zero weights on EVERY h and i component (including |m|=3,4 and |m|=5,6!)
+        // so the 16-probe GPU vs CPU f64 cross-check verifies every single polynomial & sign!
+        let coefs: Vec<f64> = (0..nbf)
+            .map(|k| ((k as f64 + 1.0) * 0.13) * if k % 2 == 0 { 1.0 } else { -0.8 })
+            .collect();
+        let wf = Wavefunction {
+            atoms: vec![
+                Atom {
+                    s: "O".into(),
+                    p: [0.0, 0.0, 0.0],
+                },
+                Atom {
+                    s: "H".into(),
+                    p: [0.1, -0.15, 0.58],
+                },
+            ],
+            coords_bohr: vec![[0.0, 0.0, 0.0], [0.2, -0.3, 1.1]],
+            nuclear_charges: vec![8.0, 1.0],
+            shells,
+            nbf,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.4,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs,
+            }],
+            densities: Vec::new(),
+        };
+
+        let (g_shells, g_prims) =
+            pack_wavefunction_shells(&wf).expect("pack pure h and i shells for GPU compute");
+        assert_eq!(g_shells.len(), 2);
+        assert_eq!(g_prims.len(), 2);
+        assert_eq!(g_shells[0].meta[2], 0);
+        assert_eq!(g_shells[1].meta[2], 11);
+
+        // 2. Cartesian h (l=5, 21 AOs > 15-slot WGSL array) must be rejected cleanly so caller uses CPU
+        let mut wf_cart_h = wf.clone();
+        wf_cart_h.shells[0] = Shell::new(
+            [0.0, 0.0, 0.0],
+            5,
+            false,
+            ShellConvention::Fchk,
+            vec![0.85],
+            &[1.0],
+            true,
+            true,
+        );
+        assert!(
+            pack_wavefunction_shells(&wf_cart_h).is_err(),
+            "Cartesian h shell must fall back to CPU evaluator"
+        );
+        let mut wf_cart_i = wf.clone();
+        wf_cart_i.shells[1] = Shell::new(
+            [0.2, -0.3, 1.1],
+            6,
+            false,
+            ShellConvention::Fchk,
+            vec![0.72],
+            &[1.0],
+            true,
+            true,
+        );
+        assert!(
+            pack_wavefunction_shells(&wf_cart_i).is_err(),
+            "Cartesian i shell must fall back to CPU evaluator"
+        );
+        let mut wf_l7 = wf.clone();
+        wf_l7.shells[0].l = 7;
+        assert!(
+            pack_wavefunction_shells(&wf_l7).is_err(),
+            "l=7 shell must be rejected by GPU shell packer"
+        );
+
+        // 3. Headless GPU execution (orbital, orbital density, density matrix, and safe high-l ESP fallback)
+        let Some((device, queue, tier)) = create_headless_device() else {
+            return;
+        };
+        if tier != GpuTier::TierA {
+            return;
+        }
+        let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
+        let g_mo = eval_orbital_on_grid_gpu(&device, &queue, &wf, 0, spec, "HI MO".into(), None)
+            .expect("GPU h/i orbital compute + 16-probe CPU f64 cross-check")
+            .expect("not cancelled");
+        assert_eq!(g_mo.dims, spec.dims);
+
+        let g_dens =
+            eval_density_from_orbitals_gpu(&device, &queue, &wf, false, spec, "HI Rho".into(), None)
+                .expect("GPU h/i orbital density + 16-probe CPU f64 cross-check")
+                .expect("not cancelled");
+        assert_eq!(g_dens.dims, spec.dims);
+
+        let dm = wf.total_density_lower_tri();
+        let g_dm = eval_density_matrix_gpu(
+            &device,
+            &queue,
+            &wf,
+            &dm,
+            FieldKind::Density,
+            spec,
+            "HI DM".into(),
+            None,
+        )
+        .expect("GPU h/i density matrix + 16-probe CPU f64 cross-check")
+        .expect("not cancelled");
+        assert_eq!(g_dm.dims, spec.dims);
+
+        // High-l_sum (l_sum = 10..12 > 8) ESP must return Err immediately before dispatching esp.wgsl
+        // so `FieldState::request_computed_esp` routes seamlessly to multithreaded CPU f64.
+        let esp_eval = EspEvaluator::new(&wf, &dm);
+        assert!(esp_eval.pairs.iter().any(|p| p.l_sum > 8));
+        let pts = vec![[1.5, 0.5, 0.2], [-1.2, 0.8, 1.0]];
+        assert!(
+            eval_esp_points_gpu(&device, &queue, &esp_eval, &pts, None).is_err(),
+            "eval_esp_points_gpu must refuse l_sum > 8 rather than indexing out-of-bounds in esp.wgsl"
+        );
     }
 }
 

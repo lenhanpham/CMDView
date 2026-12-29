@@ -27,6 +27,18 @@ pub(crate) fn load_fchk_fields(path: &Path) -> Option<FieldSource> {
     Some(FieldSource::Wavefunction(wf))
 }
 
+pub(crate) fn load_fchk_snapshot(path: &Path) -> Result<(Structure, FieldSource), Option<String>> {
+    let bytes = std::fs::read(path).map_err(|_| None)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let wf = parse_fchk_str(&text).ok_or(None)?;
+    let structure = Structure {
+        atoms: wf.atoms.clone(),
+        bonds: Vec::new(),
+        cell: None,
+    };
+    Ok((structure, FieldSource::Wavefunction(wf)))
+}
+
 enum FchkVal {
     Int(i64),
     IntVec(Vec<i64>),

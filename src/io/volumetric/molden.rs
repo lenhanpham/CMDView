@@ -29,6 +29,20 @@ pub(crate) fn load_molden_fields(path: &Path) -> Option<FieldSource> {
     Some(FieldSource::Wavefunction(wf))
 }
 
+pub(crate) fn load_molden_snapshot(
+    path: &Path,
+) -> Result<(Structure, FieldSource), Option<String>> {
+    let bytes = std::fs::read(path).map_err(|_| None)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let wf = parse_molden_str(&text).ok_or(None)?;
+    let structure = Structure {
+        atoms: wf.atoms.clone(),
+        bonds: Vec::new(),
+        cell: None,
+    };
+    Ok((structure, FieldSource::Wavefunction(wf)))
+}
+
 struct RawShell {
     atom_idx: usize,
     l: u8,
@@ -49,7 +63,10 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
     let mut atoms_au = false;
     let mut pure_d = false;
     let mut pure_f = false;
-    let mut pure_g = false;
+    let mut pure_f_explicit: Option<bool> = None;
+    let mut pure_g: Option<bool> = None;
+    let mut pure_h: Option<bool> = None;
+    let mut pure_i: Option<bool> = None;
     let mut explicit_cart_f = false;
 
     let mut atoms: Vec<Atom> = Vec::new();
@@ -98,9 +115,11 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                 if lower.starts_with("[5d7f]") {
                     pure_d = true;
                     pure_f = true;
+                    pure_f_explicit = Some(true);
                 } else if lower.starts_with("[5d10f]") {
                     pure_d = true;
                     pure_f = false;
+                    pure_f_explicit = Some(false);
                     explicit_cart_f = true;
                 } else if lower.starts_with("[5d]") {
                     pure_d = true;
@@ -111,13 +130,23 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                     pure_d = false;
                 } else if lower.starts_with("[7f]") {
                     pure_f = true;
+                    pure_f_explicit = Some(true);
                 } else if lower.starts_with("[10f]") {
                     pure_f = false;
+                    pure_f_explicit = Some(false);
                     explicit_cart_f = true;
                 } else if lower.starts_with("[9g]") {
-                    pure_g = true;
+                    pure_g = Some(true);
                 } else if lower.starts_with("[15g]") {
-                    pure_g = false;
+                    pure_g = Some(false);
+                } else if lower.starts_with("[11h]") {
+                    pure_h = Some(true);
+                } else if lower.starts_with("[21h]") {
+                    pure_h = Some(false);
+                } else if lower.starts_with("[13i]") {
+                    pure_i = Some(true);
+                } else if lower.starts_with("[28i]") {
+                    pure_i = Some(false);
                 }
                 sec = Sec::None;
             }
@@ -165,7 +194,7 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                     continue;
                 }
                 let first_lower = w[0].to_ascii_lowercase();
-                if matches!(first_lower.as_str(), "s" | "p" | "sp" | "d" | "f" | "g") {
+                if matches!(first_lower.as_str(), "s" | "p" | "sp" | "d" | "f" | "g" | "h" | "i") {
                     let Some(atom_idx) = cur_gto_atom else {
                         continue;
                     };
@@ -214,6 +243,8 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                             "d" => 2,
                             "f" => 3,
                             "g" => 4,
+                            "h" => 5,
+                            "i" => 6,
                             _ => 0,
                         };
                         raw_shells.push(RawShell {
@@ -305,10 +336,13 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
         return None;
     }
 
+    let inherited_high_pure = pure_g.or(pure_f_explicit).unwrap_or(pure_d);
     let is_pure = |l: u8| match l {
         2 => pure_d,
         3 => pure_f,
-        4 => pure_g,
+        4 => pure_g.unwrap_or(false),
+        5 => pure_h.unwrap_or(inherited_high_pure),
+        6 => pure_i.unwrap_or_else(|| pure_h.unwrap_or(inherited_high_pure)),
         _ => false,
     };
 
@@ -369,8 +403,8 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
         });
     }
 
-    // Calibrate contraction normalization & pure f/g sign convention using C^T S C ≈ I
-    let has_pure_fg = raw_shells.iter().any(|rs| (rs.l == 3 && pure_f) || (rs.l == 4 && pure_g));
+    // Calibrate contraction normalization & pure f/g/h/i sign convention using C^T S C ≈ I
+    let has_pure_fg = raw_shells.iter().any(|rs| rs.l >= 3 && is_pure(rs.l));
     let convs: &[ShellConvention] = if has_pure_fg {
         &[ShellConvention::MoldenStandard, ShellConvention::MoldenFlipFg]
     } else {
@@ -440,4 +474,150 @@ fn parse_f64_molden(s: &str) -> Option<f64> {
         return v.is_finite().then_some(v);
     }
     s.replace(['D', 'd'], "e").parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chem::basis::{Shell, compute_overlap_matrix, prim_norm_axial};
+
+    #[test]
+    fn molden_mixed_spherical_tags_and_deep_core_high_l_convention_calibration() {
+        // 1. `[5D] [10F] [15G]` explicitly sets g (the highest tagged shell) to Cartesian,
+        //    so an untagged `h` shell must inherit Cartesian (21 AOs), NOT spherical (11 AOs)
+        //    from the lower `[5D]` tag.
+        let mut mixed = String::from(
+            "[Molden Format]\n[Atoms] AU\nO 1 8 0.0 0.0 0.0\n[GTO]\n1 0\nd 1 1.0\n1.2 1.0\nf 1 1.0\n1.1 1.0\ng 1 1.0\n1.0 1.0\nh 1 1.0\n0.9 1.0\n\n[5D]\n[10F]\n[15G]\n[MO]\nSym= 1a\nEne= -0.5\nSpin= Alpha\nOccup= 2.0\n",
+        );
+        for idx in 1..=(5 + 10 + 15 + 21) {
+            mixed.push_str(&format!("{idx} {}\n", if idx == 1 { 1.0 } else { 0.0 }));
+        }
+        let wf_mixed = parse_molden_str(&mixed).expect("parse mixed [5D][10F][15G] + h molden");
+        assert_eq!(
+            wf_mixed.nbf,
+            5 + 10 + 15 + 21,
+            "[5D][10F][15G] must infer Cartesian 21H from highest explicit [15G] tag"
+        );
+
+        // 2. Heavy-atom case: 13 pure-s "core" MOs precede an off-axis `s + h` valence MO pair
+        //    generated under `MoldenFlipFg`. Calibration must sample high-l MOs beyond MO #12
+        //    so it selects `MoldenFlipFg` rather than short-circuiting on `MoldenStandard`.
+        let c0 = [0.0, 0.0, 0.0];
+        let c1 = [1.35, -0.92, 0.84];
+        let s_exps = [80.0, 45.0, 26.0, 15.0, 8.8, 5.1, 3.0, 1.75, 1.02, 0.59, 0.34, 0.19, 0.11];
+        let mut ref_shells: Vec<Shell> = s_exps
+            .iter()
+            .map(|&e| {
+                Shell::new(
+                    c0,
+                    0,
+                    false,
+                    ShellConvention::MoldenFlipFg,
+                    vec![e],
+                    &[1.0],
+                    true,
+                    true,
+                )
+            })
+            .collect();
+        // Add off-axis H s-shell + O pure h-shell (11 AOs)
+        ref_shells.push(Shell::new(
+            c1,
+            0,
+            false,
+            ShellConvention::MoldenFlipFg,
+            vec![0.85],
+            &[1.0],
+            true,
+            true,
+        ));
+        ref_shells.push(Shell::new(
+            c0,
+            5,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![0.95],
+            &[1.0],
+            true,
+            true,
+        ));
+        let nbf: usize = ref_shells.iter().map(Shell::nbf).sum();
+        assert_eq!(nbf, 13 + 1 + 11);
+
+        // Cholesky orthonormalize `ref_shells` (`S = L L^T`, `C = L^{-1}`) so MOs 0..13 have zero
+        // weight on shells 13..15 (`h` shell only enters MOs 14..25, strictly beyond index 12!).
+        let s_mat = compute_overlap_matrix(&ref_shells);
+        let mut l_mat = vec![0.0; nbf * nbf];
+        for i in 0..nbf {
+            for j in 0..=i {
+                let mut sum = s_mat[i * nbf + j];
+                for k in 0..j {
+                    sum -= l_mat[i * nbf + k] * l_mat[j * nbf + k];
+                }
+                l_mat[i * nbf + j] = if i == j {
+                    sum.sqrt()
+                } else {
+                    sum / l_mat[j * nbf + j]
+                };
+            }
+        }
+        let mut linv = vec![0.0; nbf * nbf];
+        for i in 0..nbf {
+            linv[i * nbf + i] = 1.0 / l_mat[i * nbf + i];
+            for j in 0..i {
+                let mut sum = 0.0;
+                for k in j..i {
+                    sum -= l_mat[i * nbf + k] * linv[k * nbf + j];
+                }
+                linv[i * nbf + j] = sum / l_mat[i * nbf + i];
+            }
+        }
+        // Confirm MOs 0..13 genuinely have 0.0 weight on the h-shell (indices 14..25)
+        for m in 0..13 {
+            assert!(linv[m * nbf + 14..m * nbf + 25].iter().all(|&v| v.abs() == 0.0));
+        }
+
+        let mut text = String::from(
+            "[Molden Format]\n[Atoms] AU\nO 1 8 0.0 0.0 0.0\nH 2 1 1.35 -0.92 0.84\n[GTO]\n1 0\n",
+        );
+        for &e in &s_exps {
+            text.push_str(&format!("s 1 1.0\n{e:.8} {:.12}\n", prim_norm_axial(e, 0)));
+        }
+        text.push_str("h 1 1.0\n0.95000000 1.000000000000\n\n2 0\n");
+        text.push_str(&format!("s 1 1.0\n0.85000000 {:.12}\n\n", prim_norm_axial(0.85, 0)));
+        text.push_str("[5D]\n[7F]\n[9G]\n[MO]\n");
+        // Note: in [GTO], atom 1 shells (13 s + 11 h = indices 0..24) precede atom 2 s (index 24),
+        // whereas in `ref_shells` atom 2 s was index 13 and h was 14..25; permute columns to match [GTO].
+        let map_col = |ref_idx: usize| -> usize {
+            if ref_idx < 13 {
+                ref_idx
+            } else if ref_idx == 13 {
+                24
+            } else {
+                ref_idx - 1
+            }
+        };
+        for m in 0..nbf {
+            text.push_str(&format!(
+                "Sym= {}a\nEne= {:.6}\nSpin= Alpha\nOccup= {}\n",
+                m + 1,
+                -20.0 + m as f64,
+                if m < 15 { "2.0" } else { "0.0" }
+            ));
+            let mut row = vec![0.0; nbf];
+            for r_i in 0..nbf {
+                row[map_col(r_i)] = linv[m * nbf + r_i];
+            }
+            for (ao_i, &val) in row.iter().enumerate() {
+                text.push_str(&format!("{} {:.14}\n", ao_i + 1, val));
+            }
+        }
+
+        let wf_heavy = parse_molden_str(&text).expect("parse heavy-core + h molden");
+        let full_err = max_orthonormality_error(&wf_heavy.shells, &wf_heavy.orbitals, Spin::Alpha, nbf);
+        assert!(
+            full_err < 1e-8,
+            "calibration must sample high-l MOs beyond core 12 and pick MoldenFlipFg, got full_err={full_err}"
+        );
+    }
 }

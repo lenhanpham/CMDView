@@ -528,6 +528,219 @@ pub(crate) fn shell_cart_terms(l: u8, pure: bool, conv: ShellConvention) -> Vec<
                 .map(|&(lx, ly, lz)| vec![t(lx, ly, lz, cart_rel_norm(4, lx, ly, lz))])
                 .collect()
         }
+        (5, true) => {
+            let fg_sign = if conv == ShellConvention::MoldenFlipFg {
+                -1.0
+            } else {
+                1.0
+            };
+            let c1 = (15.0_f64 / 64.0).sqrt();
+            let c2p = (105.0_f64 / 16.0).sqrt();
+            let c2m = (105.0_f64 / 4.0).sqrt();
+            let c3 = (35.0_f64 / 128.0).sqrt() * fg_sign;
+            let c4p = (315.0_f64 / 64.0).sqrt() * fg_sign;
+            let c4m = (315.0_f64 / 4.0).sqrt() * fg_sign;
+            let c5 = (63.0_f64 / 128.0).sqrt();
+            vec![
+                // h0 = 1/8 * z * (8z^4 - 40z^2(x^2+y^2) + 15(x^2+y^2)^2)
+                vec![
+                    t(0, 0, 5, 1.0),
+                    t(2, 0, 3, -5.0),
+                    t(0, 2, 3, -5.0),
+                    t(4, 0, 1, 1.875),
+                    t(2, 2, 1, 3.75),
+                    t(0, 4, 1, 1.875),
+                ],
+                // h+1 = sqrt(15)/8 * x * (8z^4 - 12z^2(x^2+y^2) + (x^2+y^2)^2)
+                vec![
+                    t(1, 0, 4, 8.0 * c1),
+                    t(3, 0, 2, -12.0 * c1),
+                    t(1, 2, 2, -12.0 * c1),
+                    t(5, 0, 0, c1),
+                    t(3, 2, 0, 2.0 * c1),
+                    t(1, 4, 0, c1),
+                ],
+                // h-1 = sqrt(15)/8 * y * (8z^4 - 12z^2(x^2+y^2) + (x^2+y^2)^2)
+                vec![
+                    t(0, 1, 4, 8.0 * c1),
+                    t(2, 1, 2, -12.0 * c1),
+                    t(0, 3, 2, -12.0 * c1),
+                    t(4, 1, 0, c1),
+                    t(2, 3, 0, 2.0 * c1),
+                    t(0, 5, 0, c1),
+                ],
+                // h+2 = sqrt(105)/4 * z * (x^2 - y^2) * (2z^2 - x^2 - y^2)
+                vec![
+                    t(2, 0, 3, 2.0 * c2p),
+                    t(0, 2, 3, -2.0 * c2p),
+                    t(4, 0, 1, -c2p),
+                    t(0, 4, 1, c2p),
+                ],
+                // h-2 = sqrt(105)/2 * x*y*z * (2z^2 - x^2 - y^2)
+                vec![t(1, 1, 3, 2.0 * c2m), t(3, 1, 1, -c2m), t(1, 3, 1, -c2m)],
+                // h+3 = +-sqrt(70)/16 * x * (x^2 - 3y^2) * (8z^2 - x^2 - y^2)
+                vec![
+                    t(3, 0, 2, 8.0 * c3),
+                    t(1, 2, 2, -24.0 * c3),
+                    t(5, 0, 0, -c3),
+                    t(3, 2, 0, 2.0 * c3),
+                    t(1, 4, 0, 3.0 * c3),
+                ],
+                // h-3 = +-sqrt(70)/16 * y * (3x^2 - y^2) * (8z^2 - x^2 - y^2)
+                vec![
+                    t(2, 1, 2, 24.0 * c3),
+                    t(0, 3, 2, -8.0 * c3),
+                    t(4, 1, 0, -3.0 * c3),
+                    t(2, 3, 0, -2.0 * c3),
+                    t(0, 5, 0, c3),
+                ],
+                // h+4 = +-sqrt(315)/8 * z * (x^4 - 6x^2y^2 + y^4)
+                vec![t(4, 0, 1, c4p), t(2, 2, 1, -6.0 * c4p), t(0, 4, 1, c4p)],
+                // h-4 = +-sqrt(315)/2 * x*y*z * (x^2 - y^2)
+                vec![t(3, 1, 1, c4m), t(1, 3, 1, -c4m)],
+                // h+5 = sqrt(126)/16 * x * (x^4 - 10x^2y^2 + 5y^4) (unflipped!)
+                vec![t(5, 0, 0, c5), t(3, 2, 0, -10.0 * c5), t(1, 4, 0, 5.0 * c5)],
+                // h-5 = sqrt(126)/16 * y * (5x^4 - 10x^2y^2 + y^4) (unflipped!)
+                vec![t(4, 1, 0, 5.0 * c5), t(2, 3, 0, -10.0 * c5), t(0, 5, 0, c5)],
+            ]
+        }
+        (6, true) => {
+            let fg_sign = if conv == ShellConvention::MoldenFlipFg {
+                -1.0
+            } else {
+                1.0
+            };
+            let c1 = (21.0_f64 / 64.0).sqrt();
+            let c2p = (105.0_f64 / 512.0).sqrt();
+            let c2m = (105.0_f64 / 128.0).sqrt();
+            let c3 = (105.0_f64 / 128.0).sqrt() * fg_sign;
+            let c4p = (63.0_f64 / 256.0).sqrt() * fg_sign;
+            let c4m = (63.0_f64 / 16.0).sqrt() * fg_sign;
+            let c5 = (693.0_f64 / 128.0).sqrt();
+            let c6p = (231.0_f64 / 512.0).sqrt();
+            let c6m = (231.0_f64 / 128.0).sqrt();
+            vec![
+                // i0 = 1/16 * (16z^6 - 120z^4(x^2+y^2) + 90z^2(x^2+y^2)^2 - 5(x^2+y^2)^3)
+                vec![
+                    t(0, 0, 6, 1.0),
+                    t(2, 0, 4, -7.5),
+                    t(0, 2, 4, -7.5),
+                    t(4, 0, 2, 5.625),
+                    t(2, 2, 2, 11.25),
+                    t(0, 4, 2, 5.625),
+                    t(6, 0, 0, -0.3125),
+                    t(4, 2, 0, -0.9375),
+                    t(2, 4, 0, -0.9375),
+                    t(0, 6, 0, -0.3125),
+                ],
+                // i+1 = sqrt(21)/8 * x*z * (8z^4 - 20z^2(x^2+y^2) + 5(x^2+y^2)^2)
+                vec![
+                    t(1, 0, 5, 8.0 * c1),
+                    t(3, 0, 3, -20.0 * c1),
+                    t(1, 2, 3, -20.0 * c1),
+                    t(5, 0, 1, 5.0 * c1),
+                    t(3, 2, 1, 10.0 * c1),
+                    t(1, 4, 1, 5.0 * c1),
+                ],
+                // i-1 = sqrt(21)/8 * y*z * (8z^4 - 20z^2(x^2+y^2) + 5(x^2+y^2)^2)
+                vec![
+                    t(0, 1, 5, 8.0 * c1),
+                    t(2, 1, 3, -20.0 * c1),
+                    t(0, 3, 3, -20.0 * c1),
+                    t(4, 1, 1, 5.0 * c1),
+                    t(2, 3, 1, 10.0 * c1),
+                    t(0, 5, 1, 5.0 * c1),
+                ],
+                // i+2 = sqrt(210)/32 * (x^2 - y^2) * (16z^4 - 16z^2(x^2+y^2) + (x^2+y^2)^2)
+                vec![
+                    t(2, 0, 4, 16.0 * c2p),
+                    t(0, 2, 4, -16.0 * c2p),
+                    t(4, 0, 2, -16.0 * c2p),
+                    t(0, 4, 2, 16.0 * c2p),
+                    t(6, 0, 0, c2p),
+                    t(4, 2, 0, c2p),
+                    t(2, 4, 0, -c2p),
+                    t(0, 6, 0, -c2p),
+                ],
+                // i-2 = sqrt(210)/16 * x*y * (16z^4 - 16z^2(x^2+y^2) + (x^2+y^2)^2)
+                vec![
+                    t(1, 1, 4, 16.0 * c2m),
+                    t(3, 1, 2, -16.0 * c2m),
+                    t(1, 3, 2, -16.0 * c2m),
+                    t(5, 1, 0, c2m),
+                    t(3, 3, 0, 2.0 * c2m),
+                    t(1, 5, 0, c2m),
+                ],
+                // i+3 = +-sqrt(210)/16 * x*z * (x^2 - 3y^2) * (8z^2 - 3(x^2+y^2))
+                vec![
+                    t(3, 0, 3, 8.0 * c3),
+                    t(1, 2, 3, -24.0 * c3),
+                    t(5, 0, 1, -3.0 * c3),
+                    t(3, 2, 1, 6.0 * c3),
+                    t(1, 4, 1, 9.0 * c3),
+                ],
+                // i-3 = +-sqrt(210)/16 * y*z * (3x^2 - y^2) * (8z^2 - 3(x^2+y^2))
+                vec![
+                    t(2, 1, 3, 24.0 * c3),
+                    t(0, 3, 3, -8.0 * c3),
+                    t(4, 1, 1, -9.0 * c3),
+                    t(2, 3, 1, -6.0 * c3),
+                    t(0, 5, 1, 3.0 * c3),
+                ],
+                // i+4 = +-sqrt(63)/16 * (x^4 - 6x^2y^2 + y^4) * (10z^2 - x^2 - y^2)
+                vec![
+                    t(4, 0, 2, 10.0 * c4p),
+                    t(2, 2, 2, -60.0 * c4p),
+                    t(0, 4, 2, 10.0 * c4p),
+                    t(6, 0, 0, -c4p),
+                    t(4, 2, 0, 5.0 * c4p),
+                    t(2, 4, 0, 5.0 * c4p),
+                    t(0, 6, 0, -c4p),
+                ],
+                // i-4 = +-sqrt(63)/4 * x*y * (x^2 - y^2) * (10z^2 - x^2 - y^2)
+                vec![
+                    t(3, 1, 2, 10.0 * c4m),
+                    t(1, 3, 2, -10.0 * c4m),
+                    t(5, 1, 0, -c4m),
+                    t(1, 5, 0, c4m),
+                ],
+                // i+5 = sqrt(1386)/16 * x*z * (x^4 - 10x^2y^2 + 5y^4) (unflipped!)
+                vec![t(5, 0, 1, c5), t(3, 2, 1, -10.0 * c5), t(1, 4, 1, 5.0 * c5)],
+                // i-5 = sqrt(1386)/16 * y*z * (5x^4 - 10x^2y^2 + y^4) (unflipped!)
+                vec![t(4, 1, 1, 5.0 * c5), t(2, 3, 1, -10.0 * c5), t(0, 5, 1, c5)],
+                // i+6 = sqrt(462)/32 * (x^6 - 15x^4y^2 + 15x^2y^4 - y^6) (unflipped!)
+                vec![
+                    t(6, 0, 0, c6p),
+                    t(4, 2, 0, -15.0 * c6p),
+                    t(2, 4, 0, 15.0 * c6p),
+                    t(0, 6, 0, -c6p),
+                ],
+                // i-6 = sqrt(462)/16 * x*y * (3x^4 - 10x^2y^2 + 3y^4) (unflipped!)
+                vec![t(5, 1, 0, 3.0 * c6m), t(3, 3, 0, -10.0 * c6m), t(1, 5, 0, 3.0 * c6m)],
+            ]
+        }
+        (5 | 6, false) => {
+            let mut out = Vec::with_capacity(((l as usize + 1) * (l as usize + 2)) / 2);
+            match conv {
+                ShellConvention::Fchk => {
+                    for lx in 0..=l {
+                        for ly in 0..=(l - lx) {
+                            let lz = l - lx - ly;
+                            out.push(vec![t(lx, ly, lz, cart_rel_norm(l, lx, ly, lz))]);
+                        }
+                    }
+                }
+                ShellConvention::MoldenStandard | ShellConvention::MoldenFlipFg => {
+                    for lx in (0..=l).rev() {
+                        for ly in (0..=(l - lx)).rev() {
+                            let lz = l - lx - ly;
+                            out.push(vec![t(lx, ly, lz, cart_rel_norm(l, lx, ly, lz))]);
+                        }
+                    }
+                }
+            }
+            out
+        }
         _ => vec![vec![t(0, 0, 0, 1.0)]],
     }
 }
@@ -613,6 +826,114 @@ fn eval_angular(
             out[8] = S5 * yy * z * rad;
             out[9] = S15 * x * y * z * rad;
         }
+        (4, true) => {
+            let xx = x * x;
+            let yy = y * y;
+            let zz = z * z;
+            let x4 = xx * xx;
+            let y4 = yy * yy;
+            let z4 = zz * zz;
+            let rxy2 = xx + yy;
+            let fg_sign = if conv == ShellConvention::MoldenFlipFg {
+                -1.0
+            } else {
+                1.0
+            };
+            const S10_4: f64 = 0.790_569_415_042_094_9;
+            const S5_4: f64 = 0.559_016_994_374_947_5;
+            const S5_2: f64 = 1.118_033_988_749_895;
+            let s70_4 = 2.091_650_066_335_189 * fg_sign;
+            let s35_8 = 0.739_509_972_887_452 * fg_sign;
+            let s35_2 = 2.958_039_891_549_808 * fg_sign;
+            out[0] = (z4 - 3.0 * zz * rxy2 + 0.375 * rxy2 * rxy2) * rad;
+            out[1] = S10_4 * x * z * (4.0 * zz - 3.0 * rxy2) * rad;
+            out[2] = S10_4 * y * z * (4.0 * zz - 3.0 * rxy2) * rad;
+            out[3] = S5_4 * (xx - yy) * (6.0 * zz - rxy2) * rad;
+            out[4] = S5_2 * x * y * (6.0 * zz - rxy2) * rad;
+            out[5] = s70_4 * x * z * (xx - 3.0 * yy) * rad;
+            out[6] = s70_4 * y * z * (3.0 * xx - yy) * rad;
+            out[7] = s35_8 * (x4 - 6.0 * xx * yy + y4) * rad;
+            out[8] = s35_2 * x * y * (xx - yy) * rad;
+        }
+        (5, true) => {
+            let xx = x * x;
+            let yy = y * y;
+            let zz = z * z;
+            let x4 = xx * xx;
+            let y4 = yy * yy;
+            let z4 = zz * zz;
+            let rxy2 = xx + yy;
+            let rxy4 = rxy2 * rxy2;
+            let dxy = xx - yy;
+            let q4 = x4 - 6.0 * xx * yy + y4;
+            let fg_sign = if conv == ShellConvention::MoldenFlipFg {
+                -1.0
+            } else {
+                1.0
+            };
+            const C1: f64 = 0.484_122_918_275_927_1; // sqrt(15/64)
+            const C2P: f64 = 2.561_737_691_489_899_5; // sqrt(105/16)
+            const C2M: f64 = 5.123_475_382_979_799; // sqrt(105/4)
+            let c3 = 0.522_912_516_583_797_2 * fg_sign; // sqrt(35/128) * fg_sign
+            let c4p = 2.218_529_918_662_356 * fg_sign; // sqrt(315/64) * fg_sign
+            let c4m = 8.874_119_674_649_424 * fg_sign; // sqrt(315/4) * fg_sign
+            const C5: f64 = 0.701_560_760_020_114; // sqrt(63/128)
+            out[0] = 0.125 * z * (8.0 * z4 - 40.0 * zz * rxy2 + 15.0 * rxy4) * rad;
+            out[1] = C1 * x * (8.0 * z4 - 12.0 * zz * rxy2 + rxy4) * rad;
+            out[2] = C1 * y * (8.0 * z4 - 12.0 * zz * rxy2 + rxy4) * rad;
+            out[3] = C2P * z * dxy * (2.0 * zz - rxy2) * rad;
+            out[4] = C2M * x * y * z * (2.0 * zz - rxy2) * rad;
+            out[5] = c3 * x * (xx - 3.0 * yy) * (8.0 * zz - rxy2) * rad;
+            out[6] = c3 * y * (3.0 * xx - yy) * (8.0 * zz - rxy2) * rad;
+            out[7] = c4p * z * q4 * rad;
+            out[8] = c4m * x * y * z * dxy * rad;
+            out[9] = C5 * x * (x4 - 10.0 * xx * yy + 5.0 * y4) * rad;
+            out[10] = C5 * y * (5.0 * x4 - 10.0 * xx * yy + y4) * rad;
+        }
+        (6, true) => {
+            let xx = x * x;
+            let yy = y * y;
+            let zz = z * z;
+            let x4 = xx * xx;
+            let y4 = yy * yy;
+            let z4 = zz * zz;
+            let x6 = x4 * xx;
+            let y6 = y4 * yy;
+            let z6 = z4 * zz;
+            let rxy2 = xx + yy;
+            let rxy4 = rxy2 * rxy2;
+            let rxy6 = rxy4 * rxy2;
+            let dxy = xx - yy;
+            let q4 = x4 - 6.0 * xx * yy + y4;
+            let fg_sign = if conv == ShellConvention::MoldenFlipFg {
+                -1.0
+            } else {
+                1.0
+            };
+            const C1: f64 = 0.572_821_961_869_48; // sqrt(21/64)
+            const C2P: f64 = 0.452_855_523_318_419_95; // sqrt(105/512)
+            const C2M: f64 = 0.905_711_046_636_839_9; // sqrt(105/128)
+            let c3 = 0.905_711_046_636_839_9 * fg_sign; // sqrt(105/128) * fg_sign
+            let c4p = 0.496_078_370_824_610_76 * fg_sign; // sqrt(63/256) * fg_sign
+            let c4m = 1.984_313_483_298_443 * fg_sign; // sqrt(63/16) * fg_sign
+            const C5: f64 = 2.326_813_808_623_285_5; // sqrt(693/128)
+            const C6P: f64 = 0.671_693_289_381_396_2; // sqrt(231/512)
+            const C6M: f64 = 1.343_386_578_762_792_5; // sqrt(231/128)
+            let p2 = 16.0 * z4 - 16.0 * zz * rxy2 + rxy4;
+            out[0] = 0.0625 * (16.0 * z6 - 120.0 * z4 * rxy2 + 90.0 * zz * rxy4 - 5.0 * rxy6) * rad;
+            out[1] = C1 * x * z * (8.0 * z4 - 20.0 * zz * rxy2 + 5.0 * rxy4) * rad;
+            out[2] = C1 * y * z * (8.0 * z4 - 20.0 * zz * rxy2 + 5.0 * rxy4) * rad;
+            out[3] = C2P * dxy * p2 * rad;
+            out[4] = C2M * x * y * p2 * rad;
+            out[5] = c3 * x * z * (xx - 3.0 * yy) * (8.0 * zz - 3.0 * rxy2) * rad;
+            out[6] = c3 * y * z * (3.0 * xx - yy) * (8.0 * zz - 3.0 * rxy2) * rad;
+            out[7] = c4p * q4 * (10.0 * zz - rxy2) * rad;
+            out[8] = c4m * x * y * dxy * (10.0 * zz - rxy2) * rad;
+            out[9] = C5 * x * z * (x4 - 10.0 * xx * yy + 5.0 * y4) * rad;
+            out[10] = C5 * y * z * (5.0 * x4 - 10.0 * xx * yy + y4) * rad;
+            out[11] = C6P * (x6 - 15.0 * x4 * yy + 15.0 * xx * y4 - y6) * rad;
+            out[12] = C6M * x * y * (3.0 * x4 - 10.0 * xx * yy + 3.0 * y4) * rad;
+        }
         _ => {
             let terms = shell_cart_terms(l, pure, conv);
             for (idx, list) in terms.iter().enumerate() {
@@ -631,8 +952,8 @@ fn eval_angular(
 
 /// 1D Gaussian overlap table `s[i][j]` for `0 <= i <= la`, `0 <= j <= lb` via Obara-Saika recursion.
 #[inline]
-fn overlap_1d(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[f64; 5]; 5] {
-    let mut s = [[0.0f64; 5]; 5];
+fn overlap_1d(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[f64; 7]; 7] {
+    let mut s = [[0.0f64; 7]; 7];
     let inv2g = 0.5 / gamma;
     s[0][0] = (PI / gamma).sqrt();
     for i in 0..la {
@@ -653,78 +974,140 @@ fn overlap_1d(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[f64; 5]; 
     s
 }
 
+/// Evaluate the contracted AO overlap block (`ta.len() * tb.len()`, row-major) for shell pair `(sha, shb)`.
+/// Returns `false` (leaving `block` untouched) when Gaussian distance screening proves the pair is negligible.
+fn eval_shell_pair_overlap_block(
+    sha: &Shell,
+    ta: &[Vec<CartTerm>],
+    min_ea: f64,
+    shb: &Shell,
+    tb: &[Vec<CartTerm>],
+    min_eb: f64,
+    block: &mut [f64],
+) -> bool {
+    let ab = [
+        sha.center[0] - shb.center[0],
+        sha.center[1] - shb.center[1],
+        sha.center[2] - shb.center[2],
+    ];
+    let rab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    if min_ea > 0.0 && min_eb > 0.0 {
+        let min_mu = min_ea * min_eb / (min_ea + min_eb);
+        if min_mu * rab2 > 60.0 {
+            return false;
+        }
+    }
+
+    let la = sha.l as usize;
+    let lb = shb.l as usize;
+    let nb_cart = (lb + 1) * (lb + 2) / 2;
+    let mut cart_s = [0.0f64; 28 * 28];
+    let mut any_prim = false;
+
+    for (&ea, &ca) in sha.exps.iter().zip(&sha.norm_coefs) {
+        for (&eb, &cb) in shb.exps.iter().zip(&shb.norm_coefs) {
+            let gamma = ea + eb;
+            let mu = ea * eb / gamma;
+            let arg = mu * rab2;
+            if arg > 60.0 {
+                continue;
+            }
+            any_prim = true;
+            let pref = ca * cb * (-arg).exp();
+            let p = [
+                (ea * sha.center[0] + eb * shb.center[0]) / gamma,
+                (ea * sha.center[1] + eb * shb.center[1]) / gamma,
+                (ea * sha.center[2] + eb * shb.center[2]) / gamma,
+            ];
+            let sx = overlap_1d(la, lb, p[0] - sha.center[0], p[0] - shb.center[0], gamma);
+            let sy = overlap_1d(la, lb, p[1] - sha.center[1], p[1] - shb.center[1], gamma);
+            let sz = overlap_1d(la, lb, p[2] - sha.center[2], p[2] - shb.center[2], gamma);
+
+            for sa_s in 0..=la {
+                let lza = la - sa_s;
+                let ra_base = sa_s * (sa_s + 1) / 2;
+                for lya in 0..=sa_s {
+                    let lxa = sa_s - lya;
+                    let ra = ra_base + lya;
+                    let row = &mut cart_s[ra * nb_cart..(ra + 1) * nb_cart];
+                    for sb_s in 0..=lb {
+                        let lzb = lb - sb_s;
+                        let sz_val = pref * sz[lza][lzb];
+                        let rb_base = sb_s * (sb_s + 1) / 2;
+                        for lyb in 0..=sb_s {
+                            let lxb = sb_s - lyb;
+                            row[rb_base + lyb] += sz_val * sx[lxa][lxb] * sy[lya][lyb];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_prim {
+        return false;
+    }
+
+    let nb = tb.len();
+    for (ia, list_a) in ta.iter().enumerate() {
+        for (ib, list_b) in tb.iter().enumerate() {
+            let mut val = 0.0;
+            for ca_t in list_a {
+                let sa_s = (ca_t.lx + ca_t.ly) as usize;
+                let ra = sa_s * (sa_s + 1) / 2 + ca_t.ly as usize;
+                let row = &cart_s[ra * nb_cart..(ra + 1) * nb_cart];
+                for cb_t in list_b {
+                    let sb_s = (cb_t.lx + cb_t.ly) as usize;
+                    let rb = sb_s * (sb_s + 1) / 2 + cb_t.ly as usize;
+                    val += ca_t.coeff * cb_t.coeff * row[rb];
+                }
+            }
+            block[ia * nb + ib] = val;
+        }
+    }
+    true
+}
+
 /// Compute the full symmetric analytic overlap matrix `S` (`nbf * nbf`, row-major) for `shells`.
+#[cfg(test)]
 pub(crate) fn compute_overlap_matrix(shells: &[Shell]) -> Vec<f64> {
     let mut offsets = Vec::with_capacity(shells.len());
     let mut terms_all = Vec::with_capacity(shells.len());
+    let mut min_exps = Vec::with_capacity(shells.len());
     let mut nbf = 0usize;
     for sh in shells {
         offsets.push(nbf);
         nbf += sh.nbf();
         terms_all.push(sh.basis_cart_terms());
+        min_exps.push(sh.exps.iter().copied().fold(f64::INFINITY, f64::min));
     }
     let mut s_mat = vec![0.0f64; nbf * nbf];
+    let mut block = [0.0f64; 28 * 28];
 
     for sa in 0..shells.len() {
         let sha = &shells[sa];
         let off_a = offsets[sa];
-        let la = sha.l as usize;
         let ta = &terms_all[sa];
 
         for sb in sa..shells.len() {
             let shb = &shells[sb];
             let off_b = offsets[sb];
-            let lb = shb.l as usize;
             let tb = &terms_all[sb];
-
-            let ab = [
-                sha.center[0] - shb.center[0],
-                sha.center[1] - shb.center[1],
-                sha.center[2] - shb.center[2],
-            ];
-            let rab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-
-            // Accumulate contracted Cartesian overlap block for primitive pairs
-            let mut block = vec![0.0f64; ta.len() * tb.len()];
-            for (&ea, &ca) in sha.exps.iter().zip(&sha.norm_coefs) {
-                for (&eb, &cb) in shb.exps.iter().zip(&shb.norm_coefs) {
-                    let gamma = ea + eb;
-                    let mu = ea * eb / gamma;
-                    let arg = mu * rab2;
-                    if arg > 42.0 {
-                        continue;
-                    }
-                    let pref = ca * cb * (-arg).exp();
-                    let p = [
-                        (ea * sha.center[0] + eb * shb.center[0]) / gamma,
-                        (ea * sha.center[1] + eb * shb.center[1]) / gamma,
-                        (ea * sha.center[2] + eb * shb.center[2]) / gamma,
-                    ];
-                    let sx = overlap_1d(la, lb, p[0] - sha.center[0], p[0] - shb.center[0], gamma);
-                    let sy = overlap_1d(la, lb, p[1] - sha.center[1], p[1] - shb.center[1], gamma);
-                    let sz = overlap_1d(la, lb, p[2] - sha.center[2], p[2] - shb.center[2], gamma);
-
-                    for (ia, list_a) in ta.iter().enumerate() {
-                        for (ib, list_b) in tb.iter().enumerate() {
-                            let mut val = 0.0;
-                            for ca_t in list_a {
-                                for cb_t in list_b {
-                                    val += ca_t.coeff
-                                        * cb_t.coeff
-                                        * sx[ca_t.lx as usize][cb_t.lx as usize]
-                                        * sy[ca_t.ly as usize][cb_t.ly as usize]
-                                        * sz[ca_t.lz as usize][cb_t.lz as usize];
-                                }
-                            }
-                            block[ia * tb.len() + ib] += pref * val;
-                        }
-                    }
-                }
+            let nb = tb.len();
+            if !eval_shell_pair_overlap_block(
+                sha,
+                ta,
+                min_exps[sa],
+                shb,
+                tb,
+                min_exps[sb],
+                &mut block[..ta.len() * nb],
+            ) {
+                continue;
             }
-
             for ia in 0..ta.len() {
-                for ib in 0..tb.len() {
-                    let v = block[ia * tb.len() + ib];
+                for ib in 0..nb {
+                    let v = block[ia * nb + ib];
                     s_mat[(off_a + ia) * nbf + (off_b + ib)] = v;
                     s_mat[(off_b + ib) * nbf + (off_a + ia)] = v;
                 }
@@ -734,34 +1117,137 @@ pub(crate) fn compute_overlap_matrix(shells: &[Shell]) -> Vec<f64> {
     s_mat
 }
 
-/// Measure maximum deviation of `C^T S C` from identity on a sample of MOs (for calibration & tests).
+/// Measure maximum deviation of `C^T S C` from identity on a sample of MOs (for calibration & tests)
+/// by streaming shell-pair overlap blocks directly into `S * C_sample` (`O(k * nbf)` memory,
+/// avoiding any `nbf * nbf` dense overlap allocation).
 pub(crate) fn max_orthonormality_error(
     shells: &[Shell],
     orbitals: &[Orbital],
     spin: Spin,
     max_mos: usize,
 ) -> f64 {
-    let s = compute_overlap_matrix(shells);
     let nbf: usize = shells.iter().map(Shell::nbf).sum();
-    let mos: Vec<&Orbital> = orbitals
+    let all_spin_mos: Vec<&Orbital> = orbitals
         .iter()
         .filter(|o| o.spin == spin && o.coefs.len() == nbf)
-        .take(max_mos)
         .collect();
-    if mos.is_empty() || nbf == 0 {
+    if all_spin_mos.is_empty() || nbf == 0 {
         return f64::INFINITY;
     }
-    let mut sc = vec![vec![0.0f64; nbf]; mos.len()];
-    for (m_idx, mo) in mos.iter().enumerate() {
-        for i in 0..nbf {
-            let row = &s[i * nbf..(i + 1) * nbf];
-            let mut sum = 0.0;
-            for j in 0..nbf {
-                sum += row[j] * mo.coefs[j];
+    let mut mos: Vec<&Orbital> = all_spin_mos.iter().copied().take(max_mos).collect();
+    // When calibrating a small sample (`max_mos < all_spin_mos.len()`) on systems with deep core
+    // orbitals, also include up to 4 higher MOs carrying the largest pure `l >= 3` weight so
+    // `MoldenFlipFg` vs `MoldenStandard` phase flips are always probed.
+    if max_mos < all_spin_mos.len() && shells.iter().any(|sh| sh.l >= 3 && sh.pure) {
+        let mut high_l_aos = Vec::new();
+        let mut off = 0usize;
+        for sh in shells {
+            let n = sh.nbf();
+            if sh.l >= 3 && sh.pure {
+                high_l_aos.extend(off..off + n);
             }
-            sc[m_idx][i] = sum;
+            off += n;
+        }
+        let mut ranked: Vec<(usize, f64)> = all_spin_mos[max_mos..]
+            .iter()
+            .enumerate()
+            .map(|(rel_i, o)| {
+                let w: f64 = high_l_aos.iter().map(|&ai| o.coefs[ai].abs()).sum();
+                (max_mos + rel_i, w)
+            })
+            .filter(|&(_, w)| w > 1e-8)
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for &(idx, _) in ranked.iter().take(4) {
+            mos.push(all_spin_mos[idx]);
         }
     }
+
+    let mut offsets = Vec::with_capacity(shells.len());
+    let mut terms_all = Vec::with_capacity(shells.len());
+    let mut min_exps = Vec::with_capacity(shells.len());
+    let mut shell_active = Vec::with_capacity(shells.len());
+    let mut acc = 0usize;
+    for sh in shells {
+        let dim = sh.nbf();
+        offsets.push(acc);
+        let active = mos
+            .iter()
+            .any(|mo| mo.coefs[acc..acc + dim].iter().any(|&c| c != 0.0));
+        shell_active.push(active);
+        terms_all.push(if active {
+            sh.basis_cart_terms()
+        } else {
+            Vec::new()
+        });
+        min_exps.push(sh.exps.iter().copied().fold(f64::INFINITY, f64::min));
+        acc += dim;
+    }
+
+    let mut sc = vec![vec![0.0f64; nbf]; mos.len()];
+    let mut block = [0.0f64; 28 * 28];
+
+    for sa in 0..shells.len() {
+        if !shell_active[sa] {
+            continue;
+        }
+        let sha = &shells[sa];
+        let off_a = offsets[sa];
+        let ta = &terms_all[sa];
+        let na = ta.len();
+
+        for sb in sa..shells.len() {
+            if !shell_active[sb] {
+                continue;
+            }
+            let shb = &shells[sb];
+            let off_b = offsets[sb];
+            let tb = &terms_all[sb];
+            let nb = tb.len();
+            if !eval_shell_pair_overlap_block(
+                sha,
+                ta,
+                min_exps[sa],
+                shb,
+                tb,
+                min_exps[sb],
+                &mut block[..na * nb],
+            ) {
+                continue;
+            }
+            if sa == sb {
+                for (m_idx, mo) in mos.iter().enumerate() {
+                    let sc_m = &mut sc[m_idx];
+                    let c_m = &mo.coefs;
+                    for ia in 0..na {
+                        let mut sum = 0.0;
+                        let row = &block[ia * nb..(ia + 1) * nb];
+                        for ib in 0..nb {
+                            sum += row[ib] * c_m[off_b + ib];
+                        }
+                        sc_m[off_a + ia] += sum;
+                    }
+                }
+            } else {
+                for (m_idx, mo) in mos.iter().enumerate() {
+                    let sc_m = &mut sc[m_idx];
+                    let c_m = &mo.coefs;
+                    for ia in 0..na {
+                        let row = &block[ia * nb..(ia + 1) * nb];
+                        let ca_val = c_m[off_a + ia];
+                        let mut sum_a = 0.0;
+                        for ib in 0..nb {
+                            let v = row[ib];
+                            sum_a += v * c_m[off_b + ib];
+                            sc_m[off_b + ib] += v * ca_val;
+                        }
+                        sc_m[off_a + ia] += sum_a;
+                    }
+                }
+            }
+        }
+    }
+
     let mut max_err = 0.0f64;
     for a in 0..mos.len() {
         for b in a..mos.len() {
@@ -777,4 +1263,139 @@ pub(crate) fn max_orthonormality_error(
         }
     }
     max_err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chem::{Atom, orbital_eval::eval_orbital_at_point};
+
+    #[test]
+    fn pure_and_cartesian_h_and_i_shells_are_orthonormal_and_eval_angular_matches_cart_terms() {
+        let (dx, dy, dz) = (0.73_f64, -1.19_f64, 0.61_f64);
+        let r2 = dx * dx + dy * dy + dz * dz;
+
+        for (l, exp_pure_nbf) in [(5u8, 11usize), (6u8, 13usize)] {
+            let mut vals_std = vec![0.0_f64; exp_pure_nbf];
+            let mut vals_flip = vec![0.0_f64; exp_pure_nbf];
+
+            for (conv, out_vals) in [
+                (ShellConvention::MoldenStandard, &mut vals_std),
+                (ShellConvention::MoldenFlipFg, &mut vals_flip),
+            ] {
+                let sh = Shell::new(
+                    [0.0; 3],
+                    l,
+                    true,
+                    conv,
+                    vec![1.3, 0.45],
+                    &[0.4, 0.7],
+                    true,
+                    true,
+                );
+                assert_eq!(sh.nbf(), exp_pure_nbf);
+                let terms = sh.basis_cart_terms();
+                assert_eq!(terms.len(), exp_pure_nbf, "l={l} pure cart_terms count");
+
+                // Self-overlap matrix of a contracted pure spherical shell must equal identity I.
+                let s = compute_overlap_matrix(std::slice::from_ref(&sh));
+                for i in 0..exp_pure_nbf {
+                    for j in 0..exp_pure_nbf {
+                        let target = if i == j { 1.0 } else { 0.0 };
+                        let err = (s[i * exp_pure_nbf + j] - target).abs();
+                        assert!(
+                            err < 1e-12,
+                            "l={l} {conv:?} overlap S[{i},{j}] = {}, expected {target}",
+                            s[i * exp_pure_nbf + j]
+                        );
+                    }
+                }
+
+                // Fast `eval_values` (`eval_angular`) must match explicit monomial summation.
+                sh.eval_values(dx, dy, dz, r2, out_vals);
+                let rad = sh.eval_radial(r2);
+                for (c_idx, list) in terms.iter().enumerate() {
+                    let mut poly = 0.0;
+                    for tm in list {
+                        poly += tm.coeff
+                            * dx.powi(tm.lx as i32)
+                            * dy.powi(tm.ly as i32)
+                            * dz.powi(tm.lz as i32);
+                    }
+                    let expected = poly * rad;
+                    assert!(
+                        (out_vals[c_idx] - expected).abs() < 1e-13,
+                        "l={l} {conv:?} comp {c_idx}: eval={} vs poly={expected}",
+                        out_vals[c_idx]
+                    );
+                }
+            }
+
+            // Under MoldenFlipFg, ONLY |m| in {3, 4} (indices 5..=8) negate; |m| in {0,1,2,5,6} stay equal.
+            for idx in 0..exp_pure_nbf {
+                if (5..=8).contains(&idx) {
+                    assert!(
+                        (vals_flip[idx] + vals_std[idx]).abs() < 1e-13 && vals_std[idx].abs() > 1e-6,
+                        "l={l} comp {idx} (|m| in 3..=4) must negate under MoldenFlipFg"
+                    );
+                } else {
+                    assert!(
+                        (vals_flip[idx] - vals_std[idx]).abs() < 1e-13 && vals_std[idx].abs() > 1e-6,
+                        "l={l} comp {idx} (|m| not in 3..=4) must keep identical sign under MoldenFlipFg"
+                    );
+                }
+            }
+        }
+
+        // Cartesian h (21 AOs) and Cartesian i (28 AOs): unit diagonal self-overlap & 28-AO orbital eval
+        for (l, exp_cart_nbf) in [(5u8, 21usize), (6u8, 28usize)] {
+            let sh = Shell::new(
+                [0.0; 3],
+                l,
+                false,
+                ShellConvention::Fchk,
+                vec![1.1],
+                &[1.0],
+                true,
+                true,
+            );
+            assert_eq!(sh.nbf(), exp_cart_nbf);
+            let s = compute_overlap_matrix(std::slice::from_ref(&sh));
+            for i in 0..exp_cart_nbf {
+                assert!(
+                    (s[i * exp_cart_nbf + i] - 1.0).abs() < 1e-12,
+                    "Cartesian l={l} diag S[{i},{i}] = {}",
+                    s[i * exp_cart_nbf + i]
+                );
+            }
+            if l == 6 {
+                let mut coefs = vec![0.0; 28];
+                coefs[27] = 1.0;
+                let wf = Wavefunction {
+                    atoms: vec![Atom {
+                        s: "O".into(),
+                        p: [0.0; 3],
+                    }],
+                    coords_bohr: vec![[0.0; 3]],
+                    nuclear_charges: vec![8.0],
+                    shells: vec![sh],
+                    nbf: 28,
+                    n_alpha: 1,
+                    n_beta: 0,
+                    unrestricted: false,
+                    orbitals: vec![Orbital {
+                        index_1based: 1,
+                        energy_eh: -0.5,
+                        occ: 1.0,
+                        spin: Spin::Alpha,
+                        sym: String::new(),
+                        coefs,
+                    }],
+                    densities: Vec::new(),
+                };
+                let val = eval_orbital_at_point(&wf, 0, [dx, dy, dz]);
+                assert!(val.is_finite() && val.abs() > 1e-6);
+            }
+        }
+    }
 }

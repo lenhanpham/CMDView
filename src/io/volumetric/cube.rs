@@ -13,7 +13,6 @@ use std::path::Path;
 
 /// Parsed contents of a cube file: molecular geometry (in Angstroms) and one or more scalar grids (in Bohr).
 pub(crate) struct CubeData {
-    #[cfg(test)]
     pub(crate) structure: Structure,
     pub(crate) grids: Vec<ScalarGrid>,
 }
@@ -31,6 +30,14 @@ pub(crate) fn load_cube_fields(path: &Path) -> Option<FieldSource> {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let parsed = parse_cube_bytes(&bytes, fname)?;
     Some(FieldSource::Grids(parsed.grids))
+}
+
+/// Read both structure and scalar grids atomically from a single snapshot of `path`.
+pub(crate) fn load_cube_snapshot(path: &Path) -> Result<(Structure, FieldSource), Option<String>> {
+    let bytes = std::fs::read(path).map_err(|_| None)?;
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let parsed = parse_cube_bytes(&bytes, fname).ok_or(None)?;
+    Ok((parsed.structure, FieldSource::Grids(parsed.grids)))
 }
 
 /// Read both structure and grids from a byte slice.
@@ -186,7 +193,6 @@ pub(crate) fn parse_cube_bytes(bytes: &[u8], file_hint: &str) -> Option<CubeData
     }
 
     Some(CubeData {
-        #[cfg(test)]
         structure: Structure {
             atoms,
             bonds: Vec::new(),

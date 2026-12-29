@@ -2,6 +2,7 @@
 
 pub(crate) mod cube;
 pub(crate) mod fchk;
+pub(crate) mod gbw;
 pub(crate) mod molden;
 pub(crate) mod vasp_grid;
 

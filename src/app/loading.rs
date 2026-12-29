@@ -25,53 +25,91 @@ impl App {
             }
             _ => {}
         }
-        let Some(formats::Structure { mut atoms, bonds: file_bonds, cell }) = formats::open(path) else {
-            self.message = format!("Failed to read file: {}", path.display());
-            return;
-        };
+        let loader = formats::find_loader(path);
+        let (formats::Structure { mut atoms, bonds: file_bonds, cell }, mut decoded_field) =
+            if let Some(open_snap) = loader.and_then(|l| l.open_snapshot) {
+                match open_snap(path) {
+                    Ok((structure, src)) => (structure, Some(src)),
+                    Err(Some(reason)) => {
+                        self.show_open_error(&format!("Failed to read {}: {reason}", path.display()));
+                        return;
+                    }
+                    Err(None) => {
+                        self.message = format!("Failed to read file: {}", path.display());
+                        return;
+                    }
+                }
+            } else {
+                let Some(structure) = formats::open(path) else {
+                    if let Some(reason) = formats::diagnose_open_error(path) {
+                        self.show_open_error(&format!("Failed to read {}: {reason}", path.display()));
+                    } else {
+                        self.message = format!("Failed to read file: {}", path.display());
+                    }
+                    return;
+                };
+                let field_src = loader.and_then(|l| l.field_source).and_then(|f| f(path));
+                (structure, field_src)
+            };
 
         // Attach rule: if a volumetric field or wavefunction file matches the already-loaded
-        // molecule, attach it without resetting the scene.
-        let field_loader = formats::find_loader(path).and_then(|l| l.field_source);
-        if let Some(load_fields) = field_loader {
-            if super::fields::molecules_match(&self.mol.atoms, self.mol.origin, &atoms) {
-                if let Some(src) = load_fields(path) {
-                    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("field");
-                    match src {
-                        FieldSource::Grids(grids) => {
-                            let count = grids.len();
-                            let range = self.fields.add_grids(grids);
-                            self.view.props_avail = None;
-                            let added_first = range.start;
-                            if self.fields.surfaces.is_empty() && !range.is_empty() {
-                                let _ = self.fields.create_surface_for_field(added_first, self.mol.origin);
-                            } else if !range.is_empty() {
-                                self.fields.selected_field = Some(added_first);
-                                if self.fields.diff_b.is_none() || self.fields.diff_b == self.fields.diff_a {
-                                    self.fields.diff_b = Some(added_first);
-                                }
+        // molecule, attach the already-decoded snapshot without re-reading the file or resetting the scene.
+        if super::fields::molecules_match(&self.mol.atoms, self.mol.origin, &atoms) {
+            if let Some(src) = decoded_field.take() {
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("field");
+                match src {
+                    FieldSource::Grids(grids) => {
+                        let count = grids.len();
+                        let range = self.fields.add_grids(grids);
+                        self.view.props_avail = None;
+                        let added_first = range.start;
+                        if self.fields.surfaces.is_empty() && !range.is_empty() {
+                            let _ = self.fields.create_surface_for_field(added_first, self.mol.origin);
+                        } else if !range.is_empty() {
+                            self.fields.selected_field = Some(added_first);
+                            if self.fields.diff_b.is_none() || self.fields.diff_b == self.fields.diff_a {
+                                self.fields.diff_b = Some(added_first);
                             }
-                            self.message = format!(
-                                "Attached {count} field{} from {fname} ({} total)",
-                                if count == 1 { "" } else { "s" },
-                                self.fields.grids.len()
-                            );
-                            return;
                         }
-                        FieldSource::Wavefunction(wf) => {
-                            let nmo = wf.orbitals.len();
-                            let nbf = wf.nbf;
-                            let homo = wf.alpha_homo_index();
-                            self.fields.wavefunction = Some(std::sync::Arc::new(wf));
-                            self.view.props_avail = None;
-                            self.surf_win.tab = super::SurfaceTab::Orbitals;
-                            self.surf_win.selected_mo = homo;
-                            let max_scroll = nmo.saturating_sub(self.surface_visible_list_rows());
-                            self.surf_win.mo_scroll =
-                                homo.map_or(0, |h| h.saturating_sub(4)).min(max_scroll);
-                            self.message = format!("Attached wavefunction from {fname} ({nbf} BF, {nmo} MOs)");
-                            return;
+                        self.message = format!(
+                            "Attached {count} field{} from {fname} ({} total)",
+                            if count == 1 { "" } else { "s" },
+                            self.fields.grids.len()
+                        );
+                        return;
+                    }
+                    FieldSource::Wavefunction(wf) => {
+                        let nmo = wf.orbitals.len();
+                        let nbf = wf.nbf;
+                        let homo = wf.alpha_homo_index();
+                        let unrestricted = wf.unrestricted;
+                        self.surf_win.active_input = None;
+                        self.surf_win.drag = None;
+                        self.fields.set_wavefunction(wf);
+                        self.view.props_avail = None;
+                        self.surf_win.tab = super::SurfaceTab::Orbitals;
+                        if !unrestricted {
+                            self.surf_win.spin_filter = None;
                         }
+                        self.surf_win.selected_mo = homo;
+                        self.surf_win.hover_mo = None;
+                        self.surf_win.dens_scroll = 0;
+                        self.surf_win.hover_dens = None;
+                        let vis_rows = self.surface_visible_list_rows();
+                        self.surf_win.field_scroll = self
+                            .surf_win
+                            .field_scroll
+                            .min(self.fields.grids.len().saturating_sub(vis_rows));
+                        let max_scroll = nmo.saturating_sub(vis_rows);
+                        self.surf_win.mo_scroll =
+                            homo.map_or(0, |h| h.saturating_sub(4)).min(max_scroll);
+                        if let Some(sid) = self.color_win.surface_id
+                            && !self.fields.surfaces.iter().any(|s| s.id == sid)
+                        {
+                            self.close_color_picker();
+                        }
+                        self.message = format!("Attached wavefunction from {fname} ({nbf} BF, {nmo} MOs)");
+                        return;
                     }
                 }
             }
@@ -85,7 +123,11 @@ impl App {
         self.mol.origin = center;
         self.mol.source_path = Some(path.to_path_buf());
         self.mol.analysis_path = Some(path.to_path_buf());
-        let initial_policy = export::classify_source_file(path, atoms.len());
+        let initial_policy = if decoded_field.is_some() {
+            export::SaveTargetPolicy::DirectSaveAs
+        } else {
+            export::classify_source_file(path, atoms.len())
+        };
         self.mol.save_policy = initial_policy;
         self.mol.source_fingerprint =
             if initial_policy == export::SaveTargetPolicy::InPlaceSingleSet {
@@ -172,7 +214,7 @@ impl App {
         self.reset();
 
         // Nếu định dạng đăng ký hỗ trợ quỹ đạo nhiều khung hình (>= 2 khung), mở hộp thoại chọn khoảng khung hình
-        if let Some(load_traj) = formats::find_loader(path).and_then(|l| l.range_trajectory) {
+        if let Some(load_traj) = loader.and_then(|l| l.range_trajectory) {
             if let Some(traj) = load_traj(path) {
                 self.mol.source_record_count = self.mol.source_record_count.max(traj.len());
                 self.mol.save_policy = export::SaveTargetPolicy::MultiSetWarnSaveAs;
@@ -180,43 +222,42 @@ impl App {
             }
         }
 
-        // Load volumetric fields (cube/cub) or wavefunctions (fchk/fch/molden)
-        if let Some(load_fields) = field_loader {
-            if let Some(src) = load_fields(path) {
-                match src {
-                    FieldSource::Grids(grids) => {
-                        let count = grids.len();
-                        let range = self.fields.add_grids(grids);
-                        if !range.is_empty() {
-                            let _ = self.fields.create_surface_for_field(range.start, self.mol.origin);
-                        }
-                        self.surf_win.tab = super::SurfaceTab::Fields;
-                        self.message = format!(
-                            "{}: {} atoms, {} field{}",
-                            path.display(),
-                            self.mol.atoms.len(),
-                            count,
-                            if count == 1 { "" } else { "s" }
-                        );
+        // Install volumetric fields (cube/cub/VASP grids) or wavefunctions (fchk/fch/molden/gbw)
+        // already decoded in the single snapshot above.
+        if let Some(src) = decoded_field {
+            match src {
+                FieldSource::Grids(grids) => {
+                    let count = grids.len();
+                    let range = self.fields.add_grids(grids);
+                    if !range.is_empty() {
+                        let _ = self.fields.create_surface_for_field(range.start, self.mol.origin);
                     }
-                    FieldSource::Wavefunction(wf) => {
-                        let nmo = wf.orbitals.len();
-                        let nbf = wf.nbf;
-                        let homo = wf.alpha_homo_index();
-                        self.fields.wavefunction = Some(std::sync::Arc::new(wf));
-                        self.surf_win.tab = super::SurfaceTab::Orbitals;
-                        self.surf_win.selected_mo = homo;
-                        let max_scroll = nmo.saturating_sub(self.surface_visible_list_rows());
-                        self.surf_win.mo_scroll =
-                            homo.map_or(0, |h| h.saturating_sub(4)).min(max_scroll);
-                        self.message = format!(
-                            "{}: {} atoms, {} BF, {} MOs",
-                            path.display(),
-                            self.mol.atoms.len(),
-                            nbf,
-                            nmo
-                        );
-                    }
+                    self.surf_win.tab = super::SurfaceTab::Fields;
+                    self.message = format!(
+                        "{}: {} atoms, {} field{}",
+                        path.display(),
+                        self.mol.atoms.len(),
+                        count,
+                        if count == 1 { "" } else { "s" }
+                    );
+                }
+                FieldSource::Wavefunction(wf) => {
+                    let nmo = wf.orbitals.len();
+                    let nbf = wf.nbf;
+                    let homo = wf.alpha_homo_index();
+                    self.fields.set_wavefunction(wf);
+                    self.surf_win.tab = super::SurfaceTab::Orbitals;
+                    self.surf_win.selected_mo = homo;
+                    let max_scroll = nmo.saturating_sub(self.surface_visible_list_rows());
+                    self.surf_win.mo_scroll =
+                        homo.map_or(0, |h| h.saturating_sub(4)).min(max_scroll);
+                    self.message = format!(
+                        "{}: {} atoms, {} BF, {} MOs",
+                        path.display(),
+                        self.mol.atoms.len(),
+                        nbf,
+                        nmo
+                    );
                 }
             }
         }

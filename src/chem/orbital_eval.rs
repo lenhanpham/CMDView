@@ -222,7 +222,7 @@ pub(crate) fn eval_orbital_at_point(wf: &Wavefunction, mo_idx: usize, p: [f64; 3
         return 0.0;
     };
     let offs = shell_offsets(&wf.shells);
-    let mut buf = [0.0f64; 21];
+    let mut buf = [0.0f64; 28];
     let mut psi = 0.0;
     for (sh, &off) in wf.shells.iter().zip(&offs) {
         let dx = p[0] - sh.center[0];
@@ -250,7 +250,7 @@ pub(crate) fn eval_density_matrix_at_point(
 ) -> f64 {
     let offs = shell_offsets(&wf.shells);
     let mut active: Vec<(usize, f64)> = Vec::with_capacity(wf.nbf);
-    let mut buf = [0.0f64; 21];
+    let mut buf = [0.0f64; 28];
     for (sh, &off) in wf.shells.iter().zip(&offs) {
         let dx = p[0] - sh.center[0];
         let dy = p[1] - sh.center[1];
@@ -327,7 +327,7 @@ pub(crate) fn eval_orbital_on_grid(
             let active_shells = &active_shells;
             let done_slabs = &done_slabs;
             handles.push(s.spawn(move || {
-                let mut buf = [0.0f64; 21];
+                let mut buf = [0.0f64; 28];
                 let mut xy_shells: Vec<usize> = Vec::with_capacity(active_shells.len());
                 for i in i0..i1 {
                     if ctrl.is_some_and(EvalControl::is_cancelled) {
@@ -462,7 +462,7 @@ pub(crate) fn eval_density_from_orbitals_on_grid(
             let offs = &offs;
             let done_slabs = &done_slabs;
             handles.push(s.spawn(move || {
-                let mut buf = [0.0f64; 21];
+                let mut buf = [0.0f64; 28];
                 let mut xy_shells: Vec<usize> = Vec::with_capacity(wf.shells.len());
                 let mut active: Vec<(usize, f64)> = Vec::with_capacity(wf.nbf);
                 for i in i0..i1 {
@@ -617,7 +617,7 @@ pub(crate) fn eval_density_matrix_on_grid(
             let offs = &offs;
             let done_slabs = &done_slabs;
             handles.push(s.spawn(move || {
-                let mut buf = [0.0f64; 21];
+                let mut buf = [0.0f64; 28];
                 let mut xy_shells: Vec<usize> = Vec::with_capacity(wf.shells.len());
                 let mut active: Vec<(usize, f64)> = Vec::with_capacity(wf.nbf);
                 for i in i0..i1 {

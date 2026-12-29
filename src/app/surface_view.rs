@@ -399,6 +399,11 @@ impl App {
     pub(crate) fn surface_toolbar_buttons(&self, lay: &SurfaceLayout) -> [ToolbarButton<'static>; 10] {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
+        let has_exportable_field = self
+            .fields
+            .selected_field
+            .and_then(|fi| self.fields.grids.get(fi))
+            .is_some_and(|g| self.fields.is_grid_current(g));
         let has_surf = self.fields.selected_surface.is_some();
         [
             ToolbarButton {
@@ -468,7 +473,7 @@ impl App {
                 rect: lay.export_cube_r,
                 label: "Export Cube",
                 active: false,
-                enabled: has_field,
+                enabled: has_exportable_field,
                 tooltip: TooltipSpec {
                     title: "Export Cube file",
                     shortcut: "E",
@@ -547,6 +552,11 @@ impl App {
     pub(crate) fn surface_toolbar_enabled_mask(&self) -> [bool; 10] {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
+        let has_exportable_field = self
+            .fields
+            .selected_field
+            .and_then(|fi| self.fields.grids.get(fi))
+            .is_some_and(|g| self.fields.is_grid_current(g));
         let has_surf = self.fields.selected_surface.is_some();
         [
             has_wf,
@@ -554,7 +564,7 @@ impl App {
             true,
             true,
             has_field,
-            has_field,
+            has_exportable_field,
             has_surf,
             has_surf && !self.fields.iso_locked,
             has_surf,

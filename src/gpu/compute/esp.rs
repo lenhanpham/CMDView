@@ -56,6 +56,9 @@ pub(crate) fn eval_esp_points_gpu(
     if n == 0 {
         return Ok(Some(Vec::new()));
     }
+    if eval.pairs.iter().any(|pr| pr.l_sum > 8) {
+        return Err("ESP shell-pair l_sum > 8 uses CPU f64 evaluator".into());
+    }
 
     let mut nuclei: Vec<GpuNucleus> = eval
         .nuc_coords

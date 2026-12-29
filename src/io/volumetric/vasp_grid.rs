@@ -23,7 +23,6 @@ enum VaspGridFlavor {
 
 /// Parsed VASP volumetric structure and periodic scalar grid(s).
 pub(crate) struct VaspGridData {
-    #[cfg(test)]
     pub(crate) structure: Structure,
     pub(crate) grids: Vec<ScalarGrid>,
 }
@@ -42,6 +41,17 @@ pub(crate) fn load_vasp_grid_fields(path: &Path) -> Option<FieldSource> {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("CHGCAR");
     let parsed = parse_vasp_grid_reader(&mut reader, fname)?;
     Some(FieldSource::Grids(parsed.grids))
+}
+
+/// Read both crystal structure and periodic grid(s) atomically from a single open file handle.
+pub(crate) fn load_vasp_grid_snapshot(
+    path: &Path,
+) -> Result<(Structure, FieldSource), Option<String>> {
+    let file = std::fs::File::open(path).map_err(|_| None)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("CHGCAR");
+    let parsed = parse_vasp_grid_reader(&mut reader, fname).ok_or(None)?;
+    Ok((parsed.structure, FieldSource::Grids(parsed.grids)))
 }
 
 /// Detect whether a VASP file name/segment represents a volumetric grid format.
@@ -267,7 +277,6 @@ pub(crate) fn parse_vasp_grid_reader<R: BufRead>(
     }
 
     Some(VaspGridData {
-        #[cfg(test)]
         structure,
         grids,
     })
