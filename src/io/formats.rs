@@ -289,7 +289,7 @@ pub(crate) const LOADERS: &[Loader] = &[
     },
     Loader {
         label: "gbw",
-        matches: |id| matches!(id, "gbw" | "uno" | "qro" | "loc" | "uco"),
+        matches: |id| matches!(id, "gbw" | "uno" | "unso" | "qro" | "loc" | "uco"),
         load: load_gbw_path,
         range_trajectory: None,
         field_source: Some(volumetric::gbw::load_gbw_fields),
@@ -393,6 +393,7 @@ fn base_format_id(path: &Path) -> String {
                 | "mold"
                 | "gbw"
                 | "uno"
+                | "unso"
                 | "qro"
                 | "loc"
                 | "uco"
@@ -451,7 +452,7 @@ pub fn open(path: &Path) -> Option<Structure> {
 /// Return a format-specific failure explanation when opening `path` fails.
 pub(crate) fn diagnose_open_error(path: &Path) -> Option<String> {
     match format_id(path).as_str() {
-        "gbw" | "uno" | "qro" | "loc" | "uco" => volumetric::gbw::diagnose_gbw_error(path),
+        "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" => volumetric::gbw::diagnose_gbw_error(path),
         _ => None,
     }
 }

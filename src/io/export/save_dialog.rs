@@ -378,10 +378,10 @@ pub fn pick_open_file_path(source_path: Option<&Path>) -> Option<PathBuf> {
 /// Shared open-file glob lists (semicolon-separated for Win32; space-converted for Unix dialogs)
 /// so platform filters and tests stay in lockstep.
 pub(crate) const OPEN_WAVEFUNC_FILTER_PATTERNS: &str =
-    "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.qro;*.loc;*.uco;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
+    "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
 
 pub(crate) const OPEN_ALL_SUPPORTED_FILTER_PATTERNS: &str =
-    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.qro;*.loc;*.uco;POSCAR*;CONTCAR*;XDATCAR*;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
+    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;POSCAR*;CONTCAR*;XDATCAR*;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
 
 /// Native open-file dialog for loading volumetric cube / field files.
 pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {

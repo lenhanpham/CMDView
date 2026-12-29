@@ -2045,6 +2045,8 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
         ("job.gbw", "gbw"),
         ("job.GBW", "gbw"),
         ("job.uno", "uno"),
+        ("job.unso", "unso"),
+        ("job.UNSO", "unso"),
         ("job.qro", "qro"),
         ("job.loc", "loc"),
         ("job.uco", "uco"),
@@ -2058,7 +2060,7 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
     }
 
     // 2. Save policy: binary checkpoint & orbital files must always route Ctrl+S to Save As
-    for fname in ["job.gbw", "job.uno", "job.qro", "job.loc", "job.uco"] {
+    for fname in ["job.gbw", "job.uno", "job.unso", "job.qro", "job.loc", "job.uco"] {
         assert_eq!(
             export::classify_source_file(Path::new(fname), 3),
             export::SaveTargetPolicy::DirectSaveAs,
@@ -2144,6 +2146,7 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
     for pat in [
         "*.gbw",
         "*.uno",
+        "*.unso",
         "*.qro",
         "*.loc",
         "*.uco",
@@ -3230,5 +3233,70 @@ fn export_active_cube_borrows_grid_without_cloning_voxel_buffer() {
         app.message.contains("Unsupported volumetric export format"),
         "expected save_cube extension check after borrowing grid, got: {}",
         app.message
+    );
+}
+
+#[test]
+fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
+    use crate::chem::{
+        basis::{Spin, max_orthonormality_error},
+        orbital_eval::{GridQuality, auto_grid_spec, eval_orbital_on_grid},
+    };
+    use crate::io::export::SaveTargetPolicy;
+    use std::path::Path;
+
+    // 1. Direct open of real ORCA 7 aug-cc-pV6Z `.unso` (Unrestricted Natural Spin-Orbitals)
+    let unso_path = Path::new("tests/Orca_7/orca_uno.unso");
+    let mut app = App::new();
+    app.open(unso_path);
+    assert_eq!(app.mol.atoms.len(), 3, "orca_uno.unso must load 3-atom H2O geometry");
+    assert_eq!(app.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+    assert!(app.ensure_props_availability().2, "Properties -> Surfaces must be enabled for .unso");
+
+    let wf = app
+        .fields
+        .wavefunction
+        .clone()
+        .expect("orca_uno.unso must install Wavefunction");
+    assert_eq!(wf.nbf, 322);
+    assert_eq!(wf.orbitals.len(), 322);
+    assert!(wf.shells.iter().any(|s| s.l == 6), "must include i-shells");
+
+    let err = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Alpha, 322);
+    assert!(
+        err < 1e-8,
+        "orca_uno.unso full 322-MO C^T S C error = {err}"
+    );
+
+    let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
+    let mo_grid = eval_orbital_on_grid(&wf, 4, spec, "UNSO 5".into(), None)
+        .expect("evaluate UNSO orbital on 3D grid");
+    let norm: f64 = mo_grid
+        .data
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        * mo_grid.voxel_volume();
+    assert!(
+        (norm - 1.0).abs() < 0.03,
+        "UNSO orbital #5 L2 norm integral = {norm}, expected ~1.0"
+    );
+
+    // 2. Attach `.unso` (and companion `.uno` / `.qro` / `.loc` / `.uco`) onto `orca_uno.out`
+    let out_path = Path::new("tests/Orca_7/orca_uno.out");
+    let mut app_attach = App::new();
+    app_attach.open(out_path);
+    assert_eq!(app_attach.mol.atoms.len(), 3);
+    assert!(app_attach.fields.wavefunction.is_none());
+
+    app_attach.open(unso_path);
+    assert_eq!(
+        app_attach.mol.source_path.as_deref(),
+        Some(out_path),
+        "attaching .unso onto matching .out must preserve source_path"
+    );
+    assert_eq!(
+        app_attach.fields.wavefunction.as_ref().map(|w| w.orbitals.len()),
+        Some(322)
     );
 }

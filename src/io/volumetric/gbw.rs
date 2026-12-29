@@ -806,16 +806,23 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
             .filter(|o| o.spin == Spin::Alpha)
             .map(|o| o.occ)
             .sum::<f64>()
+            .max(0.0)
             .round() as usize;
         let nb = orbitals
             .iter()
             .filter(|o| o.spin == Spin::Beta)
             .map(|o| o.occ)
             .sum::<f64>()
+            .max(0.0)
             .round() as usize;
         (na, nb)
     } else {
-        let total_e = orbitals.iter().map(|o| o.occ).sum::<f64>().round() as usize;
+        let total_e = orbitals
+            .iter()
+            .map(|o| o.occ)
+            .sum::<f64>()
+            .max(0.0)
+            .round() as usize;
         (total_e.div_ceil(2), total_e / 2)
     };
 

@@ -820,7 +820,7 @@ impl App {
                 (0x2563eb, 0x2563eb, 0xffffff)
             } else if hovered {
                 (0xdbeafe, 0x93c5fd, 0x1e40af)
-            } else if mo.occ > 0.01 {
+            } else if mo.occ.abs() > 0.01 {
                 (0xf8fafc, 0xf1f5f9, 0x1f2937)
             } else {
                 (0xffffff, 0xffffff, 0x64748b)
