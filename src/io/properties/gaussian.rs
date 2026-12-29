@@ -134,7 +134,10 @@ fn infer_gaussian_post_scf_method(route: &str) -> Option<String> {
 }
 
 fn is_gaussian_route_start(trimmed: &str) -> bool {
-    trimmed.starts_with('#') && trimmed.len() > 1 && !trimmed.bytes().all(|b| b == b'#')
+    trimmed.starts_with('#')
+        && trimmed.len() > 1
+        && !trimmed.bytes().all(|b| b == b'#')
+        && !trimmed.to_ascii_uppercase().starts_with("# OF ")
 }
 
 #[derive(Default)]
@@ -163,6 +166,8 @@ fn commit_gaussian_route(
     if !r.is_empty() {
         if job.seen_user_route {
             props.thermo = super::ThermoSummary::default();
+            props.formula = None;
+            props.mass_amu = None;
             props.opt_converged = None;
             props.opt_steps = None;
             props.opt_items.clear();
@@ -643,6 +648,14 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
             ("E(CORR)=", "Correlated Energy", None),
             ("Total Energy, E(TD-HF/TD-DFT) =", "TD-DFT / TD-HF Energy", None),
             ("ONIOM: extrapolated energy =", "ONIOM Energy", None),
+            ("G4MP2(0 K)=", "G4MP2 (0 K) Energy", Some("G4MP2")),
+            ("G4MP2 Energy=", "G4MP2 Energy", Some("G4MP2")),
+            ("G4(0 K)=", "G4 (0 K) Energy", Some("G4")),
+            ("G4 Energy=", "G4 Energy", Some("G4")),
+            ("G3MP2 Energy=", "G3MP2 Energy", Some("G3MP2")),
+            ("G3B3 Energy=", "G3B3 Energy", Some("G3B3")),
+            ("G3 Energy=", "G3 Energy", Some("G3")),
+            ("CBS-QB3 (0 K)=", "CBS-QB3 (0 K) Energy", Some("CBS-QB3")),
         ] {
             if let Some(rhs) = line.split(needle).nth(1)
                 && let Some(tok) = rhs.split_whitespace().next()
@@ -840,6 +853,9 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
 
         // Optimization step & convergence table
         if trimmed.starts_with("Step number ") && trimmed.contains(" out of ") {
+            if trimmed.contains(" on scan point ") {
+                props.calc_type = Some("Potential Surface Scan".into());
+            }
             if let Some(n) = trimmed
                 .split_whitespace()
                 .nth(2)

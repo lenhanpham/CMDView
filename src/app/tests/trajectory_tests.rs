@@ -960,3 +960,72 @@ H 0.0 0.0 0.2
     assert!((t2.energy(1) - (-3.0)).abs() < 1e-8);
     assert!((t2.opt_conv(1).unwrap().max_force.unwrap() - 0.3).abs() < 1e-8);
 }
+
+#[test]
+fn comment6_molden_trajectory_rejects_symbol_swaps_and_skips_dummy_centers() {
+    // 1. Frame 2 swaps [O, H] -> [H, O]: must be rejected so O/H coordinates are never cross-assigned
+    let swapped_syms = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-1.0
+-2.0
+-3.0
+[GEOMETRIES] (XYZ)
+2
+step 1
+O 0.0 0.0 0.0
+H 0.0 0.0 0.96
+2
+step 2 swapped element order
+H 0.0 0.0 0.0
+O 0.0 0.0 0.97
+2
+step 3
+O 0.0 0.0 0.0
+H 0.0 0.0 0.98
+";
+    let t_swap = Trajectory::from_bytes(swapped_syms).expect("retain matching-symbol frames 1 and 3");
+    assert_eq!(t_swap.len(), 2, "frame with swapped element symbols must be rejected");
+    assert_eq!(t_swap.step(0), 1);
+    assert_eq!(t_swap.step(1), 3);
+    assert!((t_swap.energy(1) - (-3.0)).abs() < 1e-8);
+
+    // 2. [GEOMETRIES] frames containing dummy centers (Bq) must skip dummy rows without discarding frames
+    let geo_with_bq = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-75.90
+-75.95
+[GEOMETRIES] (XYZ)
+3
+step 1
+O  0.0 0.0 0.00
+Bq 0.0 0.0 0.50
+H  0.0 0.0 0.96
+3
+step 2
+O  0.0 0.0 0.00
+Bq 0.0 0.0 0.50
+H  0.0 0.0 0.98
+";
+    let tmp = std::env::temp_dir().join(format!("cmdview_c6_geobq_{}.molden", std::process::id()));
+    std::fs::write(&tmp, geo_with_bq).unwrap();
+    let (snap, field) = crate::io::volumetric::molden::load_molden_snapshot(&tmp)
+        .expect("geometry-only Molden with Bq in [GEOMETRIES] must open");
+    assert!(field.is_none());
+    assert_eq!(snap.atoms.len(), 2);
+    assert_eq!(snap.atoms[0].s, "O");
+    assert_eq!(snap.atoms[1].s, "H");
+    assert!((snap.atoms[1].p[2] - 0.98).abs() < 1e-5);
+
+    let mut t_bq = Trajectory::from_file(&tmp).expect("trajectory with Bq in [GEOMETRIES] must load");
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(t_bq.len(), 2);
+    let mut coords = vec![[0.0_f32; 3]; 2];
+    t_bq.load_frame(0, &mut coords).unwrap();
+    assert!((coords[1][2] - 0.96).abs() < 1e-5);
+    t_bq.load_frame(1, &mut coords).unwrap();
+    assert!((coords[1][2] - 0.98).abs() < 1e-5);
+}

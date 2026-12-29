@@ -428,9 +428,7 @@ impl FieldState {
         for (i, dm) in wf.densities.iter().enumerate() {
             out.push((DensityOption::Matrix(i), dm.label.clone()));
         }
-        if wf.occ_kind == OrbitalOccupationKind::TotalElectron
-            && !wf.densities.iter().any(|d| !d.is_spin)
-        {
+        if wf.has_total_electron_orbitals() && !wf.densities.iter().any(|d| !d.is_spin) {
             out.push((DensityOption::TotalOrbital, "Total Electron Density".into()));
         }
         if wf.has_spin_density() && !wf.densities.iter().any(|d| d.is_spin) {
@@ -454,9 +452,7 @@ impl FieldState {
         let Some(wf) = self.wavefunction.clone() else {
             return false;
         };
-        if matches!(opt, DensityOption::TotalOrbital)
-            && wf.occ_kind != crate::chem::basis::OrbitalOccupationKind::TotalElectron
-        {
+        if matches!(opt, DensityOption::TotalOrbital) && !wf.has_total_electron_orbitals() {
             return false;
         }
         let wf_gen = self.wf_gen;

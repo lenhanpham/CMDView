@@ -42,7 +42,7 @@ fn infer_orca_bang_metadata(bang_line: &str, props: &mut MolecularProperties) {
             is_irc = true;
             continue;
         }
-        if low.contains("scan") {
+        if low == "scants" {
             is_scan = true;
             continue;
         }
@@ -78,7 +78,19 @@ fn infer_orca_bang_metadata(bang_line: &str, props: &mut MolecularProperties) {
             && !low.starts_with("defgrid")
             && !low.starts_with("rijcosx")
             && !low.starts_with("ri-")
-            && !matches!(low.as_str(), "sp" | "engrad" | "noautostart" | "nopop" | "pal" | "ri" | "xyzfile")
+            && !matches!(
+                low.as_str(),
+                "sp"
+                    | "engrad"
+                    | "noautostart"
+                    | "nopop"
+                    | "pal"
+                    | "ri"
+                    | "xyzfile"
+                    | "uks"
+                    | "rks"
+                    | "roks"
+            )
         {
             props.method = Some(raw_tok.to_string());
         }
@@ -302,9 +314,9 @@ fn parse_orca_orbital_energies<R: BufRead>(
     if up_count > 0 {
         props.n_mos = Some(up_count);
         let full_occ = if saw_spin_down { 1.0 } else { 2.0 };
-        let has_fractional = occs
-            .iter()
-            .any(|&o| o < -0.02 || (o > 0.02 && o < full_occ - 0.02));
+        let has_fractional = occs.iter().any(|&o| {
+            o < -0.02 || o > full_occ + 0.02 || (o - o.round()).abs() > 0.02
+        });
         if has_fractional {
             props.non_canonical_orbitals = true;
             props.homo_eh = None;
@@ -489,6 +501,12 @@ pub(super) fn parse_orca_properties<R: BufRead>(reader: &mut R) -> Option<Molecu
         {
             props.n_basis = Some(nbf);
             continue;
+        }
+
+        if trimmed.contains("RELAXED SURFACE SCAN") {
+            props.calc_type = Some("Relaxed Surface Scan".into());
+        } else if trimmed.contains("ORCA IRC CALCULATION") {
+            props.calc_type = Some("IRC".into());
         }
 
         if trimmed == "CARTESIAN COORDINATES (ANGSTROEM)" {

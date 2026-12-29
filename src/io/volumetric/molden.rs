@@ -36,6 +36,14 @@ pub(crate) fn parse_molden_atom_token(tok: &str) -> Option<String> {
     .then_some(sym)
 }
 
+pub(crate) fn is_molden_dummy_token(tok: &str) -> bool {
+    if let Ok(z) = tok.parse::<i32>() {
+        return z <= 0;
+    }
+    let sym = crate::chem::symbol(tok);
+    !sym.is_empty() && matches!(sym.to_ascii_lowercase().as_str(), "bq" | "x" | "xx" | "da")
+}
+
 pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
     parse_molden_fallback_atoms_with_indices(text).map(|(atoms, _, _)| atoms)
 }
@@ -55,7 +63,7 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
     let mut atoms_sec: Vec<Atom> = Vec::new();
     let mut atoms_keep: Vec<usize> = Vec::new();
     let mut atoms_raw_rows = 0usize;
-    let mut last_geo_frame: Option<Vec<Atom>> = None;
+    let mut last_geo_frame: Option<(Vec<Atom>, Vec<usize>, usize)> = None;
     let mut fr_atoms: Vec<Atom> = Vec::new();
     let mut fr_keep: Vec<usize> = Vec::new();
     let mut fr_raw_rows = 0usize;
@@ -170,8 +178,9 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
                     continue;
                 }
                 let mut frame = Vec::with_capacity(natom);
+                let mut frame_keep = Vec::with_capacity(natom);
                 let mut complete = true;
-                for _ in 0..natom {
+                for raw_idx in 0..natom {
                     if li >= lines.len() {
                         complete = false;
                         break;
@@ -187,8 +196,7 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
                         complete = false;
                         break;
                     }
-                    let (Some(s), Some(x), Some(y), Some(zc)) = (
-                        parse_molden_atom_token(w[0]),
+                    let (Some(x), Some(y), Some(zc)) = (
                         parse_f64_molden(w[1]),
                         parse_f64_molden(w[2]),
                         parse_f64_molden(w[3]),
@@ -200,10 +208,16 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
                     if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
                         return None;
                     }
-                    frame.push(Atom { s, p });
+                    if let Some(s) = parse_molden_atom_token(w[0]) {
+                        frame.push(Atom { s, p });
+                        frame_keep.push(raw_idx);
+                    } else if !is_molden_dummy_token(w[0]) {
+                        complete = false;
+                        break;
+                    }
                 }
-                if complete && frame.len() == natom {
-                    last_geo_frame = Some(frame);
+                if complete && !frame.is_empty() {
+                    last_geo_frame = Some((frame, frame_keep, natom));
                 } else if li >= lines.len() || !lines[li].trim().starts_with('[') {
                     sec = FallbackSec::None;
                 }
@@ -235,9 +249,8 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
 
     if !atoms_sec.is_empty() {
         Some((atoms_sec, atoms_keep, atoms_raw_rows))
-    } else if let Some(last) = last_geo_frame {
-        let n = last.len();
-        Some((last, (0..n).collect(), n))
+    } else if let Some((last, keep, raw_n)) = last_geo_frame {
+        Some((last, keep, raw_n))
     } else if !fr_atoms.is_empty() {
         Some((fr_atoms, fr_keep, fr_raw_rows))
     } else {
@@ -690,27 +703,44 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
         }
     }
 
-    // Infer electron counts from orbital occupations
-    let (n_alpha, n_beta) = if has_beta {
-        let na = orbitals
-            .iter()
-            .filter(|o| o.spin == Spin::Alpha)
-            .map(|o| o.occ)
-            .sum::<f64>()
-            .round() as usize;
-        let nb = orbitals
-            .iter()
-            .filter(|o| o.spin == Spin::Beta)
-            .map(|o| o.occ)
-            .sum::<f64>()
-            .round() as usize;
-        (na, nb)
+    // Classify signed spin-density occupations (e.g., UNSO exported to Molden) consistently with GBW
+    let occ_kind = if orbitals.iter().any(|o| o.occ < -1e-3) {
+        crate::chem::basis::OrbitalOccupationKind::SpinDensity
     } else {
-        let total_e = orbitals.iter().map(|o| o.occ).sum::<f64>().round() as usize;
-        let na = total_e.div_ceil(2);
-        let nb = total_e / 2;
-        (na, nb)
+        crate::chem::basis::OrbitalOccupationKind::TotalElectron
     };
+
+    // Infer electron counts from orbital occupations
+    let (n_alpha, n_beta) =
+        if occ_kind == crate::chem::basis::OrbitalOccupationKind::SpinDensity {
+            (0, 0)
+        } else if has_beta {
+            let na = orbitals
+                .iter()
+                .filter(|o| o.spin == Spin::Alpha)
+                .map(|o| o.occ)
+                .sum::<f64>()
+                .max(0.0)
+                .round() as usize;
+            let nb = orbitals
+                .iter()
+                .filter(|o| o.spin == Spin::Beta)
+                .map(|o| o.occ)
+                .sum::<f64>()
+                .max(0.0)
+                .round() as usize;
+            (na, nb)
+        } else {
+            let total_e = orbitals
+                .iter()
+                .map(|o| o.occ)
+                .sum::<f64>()
+                .max(0.0)
+                .round() as usize;
+            let na = total_e.div_ceil(2);
+            let nb = total_e / 2;
+            (na, nb)
+        };
 
     Some(Wavefunction {
         atoms,
@@ -721,7 +751,7 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
         n_alpha,
         n_beta,
         unrestricted: has_beta,
-        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+        occ_kind,
         orbitals,
         densities: Vec::new(),
     })

@@ -2839,3 +2839,46 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn comment6_properties_restores_file_origin_coordinates_in_charges_and_csv() {
+    use crate::io::export::{PropsCsvTab, format_properties_csv};
+    use crate::io::properties::ChargeScheme;
+    use std::path::Path;
+
+    // raman-orca_rhf.gbw has non-zero center (`origin != [0, 0, 0]`) with O at (-2.093385, 0.796824, -0.264697) A
+    let mut app = App::new();
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    assert!(
+        app.mol.origin[0].abs() > 1.0,
+        "fixture must have non-zero centering origin: {:?}",
+        app.mol.origin
+    );
+    app.toggle_properties_window();
+    let expected_o = [
+        app.mol.atoms[0].p[0] + app.mol.origin[0],
+        app.mol.atoms[0].p[1] + app.mol.origin[1],
+        app.mol.atoms[0].p[2] + app.mol.origin[2],
+    ];
+    let d = app.props_win.data.as_mut().expect("GBW enriched properties");
+    assert!(
+        (d.atom_coords_ang[0][0] - expected_o[0]).abs() < 1e-5
+            && (d.atom_coords_ang[0][1] - expected_o[1]).abs() < 1e-5
+            && (d.atom_coords_ang[0][2] - expected_o[2]).abs() < 1e-5,
+        "enriched atom_coords_ang must use file-origin coordinates {:?}, got {:?}",
+        expected_o,
+        d.atom_coords_ang[0]
+    );
+    d.charge_sets.push(ChargeScheme {
+        name: "Mulliken".into(),
+        charges: vec![-0.66, 0.33, 0.33],
+        aux_label: None,
+        aux_values: Vec::new(),
+    });
+    let csv = format_properties_csv(d, PropsCsvTab::Charges, 0);
+    assert!(
+        csv.contains(&format!("{:.6}", expected_o[0])),
+        "Charges CSV must export file-origin X coordinate {:.6}, got:\n{csv}",
+        expected_o[0]
+    );
+}

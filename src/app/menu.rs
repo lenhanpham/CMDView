@@ -264,13 +264,18 @@ impl App {
             .analysis_path
             .as_deref()
             .or(self.mol.source_path.as_deref());
+        let attached_wf = self.props_win.attached_wf_path.as_deref();
         let has_props = self.props_win.data.is_some()
             || crate::io::properties::has_metadata_fast(
-                analysis_src.or(self.props_win.attached_wf_path.as_deref()),
+                analysis_src.or(attached_wf),
                 self.fields.wavefunction.is_some(),
             );
-        let has_vib =
-            self.vib.vibrations.is_some() || analysis_src.and_then(Vibrations::from_file).is_some();
+        let has_vib = self.vib.vibrations.is_some()
+            || analysis_src.and_then(Vibrations::from_file).is_some()
+            || attached_wf
+                .filter(|ap| Some(*ap) != analysis_src)
+                .and_then(Vibrations::from_file)
+                .is_some();
         let has_uv = self.uvvis.spectrum.is_some()
             || analysis_src.and_then(UvVisSpectrum::from_file).is_some();
         let has_surf = self.fields.has_any();

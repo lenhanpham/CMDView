@@ -23,7 +23,7 @@ pub(crate) fn eval_density_from_orbitals_gpu(
     label: String,
     ctrl: Option<&EvalControl>,
 ) -> Result<Option<ScalarGrid>, String> {
-    if !spin_diff && wf.occ_kind == OrbitalOccupationKind::SpinDensity {
+    if !spin_diff && !wf.has_total_electron_orbitals() {
         return Ok(None);
     }
     let mut occ_weights = Vec::new();

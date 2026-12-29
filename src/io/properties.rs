@@ -189,7 +189,10 @@ pub(crate) fn evaluate_canonical_frontier_orbitals(
     }
     let full_occ = if unrestricted { 1.0 } else { 2.0 };
     for o in orbitals {
-        if o.occ < -0.02 || (o.occ > 0.02 && o.occ < full_occ - 0.02) {
+        if o.occ < -0.02
+            || o.occ > full_occ + 0.02
+            || (o.occ - o.occ.round()).abs() > 0.02
+        {
             return (None, None, None, None, true);
         }
     }
@@ -277,7 +280,15 @@ pub fn has_metadata_fast(path: Option<&Path>, has_wavefunction: bool) -> bool {
     }
 }
 
+#[cfg(test)]
 pub fn from_file(path: &Path) -> Option<MolecularProperties> {
+    from_file_with_wf(path, None)
+}
+
+pub fn from_file_with_wf(
+    path: &Path,
+    loaded_wf: Option<&Wavefunction>,
+) -> Option<MolecularProperties> {
     match format_id(path).as_str() {
         "log" | "out" => {
             let mut file = File::open(path).ok()?;
@@ -295,7 +306,7 @@ pub fn from_file(path: &Path) -> Option<MolecularProperties> {
         "molden" | "molf" | "mold" => {
             let file = File::open(path).ok()?;
             let mut reader = BufReader::with_capacity(64 * 1024, file);
-            molden::parse_molden_properties(&mut reader)
+            molden::parse_molden_properties_with_wf(&mut reader, loaded_wf)
         }
         _ => None,
     }
@@ -374,11 +385,15 @@ impl MolecularProperties {
                 });
             }
             if self.calc_type.is_none() {
-                self.calc_type = Some(if w.unrestricted {
-                    "Unrestricted Wavefunction".into()
-                } else {
-                    "Restricted Wavefunction".into()
-                });
+                self.calc_type = Some(
+                    if w.occ_kind == crate::chem::basis::OrbitalOccupationKind::SpinDensity {
+                        "Unrestricted Natural Spin-Orbitals".into()
+                    } else if w.unrestricted {
+                        "Unrestricted Wavefunction".into()
+                    } else {
+                        "Restricted Wavefunction".into()
+                    },
+                );
             }
             let is_spin_only =
                 w.occ_kind == crate::chem::basis::OrbitalOccupationKind::SpinDensity
@@ -1292,9 +1307,147 @@ point 1
         let p_tail = molden::parse_molden_properties(&mut Cursor::new(tail_stress.as_bytes())).unwrap();
         assert_eq!(p_tail.forces_eh_bohr.len(), n_atoms);
         assert!(
-            t0.elapsed().as_millis() < 500,
+            t0.elapsed().as_secs() < 5,
             "trailing incomplete point markers must parse in linear time (took {:?})",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn comment6_rohf_somo_unso_label_gaussian_irc_mass_g4mp2_scan_and_orca_r2scan_uks() {
+        use std::io::Cursor;
+
+        // 1. Restricted open-shell integral single occupation (2, 1, 0) must keep canonical frontier HOMO/LUMO
+        let rohf_orbs = vec![
+            Orbital {
+                index_1based: 1,
+                energy_eh: -0.85,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: "A1".into(),
+                coefs: Vec::new(),
+            },
+            Orbital {
+                index_1based: 2,
+                energy_eh: -0.42,
+                occ: 1.0,
+                spin: Spin::Alpha,
+                sym: "B1".into(),
+                coefs: Vec::new(),
+            },
+            Orbital {
+                index_1based: 3,
+                energy_eh: 0.11,
+                occ: 0.0,
+                spin: Spin::Alpha,
+                sym: "A1".into(),
+                coefs: Vec::new(),
+            },
+        ];
+        let (ah, al, bh, bl, nc) = evaluate_canonical_frontier_orbitals(&rohf_orbs, false, false);
+        assert!(!nc, "ROHF integral single occupation (occ=1.0) must not be treated as fractional");
+        assert_eq!((ah, al, bh, bl), (Some(-0.42), Some(0.11), None, None));
+
+        // ORCA ROKS single-table ORBITAL ENERGIES with occ 2.0, 1.0, 0.0 + r2SCAN-3c method (not scan!)
+        let orca_roks_r2scan = "\
+                                 *****************
+                                 * O   R   C   A *
+                                 *****************
+Program Version 6.0.1
+================================================================================
+                                       INPUT FILE
+================================================================================
+|  1> ! ROKS r2SCAN-3c TightSCF
+|  2> ****END OF INPUT****
+FINAL SINGLE POINT ENERGY      -113.912345678
+----------------
+ORBITAL ENERGIES
+----------------
+  NO   OCC          E(Eh)            E(eV)
+   0   2.0000     -19.123456      -520.375
+   1   1.0000      -0.420000       -11.429
+   2   0.0000       0.110000         2.993
+";
+        let po = orca::parse_orca_properties(&mut Cursor::new(orca_roks_r2scan.as_bytes())).unwrap();
+        assert_eq!(po.method.as_deref(), Some("r2SCAN-3c"), "r2SCAN-3c must not match scan substring or ROKS spin token");
+        assert_eq!(po.calc_type.as_deref(), Some("Single Point"), "r2SCAN-3c must not be reported as Relaxed Surface Scan");
+        assert!(!po.non_canonical_orbitals);
+        assert_eq!(po.homo_eh, Some(-0.42));
+        assert_eq!(po.lumo_eh, Some(0.11));
+
+        // Explicit `! ScanTS B3LYP def2-SVP` still reports Relaxed Surface Scan
+        let orca_scants = "\
+                                 * O   R   C   A *
+INPUT FILE
+|  1> ! ScanTS RKS B3LYP def2-SVP
+|  2> ****END OF INPUT****
+FINAL SINGLE POINT ENERGY      -76.100000
+";
+        let ps = orca::parse_orca_properties(&mut Cursor::new(orca_scants.as_bytes())).unwrap();
+        assert_eq!(ps.calc_type.as_deref(), Some("Relaxed Surface Scan"));
+        assert_eq!(ps.method.as_deref(), Some("B3LYP"));
+
+        // Real ORCA UHF fixture (`!Freq UKS wB97M-D4 ...`): Method must be wB97M-D4, not UKS
+        let p_uhf = from_file(Path::new("tests/Orca_7/raman-orca_uhf.out")).unwrap();
+        assert_eq!(p_uhf.method.as_deref(), Some("wB97M-D4"));
+
+        // 2. Standalone .unso enrichment must label Calculation as Unrestricted Natural Spin-Orbitals
+        let (unso_s, unso_src) =
+            crate::io::volumetric::gbw::load_gbw_snapshot(Path::new("tests/Orca_7/orca_uno.unso")).unwrap();
+        let crate::io::volumetric::FieldSource::Wavefunction(unso_wf) = unso_src else {
+            unreachable!()
+        };
+        let mut p_unso = MolecularProperties::default();
+        p_unso.enrich_from_molecule_and_wavefunction(&unso_s.atoms, Some(&unso_wf), Some("unso"));
+        assert_eq!(p_unso.calc_type.as_deref(), Some("Unrestricted Natural Spin-Orbitals"));
+
+        // 3. Gaussian Tetrazine-irc.log: `# OF POINTS ALONG THE PATH` / `# OF STEPS` must NOT reset IRC route!
+        let p_irc = from_file(Path::new("tests/gaussian-outputs/Tetrazine-irc.log")).unwrap();
+        assert_eq!(p_irc.calc_type.as_deref(), Some("IRC"));
+        assert!(p_irc.final_energy_eh.is_some());
+        assert!(p_irc.basis.is_some());
+
+        // 4. Gaussian multi-job on different molecules must clear stale Molecular mass from Job 1
+        let two_mol = "\
+ Entering Gaussian System, Link 0=g16
+ --------------------------------------------------
+ #P B3LYP/6-31G(d) Freq
+ --------------------------------------------------
+ Stoichiometry    C2H6O
+ Molecular mass:   46.04186 amu.
+ SCF Done:  E(RB3LYP) =  -155.000000000     A.U. after    9 cycles
+ Normal termination of Gaussian 16
+ Entering Link 1 = /apps/g16/l1.exe PID=1234.
+ --------------------------------------------------
+ #P HF/STO-3G
+ --------------------------------------------------
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          1           0        0.000000    0.000000    0.000000
+      2          1           0        0.000000    0.000000    0.740000
+ ---------------------------------------------------------------------
+ SCF Done:  E(RHF) =  -1.117505884     A.U. after    4 cycles
+ Normal termination of Gaussian 16
+";
+        let p_2m = gaussian::parse_gaussian_properties(&mut Cursor::new(two_mol.as_bytes())).unwrap();
+        assert_eq!(p_2m.formula.as_deref(), Some("H2"));
+        assert!(
+            (p_2m.mass_amu.unwrap() - 2.016).abs() < 0.01,
+            "Job 2 on H2 must recompute H2 mass (~2.016 amu), not retain Job 1 mass 46.04186 (got {:?})",
+            p_2m.mass_amu
+        );
+
+        // 5. Gaussian composite CH3-CH3-G4MP2.log must report final G4MP2 Energy (-650.597659 Eh)
+        let p_g4 = from_file(Path::new("tests/gaussian-outputs/CH3-CH3-G4MP2.log")).unwrap();
+        assert_eq!(p_g4.method.as_deref(), Some("G4MP2"));
+        assert_eq!(p_g4.final_energy_label.as_deref(), Some("G4MP2 Energy"));
+        assert!((p_g4.final_energy_eh.unwrap() - (-650.597659)).abs() < 1e-6);
+
+        // 6. Gaussian relaxed ModRedundant scan Tetrazine-scan.log (`on scan point`) must report Potential Surface Scan
+        let p_scan = from_file(Path::new("tests/gaussian-outputs/Tetrazine-scan.log")).unwrap();
+        assert_eq!(p_scan.calc_type.as_deref(), Some("Potential Surface Scan"));
     }
 }

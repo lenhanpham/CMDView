@@ -3,7 +3,9 @@
 use super::{pack_memory_frames, CalcKind, OptConvStep, Program, StepMeta, Trajectory};
 use crate::chem::grid::BOHR_TO_ANG;
 use crate::io::text::{parse_f64, read_lossy_line};
-use crate::io::volumetric::molden::{header_has_unit_token, parse_molden_atom_token};
+use crate::io::volumetric::molden::{
+    header_has_unit_token, is_molden_dummy_token, parse_molden_atom_token,
+};
 use std::io::BufRead;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,12 +141,9 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
                         complete = false;
                         break;
                     }
-                    let (Some(s), Some(x), Some(y), Some(zc)) = (
-                        parse_molden_atom_token(w[0]),
-                        parse_f64(w[1]),
-                        parse_f64(w[2]),
-                        parse_f64(w[3]),
-                    ) else {
+                    let (Some(x), Some(y), Some(zc)) =
+                        (parse_f64(w[1]), parse_f64(w[2]), parse_f64(w[3]))
+                    else {
                         complete = false;
                         break;
                     };
@@ -153,10 +152,15 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
                         complete = false;
                         break;
                     }
-                    syms.push(s);
-                    pts.push(p);
+                    if let Some(s) = parse_molden_atom_token(w[0]) {
+                        syms.push(s);
+                        pts.push(p);
+                    } else if !is_molden_dummy_token(w[0]) {
+                        complete = false;
+                        break;
+                    }
                 }
-                if complete && pts.len() == natom {
+                if complete && !pts.is_empty() {
                     raw_frames.push((orig_idx, syms, pts, comment_energy));
                 } else if li >= lines.len() || !lines[li].trim().starts_with('[') {
                     sec = Sec::None;
@@ -170,7 +174,8 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
         return None;
     }
     let first_natom = raw_frames[0].2.len();
-    raw_frames.retain(|(_, s, p, _)| s.len() == first_natom && p.len() == first_natom);
+    let first_syms = raw_frames[0].1.clone();
+    raw_frames.retain(|(_, s, p, _)| s == &first_syms && p.len() == first_natom);
     if raw_frames.len() < 2 {
         return None;
     }
