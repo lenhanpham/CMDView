@@ -83,6 +83,8 @@ impl App {
                         let nbf = wf.nbf;
                         let homo = wf.alpha_homo_index();
                         let unrestricted = wf.unrestricted;
+                        self.surf_win.active_input = None;
+                        self.surf_win.drag = None;
                         self.fields.set_wavefunction(wf);
                         self.view.props_avail = None;
                         self.surf_win.tab = super::SurfaceTab::Orbitals;

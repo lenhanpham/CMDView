@@ -889,12 +889,21 @@ impl App {
             self.message = msg.into();
             return;
         }
-        let grid = grid.clone();
         let hint = self.mol.source_path.clone();
         let Some(path) = self.pick_save_dialog_path(export::SaveDialog::Cube, hint.as_deref()) else {
             return;
         };
-        let msg = match export::save_cube(&path, &self.mol.atoms, self.mol.origin, &grid) {
+        let Some(grid) = self.fields.grids.get(field_idx) else {
+            return;
+        };
+        if !self.fields.is_grid_current(grid) {
+            let msg = "Selected field belongs to a previous wavefunction; recompute before exporting Cube";
+            let title = self.surface_window_title();
+            self.surf_win.win.set_title(&format!("{title} | {msg}"));
+            self.message = msg.into();
+            return;
+        }
+        let msg = match export::save_cube(&path, &self.mol.atoms, self.mol.origin, grid) {
             Ok(()) => format!("Exported Cube: {}", path.display()),
             Err(e) => e,
         };

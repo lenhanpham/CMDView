@@ -26,7 +26,9 @@ const MAX_GBW_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_GBW_ATOMS: usize = 8_192;
 const MAX_GBW_SHELLS: usize = 4_096;
 const MAX_GBW_BASIS_FUNCTIONS: usize = 4_096;
+const MAX_GBW_ORBITALS: usize = 2 * MAX_GBW_BASIS_FUNCTIONS;
 const MAX_GBW_ORBITAL_FLOATS: usize = 16 * 1024 * 1024;
+const MAX_GBW_DECODED_BYTES: usize = 96 * 1024 * 1024;
 const MAX_GBW_CALIBRATION_WORK: u64 = 400_000_000;
 /// Total non-zero Cartesian monomial terms summed across the `2l + 1` real solid harmonics (`l = 0..=6`).
 const SPH_CART_TERM_COUNT: [u64; 7] = [1, 3, 8, 17, 29, 45, 72];
@@ -594,9 +596,35 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
     let total_mo_floats = total_mos
         .checked_mul(n_ao)
         .ok_or_else(|| GbwError::Corrupt("orbital coefficient count overflow".into()))?;
-    if total_mo_floats > MAX_GBW_ORBITAL_FLOATS {
+    if total_mos > MAX_GBW_ORBITALS {
         return Err(GbwError::LimitExceeded(format!(
-            "decoded orbital matrix ({total_mos} MOs x {n_ao} AOs) exceeds memory budget"
+            "orbital count ({total_mos}) exceeds maximum ({MAX_GBW_ORBITALS})"
+        )));
+    }
+    const PER_VEC_OVERHEAD_BYTES: usize = 32;
+    let orbital_records_bytes = total_mos
+        .checked_mul(std::mem::size_of::<Orbital>())
+        .ok_or_else(|| GbwError::Corrupt("orbital record byte size overflow".into()))?;
+    let per_mo_alloc_bytes = n_ao
+        .checked_mul(std::mem::size_of::<f64>())
+        .and_then(|b| b.checked_add(PER_VEC_OVERHEAD_BYTES))
+        .and_then(|per_mo| total_mos.checked_mul(per_mo))
+        .ok_or_else(|| GbwError::Corrupt("per-orbital allocation size overflow".into()))?;
+    let spin_scratch_bytes = mat_bytes
+        .checked_add(
+            n_mo.checked_mul(2 * std::mem::size_of::<f64>())
+                .ok_or_else(|| GbwError::Corrupt("orbital vector scratch overflow".into()))?,
+        )
+        .ok_or_else(|| GbwError::Corrupt("per-spin scratch size overflow".into()))?;
+    let total_decoded_bytes = orbital_records_bytes
+        .checked_add(per_mo_alloc_bytes)
+        .and_then(|b| b.checked_add(spin_scratch_bytes))
+        .ok_or_else(|| GbwError::Corrupt("decoded orbital memory overflow".into()))?;
+    if total_decoded_bytes > MAX_GBW_DECODED_BYTES || total_mo_floats > MAX_GBW_ORBITAL_FLOATS {
+        return Err(GbwError::LimitExceeded(format!(
+            "decoded orbital allocations ({total_mos} MOs x {n_ao} AOs, {} MiB) exceed {} MiB memory budget",
+            total_decoded_bytes.div_ceil(1024 * 1024),
+            MAX_GBW_DECODED_BYTES / (1024 * 1024)
         )));
     }
 
@@ -1778,5 +1806,90 @@ mod tests {
         }];
         let s_err = max_orthonormality_error(&spread_s_shells, &s_mos, Spin::Alpha, 12);
         assert!(s_err < 1e-12, "streaming max_orthonormality_error on 5,000 AOs = {s_err}");
+    }
+
+    #[test]
+    fn gbw_bounds_orbital_record_count_and_decoded_bytes_under_256_mib() {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("CMDVIEW_GBW_MO_REC_256M_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("ulimit -v 262144 && exec \"$1\" --exact io::volumetric::gbw::tests::gbw_bounds_orbital_record_count_and_decoded_bytes_under_256_mib --nocapture")
+                .arg("sh")
+                .arg(&exe)
+                .env("CMDVIEW_GBW_MO_REC_256M_CHILD", "1")
+                .status()
+                .expect("spawn 256 MiB bounded child");
+            assert!(
+                status.success(),
+                "256 MiB bounded GBW orbital-record child aborted or failed: {status}"
+            );
+            return;
+        }
+
+        // Helper building a raw v2 (0x2494f) 1-atom, 1-s-shell (n_ao = 1) checkpoint of `n_mo` MOs
+        // directly into a single flat buffer (`824 + 32 * n_mo` bytes).
+        let build_v2_1ao = |n_mo: usize| -> Vec<u8> {
+            let total_len = 824 + 32 * n_mo;
+            let mut buf = vec![0u8; total_len];
+            buf[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
+            buf[0x08..0x10].copy_from_slice(&0x2494f_u64.to_le_bytes());
+            let basis_off = 0x80_usize;
+            let geom_off = basis_off + 624;
+            let mo_off = geom_off + 60;
+            buf[0x20..0x28].copy_from_slice(&(geom_off as u64).to_le_bytes());
+            buf[0x28..0x30].copy_from_slice(&(basis_off as u64).to_le_bytes());
+            buf[0x30..0x38].copy_from_slice(&(mo_off as u64).to_le_bytes());
+
+            // Basis: 1 atom, 1 s-shell (l=0, first_ao=0, n_prim=1, exp=1.0, coef=1.0)
+            buf[basis_off..basis_off + 4].copy_from_slice(&6_i32.to_le_bytes());
+            buf[basis_off + 4..basis_off + 8].copy_from_slice(&1_i32.to_le_bytes());
+            buf[basis_off + 8..basis_off + 12].copy_from_slice(&0_i32.to_le_bytes());
+            buf[basis_off + 12..basis_off + 16].copy_from_slice(&1_i32.to_le_bytes());
+            let sh = basis_off + 16;
+            buf[sh + 8..sh + 12].copy_from_slice(&1_i32.to_le_bytes()); // n_prim = 1
+            buf[sh + 16..sh + 24].copy_from_slice(&1.0_f64.to_le_bytes()); // exp
+            buf[sh + 16 + 37 * 8..sh + 24 + 37 * 8].copy_from_slice(&1.0_f64.to_le_bytes()); // coef
+
+            // Geometry: 1 H atom (Z=1, charge=1.0, mass=1.008)
+            buf[geom_off..geom_off + 4].copy_from_slice(&1_i32.to_le_bytes());
+            let ar = geom_off + 4;
+            buf[ar + 24..ar + 32].copy_from_slice(&1.0_f64.to_le_bytes());
+            buf[ar + 40..ar + 48].copy_from_slice(&1.008_f64.to_le_bytes());
+            buf[ar + 48..ar + 52].copy_from_slice(&1_i32.to_le_bytes());
+
+            // MO header: n_spin = 1, n_mo
+            buf[mo_off..mo_off + 4].copy_from_slice(&1_i32.to_le_bytes());
+            buf[mo_off + 4..mo_off + 8].copy_from_slice(&(n_mo as i32).to_le_bytes());
+            if n_mo >= 1 {
+                buf[mo_off + 12..mo_off + 20].copy_from_slice(&1.0_f64.to_le_bytes());
+                let occ_off = mo_off + 12 + n_mo * 8;
+                buf[occ_off..occ_off + 8].copy_from_slice(&2.0_f64.to_le_bytes());
+            }
+            buf
+        };
+
+        // 1. One-MO control parses cleanly.
+        let ctrl = build_v2_1ao(1);
+        let wf = parse_gbw_bytes(&ctrl).expect("1-AO 1-MO control must parse");
+        assert_eq!(wf.nbf, 1);
+        assert_eq!(wf.orbitals.len(), 1);
+
+        // 2. 64,000,824-byte v2 file with n_ao = 1 and n_mo = 2,000,000 must return
+        // GbwError::LimitExceeded before reserving 160 MB of Orbital records + decoded vectors.
+        let many_mos = build_v2_1ao(2_000_000);
+        assert_eq!(many_mos.len(), 64_000_824);
+        assert!(
+            matches!(parse_gbw_bytes(&many_mos), Err(GbwError::LimitExceeded(_))),
+            "n_ao=1, n_mo=2_000_000 must return GbwError::LimitExceeded instead of OOM-aborting"
+        );
+        assert!(
+            matches!(
+                parse_gbw_structure_bytes(&many_mos),
+                Err(GbwError::LimitExceeded(_))
+            ),
+            "geometry-only decoder must also enforce orbital record bounds"
+        );
     }
 }

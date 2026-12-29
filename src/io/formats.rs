@@ -311,11 +311,16 @@ pub(crate) fn supported_formats_label() -> String {
 }
 
 fn existing_file_is_gaussian_input(path: &Path) -> bool {
-    use std::io::BufRead as _;
     let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
-    let mut reader = BufReader::with_capacity(8 * 1024, file);
+    reader_is_gaussian_input(file)
+}
+
+fn reader_is_gaussian_input<R: std::io::Read>(file: R) -> bool {
+    use std::io::BufRead as _;
+    const MAX_PEEK_BYTES: usize = 64 * 1024;
+    let mut reader = BufReader::with_capacity(8 * 1024, file.take((MAX_PEEK_BYTES + 1) as u64));
     let mut raw = Vec::with_capacity(256);
     let mut total_bytes = 0usize;
     for _ in 0..256 {
@@ -327,7 +332,7 @@ fn existing_file_is_gaussian_input(path: &Path) -> bool {
             return false;
         }
         total_bytes += n;
-        if total_bytes > 64 * 1024 {
+        if total_bytes > MAX_PEEK_BYTES {
             return false;
         }
         let s = String::from_utf8_lossy(&raw);
@@ -480,4 +485,65 @@ pub(super) fn atom(name: &str, x: &str, y: &str, z: &str) -> Option<Atom> {
 
 pub(super) fn words(l: &str) -> Vec<&str> {
     l.split_whitespace().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Infinite newline-free `Read` source that panics if the caller reads past `hard_cap` bytes.
+    struct BoundedProbeReader {
+        prefix: &'static [u8],
+        pos: usize,
+        hard_cap: usize,
+    }
+
+    impl std::io::Read for BoundedProbeReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                self.pos <= self.hard_cap,
+                "reader_is_gaussian_input read past byte limit ({} > {})",
+                self.pos,
+                self.hard_cap
+            );
+            if out.is_empty() {
+                return Ok(0);
+            }
+            for slot in out.iter_mut() {
+                *slot = if self.pos < self.prefix.len() {
+                    self.prefix[self.pos]
+                } else {
+                    b'A' // non-newline filler
+                };
+                self.pos += 1;
+                assert!(
+                    self.pos <= self.hard_cap,
+                    "reader_is_gaussian_input read past byte limit ({} > {})",
+                    self.pos,
+                    self.hard_cap
+                );
+            }
+            Ok(out.len())
+        }
+    }
+
+    #[test]
+    fn molden_inp_format_detection_bounds_bytes_before_read_until() {
+        // 1. Short Gaussian header succeeds quickly.
+        assert!(reader_is_gaussian_input(std::io::Cursor::new(
+            b"%chk=job.chk\n# opt hf/sto-3g\n\ntitle\n\n0 1\nH 0 0 0\n"
+        )));
+
+        // 2. Newline-free stream (even one starting with `# opt `) must stop at 64 KiB + 1 byte
+        // and reject rather than reading/allocating an arbitrarily large line.
+        let probe = BoundedProbeReader {
+            prefix: b"# opt hf/sto-3g ",
+            pos: 0,
+            hard_cap: 64 * 1024 + 1,
+        };
+        assert!(
+            !reader_is_gaussian_input(probe),
+            "oversized newline-free *.molden.inp header must be rejected within 64 KiB + 1 byte"
+        );
+    }
 }

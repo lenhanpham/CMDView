@@ -3100,3 +3100,135 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn attaching_wavefunction_cancels_pending_surface_edit_before_retiring_surface() {
+    use crate::app::{SurfaceDrag, SurfaceTextField};
+    use crate::chem::orbital_eval::GridQuality;
+    use crate::ui::TextInput;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use winit::keyboard::{Key, NamedKey};
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_attach_edit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut app = App::new();
+    app.fields.grid_quality = GridQuality::Coarse;
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    assert!(app.fields.request_orbital(4, false, app.mol.origin));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.fields.active_job.is_some() {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for orbital job");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.fields.surfaces.len(), 1);
+
+    // Attach an external .cube grid and create a second surface for it with a known custom isovalue.
+    let ext_cube = tmp_dir.join("external_surviving.cube");
+    crate::io::export::save_cube(&ext_cube, &app.mol.atoms, app.mol.origin, &app.fields.grids[0])
+        .unwrap();
+    app.open(&ext_cube);
+    let ext_surf_idx = app
+        .fields
+        .create_surface_for_field(1, app.mol.origin)
+        .expect("create external surface");
+    app.fields.surfaces[ext_surf_idx].iso = 0.042;
+    app.fields.rebuild_surface(ext_surf_idx, app.mol.origin);
+    assert_eq!(app.fields.surfaces.len(), 2);
+
+    // Select computed surface 0 and begin an isovalue text edit + slider drag on it.
+    app.fields.selected_surface = Some(0);
+    app.surf_win.active_input = Some((
+        SurfaceTextField::Iso,
+        TextInput::new_selected("0.1234".into(), true, 12),
+    ));
+    app.surf_win.drag = Some(SurfaceDrag::Iso);
+
+    // Attach a matching wavefunction: computed surface 0 is retired and external surface becomes selected.
+    app.open(Path::new("tests/Orca_7/raman-orca_uhf.gbw"));
+    assert_eq!(app.fields.surfaces.len(), 1, "only external surface should survive");
+    assert!(
+        app.surf_win.active_input.is_none() && app.surf_win.drag.is_none(),
+        "attaching a wavefunction must cancel pending surface edits/drags before retiring surfaces"
+    );
+
+    // Pressing Enter or releasing mouse afterwards must not mutate the surviving external surface.
+    let _ = app.handle_surface_input_key(&Key::Named(NamedKey::Enter));
+    let _ = app.surface_mouse_up();
+    assert!(
+        (app.fields.surfaces[0].iso - 0.042).abs() < 1e-6,
+        "surviving external surface iso must remain 0.042, got {}",
+        app.fields.surfaces[0].iso
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn export_active_cube_borrows_grid_without_cloning_voxel_buffer() {
+    use crate::chem::{
+        Atom,
+        grid::{FieldKind, ScalarGrid},
+    };
+    use std::path::PathBuf;
+
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("CMDVIEW_CUBE_NOCLONE_256M_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -v 262144 && exec \"$1\" --exact app::tests::surface_tests::export_active_cube_borrows_grid_without_cloning_voxel_buffer --nocapture")
+            .arg("sh")
+            .arg(&exe)
+            .env("CMDVIEW_CUBE_NOCLONE_256M_CHILD", "1")
+            .status()
+            .expect("spawn 256 MiB bounded child");
+        assert!(
+            status.success(),
+            "export_active_cube cloned the voxel buffer and exceeded 256 MiB: {status}"
+        );
+        return;
+    }
+
+    let mut app = App::new();
+    app.mol.atoms.push(Atom {
+        s: "H".into(),
+        p: [0.0, 0.0, 0.0],
+    });
+    // 256 x 256 x 384 f32 grid = 96 MiB: fits once under 256 MiB RLIMIT_AS, but cloning it before
+    // or across the save dialog would allocate a second 96 MiB buffer and abort.
+    let dims = [256usize, 256, 384];
+    let large_grid = ScalarGrid {
+        origin: [0.0; 3],
+        axes: [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+        dims,
+        data: vec![0.0_f32; dims[0] * dims[1] * dims[2]],
+        kind: FieldKind::Density,
+        label: "Large Grid".into(),
+        periodic: false,
+        native_ev: false,
+        wf_gen: None,
+        min_val: 0.0,
+        max_val: 0.0,
+    };
+    app.fields.grids.push(large_grid);
+    app.fields.selected_field = Some(0);
+
+    // 1. User cancels the save dialog (`test_next_save_path == None`): zero voxel clone.
+    app.dialogs.test_next_save_path = None;
+    app.export_active_cube();
+
+    // 2. Dialog returns a path and reaches `export::save_cube(..., grid)` by borrow: zero voxel clone.
+    app.dialogs.test_next_save_path = Some(PathBuf::from("probe.unsupported_ext"));
+    app.export_active_cube();
+    assert!(
+        app.message.contains("Unsupported volumetric export format"),
+        "expected save_cube extension check after borrowing grid, got: {}",
+        app.message
+    );
+}
