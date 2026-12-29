@@ -37,6 +37,12 @@ pub(crate) fn parse_molden_atom_token(tok: &str) -> Option<String> {
 }
 
 pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
+    parse_molden_fallback_atoms_with_indices(text).map(|(atoms, _, _)| atoms)
+}
+
+pub(crate) fn parse_molden_fallback_atoms_with_indices(
+    text: &str,
+) -> Option<(Vec<Atom>, Vec<usize>, usize)> {
     #[derive(Clone, Copy, PartialEq)]
     enum FallbackSec {
         None,
@@ -47,8 +53,12 @@ pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
 
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut atoms_sec: Vec<Atom> = Vec::new();
+    let mut atoms_keep: Vec<usize> = Vec::new();
+    let mut atoms_raw_rows = 0usize;
     let mut last_geo_frame: Option<Vec<Atom>> = None;
     let mut fr_atoms: Vec<Atom> = Vec::new();
+    let mut fr_keep: Vec<usize> = Vec::new();
+    let mut fr_raw_rows = 0usize;
     let mut sec = FallbackSec::None;
     let mut li = 0usize;
 
@@ -66,6 +76,9 @@ pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
                 } else {
                     1.0
                 };
+                atoms_sec.clear();
+                atoms_keep.clear();
+                atoms_raw_rows = 0;
                 sec = FallbackSec::Atoms(scale);
             } else if lower.starts_with("[geometries]") {
                 let scale = if header_has_unit_token(trimmed, &["au", "bohr"]) {
@@ -83,6 +96,9 @@ pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
                 } else {
                     BOHR_TO_ANG
                 };
+                fr_atoms.clear();
+                fr_keep.clear();
+                fr_raw_rows = 0;
                 sec = FallbackSec::FrCoord(scale);
             } else {
                 sec = FallbackSec::None;
@@ -93,35 +109,43 @@ pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
         match sec {
             FallbackSec::Atoms(scale) => {
                 let w: Vec<&str> = trimmed.split_whitespace().collect();
-                if w.len() >= 6 {
-                    if w[2].parse::<i32>().is_ok_and(|z| z <= 0) {
-                        continue;
-                    }
-                    let sym = parse_molden_atom_token(w[2])
-                        .or_else(|| parse_molden_atom_token(w[0]));
-                    if let (Some(s), Some(x), Some(y), Some(zc)) = (
-                        sym,
+                if w.len() >= 6
+                    && let (Some(x), Some(y), Some(zc)) = (
                         parse_f64_molden(w[3]),
                         parse_f64_molden(w[4]),
                         parse_f64_molden(w[5]),
-                    ) {
+                    )
+                {
+                    let raw_idx = atoms_raw_rows;
+                    atoms_raw_rows += 1;
+                    if w[2].parse::<i32>().is_ok_and(|z| z <= 0) {
+                        continue;
+                    }
+                    if let Some(s) = parse_molden_atom_token(w[2])
+                        .or_else(|| parse_molden_atom_token(w[0]))
+                    {
                         atoms_sec.push(Atom {
                             s,
                             p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
                         });
+                        atoms_keep.push(raw_idx);
                     }
                 } else if w.len() >= 4
-                    && let (Some(s), Some(x), Some(y), Some(zc)) = (
-                        parse_molden_atom_token(w[0]),
+                    && let (Some(x), Some(y), Some(zc)) = (
                         parse_f64_molden(w[1]),
                         parse_f64_molden(w[2]),
                         parse_f64_molden(w[3]),
                     )
                 {
-                    atoms_sec.push(Atom {
-                        s,
-                        p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
-                    });
+                    let raw_idx = atoms_raw_rows;
+                    atoms_raw_rows += 1;
+                    if let Some(s) = parse_molden_atom_token(w[0]) {
+                        atoms_sec.push(Atom {
+                            s,
+                            p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
+                        });
+                        atoms_keep.push(raw_idx);
+                    }
                 }
             }
             FallbackSec::Geometries(scale) => {
@@ -138,6 +162,11 @@ pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
                     continue;
                 }
                 li += 1; // consume XYZ comment/energy line
+                let remaining = lines.len().saturating_sub(li);
+                if natom > remaining {
+                    sec = FallbackSec::None;
+                    continue;
+                }
                 let mut frame = Vec::with_capacity(natom);
                 let mut complete = true;
                 for _ in 0..natom {
@@ -179,17 +208,21 @@ pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
             FallbackSec::FrCoord(scale) => {
                 let w: Vec<&str> = trimmed.split_whitespace().collect();
                 if w.len() >= 4
-                    && let (Some(s), Some(x), Some(y), Some(zc)) = (
-                        parse_molden_atom_token(w[0]),
+                    && let (Some(x), Some(y), Some(zc)) = (
                         parse_f64_molden(w[1]),
                         parse_f64_molden(w[2]),
                         parse_f64_molden(w[3]),
                     )
                 {
-                    fr_atoms.push(Atom {
-                        s,
-                        p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
-                    });
+                    let raw_idx = fr_raw_rows;
+                    fr_raw_rows += 1;
+                    if let Some(s) = parse_molden_atom_token(w[0]) {
+                        fr_atoms.push(Atom {
+                            s,
+                            p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
+                        });
+                        fr_keep.push(raw_idx);
+                    }
                 }
             }
             FallbackSec::None => {}
@@ -197,11 +230,12 @@ pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
     }
 
     if !atoms_sec.is_empty() {
-        Some(atoms_sec)
+        Some((atoms_sec, atoms_keep, atoms_raw_rows))
     } else if let Some(last) = last_geo_frame {
-        Some(last)
+        let n = last.len();
+        Some((last, (0..n).collect(), n))
     } else if !fr_atoms.is_empty() {
-        Some(fr_atoms)
+        Some((fr_atoms, fr_keep, fr_raw_rows))
     } else {
         None
     }
@@ -408,8 +442,9 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                         continue;
                     };
                     let np: usize = w.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let mut exps = Vec::with_capacity(np);
-                    let mut c1 = Vec::with_capacity(np);
+                    let cap = np.min(lines.len().saturating_sub(li));
+                    let mut exps = Vec::with_capacity(cap);
+                    let mut c1 = Vec::with_capacity(cap);
                     let mut c2 = Vec::new();
                     for _ in 0..np {
                         while li < lines.len() && lines[li].trim().is_empty() {

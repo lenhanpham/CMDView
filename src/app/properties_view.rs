@@ -73,19 +73,39 @@ impl App {
             .analysis_path
             .as_deref()
             .or(self.mol.source_path.as_deref());
-        let parse_path = if properties::has_metadata_fast(primary, false) {
-            primary
-        } else {
-            self.props_win.attached_wf_path.as_deref()
-        };
-        let mut props = parse_path
-            .and_then(properties::from_file)
-            .unwrap_or_default();
-        props.enrich_from_molecule_and_wavefunction(
+        let attached = self.props_win.attached_wf_path.as_deref();
+        let primary_props = primary.and_then(properties::from_file);
+        let attached_props = attached
+            .filter(|ap| Some(*ap) != primary)
+            .and_then(properties::from_file);
+        let used_primary = primary_props.is_some();
+        let mut props = primary_props.or(attached_props.clone()).unwrap_or_default();
+        let has_distinct_attached =
+            attached.is_some_and(|ap| Some(ap) != primary) && self.fields.wavefunction.is_some();
+        let replace_wf_metadata = used_primary && has_distinct_attached;
+        props.enrich_from_molecule_and_wavefunction_ex(
             &self.mol.atoms,
             self.fields.wavefunction.as_deref(),
             self.props_win.wf_format_id.as_deref(),
+            replace_wf_metadata,
         );
+        if replace_wf_metadata
+            && attached_props
+                .as_ref()
+                .is_some_and(|ap| ap.non_canonical_orbitals)
+        {
+            props.non_canonical_orbitals = true;
+            props.homo_eh = None;
+            props.lumo_eh = None;
+            props.beta_homo_eh = None;
+            props.beta_lumo_eh = None;
+        }
+        if has_distinct_attached {
+            props.wavefunction_source = attached
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
+        }
         if !props.has_meaningful_data() {
             self.props_win.data = None;
             return false;
@@ -114,9 +134,15 @@ impl App {
         true
     }
 
+    pub(crate) fn close_properties_window(&mut self) {
+        self.props_win.want = false;
+        self.props_win.scrollbar = crate::ui::ScrollbarState::default();
+        self.props_win.hover_row = None;
+    }
+
     pub(crate) fn toggle_properties_window(&mut self) {
         if self.props_win.want {
-            self.props_win.want = false;
+            self.close_properties_window();
             return;
         }
         if self.props_win.data.is_some() || self.refresh_properties_data() {
@@ -565,12 +591,12 @@ impl App {
                 let had_tip = self.props_win.win.tooltip.active_row().is_some();
                 self.props_win.win.tooltip.clear();
                 if !had_focus && !had_tip {
-                    self.props_win.want = false;
+                    self.close_properties_window();
                 }
                 true
             }
             Key::Character("p" | "P") => {
-                self.props_win.want = false;
+                self.close_properties_window();
                 true
             }
             _ => false,
@@ -586,15 +612,26 @@ impl App {
         let header_h = px(66, scale);
         canvas.rect(0, 0, w, header_h, 0xf8fafc, 0xe2e8f0, 1.0);
 
-        let fname = self
+        let primary_fname = self
             .mol
             .analysis_path
             .as_deref()
             .or(self.mol.source_path.as_deref())
-            .or(self.props_win.attached_wf_path.as_deref())
             .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("Current Molecule");
+            .and_then(|s| s.to_str());
+        let attached_fname = self
+            .props_win
+            .attached_wf_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+        let fname_buf = match (primary_fname, attached_fname) {
+            (Some(pf), Some(af)) if pf != af => format!("{pf} + {af}"),
+            (Some(pf), _) => pf.to_string(),
+            (None, Some(af)) => af.to_string(),
+            (None, None) => "Current Molecule".to_string(),
+        };
+        let fname = fname_buf.as_str();
         let subtitle = match self.props_win.data.as_ref() {
             Some(d) => match (&d.program, &d.formula) {
                 (Some(p), Some(f)) => format!("{fname}  •  {p}  •  {f}"),

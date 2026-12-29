@@ -657,13 +657,19 @@ pub(super) fn parse_orca_properties<R: BufRead>(reader: &mut R) -> Option<Molecu
             if trimmed == "NORMAL MODES" || trimmed.starts_with("THERMOCHEMISTRY AT") {
                 in_vib_freqs = false;
                 props.thermo.imag_modes = Some(vib_imag_count);
-            } else if trimmed.ends_with("cm**-1")
-                && let Some((_, rhs)) = trimmed.split_once(':')
-                && let Some(f) = rhs.split_whitespace().next().and_then(parse_f64)
-                && f < -0.05
+            } else if let Some((idx_s, rhs)) = trimmed.split_once(':')
+                && idx_s.trim().parse::<usize>().is_ok()
             {
-                vib_imag_count += 1;
-                props.thermo.imag_modes = Some(vib_imag_count);
+                let mut toks = rhs.split_whitespace();
+                if let (Some(val_tok), Some(unit_tok)) = (toks.next(), toks.next())
+                    && unit_tok.eq_ignore_ascii_case("cm**-1")
+                    && let Some(f) = parse_f64(val_tok)
+                {
+                    if f < -0.05 {
+                        vib_imag_count += 1;
+                    }
+                    props.thermo.imag_modes = Some(vib_imag_count);
+                }
             }
         }
 

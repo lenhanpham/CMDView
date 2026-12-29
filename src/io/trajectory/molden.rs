@@ -36,8 +36,9 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
     let mut max_steps: Vec<f64> = Vec::new();
     let mut rms_steps: Vec<f64> = Vec::new();
 
-    type RawMoldenFrame = (Vec<String>, Vec<[f32; 3]>, Option<f64>);
+    type RawMoldenFrame = (usize, Vec<String>, Vec<[f32; 3]>, Option<f64>);
     let mut raw_frames: Vec<RawMoldenFrame> = Vec::new();
+    let mut next_frame_idx = 0usize;
     let mut sec = Sec::None;
     let mut li = 0usize;
 
@@ -108,6 +109,11 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
                     .and_then(parse_f64);
                 li += 1;
 
+                let remaining = lines.len().saturating_sub(li);
+                if natom > remaining {
+                    sec = Sec::None;
+                    continue;
+                }
                 let mut syms = Vec::with_capacity(natom);
                 let mut pts = Vec::with_capacity(natom);
                 let mut complete = true;
@@ -140,7 +146,9 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
                     pts.push([(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32]);
                 }
                 if complete && pts.len() == natom {
-                    raw_frames.push((syms, pts, comment_energy));
+                    let orig_idx = next_frame_idx;
+                    next_frame_idx += 1;
+                    raw_frames.push((orig_idx, syms, pts, comment_energy));
                 } else if li >= lines.len() || !lines[li].trim().starts_with('[') {
                     sec = Sec::None;
                 }
@@ -152,15 +160,20 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
     if raw_frames.len() < 2 {
         return None;
     }
-    let first_natom = raw_frames[0].1.len();
-    raw_frames.retain(|(s, p, _)| s.len() == first_natom && p.len() == first_natom);
+    let first_natom = raw_frames[0].2.len();
+    raw_frames.retain(|(_, s, p, _)| s.len() == first_natom && p.len() == first_natom);
     if raw_frames.len() < 2 {
         return None;
     }
 
-    let n = raw_frames.len();
-    let use_geoconv_energy = energies.len() >= n;
-    let use_comment_energy = !use_geoconv_energy && raw_frames.iter().all(|(_, _, ce)| ce.is_some());
+    let max_orig_idx = raw_frames
+        .iter()
+        .map(|&(idx, _, _, _)| idx)
+        .max()
+        .unwrap_or(0);
+    let use_geoconv_energy = energies.len() > max_orig_idx;
+    let use_comment_energy =
+        !use_geoconv_energy && raw_frames.iter().all(|(_, _, _, ce)| ce.is_some());
     let has_energy = use_geoconv_energy || use_comment_energy;
 
     let has_conv = !max_forces.is_empty()
@@ -168,12 +181,13 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
         || !max_steps.is_empty()
         || !rms_steps.is_empty();
     let conv: Vec<OptConvStep> = if has_conv {
-        (0..n)
-            .map(|i| OptConvStep {
-                max_force: max_forces.get(i).copied(),
-                rms_force: rms_forces.get(i).copied(),
-                max_step: max_steps.get(i).copied(),
-                rms_step: rms_steps.get(i).copied(),
+        raw_frames
+            .iter()
+            .map(|&(orig_idx, _, _, _)| OptConvStep {
+                max_force: max_forces.get(orig_idx).copied(),
+                rms_force: rms_forces.get(orig_idx).copied(),
+                max_step: max_steps.get(orig_idx).copied(),
+                rms_step: rms_steps.get(orig_idx).copied(),
             })
             .collect()
     } else {
@@ -182,10 +196,9 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
 
     let frames: Vec<(StepMeta, Vec<String>, Vec<[f32; 3]>)> = raw_frames
         .into_iter()
-        .enumerate()
-        .map(|(i, (syms, pts, ce))| {
+        .map(|(orig_idx, syms, pts, ce)| {
             let energy_eh = if use_geoconv_energy {
-                energies[i]
+                energies[orig_idx]
             } else if use_comment_energy {
                 ce.unwrap_or(0.0)
             } else {
@@ -193,8 +206,8 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
             };
             (
                 StepMeta {
-                    step: (i + 1) as i32,
-                    x_val: (i + 1) as f64,
+                    step: (orig_idx + 1) as i32,
+                    x_val: (orig_idx + 1) as f64,
                     energy_eh,
                     label: None,
                 },

@@ -8,7 +8,7 @@ impl App {
     pub(super) fn handle_props_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.props_win.want = false;
+                self.close_properties_window();
             }
             WindowEvent::RedrawRequested => return self.draw_properties(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {

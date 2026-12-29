@@ -305,16 +305,33 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
                         break;
                     }
                     let peek_w: Vec<&str> = lines[li].split_whitespace().collect();
-                    let block_natom = if peek_w.len() == 1
-                        && let Ok(n) = peek_w[0].parse::<usize>()
-                        && n > 0
-                    {
+                    let is_count_line = peek_w.len() == 1
+                        && !peek_w[0].starts_with('[')
+                        && !peek_w[0].eq_ignore_ascii_case("point");
+                    let block_natom = if is_count_line {
+                        let Ok(n) = peek_w[0].parse::<usize>() else {
+                            return None;
+                        };
+                        if expected_natom == 0 || n != expected_natom {
+                            return None;
+                        }
                         li += 1;
                         n
                     } else {
                         expected_natom
                     };
                     if block_natom == 0 {
+                        continue;
+                    }
+                    let avail_rows = lines[li..]
+                        .iter()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(block_natom)
+                        .count();
+                    if avail_rows < block_natom {
+                        if force_blocks_raw.is_empty() {
+                            return None;
+                        }
                         continue;
                     }
                     let mut rows = Vec::with_capacity(block_natom);
@@ -493,12 +510,19 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
         props.nuclear_repulsion_eh = Some(en);
     }
 
-    // Dipole moment from Molpro variables (`_DM*` if non-zero, else `_DM*_SCF`, in a.u. -> Debye)
+    // Dipole moment from Molpro variables (`_DM*` if non-zero, else `_DM*_SCF` if non-zero,
+    // else preserve explicit zero dipole vector, in a.u. -> Debye)
     let pick_dm = match (dmx, dmy, dmz) {
         (Some(x), Some(y), Some(z)) if (x * x + y * y + z * z) > 1e-24 => Some([x, y, z]),
         _ => match (dmx_scf, dmy_scf, dmz_scf) {
             (Some(x), Some(y), Some(z)) if (x * x + y * y + z * z) > 1e-24 => Some([x, y, z]),
-            _ => None,
+            _ => match (dmx, dmy, dmz) {
+                (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                _ => match (dmx_scf, dmy_scf, dmz_scf) {
+                    (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                    _ => None,
+                },
+            },
         },
     };
     if let Some([ax, ay, az]) = pick_dm {

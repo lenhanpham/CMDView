@@ -571,3 +571,82 @@ fn molden_vibrations_parse_openmolcas_and_molpro_with_bohr_fr_coord_and_zero_mod
     app.select_vib_mode(3);
     assert!(app.message.contains("2012.94 cm-1"));
 }
+
+#[test]
+fn comment4_vibrations_reject_f32_overflow_filter_dummy_displacements_and_bound_spectra_ticks() {
+    use crate::chem::Atom;
+    use crate::io::vibrations::VibMode;
+
+    // 1. Frequency overflowing f32 (1e39 -> inf) must be rejected by the Molden vibration parser
+    let overflow_molden = b"\
+[Molden Format]
+[FREQ]
+1e39
+[FR-COORD]
+H 0.0 0.0 0.0
+H 0.0 0.0 1.4
+[FR-NORM-COORD]
+vibration 1
+0.0 0.0 -0.5
+0.0 0.0  0.5
+";
+    assert!(
+        Vibrations::from_bytes(overflow_molden).is_none(),
+        "frequencies overflowing f32 must be rejected"
+    );
+
+    // 2. Dummy centers (Bq) in [FR-COORD] must filter the corresponding [FR-NORM-COORD] row
+    let dummy_molden = b"\
+[Molden Format]
+[FREQ]
+1500.0
+[FR-COORD]
+C  0.0 0.0 0.0
+Bq 0.0 0.0 1.0
+H  0.0 0.0 2.0
+[FR-NORM-COORD]
+vibration 1
+1.0 0.0 0.0
+0.0 0.0 0.0
+0.0 0.0 1.0
+";
+    let v_dummy = Vibrations::from_bytes(dummy_molden).expect("parse Molden vibrations with Bq dummy");
+    assert_eq!(v_dummy.base_atoms.len(), 2);
+    assert_eq!(v_dummy.base_atoms[0].s, "C");
+    assert_eq!(v_dummy.base_atoms[1].s, "H");
+    assert_eq!(v_dummy.modes.len(), 1);
+    assert!(
+        (v_dummy.modes[0].disp[0][0] - 1.0).abs() < 1e-5,
+        "C must keep row 0 displacement [1, 0, 0]"
+    );
+    assert!(
+        (v_dummy.modes[0].disp[1][2] - 1.0).abs() < 1e-5,
+        "H must keep row 2 displacement [0, 0, 1], not dummy row 1 [0, 0, 0]: got {:?}",
+        v_dummy.modes[0].disp[1]
+    );
+
+    // 3. Large accepted finite f32 frequencies (e.g. 1e20 where nu + 500.0 == nu in f32) must terminate tick loops
+    let mut app = App::new();
+    app.vib.vibrations = Some(Vibrations {
+        program: Program::Molden,
+        base_atoms: vec![
+            Atom { s: "H".into(), p: [0.0, 0.0, 0.0] },
+            Atom { s: "H".into(), p: [0.0, 0.0, 0.74] },
+        ],
+        modes: vec![VibMode {
+            index: 1,
+            freq_cm1: 1.0e20_f32,
+            symmetry: "A".into(),
+            ir_intensity: Some(10.0),
+            raman_activity: Some(5.0),
+            disp: vec![[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
+        }],
+    });
+    app.spectra.win.size = (700, 420);
+    let mut px = vec![0xffffff_u32; 700 * 420];
+    let mut buf = Buffers::default();
+    let mut can = Canvas { px: &mut px, buf: &mut buf, w: 700, h: 420 };
+    app.paint_spectra(&mut can, 1.0);
+    let doc = app.build_spectra_plot_doc().expect("spectra PlotDoc for large finite range");
+    assert!(doc.texts.iter().all(|t| t.x.is_finite() && t.y.is_finite()));
+}

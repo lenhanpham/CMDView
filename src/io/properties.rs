@@ -110,6 +110,7 @@ pub struct MolecularProperties {
     pub program: Option<String>,
     pub calc_type: Option<String>,
     pub method: Option<String>,
+    pub scf_reference: Option<String>,
     pub basis: Option<String>,
     pub solvation: Option<String>,
     pub route_or_keywords: Option<String>,
@@ -133,6 +134,7 @@ pub struct MolecularProperties {
     pub beta_homo_eh: Option<f64>,
     pub beta_lumo_eh: Option<f64>,
     pub non_canonical_orbitals: bool,
+    pub wavefunction_source: Option<String>,
 
     pub scf_energy_eh: Option<f64>,
     pub final_energy_eh: Option<f64>,
@@ -306,6 +308,16 @@ impl MolecularProperties {
         wf: Option<&Wavefunction>,
         wf_format_id: Option<&str>,
     ) {
+        self.enrich_from_molecule_and_wavefunction_ex(atoms, wf, wf_format_id, false);
+    }
+
+    pub fn enrich_from_molecule_and_wavefunction_ex(
+        &mut self,
+        atoms: &[Atom],
+        wf: Option<&Wavefunction>,
+        wf_format_id: Option<&str>,
+        replace_wf_metadata: bool,
+    ) {
         if !atoms.is_empty() {
             if self.atom_symbols.len() != atoms.len() {
                 self.atom_symbols = atoms.iter().map(|a| a.s.clone()).collect();
@@ -325,6 +337,15 @@ impl MolecularProperties {
             }
         }
 
+        if replace_wf_metadata && wf.is_some() {
+            self.n_primitives = None;
+            self.non_canonical_orbitals = false;
+            self.homo_eh = None;
+            self.lumo_eh = None;
+            self.beta_homo_eh = None;
+            self.beta_lumo_eh = None;
+        }
+
         let ext_non_canon = wf_format_id.is_some_and(is_non_canonical_wf_ext);
         if ext_non_canon {
             self.non_canonical_orbitals = true;
@@ -335,8 +356,13 @@ impl MolecularProperties {
         }
 
         if let Some(w) = wf {
-            self.n_basis.get_or_insert(w.nbf);
-            self.n_mos.get_or_insert(w.orbitals.len());
+            if replace_wf_metadata {
+                self.n_basis = Some(w.nbf);
+                self.n_mos = Some(w.orbitals.len());
+            } else {
+                self.n_basis.get_or_insert(w.nbf);
+                self.n_mos.get_or_insert(w.orbitals.len());
+            }
             if self.program.is_none()
                 && let Some(fid) = wf_format_id
             {
@@ -395,6 +421,11 @@ impl MolecularProperties {
                 self.lumo_eh = None;
                 self.beta_homo_eh = None;
                 self.beta_lumo_eh = None;
+            } else if replace_wf_metadata {
+                self.homo_eh = ah;
+                self.lumo_eh = al;
+                self.beta_homo_eh = bh;
+                self.beta_lumo_eh = bl;
             } else {
                 if self.homo_eh.is_none() {
                     self.homo_eh = ah;
@@ -514,8 +545,12 @@ impl MolecularProperties {
         if let Some(se) = self.scf_energy_eh
             && self.final_energy_eh.is_none_or(|fe| (fe - se).abs() > 1e-8)
         {
+            let scf_lbl = match &self.scf_reference {
+                Some(r) => format!("SCF Energy ({r})"),
+                None => "SCF Energy".into(),
+            };
             en.push((
-                "SCF Energy".into(),
+                scf_lbl,
                 format!("{se:.8} Eh ({:.4} eV)", se * HARTREE_TO_EV),
             ));
         }
@@ -527,6 +562,9 @@ impl MolecularProperties {
         }
         if let Some(nr) = self.nuclear_repulsion_eh {
             en.push(("Nuclear Repulsion".into(), format!("{nr:.6} Eh")));
+        }
+        if let Some(wf_src) = &self.wavefunction_source {
+            en.push(("Wavefunction Source".into(), wf_src.clone()));
         }
         match (self.n_basis, self.n_primitives, self.n_mos) {
             (Some(nbf), Some(npr), Some(nmo)) => en.push((
@@ -1017,5 +1055,126 @@ ORBITAL ENERGIES
         assert!(from_file(&generic_md_log).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn comment4_gaussian_multijob_route_mp2_method_molden_forces_bounds_zero_dipole_and_orca_annotated_imag()
+    {
+        use std::io::Cursor;
+
+        // 1. Standalone Gaussian MP2 job: Method must be MP2 (not SCF reference RHF), with separate SCF Energy (RHF)
+        let mp2_alone = "\
+ Entering Gaussian System, Link 0=g16
+ --------------------------------------------------
+ #P MP2/cc-pVTZ
+ --------------------------------------------------
+ Standard basis: CC-pVTZ (5D, 7F)
+ SCF Done:  E(RHF) =  -76.010000000     A.U. after    8 cycles
+ E2 =    -0.2400000000D+00 EUMP2 =    -0.76250000000000D+02
+ Normal termination of Gaussian 16
+";
+        let p_mp2 = gaussian::parse_gaussian_properties(&mut Cursor::new(mp2_alone.as_bytes())).unwrap();
+        assert_eq!(p_mp2.calc_type.as_deref(), Some("Single Point"));
+        assert_eq!(p_mp2.route_or_keywords.as_deref(), Some("#P MP2/cc-pVTZ"));
+        assert_eq!(p_mp2.method.as_deref(), Some("MP2"), "MP2 job must not be overwritten by SCF reference RHF");
+        assert!((p_mp2.scf_energy_eh.unwrap() - (-76.01)).abs() < 1e-8);
+        assert!((p_mp2.final_energy_eh.unwrap() - (-76.25)).abs() < 1e-8);
+        let mp2_csv = format_properties_csv(&p_mp2, PropsCsvTab::Summary, 0);
+        assert!(mp2_csv.contains("SCF Energy (RHF)"), "Summary must retain SCF reference separately: {mp2_csv}");
+
+        // 2. Two-job Gaussian log with >420 header lines before route 1 (#P B3LYP/6-31G(d) Freq) + Job 2 (#P MP2/cc-pVTZ)
+        let mut two_job = String::from(" Entering Gaussian System, Link 0=g16\n");
+        for i in 0..430 {
+            two_job.push_str(&format!(" %chk=comment_line_{i}.chk\n"));
+        }
+        two_job.push_str(
+            " --------------------------------------------------\n\
+             #P B3LYP/6-31G(d) Freq\n\
+             --------------------------------------------------\n\
+             SCF Done:  E(RB3LYP) =  -76.400000000     A.U. after    9 cycles\n\
+             Normal termination of Gaussian 16\n\
+             Entering Link 1 = /apps/g16/l1.exe PID=1234.\n\
+             --------------------------------------------------\n\
+             #P MP2/cc-pVTZ\n\
+             --------------------------------------------------\n\
+             SCF Done:  E(RHF) =  -76.010000000     A.U. after    8 cycles\n\
+             E2 =    -0.2400000000D+00 EUMP2 =    -0.76250000000000D+02\n\
+             Normal termination of Gaussian 16\n",
+        );
+        let p_two = gaussian::parse_gaussian_properties(&mut Cursor::new(two_job.as_bytes())).unwrap();
+        assert_eq!(p_two.calc_type.as_deref(), Some("Single Point"), "Job 2 route must refresh calc_type");
+        assert_eq!(p_two.route_or_keywords.as_deref(), Some("#P MP2/cc-pVTZ"));
+        assert_eq!(p_two.method.as_deref(), Some("MP2"));
+        assert!((p_two.final_energy_eh.unwrap() - (-76.25)).abs() < 1e-8);
+
+        // Internal Link1 step in combined Opt+Freq (tests/water-raman.log) must keep user's Opt + Freq (Raman) route
+        let p_wr = from_file(Path::new("tests/water-raman.log")).unwrap();
+        assert_eq!(p_wr.calc_type.as_deref(), Some("Opt + Freq (Raman)"));
+
+        // 3. Molden [FORCES] invalid / excessive declared atom count must fail cleanly without capacity panic
+        let huge_forces = "\
+[Molden Format]
+[Atoms] Angs
+H 1 1 0.0 0.0 0.0
+[FORCES]
+point 1
+18446744073709551615
+0.0 0.0 0.0
+";
+        assert!(
+            molden::parse_molden_properties(&mut Cursor::new(huge_forces.as_bytes())).is_none(),
+            "excessive [FORCES] count must return None without panicking"
+        );
+        let over_expected_forces = "\
+[Molden Format]
+[Atoms] Angs
+H 1 1 0.0 0.0 0.0
+[FORCES]
+point 1
+2
+0.0 0.0 0.01
+0.0 0.0 -0.01
+";
+        assert!(
+            molden::parse_molden_properties(&mut Cursor::new(over_expected_forces.as_bytes())).is_none(),
+            "[FORCES] count exceeding expected_natom must return None"
+        );
+
+        // 4. Molden explicit zero dipole (_DMX=_DMY=_DMZ=0) must be preserved when no nonzero SCF dipole exists
+        let zero_dm = "\
+[Molden Format]
+[Molpro variables]
+_PROGRAM=RHF-SCF
+_DMX= 0.00000000000000
+_DMY= 0.00000000000000
+_DMZ= 0.00000000000000
+[Atoms] Angs
+C 1 6 0.0 0.0 0.0
+";
+        let p_zdm = molden::parse_molden_properties(&mut Cursor::new(zero_dm.as_bytes())).unwrap();
+        assert_eq!(p_zdm.dipole_debye, Some([0.0, 0.0, 0.0]));
+        assert_eq!(p_zdm.dipole_total_debye, Some(0.0));
+        let zdm_csv = format_properties_csv(&p_zdm, PropsCsvTab::Summary, 0);
+        assert!(zdm_csv.contains("0.0000 Debye"));
+
+        // 5. ORCA VIBRATIONAL FREQUENCIES with trailing '***imaginary mode***' annotation must count imaginary modes
+        let orca_imag = "\
+                                 *****************
+                                 * O   R   C   A *
+                                 *****************
+Program Version 6.0.1
+FINAL SINGLE POINT ENERGY      -76.12345678
+-----------------------
+VIBRATIONAL FREQUENCIES
+-----------------------
+   0:         0.00 cm**-1
+   1:      -125.30 cm**-1 ***imaginary mode***
+   2:      1595.10 cm**-1
+------------
+NORMAL MODES
+------------
+";
+        let p_oi = orca::parse_orca_properties(&mut Cursor::new(orca_imag.as_bytes())).unwrap();
+        assert_eq!(p_oi.thermo.imag_modes, Some(1));
     }
 }

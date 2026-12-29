@@ -2585,13 +2585,42 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
     for &scale in &[1.0_f32, 2.0_f32] {
         let (w, h) = ((660.0 * scale) as i32, (520.0 * scale) as i32);
         app.props_win.win.size = (w, h);
-        for tab in [PropsTab::Summary, PropsTab::Charges, PropsTab::Forces] {
+        let lay = app.props_layout(w, h, scale);
+        let tab_rects = [
+            (PropsTab::Summary, lay.summary_r),
+            (PropsTab::Charges, lay.charges_r),
+            (PropsTab::Forces, lay.forces_r),
+        ];
+        for (tab, _) in tab_rects {
             app.props_win.tab = tab;
             let mut px = vec![0xffffff_u32; (w * h) as usize];
             let mut buf = Buffers::default();
             let mut can = Canvas { px: &mut px, buf: &mut buf, w, h };
             app.paint_properties(&mut can, scale);
-            assert!(px.contains(&0x2563eb), "active tab button must use #2563EB");
+            for (cand_tab, r) in tab_rects {
+                let sample_x = r.0 + crate::ui::px(5, scale);
+                let sample_y = r.1 + crate::ui::px(4, scale);
+                let bg_col = px[(sample_y * w + sample_x) as usize];
+                if cand_tab == tab {
+                    assert_eq!(
+                        bg_col, 0x2563eb,
+                        "selected tab {tab:?} at scale {scale} must use #2563EB background (got #{bg_col:06x})"
+                    );
+                } else {
+                    assert_ne!(
+                        bg_col, 0x2563eb,
+                        "inactive tab {cand_tab:?} while {tab:?} is selected must not use #2563EB"
+                    );
+                    for yy in r.1..(r.1 + r.3) {
+                        for xx in r.0..(r.0 + r.2) {
+                            assert_ne!(
+                                px[(yy * w + xx) as usize], 0x2563eb,
+                                "inactive tab {cand_tab:?} rect must not contain active #2563EB pixels"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2680,4 +2709,133 @@ fn npa_charge_scheme_renders_exact_scheme_npa_toolbar_label() {
     let lay = app.props_layout(660, 520, 1.0);
     let btns = app.props_toolbar_buttons(&lay);
     assert_eq!(btns[3].label, "Scheme: NPA");
+}
+
+#[test]
+fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrollbar_drag() {
+    use crate::io::export::{PropsCsvTab, format_properties_csv};
+    use std::path::Path;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_c4_props_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Primary GBW fails properties::from_file -> falls back to attached Molden metadata
+    let mut app = App::new();
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    assert_eq!(app.mol.atoms.len(), 3);
+    let mut molden_txt = String::from(
+        "[Molden Format]\n\
+         [Molpro variables]\n\
+         _PROGRAM=RHF-SCF\n\
+         _LASTNELEC=  10.00000000000000\n\
+         _LASTSPIN=  0.00000000000000\n\
+         _ENERGY= -76.02680000000000\n\
+         _DMX=  0.00000000000000\n\
+         _DMY=  0.00000000000000\n\
+         _DMZ= -0.72900000000000\n\
+         _PGROUP=C2v\n\
+         [Atoms] Angs\n",
+    );
+    let z_of = |s: &str| if s == "O" { 8 } else { 1 };
+    for (i, a) in app.mol.atoms.iter().enumerate() {
+        let p = [
+            a.p[0] + app.mol.origin[0],
+            a.p[1] + app.mol.origin[1],
+            a.p[2] + app.mol.origin[2],
+        ];
+        molden_txt.push_str(&format!(
+            "{} {} {} {:.8} {:.8} {:.8}\n",
+            a.s,
+            i + 1,
+            z_of(&a.s),
+            p[0],
+            p[1],
+            p[2]
+        ));
+    }
+    molden_txt.push_str(
+        "[GTO]\n\
+         1 0\n s 1 1.00\n  1.00000000 1.00000000\n\n\
+         2 0\n s 1 1.00\n  1.00000000 1.00000000\n\n\
+         3 0\n s 1 1.00\n  1.00000000 1.00000000\n\n\
+         [MO]\n\
+         Sym= A1\n Ene= -0.5000\n Spin= Alpha\n Occup= 2.0\n  1  1.000000\n  2  0.000000\n  3  0.000000\n\
+         [CHARGE] (Mulliken)\n\
+         -0.660000\n\
+          0.330000\n\
+          0.330000\n",
+    );
+    let att_molden = tmp.join("attached_h2o.molden");
+    std::fs::write(&att_molden, &molden_txt).unwrap();
+    app.open(&att_molden);
+    assert_eq!(
+        app.props_win.attached_wf_path.as_deref(),
+        Some(att_molden.as_path()),
+        "same-geometry Molden must attach onto open GBW"
+    );
+    app.toggle_properties_window();
+    assert!(app.props_win.want);
+    let d1 = app.props_win.data.as_ref().expect("Properties data must load");
+    assert!(
+        (d1.final_energy_eh.expect("attached Molden energy must be parsed") - (-76.0268)).abs()
+            < 1e-6
+    );
+    assert!(d1.dipole_total_debye.is_some(), "attached Molden dipole must be parsed");
+    assert_eq!(d1.point_group.as_deref(), Some("C2v"));
+    assert_eq!(d1.charge_sets.len(), 1);
+    assert_eq!(d1.charge_sets[0].name, "Mulliken");
+    let chg_csv = format_properties_csv(d1, PropsCsvTab::Charges, 0);
+    assert!(chg_csv.contains("-0.660000"));
+
+    // 2. Primary ORCA .out (43 BF) + attached cc-pV6Z .gbw (322 BF): replace orbital metadata & attribute B
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.out"));
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.gbw"));
+    assert!(app.props_win.attached_wf_path.is_some(), "v6z GBW must attach onto raman-orca_rhf.out");
+    app.toggle_properties_window();
+    let d2 = app.props_win.data.as_ref().unwrap();
+    assert_eq!(d2.n_basis, Some(322), "attached wavefunction basis count must replace primary log's 43 BF");
+    assert_eq!(d2.n_mos, Some(322), "attached wavefunction MO count must replace primary log's 43 MOs");
+    assert!(d2.n_primitives.is_none(), "primary log primitive count must not mix with attached basis count");
+    let wf_homo = app.fields.wavefunction.as_ref().unwrap().orbitals[4].energy_eh;
+    assert!((d2.homo_eh.unwrap() - wf_homo).abs() < 1e-6, "frontier HOMO must match active attached wavefunction");
+    let sum_csv = format_properties_csv(d2, PropsCsvTab::Summary, 0);
+    assert!(
+        sum_csv.contains("raman-orca_rhf-v6z.gbw"),
+        "Summary CSV must attribute active attached wavefunction source: {sum_csv}"
+    );
+    assert!(sum_csv.contains("322 BF, 322 MOs"));
+
+    // Attaching non-canonical .unso onto canonical .log must clear canonical HOMO/LUMO from primary .log
+    app.open(Path::new("tests/Orca_7/orca_uno.log"));
+    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    assert!(app.props_win.attached_wf_path.is_some());
+    app.toggle_properties_window();
+    let d_unso = app.props_win.data.as_ref().unwrap();
+    assert!(d_unso.non_canonical_orbitals);
+    assert!(d_unso.homo_eh.is_none() && d_unso.lumo_eh.is_none());
+
+    // 3. Closing Properties while dragging the scrollbar must clear scrollbar.dragging
+    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.toggle_properties_window();
+    app.props_win.win.size = (660, 180);
+    assert!(app.props_scrollbar(660, 180, 1.0).is_some());
+    app.props_win.scrollbar.dragging = true;
+    assert!(app.handle_props_key_action(&Key::Character("p".into())));
+    assert!(!app.props_win.want);
+    assert!(
+        !app.props_win.scrollbar.dragging,
+        "closing Properties via P must reset scrollbar.dragging"
+    );
+    app.toggle_properties_window();
+    assert!(app.props_win.want);
+    app.props_win.scroll = 0;
+    app.props_win.win.mouse = (655.0, 160.0);
+    let _ = app.props_mouse_move();
+    assert_eq!(
+        app.props_win.scroll, 0,
+        "pointer movement after reopening Properties must not drag scrollbar without button press"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

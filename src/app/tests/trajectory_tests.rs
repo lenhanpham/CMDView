@@ -839,3 +839,60 @@ fn molden_geoconv_and_geometries_load_energy_evolution_and_convergence() {
     t2.load_frame(1, &mut buf).unwrap();
     assert!((buf[1][2] - (1.5 * crate::chem::grid::BOHR_TO_ANG) as f32).abs() < 1e-5);
 }
+
+#[test]
+fn comment4_molden_trajectory_preserves_metadata_alignment_and_bounds_huge_atom_count() {
+    // 1. Frames with atom counts [1, 2, 1]: retained frames 1 and 3 must pair with energies [-1, -3] and forces [0.1, 0.3]
+    let misaligned_probe = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-1.0
+-2.0
+-3.0
+max-force
+0.1
+0.2
+0.3
+[GEOMETRIES] (XYZ)
+1
+step 1
+H 0.0 0.0 0.0
+2
+step 2 mismatched
+H 0.0 0.0 0.0
+H 0.0 0.0 0.7
+1
+step 3
+H 0.0 0.0 0.1
+";
+    let traj = Trajectory::from_bytes(misaligned_probe).expect("valid 2-frame retained trajectory");
+    assert_eq!(traj.len(), 2);
+    assert_eq!(traj.step(0), 1);
+    assert!((traj.energy(0) - (-1.0)).abs() < 1e-8);
+    assert!((traj.opt_conv(0).unwrap().max_force.unwrap() - 0.1).abs() < 1e-8);
+    assert_eq!(traj.step(1), 3, "second retained frame must preserve original step index 3");
+    assert!(
+        (traj.energy(1) - (-3.0)).abs() < 1e-8,
+        "retained frame 3 must receive energy -3.0, not -2.0 (got {})",
+        traj.energy(1)
+    );
+    assert!(
+        (traj.opt_conv(1).unwrap().max_force.unwrap() - 0.3).abs() < 1e-8,
+        "retained frame 3 must receive max-force 0.3, not 0.2"
+    );
+
+    // 2. Huge declared atom count in [GEOMETRIES] XYZ must fail cleanly without capacity-overflow panic
+    let huge_geo = b"[Molden Format]\n[GEOMETRIES] XYZ\n18446744073709551615\ncomment\n";
+    let tmp = std::env::temp_dir().join(format!("cmdview_c4_huge_geo_{}.molden", std::process::id()));
+    std::fs::write(&tmp, huge_geo).unwrap();
+    assert!(
+        crate::io::volumetric::molden::load_molden_snapshot(&tmp).is_err(),
+        "geometry-only Molden loader must reject huge atom count without panicking"
+    );
+    assert!(
+        Trajectory::from_file(&tmp).is_none(),
+        "Molden trajectory loader must reject huge atom count without panicking"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}

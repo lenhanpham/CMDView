@@ -33,6 +33,126 @@ fn infer_gaussian_calc_type(route: &str) -> String {
     }
 }
 
+fn parse_post_scf_token(raw_tok: &str) -> Option<String> {
+    let before_eq = raw_tok.split('=').next().unwrap_or(raw_tok).trim();
+    if before_eq.is_empty() {
+        return None;
+    }
+    let (base, paren) = match before_eq.find('(') {
+        Some(idx) => {
+            let rest = &before_eq[idx + 1..];
+            let inside = rest.split(')').next().unwrap_or("");
+            (&before_eq[..idx], Some(inside.trim()))
+        }
+        None => (before_eq, None),
+    };
+    let up = base.to_ascii_uppercase();
+    let suffix = match paren.map(|p| p.to_ascii_uppercase()) {
+        Some(ref p) if p == "T" || p.starts_with("T,") => "(T)",
+        Some(ref p) if matches!(p.as_str(), "DQ" | "SDQ" | "SDTQ" | "Q") => match p.as_str() {
+            "DQ" => "(DQ)",
+            "SDQ" => "(SDQ)",
+            "SDTQ" => "(SDTQ)",
+            _ => "(Q)",
+        },
+        _ => "",
+    };
+    let is_post_scf = matches!(
+        up.as_str(),
+        "MP2"
+            | "RMP2"
+            | "UMP2"
+            | "ROMP2"
+            | "SCS-MP2"
+            | "MP3"
+            | "RMP3"
+            | "UMP3"
+            | "MP4"
+            | "RMP4"
+            | "UMP4"
+            | "MP5"
+            | "UMP5"
+            | "CCD"
+            | "RCCD"
+            | "UCCD"
+            | "CCSD"
+            | "RCCSD"
+            | "UCCSD"
+            | "ROCCSD"
+            | "QCISD"
+            | "RQCISD"
+            | "UQCISD"
+            | "CID"
+            | "CISD"
+            | "RCISD"
+            | "UCISD"
+            | "BD"
+            | "RBD"
+            | "UBD"
+            | "SAC-CI"
+            | "EOMCCSD"
+            | "CASSCF"
+            | "CAS"
+            | "B2PLYP"
+            | "RB2PLYP"
+            | "UB2PLYP"
+            | "B2PLYPD"
+            | "B2PLYPD3"
+            | "MPW2PLYP"
+            | "MPW2PLYPD"
+            | "G1"
+            | "G2"
+            | "G2MP2"
+            | "G3"
+            | "G3MP2"
+            | "G3B3"
+            | "G3MP2B3"
+            | "G4"
+            | "G4MP2"
+            | "CBS-4M"
+            | "CBS-QB3"
+            | "CBS-APNO"
+            | "W1U"
+            | "W1BD"
+            | "W1RO"
+    );
+    is_post_scf.then(|| format!("{up}{suffix}"))
+}
+
+fn infer_gaussian_post_scf_method(route: &str) -> Option<String> {
+    for ws in route.split_whitespace() {
+        let stripped = ws.trim_start_matches('#');
+        if stripped.is_empty() {
+            continue;
+        }
+        let lhs = stripped.split('/').next().unwrap_or(stripped);
+        if let Some(m) = parse_post_scf_token(lhs) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn is_gaussian_route_start(trimmed: &str) -> bool {
+    trimmed.starts_with('#') && trimmed.len() > 1 && !trimmed.bytes().all(|b| b == b'#')
+}
+
+fn commit_gaussian_route(
+    route_buf: &mut String,
+    props: &mut MolecularProperties,
+    route_post_scf_method: &mut Option<String>,
+) {
+    let r = route_buf.trim().to_string();
+    route_buf.clear();
+    if !r.is_empty() {
+        props.calc_type = Some(infer_gaussian_calc_type(&r));
+        props.route_or_keywords = Some(r.clone());
+        *route_post_scf_method = infer_gaussian_post_scf_method(&r);
+        props.method = route_post_scf_method.clone();
+        props.scf_reference = None;
+    }
+}
+
 fn parse_named_kv(line: &str, key: &str) -> Option<f64> {
     let idx = line.find(key)?;
     let rest = &line[idx + key.len()..];
@@ -228,9 +348,11 @@ fn parse_gaussian_forces_block<R: BufRead>(
 pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<MolecularProperties> {
     let mut props = MolecularProperties::default();
     let mut raw = Vec::with_capacity(256);
-    let mut line_num = 0usize;
     let mut in_route = false;
+    let mut skip_internal_route = false;
+    let mut just_closed_route = false;
     let mut route_buf = String::new();
+    let mut route_post_scf_method: Option<String> = None;
 
     let mut alpha_occ: Vec<f64> = Vec::new();
     let mut alpha_virt: Vec<f64> = Vec::new();
@@ -245,7 +367,6 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
     let mut opt_step_count = 0usize;
 
     while let Some(line) = read_lossy_line(reader, &mut raw) {
-        line_num += 1;
         let trimmed = line.trim();
 
         // Program version banner
@@ -267,26 +388,66 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
             }
         }
 
-        // Route block (# ...)
-        if line_num < 400 && props.route_or_keywords.is_none() {
-            if trimmed.starts_with('#') && !in_route {
-                in_route = true;
-                route_buf.push_str(trimmed);
-                continue;
-            } else if in_route {
-                if is_dashes(trimmed) || trimmed.is_empty() {
-                    in_route = false;
-                    let r = route_buf.trim().to_string();
-                    props.calc_type = Some(infer_gaussian_calc_type(&r));
-                    props.route_or_keywords = Some(r);
+        if trimmed.contains("Proceeding to internal job step") {
+            skip_internal_route = true;
+            just_closed_route = false;
+            continue;
+        }
+        if trimmed.starts_with("Entering Link 1") || trimmed.starts_with("Entering Gaussian System")
+        {
+            skip_internal_route = false;
+            just_closed_route = false;
+        }
+
+        // Route block (# ...): refresh at each user job boundary without 400-line / first-job cap
+        if in_route {
+            if is_dashes(trimmed) || trimmed.is_empty() {
+                in_route = false;
+                if skip_internal_route {
+                    skip_internal_route = false;
+                    route_buf.clear();
                 } else {
-                    if !route_buf.ends_with(' ') {
-                        route_buf.push(' ');
-                    }
-                    route_buf.push_str(trimmed);
+                    commit_gaussian_route(&mut route_buf, &mut props, &mut route_post_scf_method);
                 }
+                just_closed_route = is_dashes(trimmed);
                 continue;
             }
+            let is_body_line = trimmed.starts_with("SCF Done:")
+                || (trimmed.starts_with("Charge =") && trimmed.contains("Multiplicity ="))
+                || trimmed.starts_with("Standard basis:")
+                || matches!(
+                    trimmed,
+                    "Standard orientation:" | "Input orientation:" | "Z-Matrix orientation:"
+                );
+            if is_body_line {
+                in_route = false;
+                just_closed_route = false;
+                if skip_internal_route {
+                    skip_internal_route = false;
+                    route_buf.clear();
+                } else {
+                    commit_gaussian_route(&mut route_buf, &mut props, &mut route_post_scf_method);
+                }
+            } else {
+                if !route_buf.ends_with(' ') {
+                    route_buf.push(' ');
+                }
+                route_buf.push_str(trimmed);
+                continue;
+            }
+        } else if just_closed_route {
+            if is_dashes(trimmed)
+                || trimmed.is_empty()
+                || trimmed.starts_with("Charge =")
+                || trimmed.starts_with("SCF Done:")
+            {
+                just_closed_route = false;
+            }
+        } else if is_gaussian_route_start(trimmed) {
+            in_route = true;
+            route_buf.clear();
+            route_buf.push_str(trimmed);
+            continue;
         }
 
         if expect_dipole_line {
@@ -392,12 +553,17 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
         }
 
         if let Some(rest) = trimmed.strip_prefix("SCF Done:") {
+            let mut scf_m: Option<String> = None;
             if let Some(lpar) = rest.find("E(")
                 && let Some(rpar) = rest[lpar + 2..].find(')')
             {
                 let m = rest[lpar + 2..lpar + 2 + rpar].trim();
                 if !m.is_empty() {
-                    props.method = Some(m.to_string());
+                    scf_m = Some(m.to_string());
+                    props.scf_reference = Some(m.to_string());
+                    if route_post_scf_method.is_none() {
+                        props.method = Some(m.to_string());
+                    }
                 }
             }
             if let Some(eq_rhs) = rest.split('=').nth(1)
@@ -406,7 +572,8 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
             {
                 props.scf_energy_eh = Some(e);
                 props.final_energy_eh = Some(e);
-                props.final_energy_label = Some(match &props.method {
+                let lbl_m = scf_m.as_deref().or(props.scf_reference.as_deref());
+                props.final_energy_label = Some(match lbl_m {
                     Some(m) => format!("SCF ({m})"),
                     None => "SCF Energy".into(),
                 });
@@ -414,14 +581,16 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
             continue;
         }
 
-        for (needle, lbl) in [
-            ("EUMP2 =", "MP2 Energy"),
-            ("EUMP3 =", "MP3 Energy"),
-            ("UMP4(SDTQ)=", "MP4 Energy"),
-            ("CCSD(T)=", "CCSD(T) Energy"),
-            ("E(CORR)=", "Correlated Energy"),
-            ("Total Energy, E(TD-HF/TD-DFT) =", "TD-DFT / TD-HF Energy"),
-            ("ONIOM: extrapolated energy =", "ONIOM Energy"),
+        for (needle, lbl, corr_method) in [
+            ("EUMP2 =", "MP2 Energy", Some("MP2")),
+            ("EUMP3 =", "MP3 Energy", Some("MP3")),
+            ("UMP4(SDTQ)=", "MP4 Energy", Some("MP4(SDTQ)")),
+            ("UMP4(SDQ)=", "MP4 Energy", Some("MP4(SDQ)")),
+            ("UMP4(DQ)=", "MP4 Energy", Some("MP4(DQ)")),
+            ("CCSD(T)=", "CCSD(T) Energy", Some("CCSD(T)")),
+            ("E(CORR)=", "Correlated Energy", None),
+            ("Total Energy, E(TD-HF/TD-DFT) =", "TD-DFT / TD-HF Energy", None),
+            ("ONIOM: extrapolated energy =", "ONIOM Energy", None),
         ] {
             if let Some(rhs) = line.split(needle).nth(1)
                 && let Some(tok) = rhs.split_whitespace().next()
@@ -429,6 +598,11 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
             {
                 props.final_energy_eh = Some(e);
                 props.final_energy_label = Some(lbl.into());
+                if let Some(rm) = &route_post_scf_method {
+                    props.method = Some(rm.clone());
+                } else if let Some(cm) = corr_method {
+                    props.method = Some(cm.into());
+                }
             }
         }
 
@@ -673,6 +847,10 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
         } else if trimmed.starts_with("Error termination") {
             props.status = Some("Error termination".into());
         }
+    }
+
+    if in_route && !skip_internal_route {
+        commit_gaussian_route(&mut route_buf, &mut props, &mut route_post_scf_method);
     }
 
     if !props.atom_symbols.is_empty() && (props.formula.is_none() || props.mass_amu.is_none()) {

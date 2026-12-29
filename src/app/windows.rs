@@ -675,6 +675,8 @@ impl App {
             self.props_win.win.ensure_open(el, &title, (660, 520));
         } else {
             self.props_win.win.close();
+            self.props_win.scrollbar = crate::ui::ScrollbarState::default();
+            self.props_win.hover_row = None;
         }
 
         if self.surf_win.want {
