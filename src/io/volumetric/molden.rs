@@ -109,26 +109,27 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
         match sec {
             FallbackSec::Atoms(scale) => {
                 let w: Vec<&str> = trimmed.split_whitespace().collect();
-                if w.len() >= 6
-                    && let (Some(x), Some(y), Some(zc)) = (
+                if w.len() >= 6 {
+                    if let (Some(x), Some(y), Some(zc)) = (
                         parse_f64_molden(w[3]),
                         parse_f64_molden(w[4]),
                         parse_f64_molden(w[5]),
-                    )
-                {
-                    let raw_idx = atoms_raw_rows;
-                    atoms_raw_rows += 1;
-                    if w[2].parse::<i32>().is_ok_and(|z| z <= 0) {
-                        continue;
-                    }
-                    if let Some(s) = parse_molden_atom_token(w[2])
-                        .or_else(|| parse_molden_atom_token(w[0]))
-                    {
-                        atoms_sec.push(Atom {
-                            s,
-                            p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
-                        });
-                        atoms_keep.push(raw_idx);
+                    ) {
+                        let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                            return None;
+                        }
+                        let raw_idx = atoms_raw_rows;
+                        atoms_raw_rows += 1;
+                        if w[2].parse::<i32>().is_ok_and(|z| z <= 0) {
+                            continue;
+                        }
+                        if let Some(s) = parse_molden_atom_token(w[2])
+                            .or_else(|| parse_molden_atom_token(w[0]))
+                        {
+                            atoms_sec.push(Atom { s, p });
+                            atoms_keep.push(raw_idx);
+                        }
                     }
                 } else if w.len() >= 4
                     && let (Some(x), Some(y), Some(zc)) = (
@@ -137,13 +138,14 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
                         parse_f64_molden(w[3]),
                     )
                 {
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return None;
+                    }
                     let raw_idx = atoms_raw_rows;
                     atoms_raw_rows += 1;
                     if let Some(s) = parse_molden_atom_token(w[0]) {
-                        atoms_sec.push(Atom {
-                            s,
-                            p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
-                        });
+                        atoms_sec.push(Atom { s, p });
                         atoms_keep.push(raw_idx);
                     }
                 }
@@ -194,10 +196,11 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
                         complete = false;
                         break;
                     };
-                    frame.push(Atom {
-                        s,
-                        p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
-                    });
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return None;
+                    }
+                    frame.push(Atom { s, p });
                 }
                 if complete && frame.len() == natom {
                     last_geo_frame = Some(frame);
@@ -214,13 +217,14 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
                         parse_f64_molden(w[3]),
                     )
                 {
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return None;
+                    }
                     let raw_idx = fr_raw_rows;
                     fr_raw_rows += 1;
                     if let Some(s) = parse_molden_atom_token(w[0]) {
-                        fr_atoms.push(Atom {
-                            s,
-                            p: [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32],
-                        });
+                        fr_atoms.push(Atom { s, p });
                         fr_keep.push(raw_idx);
                     }
                 }
@@ -426,6 +430,15 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                             [x as f32, y as f32, zc as f32],
                         )
                     };
+                    if !ang[0].is_finite()
+                        || !ang[1].is_finite()
+                        || !ang[2].is_finite()
+                        || !bohr[0].is_finite()
+                        || !bohr[1].is_finite()
+                        || !bohr[2].is_finite()
+                    {
+                        return None;
+                    }
                     atoms.push(Atom { s: sym, p: ang });
                     coords_bohr.push(bohr);
                     nuclear_charges.push(z.max(0) as f64);
@@ -915,5 +928,39 @@ H   6   1   0.000000  -0.757000   0.586000
         assert_eq!(atoms[0].s, "O");
         assert_eq!(atoms[1].s, "H");
         assert_eq!(atoms[2].s, "H");
+    }
+
+    #[test]
+    fn comment5_molden_atoms_layout_selection_and_f32_coordinate_overflow_guards() {
+        // 1. Malformed 6-column [Atoms] rows must NOT fall through to the 4-column branch
+        let bad_6col = "[Molden Format]\n[Atoms] Angs\nH 1 1 0 0 bad\n";
+        assert!(
+            parse_molden_fallback_atoms(bad_6col).is_none(),
+            "malformed 6-column [Atoms] row must not be reinterpreted as 4-column [1, 1, 0]"
+        );
+
+        let dummy_nan_6col = "[Molden Format]\n[Atoms] Angs\nO 1 8 0.0 0.0 0.0\nC 2 0 0.0 0.0 NaN\n";
+        let atoms = parse_molden_fallback_atoms(dummy_nan_6col).expect("O atom");
+        assert_eq!(atoms.len(), 1, "C 2 0 0 0 NaN must not bypass Z <= 0 filter into a 4-column Carbon atom");
+        assert_eq!(atoms[0].s, "O");
+
+        // 2. Coordinates overflowing f32 (e.g. 1e40 -> inf) must fail parsing across all fallback sections
+        let tmp = std::env::temp_dir().join(format!("cmdview_c5_overflow_{}.molden", std::process::id()));
+        for bad in [
+            "[Molden Format]\n[FR-COORD] Angs\nH 0 0 1e40\n",
+            "[Molden Format]\n[Atoms] Angs\nH 1 1 0 0 1e40\n",
+            "[Molden Format]\n[GEOMETRIES] XYZ\n1\ncomment\nH 0 0 1e40\n",
+        ] {
+            assert!(
+                parse_molden_fallback_atoms(bad).is_none(),
+                "f32-overflowing coordinates must return None: {bad}"
+            );
+            std::fs::write(&tmp, bad).unwrap();
+            assert!(
+                load_molden_snapshot(&tmp).is_err(),
+                "load_molden_snapshot must reject f32-overflowing coordinates"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -137,14 +137,67 @@ fn is_gaussian_route_start(trimmed: &str) -> bool {
     trimmed.starts_with('#') && trimmed.len() > 1 && !trimmed.bytes().all(|b| b == b'#')
 }
 
+#[derive(Default)]
+struct GaussianJobState {
+    seen_user_route: bool,
+    alpha_occ: Vec<f64>,
+    alpha_virt: Vec<f64>,
+    beta_occ: Vec<f64>,
+    beta_virt: Vec<f64>,
+    seen_alpha_virt: bool,
+    expect_dipole_line: bool,
+    in_freq_section: bool,
+    imag_count: usize,
+    seen_freq_lines: bool,
+    opt_step_count: usize,
+}
+
 fn commit_gaussian_route(
     route_buf: &mut String,
     props: &mut MolecularProperties,
     route_post_scf_method: &mut Option<String>,
+    job: &mut GaussianJobState,
 ) {
     let r = route_buf.trim().to_string();
     route_buf.clear();
     if !r.is_empty() {
+        if job.seen_user_route {
+            props.thermo = super::ThermoSummary::default();
+            props.opt_converged = None;
+            props.opt_steps = None;
+            props.opt_items.clear();
+            props.scf_energy_eh = None;
+            props.final_energy_eh = None;
+            props.final_energy_label = None;
+            props.dispersion_eh = None;
+            props.basis = None;
+            props.solvation = None;
+            props.n_basis = None;
+            props.n_primitives = None;
+            props.n_mos = None;
+            props.homo_eh = None;
+            props.lumo_eh = None;
+            props.beta_homo_eh = None;
+            props.beta_lumo_eh = None;
+            props.non_canonical_orbitals = false;
+            props.dipole_debye = None;
+            props.dipole_total_debye = None;
+            props.iso_polarizability_au = None;
+            props.charge_sets.clear();
+            props.forces_eh_bohr.clear();
+            props.status = None;
+            job.alpha_occ.clear();
+            job.alpha_virt.clear();
+            job.beta_occ.clear();
+            job.beta_virt.clear();
+            job.seen_alpha_virt = false;
+            job.expect_dipole_line = false;
+            job.in_freq_section = false;
+            job.imag_count = 0;
+            job.seen_freq_lines = false;
+            job.opt_step_count = 0;
+        }
+        job.seen_user_route = true;
         props.calc_type = Some(infer_gaussian_calc_type(&r));
         props.route_or_keywords = Some(r.clone());
         *route_post_scf_method = infer_gaussian_post_scf_method(&r);
@@ -353,18 +406,7 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
     let mut just_closed_route = false;
     let mut route_buf = String::new();
     let mut route_post_scf_method: Option<String> = None;
-
-    let mut alpha_occ: Vec<f64> = Vec::new();
-    let mut alpha_virt: Vec<f64> = Vec::new();
-    let mut beta_occ: Vec<f64> = Vec::new();
-    let mut beta_virt: Vec<f64> = Vec::new();
-    let mut seen_alpha_virt = false;
-
-    let mut expect_dipole_line = false;
-    let mut in_freq_section = false;
-    let mut imag_count = 0usize;
-    let mut seen_freq_lines = false;
-    let mut opt_step_count = 0usize;
+    let mut job = GaussianJobState::default();
 
     while let Some(line) = read_lossy_line(reader, &mut raw) {
         let trimmed = line.trim();
@@ -407,7 +449,12 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
                     skip_internal_route = false;
                     route_buf.clear();
                 } else {
-                    commit_gaussian_route(&mut route_buf, &mut props, &mut route_post_scf_method);
+                    commit_gaussian_route(
+                        &mut route_buf,
+                        &mut props,
+                        &mut route_post_scf_method,
+                        &mut job,
+                    );
                 }
                 just_closed_route = is_dashes(trimmed);
                 continue;
@@ -426,7 +473,12 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
                     skip_internal_route = false;
                     route_buf.clear();
                 } else {
-                    commit_gaussian_route(&mut route_buf, &mut props, &mut route_post_scf_method);
+                    commit_gaussian_route(
+                        &mut route_buf,
+                        &mut props,
+                        &mut route_post_scf_method,
+                        &mut job,
+                    );
                 }
             } else {
                 if !route_buf.ends_with(' ') {
@@ -450,8 +502,8 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
             continue;
         }
 
-        if expect_dipole_line {
-            expect_dipole_line = false;
+        if job.expect_dipole_line {
+            job.expect_dipole_line = false;
             if let (Some(dx), Some(dy), Some(dz)) = (
                 parse_named_kv(trimmed, "X="),
                 parse_named_kv(trimmed, "Y="),
@@ -609,42 +661,46 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
         // Population analysis & frontier orbital eigenvalues (reset cleanly per step, while
         // preserving SCF HOMO/LUMO across eigenvalue-less post-SCF MP2/CI population blocks!)
         if trimmed.starts_with("Population analysis using") {
-            alpha_occ.clear();
-            alpha_virt.clear();
-            beta_occ.clear();
-            beta_virt.clear();
-            seen_alpha_virt = false;
+            job.alpha_occ.clear();
+            job.alpha_virt.clear();
+            job.beta_occ.clear();
+            job.beta_virt.clear();
+            job.seen_alpha_virt = false;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Alpha  occ. eigenvalues --") {
-            if seen_alpha_virt || alpha_occ.is_empty() {
-                alpha_occ.clear();
-                alpha_virt.clear();
-                beta_occ.clear();
-                beta_virt.clear();
+            if job.seen_alpha_virt || job.alpha_occ.is_empty() {
+                job.alpha_occ.clear();
+                job.alpha_virt.clear();
+                job.beta_occ.clear();
+                job.beta_virt.clear();
                 props.lumo_eh = None;
                 props.beta_homo_eh = None;
                 props.beta_lumo_eh = None;
-                seen_alpha_virt = false;
+                job.seen_alpha_virt = false;
             }
-            alpha_occ.extend(rest.split_whitespace().filter_map(parse_f64));
-            props.homo_eh = alpha_occ.last().copied();
+            job.alpha_occ
+                .extend(rest.split_whitespace().filter_map(parse_f64));
+            props.homo_eh = job.alpha_occ.last().copied();
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Alpha virt. eigenvalues --") {
-            seen_alpha_virt = true;
-            alpha_virt.extend(rest.split_whitespace().filter_map(parse_f64));
-            props.lumo_eh = alpha_virt.first().copied();
+            job.seen_alpha_virt = true;
+            job.alpha_virt
+                .extend(rest.split_whitespace().filter_map(parse_f64));
+            props.lumo_eh = job.alpha_virt.first().copied();
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Beta  occ. eigenvalues --") {
-            beta_occ.extend(rest.split_whitespace().filter_map(parse_f64));
-            props.beta_homo_eh = beta_occ.last().copied();
+            job.beta_occ
+                .extend(rest.split_whitespace().filter_map(parse_f64));
+            props.beta_homo_eh = job.beta_occ.last().copied();
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Beta virt. eigenvalues --") {
-            beta_virt.extend(rest.split_whitespace().filter_map(parse_f64));
-            props.beta_lumo_eh = beta_virt.first().copied();
+            job.beta_virt
+                .extend(rest.split_whitespace().filter_map(parse_f64));
+            props.beta_lumo_eh = job.beta_virt.first().copied();
             continue;
         }
 
@@ -681,7 +737,7 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
 
         // Dipole & polarizability
         if trimmed.starts_with("Dipole moment (") && trimmed.ends_with("Debye):") {
-            expect_dipole_line = true;
+            job.expect_dipole_line = true;
             continue;
         }
         if trimmed.starts_with("Isotropic polarizability for W=") {
@@ -705,25 +761,27 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
 
         // Vibrational imaginary mode count & Thermochemistry
         if trimmed.starts_with("Harmonic frequencies (cm**-1)") {
-            in_freq_section = true;
-            imag_count = 0;
-            seen_freq_lines = false;
+            job.in_freq_section = true;
+            job.imag_count = 0;
+            job.seen_freq_lines = false;
             continue;
         }
-        if in_freq_section && let Some(rest) = trimmed.strip_prefix("Frequencies --") {
-            seen_freq_lines = true;
-            imag_count += rest
+        if job.in_freq_section
+            && let Some(rest) = trimmed.strip_prefix("Frequencies --")
+        {
+            job.seen_freq_lines = true;
+            job.imag_count += rest
                 .split_whitespace()
                 .filter_map(parse_f64)
                 .filter(|&f| f < 0.0)
                 .count();
-            props.thermo.imag_modes = Some(imag_count);
+            props.thermo.imag_modes = Some(job.imag_count);
             continue;
         }
         if trimmed == "- Thermochemistry -" {
-            in_freq_section = false;
-            if seen_freq_lines {
-                props.thermo.imag_modes = Some(imag_count);
+            job.in_freq_section = false;
+            if job.seen_freq_lines {
+                props.thermo.imag_modes = Some(job.imag_count);
             }
             continue;
         }
@@ -787,8 +845,8 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
                 .nth(2)
                 .and_then(|s| s.parse::<usize>().ok())
             {
-                opt_step_count = opt_step_count.max(n);
-                props.opt_steps = Some(opt_step_count);
+                job.opt_step_count = job.opt_step_count.max(n);
+                props.opt_steps = Some(job.opt_step_count);
             }
             continue;
         }
@@ -850,7 +908,12 @@ pub(super) fn parse_gaussian_properties<R: BufRead>(reader: &mut R) -> Option<Mo
     }
 
     if in_route && !skip_internal_route {
-        commit_gaussian_route(&mut route_buf, &mut props, &mut route_post_scf_method);
+        commit_gaussian_route(
+            &mut route_buf,
+            &mut props,
+            &mut route_post_scf_method,
+            &mut job,
+        );
     }
 
     if !props.atom_symbols.is_empty() && (props.formula.is_none() || props.mass_amu.is_none()) {

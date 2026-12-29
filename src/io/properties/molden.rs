@@ -12,7 +12,8 @@ use crate::chem::{
 };
 use crate::io::text::parse_f64;
 use crate::io::volumetric::molden::{
-    header_has_unit_token, parse_molden_atom_token, parse_molden_fallback_atoms, parse_molden_str,
+    header_has_unit_token, parse_molden_atom_token, parse_molden_fallback_atoms_with_indices,
+    parse_molden_str,
 };
 use std::io::BufRead;
 
@@ -86,12 +87,16 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
     let mut freqs: Vec<f64> = Vec::new();
     let mut force_blocks_raw: Vec<(usize, Vec<[f64; 3]>)> = Vec::new();
 
-    // Pre-resolve atom list so `[FORCES]` blocks without explicit `<natom>` count know `expected_natom`
+    // Pre-resolve atom list and retained non-dummy indices for `[CHARGE]` and `[FORCES]`
     let wf_opt = parse_molden_str(&text);
-    let resolved_atoms: Vec<Atom> = match &wf_opt {
-        Some(wf) => wf.atoms.clone(),
-        None => parse_molden_fallback_atoms(&text).unwrap_or_default(),
-    };
+    let (resolved_atoms, keep_indices, source_natom): (Vec<Atom>, Vec<usize>, usize) =
+        match &wf_opt {
+            Some(wf) => {
+                let n = wf.atoms.len();
+                (wf.atoms.clone(), (0..n).collect(), n)
+            }
+            None => parse_molden_fallback_atoms_with_indices(&text).unwrap_or_default(),
+        };
     let expected_natom = resolved_atoms.len();
 
     // Also track standalone `[MO]` metadata in case `[GTO]` is omitted
@@ -308,40 +313,31 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
                     let is_count_line = peek_w.len() == 1
                         && !peek_w[0].starts_with('[')
                         && !peek_w[0].eq_ignore_ascii_case("point");
-                    let block_natom = if is_count_line {
+                    let target_natom = if is_count_line {
                         let Ok(n) = peek_w[0].parse::<usize>() else {
                             return None;
                         };
-                        if expected_natom == 0 || n != expected_natom {
+                        if expected_natom == 0 || (n != source_natom && n != expected_natom) {
                             return None;
                         }
                         li += 1;
                         n
                     } else {
-                        expected_natom
+                        source_natom.max(expected_natom)
                     };
-                    if block_natom == 0 {
+                    if target_natom == 0 {
                         continue;
                     }
-                    let avail_rows = lines[li..]
-                        .iter()
-                        .filter(|l| !l.trim().is_empty())
-                        .take(block_natom)
-                        .count();
-                    if avail_rows < block_natom {
-                        if force_blocks_raw.is_empty() {
-                            return None;
-                        }
-                        continue;
+                    let rem_lines = lines.len().saturating_sub(li);
+                    if is_count_line && target_natom > rem_lines && force_blocks_raw.is_empty() {
+                        return None;
                     }
-                    let mut rows = Vec::with_capacity(block_natom);
-                    let mut complete = true;
-                    for _ in 0..block_natom {
+                    let mut rows: Vec<[f64; 3]> = Vec::new();
+                    for _ in 0..target_natom {
                         while li < lines.len() && lines[li].trim().is_empty() {
                             li += 1;
                         }
                         if li >= lines.len() {
-                            complete = false;
                             break;
                         }
                         let fl = lines[li].trim();
@@ -351,25 +347,43 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
                                 .next()
                                 .is_some_and(|s| s.eq_ignore_ascii_case("point"))
                         {
-                            complete = false;
                             break;
                         }
                         li += 1;
                         let fw: Vec<&str> = fl.split_whitespace().collect();
                         if fw.len() < 3 {
-                            complete = false;
+                            rows.clear();
                             break;
                         }
                         let (Some(fx), Some(fy), Some(fz)) =
                             (parse_f64(fw[0]), parse_f64(fw[1]), parse_f64(fw[2]))
                         else {
-                            complete = false;
+                            rows.clear();
                             break;
                         };
+                        if rows.is_empty() {
+                            rows.reserve(target_natom.min(rem_lines));
+                        }
                         rows.push([fx, fy, fz]);
                     }
-                    if complete && rows.len() == block_natom {
-                        force_blocks_raw.push((pt_idx, rows));
+                    let valid_len = if is_count_line {
+                        rows.len() == target_natom
+                    } else {
+                        rows.len() == source_natom
+                            || (expected_natom > 0 && rows.len() == expected_natom)
+                    };
+                    if valid_len {
+                        let filtered = if rows.len() == source_natom
+                            && source_natom != expected_natom
+                            && keep_indices.len() == expected_natom
+                        {
+                            keep_indices.iter().map(|&idx| rows[idx]).collect()
+                        } else {
+                            rows
+                        };
+                        force_blocks_raw.push((pt_idx, filtered));
+                    } else if is_count_line && force_blocks_raw.is_empty() {
+                        return None;
                     }
                 }
             }
@@ -590,18 +604,28 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
     }
 
     // [CHARGE]
-    if !raw_charges.is_empty()
-        && (expected_natom == 0 || raw_charges.len() == expected_natom)
-    {
-        upsert_charge_scheme(
-            &mut props.charge_sets,
-            ChargeScheme {
-                name: charge_scheme_name,
-                charges: raw_charges,
-                aux_label: None,
-                aux_values: Vec::new(),
-            },
-        );
+    if !raw_charges.is_empty() {
+        let filtered_charges = if raw_charges.len() == source_natom
+            && source_natom != expected_natom
+            && keep_indices.len() == expected_natom
+        {
+            Some(keep_indices.iter().map(|&idx| raw_charges[idx]).collect())
+        } else if expected_natom == 0 || raw_charges.len() == expected_natom {
+            Some(raw_charges)
+        } else {
+            None
+        };
+        if let Some(charges) = filtered_charges {
+            upsert_charge_scheme(
+                &mut props.charge_sets,
+                ChargeScheme {
+                    name: charge_scheme_name,
+                    charges,
+                    aux_label: None,
+                    aux_values: Vec::new(),
+                },
+            );
+        }
     }
 
     // [FORCES] (calibrate 1.0 Eh/Bohr vs. BOHR_TO_ANG Eh/Ang -> Eh/Bohr against [GEOCONV] max-force)

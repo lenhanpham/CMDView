@@ -1177,4 +1177,124 @@ NORMAL MODES
         let p_oi = orca::parse_orca_properties(&mut Cursor::new(orca_imag.as_bytes())).unwrap();
         assert_eq!(p_oi.thermo.imag_modes, Some(1));
     }
+
+    #[test]
+    fn comment5_multijob_thermo_reset_molden_dummy_charges_forces_and_linear_incomplete_tail() {
+        use crate::chem::grid::BOHR_TO_ANG;
+        use std::io::Cursor;
+        use std::time::Instant;
+
+        // 1. Gaussian Freq job followed by MP2 Single Point user job must clear Job 1 thermochemistry
+        let freq_then_mp2 = "\
+ Entering Gaussian System, Link 0=g16
+ --------------------------------------------------
+ #P B3LYP/6-31G(d) Freq
+ --------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -76.400000000     A.U. after    9 cycles
+ Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering
+ Frequencies --   -120.5000              1595.1000              3750.2000
+ - Thermochemistry -
+ Temperature   298.150 Kelvin.  Pressure   1.00000 Atm.
+ Zero-point correction=                           0.021100 (Hartree/Particle)
+ Sum of electronic and zero-point Energies=          -76.378900
+ Sum of electronic and thermal Energies=             -76.376000
+ Sum of electronic and thermal Enthalpies=           -76.375056
+ Sum of electronic and thermal Free Energies=        -76.396500
+ Normal termination of Gaussian 16
+ Entering Link 1 = /apps/g16/l1.exe PID=1234.
+ --------------------------------------------------
+ #P MP2/cc-pVTZ
+ --------------------------------------------------
+ SCF Done:  E(RHF) =  -76.010000000     A.U. after    8 cycles
+ E2 =    -0.2400000000D+00 EUMP2 =    -0.76250000000000D+02
+ Normal termination of Gaussian 16
+";
+        let p_j2 = gaussian::parse_gaussian_properties(&mut Cursor::new(freq_then_mp2.as_bytes())).unwrap();
+        assert_eq!(p_j2.method.as_deref(), Some("MP2"));
+        assert_eq!(p_j2.calc_type.as_deref(), Some("Single Point"));
+        assert_eq!(
+            p_j2.thermo,
+            ThermoSummary::default(),
+            "Job 1 thermochemistry must be cleared when user Job 2 starts"
+        );
+
+        // Internal Link1 step in combined Opt+Freq (tests/water-raman.log) must keep both Opt and Thermo
+        let p_wr = from_file(Path::new("tests/water-raman.log")).unwrap();
+        assert_eq!(p_wr.calc_type.as_deref(), Some("Opt + Freq (Raman)"));
+        assert!(p_wr.opt_steps.is_some());
+        assert!(p_wr.thermo.gibbs_eh.is_some() && p_wr.thermo.enthalpy_eh.is_some());
+
+        // 2. Geometry-only Molden with dummy center O, Bq(Z=0), H: apply retained indices [0, 2] to [CHARGE] and [FORCES]
+        let molden_dummy_explicit = "\
+[Molden Format]
+[Atoms] Angs
+O  1 8 0.0 0.0 0.0
+Bq 2 0 0.0 0.0 1.0
+H  3 1 0.0 0.0 2.0
+[CHARGE] (Mulliken)
+-0.65
+ 0.00
+ 0.65
+[FORCES]
+point 1
+3
+0.0 0.0  0.10
+0.0 0.0  0.90
+0.0 0.0 -0.10
+";
+        let pd_exp = molden::parse_molden_properties(&mut Cursor::new(molden_dummy_explicit.as_bytes()))
+            .expect("explicit 3-row [FORCES] and [CHARGE] matching 3 source [Atoms] rows must parse");
+        assert_eq!(pd_exp.atom_symbols, vec!["O", "H"]);
+        assert_eq!(pd_exp.charge_sets.len(), 1);
+        assert_eq!(pd_exp.charge_sets[0].charges, vec![-0.65, 0.65]);
+        assert_eq!(pd_exp.forces_eh_bohr.len(), 2);
+        // [CHARGE] sets OpenMolcas marker so default force scale is BOHR_TO_ANG
+        assert!((pd_exp.forces_eh_bohr[0][2] - 0.10 * BOHR_TO_ANG).abs() < 1e-8);
+        assert!(
+            (pd_exp.forces_eh_bohr[1][2] - (-0.10 * BOHR_TO_ANG)).abs() < 1e-8,
+            "H must receive row 2 force (-0.10), not Bq row 1 (0.90)"
+        );
+
+        let molden_dummy_implicit = "\
+[Molden Format]
+[Atoms] Angs
+O  1 8 0.0 0.0 0.0
+Bq 2 0 0.0 0.0 1.0
+H  3 1 0.0 0.0 2.0
+[FORCES]
+point 1
+0.0 0.0  0.10
+0.0 0.0  0.90
+0.0 0.0 -0.10
+";
+        let pd_imp = molden::parse_molden_properties(&mut Cursor::new(molden_dummy_implicit.as_bytes()))
+            .expect("implicit 3-row [FORCES] must filter dummy row");
+        assert_eq!(pd_imp.forces_eh_bohr.len(), 2);
+        assert!(
+            (pd_imp.forces_eh_bohr[1][2] - (-0.10)).abs() < 1e-8,
+            "implicit [FORCES] without count must assign row 2 (-0.10) to H, not dummy row 1 (0.90)"
+        );
+
+        // 3. Linear-time handling of many consecutive incomplete trailing `point` markers
+        let mut tail_stress = String::from("[Molden Format]\n[Atoms] Angs\n");
+        let n_atoms = 4_000usize;
+        for i in 0..n_atoms {
+            tail_stress.push_str(&format!("H {} 1 0.0 0.0 {:.3}\n", i + 1, i as f64 * 0.1));
+        }
+        tail_stress.push_str(&format!("[FORCES]\npoint 1\n{n_atoms}\n"));
+        for _ in 0..n_atoms {
+            tail_stress.push_str("0.0 0.0 0.01\n");
+        }
+        for p in 2..=3_000 {
+            tail_stress.push_str(&format!("point {p}\n"));
+        }
+        let t0 = Instant::now();
+        let p_tail = molden::parse_molden_properties(&mut Cursor::new(tail_stress.as_bytes())).unwrap();
+        assert_eq!(p_tail.forces_eh_bohr.len(), n_atoms);
+        assert!(
+            t0.elapsed().as_millis() < 500,
+            "trailing incomplete point markers must parse in linear time (took {:?})",
+            t0.elapsed()
+        );
+    }
 }

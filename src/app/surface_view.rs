@@ -1197,7 +1197,7 @@ impl App {
                 )
         };
         let can_wf_esp = self.fields.can_compute_wavefunction_esp();
-        let can_cycle_map = has_surf && (self.fields.grids.len() >= 2 || can_wf_esp);
+        let can_cycle_map = has_surf && (is_mapped || self.fields.grids.len() >= 2 || can_wf_esp);
         canvas.text_ui(lbl_x, lay.map_field_r.1 + lay.map_field_r.3 / 2, "Map:", 0x334155, lbl_px, true, 1.0);
         draw_button_state(canvas, lay.map_field_r, &map_lbl, is_mapped, rect::contains(lay.map_field_r, m), can_cycle_map, scale);
 
@@ -1750,7 +1750,10 @@ impl App {
 
         // Mapping controls
         let can_wf_esp = self.fields.can_compute_wavefunction_esp();
-        if rect::contains(lay.map_field_r, pt) && (self.fields.grids.len() >= 2 || can_wf_esp) {
+        let surf_is_mapped = self.fields.surfaces.get(si).is_some_and(|s| s.is_mapped());
+        if rect::contains(lay.map_field_r, pt)
+            && (surf_is_mapped || self.fields.grids.len() >= 2 || can_wf_esp)
+        {
             let cur_m = self.fields.surfaces.get(si).and_then(|s| s.mapped_field);
             let cur_esp = self.fields.surfaces.get(si).is_some_and(|s| s.mapped_computed_esp);
             let n = self.fields.grids.len();

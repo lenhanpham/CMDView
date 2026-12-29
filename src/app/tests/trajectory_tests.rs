@@ -896,3 +896,67 @@ H 0.0 0.0 0.1
     );
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn comment5_molden_trajectory_counts_discarded_incomplete_blocks_in_step_indices() {
+    // 1. Incomplete block 2 followed by a new [GEOMETRIES] header: block 3 must consume index 2 (step 3, energy -3.0, force 0.3)
+    let incomplete_mid = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-1.0
+-2.0
+-3.0
+max-force
+0.1
+0.2
+0.3
+[GEOMETRIES] (XYZ)
+1
+step 1
+H 0.0 0.0 0.0
+2
+step 2 truncated before next section
+H 0.0 0.0 0.0
+[GEOMETRIES] (XYZ)
+1
+step 3
+H 0.0 0.0 0.2
+";
+    let t1 = Trajectory::from_bytes(incomplete_mid).expect("retained frames 1 and 3");
+    assert_eq!(t1.len(), 2);
+    assert_eq!(t1.step(0), 1);
+    assert!((t1.energy(0) - (-1.0)).abs() < 1e-8);
+    assert_eq!(t1.step(1), 3, "discarded incomplete block 2 must still advance frame index");
+    assert!((t1.energy(1) - (-3.0)).abs() < 1e-8);
+    assert!((t1.opt_conv(1).unwrap().max_force.unwrap() - 0.3).abs() < 1e-8);
+
+    // 2. Block 2 discarded by `natom > remaining` check followed by [GEOMETRIES] and block 3
+    let over_rem_mid = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-1.0
+-2.0
+-3.0
+max-force
+0.1
+0.2
+0.3
+[GEOMETRIES] (XYZ)
+1
+step 1
+H 0.0 0.0 0.0
+99
+step 2 exceeds remaining lines
+[GEOMETRIES] (XYZ)
+1
+step 3
+H 0.0 0.0 0.2
+";
+    let t2 = Trajectory::from_bytes(over_rem_mid).expect("retained frames 1 and 3 after natom > remaining");
+    assert_eq!(t2.len(), 2);
+    assert_eq!(t2.step(1), 3);
+    assert!((t2.energy(1) - (-3.0)).abs() < 1e-8);
+    assert!((t2.opt_conv(1).unwrap().max_force.unwrap() - 0.3).abs() < 1e-8);
+}

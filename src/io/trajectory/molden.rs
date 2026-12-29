@@ -94,7 +94,13 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
                 let Ok(natom) = trimmed.parse::<usize>() else {
                     continue;
                 };
-                if natom == 0 || li >= lines.len() {
+                if natom == 0 {
+                    sec = Sec::None;
+                    continue;
+                }
+                let orig_idx = next_frame_idx;
+                next_frame_idx += 1;
+                if li >= lines.len() {
                     sec = Sec::None;
                     continue;
                 }
@@ -142,12 +148,15 @@ pub(super) fn parse_molden<R: BufRead>(reader: &mut R) -> Option<Trajectory> {
                         complete = false;
                         break;
                     };
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        complete = false;
+                        break;
+                    }
                     syms.push(s);
-                    pts.push([(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32]);
+                    pts.push(p);
                 }
                 if complete && pts.len() == natom {
-                    let orig_idx = next_frame_idx;
-                    next_frame_idx += 1;
                     raw_frames.push((orig_idx, syms, pts, comment_energy));
                 } else if li >= lines.len() || !lines[li].trim().starts_with('[') {
                     sec = Sec::None;

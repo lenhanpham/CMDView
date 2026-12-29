@@ -1093,6 +1093,16 @@ fn parse_molden_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
         header_has_unit_token, parse_molden_atom_token, parse_molden_fallback_atoms_with_indices,
     };
 
+    fn parse_optional_f32_slot(s: &str) -> Option<Option<f32>> {
+        let parsed = s.parse::<f64>().ok().or_else(|| {
+            (s.contains('D') || s.contains('d'))
+                .then(|| s.replace(['D', 'd'], "E").parse::<f64>().ok())
+                .flatten()
+        })?;
+        let vf = parsed as f32;
+        Some(vf.is_finite().then_some(vf))
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum Sec {
         None,
@@ -1171,21 +1181,18 @@ fn parse_molden_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
             }
             Sec::Int => {
                 let w: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(ir) = w.first().and_then(|s| parse_f64(s)) {
-                    ir_vals.push(Some(ir as f32).filter(|v| v.is_finite()));
-                    let rm = w
-                        .get(1)
-                        .and_then(|s| parse_f64(s))
-                        .map(|v| v as f32)
-                        .filter(|v| v.is_finite());
-                    raman_from_int.push(rm);
+                let ir_slot = w.first().and_then(|s| parse_optional_f32_slot(s));
+                let rm_slot = w.get(1).and_then(|s| parse_optional_f32_slot(s));
+                if ir_slot.is_some() || rm_slot.is_some() {
+                    ir_vals.push(ir_slot.flatten());
+                    raman_from_int.push(rm_slot.flatten());
                 }
             }
             Sec::Raman => {
                 if let Some(tok) = trimmed.split_whitespace().next()
-                    && let Some(v) = parse_f64(tok)
+                    && let Some(slot) = parse_optional_f32_slot(tok)
                 {
-                    raman_standalone.push(Some(v as f32).filter(|x| x.is_finite()));
+                    raman_standalone.push(slot);
                 }
             }
             Sec::FrCoord(scale) => {

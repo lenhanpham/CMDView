@@ -650,3 +650,58 @@ vibration 1
     let doc = app.build_spectra_plot_doc().expect("spectra PlotDoc for large finite range");
     assert!(doc.texts.iter().all(|t| t.x.is_finite() && t.y.is_finite()));
 }
+
+#[test]
+fn comment5_molden_vibrations_preserve_nan_and_overflow_intensity_slots() {
+    // 1. [INT] row `NaN 5.5` followed by `20.0 18.2`: mode 1 must get None / Some(5.5), mode 2 must get Some(20.0) / Some(18.2)
+    let int_nan_probe = b"\
+[Molden Format]
+[FREQ]
+100.0
+200.0
+[INT]
+NaN 5.5
+20.0 18.2
+[FR-COORD]
+H 0.0 0.0 0.0
+H 0.0 0.0 1.4
+[FR-NORM-COORD]
+vibration 1
+0.0 0.0 -0.5
+0.0 0.0  0.5
+vibration 2
+0.5 0.0  0.0
+-0.5 0.0 0.0
+";
+    let v1 = Vibrations::from_bytes(int_nan_probe).expect("parse Molden vibrations with NaN IR slot");
+    assert_eq!(v1.modes.len(), 2);
+    assert_eq!(v1.modes[0].ir_intensity, None, "mode 1 NaN IR must preserve None slot");
+    assert_eq!(v1.modes[0].raman_activity, Some(5.5), "mode 1 Raman column must parse independently of NaN IR");
+    assert_eq!(v1.modes[1].ir_intensity, Some(20.0), "mode 2 IR must not shift into mode 1");
+    assert_eq!(v1.modes[1].raman_activity, Some(18.2), "mode 2 Raman must not shift into mode 1");
+
+    // 2. Standalone [RAMAN] with NaN / 1e39 must preserve slot alignment too
+    let raman_nan_probe = b"\
+[Molden Format]
+[FREQ]
+100.0
+200.0
+[RAMAN]
+NaN
+9.25
+[FR-COORD]
+H 0.0 0.0 0.0
+H 0.0 0.0 1.4
+[FR-NORM-COORD]
+vibration 1
+0.0 0.0 -0.5
+0.0 0.0  0.5
+vibration 2
+0.5 0.0  0.0
+-0.5 0.0 0.0
+";
+    let v2 = Vibrations::from_bytes(raman_nan_probe).expect("parse Molden vibrations with NaN Raman slot");
+    assert_eq!(v2.modes.len(), 2);
+    assert_eq!(v2.modes[0].raman_activity, None);
+    assert_eq!(v2.modes[1].raman_activity, Some(9.25));
+}

@@ -3613,3 +3613,68 @@ fn parse_gbw_bytes_negative_occupations_and_unso_spin_density_semantics() {
     }
     assert!(app.fields.surfaces[0].mapped_computed_esp);
 }
+
+#[test]
+fn comment5_unso_with_single_potential_cube_allows_clearing_map_button() {
+    use crate::chem::grid::{FieldKind, ScalarGrid};
+    use crate::render::{Buffers, Canvas};
+    use std::path::Path;
+
+    let mut app = App::new();
+    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    assert!(!app.fields.can_compute_wavefunction_esp());
+
+    // Attach a single Potential grid and create a surface on it (grids.len() == 1, can_wf_esp == false)
+    let mut data = vec![0.0_f32; 125];
+    for (i, v) in data.iter_mut().enumerate() {
+        *v = ((i as f32) - 62.0) * 0.01;
+    }
+    let grid = ScalarGrid::new(
+        [-2.0, -2.0, -2.0],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [5, 5, 5],
+        data,
+        FieldKind::Potential,
+        "Electrostatic Potential".into(),
+        false,
+    );
+    let range = app.fields.add_grids(vec![grid]);
+    assert_eq!(app.fields.grids.len(), 1);
+    assert!(app.fields.create_surface_for_field(range.start, app.mol.origin).is_some());
+    assert!(!app.fields.surfaces[0].is_mapped());
+
+    let (w, h) = (840_i32, 620_i32);
+    app.surf_win.win.size = (w, h);
+    let lay = app.surface_layout(w, h, 1.0);
+
+    // Click Auto ESP -> maps grid 0 onto surface 0
+    app.surf_win.win.mouse = (
+        (lay.auto_esp_r.0 + lay.auto_esp_r.2 / 2) as f32,
+        (lay.auto_esp_r.1 + lay.auto_esp_r.3 / 2) as f32,
+    );
+    assert!(app.surface_mouse_down(), "Auto ESP must map attached Potential cube");
+    assert_eq!(app.fields.surfaces[0].mapped_field, Some(0));
+    assert!(app.fields.surfaces[0].is_mapped());
+
+    // Map button must render enabled + active (#2563EB), NOT disabled (#F8FAFC)
+    app.surf_win.win.mouse = (0.0, 0.0);
+    let mut px = vec![0xffffff_u32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    app.paint_surfaces(&mut Canvas { px: &mut px, buf: &mut buf, w, h }, 1.0);
+    let map_bg = px[((lay.map_field_r.1 + 4) * w + (lay.map_field_r.0 + 5)) as usize];
+    assert_eq!(
+        map_bg, 0x2563eb,
+        "Map button must remain enabled (#2563EB) while mapped even when grids.len() == 1 and can_wf_esp == false (got #{map_bg:06x})"
+    );
+
+    // Clicking Map must clear the mapping back to None
+    app.surf_win.win.mouse = (
+        (lay.map_field_r.0 + lay.map_field_r.2 / 2) as f32,
+        (lay.map_field_r.1 + lay.map_field_r.3 / 2) as f32,
+    );
+    assert!(app.surface_mouse_down(), "clicking Map must clear existing mapping");
+    assert!(
+        !app.fields.surfaces[0].is_mapped(),
+        "Map click must reset surface mapping back to None"
+    );
+}

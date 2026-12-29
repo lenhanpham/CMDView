@@ -169,7 +169,12 @@ fn load_vasp_grid_snapshot_path(path: &Path) -> FieldSnapshotResult {
 
 fn validate_structure(s: Structure) -> Option<Structure> {
     let n = s.atoms.len();
-    (n > 0 && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1)).then_some(s)
+    (n > 0
+        && s.atoms
+            .iter()
+            .all(|a| a.p[0].is_finite() && a.p[1].is_finite() && a.p[2].is_finite())
+        && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1))
+    .then_some(s)
 }
 
 /// Bảng đăng ký tập trung tất cả định dạng cấu trúc được hỗ trợ.
