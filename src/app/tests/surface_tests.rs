@@ -259,10 +259,10 @@ fn grid_arithmetic_and_cube_export_round_trip() {
 #[test]
 fn esp_workflow_attach_rule_and_properties_menu() {
     let mut app = App::new();
-    // Before loading a cube, Surfaces in Properties is disabled
-    let pitems0 = app.props_menu_items();
-    assert_eq!(pitems0.len(), 3);
-    assert!(!pitems0[2].enabled);
+    // Before loading a cube, Surfaces in Analyse is disabled
+    let pitems0 = app.analyse_menu_items();
+    assert_eq!(pitems0.len(), 4);
+    assert!(!pitems0[3].enabled);
 
     // Load SCF density cube — Surfaces subwindow stays closed until explicitly opened via Surfaces menu
     app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube"));
@@ -272,9 +272,9 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     assert!(!app.surf_win.want);
     let orig_origin = app.mol.origin;
 
-    // Properties -> Surfaces is now enabled
-    let pitems1 = app.props_menu_items();
-    assert!(pitems1[2].enabled);
+    // Analyse -> Surfaces is now enabled
+    let pitems1 = app.analyse_menu_items();
+    assert!(pitems1[3].enabled);
 
     // Drop matching potential cube -> attaches as second field WITHOUT resetting molecule or auto-opening Surfaces
     app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-potential.cube"));
@@ -461,7 +461,7 @@ fn wavefunction_orbital_and_density_integrals_and_equivalence() {
             "{path} orbital density integral = {ne_orb}, expected {exp_ne}"
         );
 
-        let dm = wf.total_density_lower_tri();
+        let dm = wf.total_density_lower_tri().unwrap();
         let g_dm = eval_density_matrix_on_grid(
             &wf,
             &dm,
@@ -578,7 +578,7 @@ fn computed_esp_point_charge_water_dipole_and_symmetry() {
     // 2. Neutral water (4.fch): far-field dipole decay & mirror symmetry across H-O-H plane
     let txt = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
     let wf = parse_fchk_str(&txt).unwrap();
-    let dm = wf.total_density_lower_tri();
+    let dm = wf.total_density_lower_tri().unwrap();
     let esp = EspEvaluator::new(&wf, &dm);
 
     // Center of nuclear charge (origin for far-field expansion)
@@ -1378,6 +1378,7 @@ fn surface_orbital_list_scrollbar_appears_and_supports_thumb_drag_and_track_jump
             n_alpha: n_mo / 2,
             n_beta: n_mo / 2,
             unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
             orbitals,
             densities: Vec::new(),
         })
@@ -1755,6 +1756,7 @@ fn orbital_suggested_iso_and_box_produce_closed_full_shape_lobes() {
         n_alpha: 1,
         n_beta: 0,
         unrestricted: false,
+        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
         orbitals: vec![
             Orbital {
                 index_1based: 1,
@@ -2045,6 +2047,8 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
         ("job.gbw", "gbw"),
         ("job.GBW", "gbw"),
         ("job.uno", "uno"),
+        ("job.unso", "unso"),
+        ("job.UNSO", "unso"),
         ("job.qro", "qro"),
         ("job.loc", "loc"),
         ("job.uco", "uco"),
@@ -2058,7 +2062,7 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
     }
 
     // 2. Save policy: binary checkpoint & orbital files must always route Ctrl+S to Save As
-    for fname in ["job.gbw", "job.uno", "job.qro", "job.loc", "job.uco"] {
+    for fname in ["job.gbw", "job.uno", "job.unso", "job.qro", "job.loc", "job.uco"] {
         assert_eq!(
             export::classify_source_file(Path::new(fname), 3),
             export::SaveTargetPolicy::DirectSaveAs,
@@ -2144,6 +2148,7 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
     for pat in [
         "*.gbw",
         "*.uno",
+        "*.unso",
         "*.qro",
         "*.loc",
         "*.uco",
@@ -2182,7 +2187,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     assert!(!app.surf_win.want, "opening .gbw must not auto-pop Surfaces window");
     assert_eq!(app.surf_win.selected_mo, Some(4), "Alpha HOMO must be selected");
     assert_eq!(app.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
-    assert!(app.ensure_props_availability().2, "Properties -> Surfaces must be enabled");
+    assert!(app.ensure_analyse_availability().3, "Analyse -> Surfaces must be enabled");
 
     let wf_gbw_rhf = app.fields.wavefunction.clone().expect("RHF .gbw wavefunction");
     assert_eq!(wf_gbw_rhf.nbf, 43);
@@ -2236,8 +2241,8 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
         .fold(0.0_f32, f32::max);
     assert!(rho_diff < 1e-5, "RHF density max diff = {rho_diff}");
 
-    let dm_gbw = wf_gbw_rhf.total_density_lower_tri();
-    let dm_mol = wf_mol_rhf.total_density_lower_tri();
+    let dm_gbw = wf_gbw_rhf.total_density_lower_tri().unwrap();
+    let dm_mol = wf_mol_rhf.total_density_lower_tri().unwrap();
     let esp_gbw = EspEvaluator::new(&wf_gbw_rhf, &dm_gbw);
     let esp_mol = EspEvaluator::new(&wf_mol_rhf, &dm_mol);
     let o_pos = wf_gbw_rhf.coords_bohr[0];
@@ -2509,6 +2514,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
         n_alpha: 1,
         n_beta: 1,
         unrestricted: false,
+        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
         orbitals: vec![crate::chem::basis::Orbital {
             index_1based: 1,
             energy_eh: -0.5,
@@ -2537,7 +2543,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     let wf_ecp = crate::io::volumetric::gbw::parse_gbw_file(&ecp_path).unwrap();
     assert_eq!(wf_ecp.atoms[0].s, "Pd");
     assert_eq!(wf_ecp.nuclear_charges, vec![18.0]);
-    let dm_ecp = wf_ecp.total_density_lower_tri();
+    let dm_ecp = wf_ecp.total_density_lower_tri().unwrap();
     let esp_ecp = EspEvaluator::new(&wf_ecp, &dm_ecp);
     let v_far = esp_ecp.eval_point([0.0, 0.0, 20.0]);
     assert!(
@@ -2645,8 +2651,8 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
         .fold(0.0_f32, f32::max);
     assert!(rho_diff < 1e-4, "v6z density max diff = {rho_diff}");
 
-    let dm_g = wf_gbw.total_density_lower_tri();
-    let dm_m = wf_mol.total_density_lower_tri();
+    let dm_g = wf_gbw.total_density_lower_tri().unwrap();
+    let dm_m = wf_mol.total_density_lower_tri().unwrap();
     let esp_g = EspEvaluator::new(&wf_gbw, &dm_g);
     let esp_m = EspEvaluator::new(&wf_mol, &dm_m);
     let o_pt = wf_gbw.coords_bohr[0];
@@ -3230,5 +3236,445 @@ fn export_active_cube_borrows_grid_without_cloning_voxel_buffer() {
         app.message.contains("Unsupported volumetric export format"),
         "expected save_cube extension check after borrowing grid, got: {}",
         app.message
+    );
+}
+
+#[test]
+fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
+    use crate::chem::{
+        basis::{Spin, max_orthonormality_error},
+        orbital_eval::{GridQuality, auto_grid_spec, eval_orbital_on_grid},
+    };
+    use crate::io::export::SaveTargetPolicy;
+    use std::path::Path;
+
+    // 1. Direct open of real ORCA 7 aug-cc-pV6Z `.unso` (Unrestricted Natural Spin-Orbitals)
+    let unso_path = Path::new("tests/Orca_7/orca_uno.unso");
+    let mut app = App::new();
+    app.open(unso_path);
+    assert_eq!(app.mol.atoms.len(), 3, "orca_uno.unso must load 3-atom H2O geometry");
+    assert_eq!(app.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+    assert!(app.ensure_analyse_availability().3, "Analyse -> Surfaces must be enabled for .unso");
+
+    let wf = app
+        .fields
+        .wavefunction
+        .clone()
+        .expect("orca_uno.unso must install Wavefunction");
+    assert_eq!(wf.nbf, 322);
+    assert_eq!(wf.orbitals.len(), 322);
+    assert!(wf.shells.iter().any(|s| s.l == 6), "must include i-shells");
+    assert!(
+        wf.orbitals.iter().all(|o| o.occ.abs() < 1e-12),
+        "fixture occupations are expected to be ~0; a signed-occupation case needs its own test"
+    );
+    assert_eq!(
+        wf.occ_kind,
+        crate::chem::basis::OrbitalOccupationKind::SpinDensity,
+        ".unso must carry SpinDensity occupation semantics"
+    );
+    assert!(!wf.has_total_electron_density());
+    assert!(wf.total_density_lower_tri().is_none());
+
+    // Density options on singlet .unso must expose Spin Density only (never Total Electron Density),
+    // and Compute ESP must remain disabled without a separate total electron density.
+    let dens_opts = app.fields.density_options();
+    assert_eq!(
+        dens_opts,
+        vec![(crate::app::fields::DensityOption::SpinOrbital, "Spin Density".to_string())]
+    );
+    assert!(
+        !app.fields.request_density(
+            crate::app::fields::DensityOption::TotalOrbital,
+            false,
+            app.mol.origin,
+        ),
+        "TotalOrbital density must be refused for .unso without total electron density"
+    );
+    assert!(!app.fields.can_compute_wavefunction_esp());
+
+    let err = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Alpha, 322);
+    assert!(
+        err < 1e-8,
+        "orca_uno.unso full 322-MO C^T S C error = {err}"
+    );
+
+    let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
+    let mo_grid = eval_orbital_on_grid(&wf, 4, spec, "UNSO 5".into(), None)
+        .expect("evaluate UNSO orbital on 3D grid");
+    let norm: f64 = mo_grid
+        .data
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        * mo_grid.voxel_volume();
+    assert!(
+        (norm - 1.0).abs() < 0.03,
+        "UNSO orbital #5 L2 norm integral = {norm}, expected ~1.0"
+    );
+
+    // 2. Attach `.unso` (and companion `.uno` / `.qro` / `.loc` / `.uco`) onto `orca_uno.log`
+    let out_path = Path::new("tests/Orca_7/orca_uno.log");
+    let mut app_attach = App::new();
+    app_attach.open(out_path);
+    assert_eq!(app_attach.mol.atoms.len(), 3);
+    assert!(app_attach.fields.wavefunction.is_none());
+
+    app_attach.open(unso_path);
+    assert_eq!(
+        app_attach.mol.source_path.as_deref(),
+        Some(out_path),
+        "attaching .unso onto matching .log must preserve source_path"
+    );
+    assert_eq!(
+        app_attach.fields.wavefunction.as_ref().map(|w| w.orbitals.len()),
+        Some(322)
+    );
+}
+
+#[test]
+fn molden_app_open_loads_geo_only_freq_only_and_wavefunction_variants() {
+    use crate::io::export::SaveTargetPolicy;
+    use std::path::Path;
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_molden_nonwf_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Geo-only Molden opens at final frame (53) with DirectSaveAs and no wavefunction
+    let mut app_geo = App::new();
+    app_geo.open(Path::new("tests/molcas-molpro/7a2.geo.molden"));
+    assert_eq!(app_geo.mol.atoms.len(), 2);
+    assert!(app_geo.fields.wavefunction.is_none());
+    assert_eq!(app_geo.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+
+    // 2. Freq-only Molden (including when named *.molden.inp) opens [FR-COORD] in Angstroms with DirectSaveAs
+    let freq_inp = tmp_dir.join("2b1_freq.molden.inp");
+    std::fs::copy("tests/molcas-molpro/2b1.freq.molden", &freq_inp).unwrap();
+    let mut app_freq = App::new();
+    app_freq.open(&freq_inp);
+    assert_eq!(app_freq.mol.atoms.len(), 4);
+    assert!(app_freq.fields.wavefunction.is_none());
+    assert_eq!(app_freq.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+
+    // 3. Wavefunction + frequency Molden (h2co_freq.molden) loads [Atoms] Angs AND 38 MOs / 40 BF
+    let mut app_wf = App::new();
+    app_wf.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
+    assert_eq!(app_wf.mol.atoms.len(), 4);
+    let wf = app_wf.fields.wavefunction.as_ref().expect("h2co_freq.molden wavefunction");
+    assert_eq!(wf.nbf, 40);
+    assert_eq!(wf.orbitals.len(), 38);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn attaching_noncanonical_wavefunction_onto_xyz_refreshes_open_properties_window() {
+    use crate::app::PropsTab;
+    use crate::io::export::SaveTargetPolicy;
+    use std::path::Path;
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_attach_props_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Create single-frame H2CO .xyz matching h2co_boys.molden geometry
+    let h2co_xyz = tmp_dir.join("h2co.xyz");
+    std::fs::write(
+        &h2co_xyz,
+        "4\nh2co\nC 0.0000000000 0.0000000000 -0.6203930707\nO 0.0000000000 0.0000000000 0.5925090134\nH 0.9360096420 0.0000000000 -1.1985794735\nH -0.9360096420 0.0000000000 -1.1985794735\n",
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.open(&h2co_xyz);
+    assert_eq!(app.mol.save_policy, SaveTargetPolicy::InPlaceSingleSet);
+    assert!(!app.ensure_analyse_availability().0, "plain .xyz has no QM metadata yet");
+
+    // Attach canonical h2co_can.molden first and open Properties window
+    app.open(Path::new("tests/molcas-molpro/h2co_can.molden"));
+    assert_eq!(app.mol.source_path.as_deref(), Some(h2co_xyz.as_path()));
+    assert_eq!(app.mol.save_policy, SaveTargetPolicy::InPlaceSingleSet);
+    assert!(app.ensure_analyse_availability().0);
+    app.toggle_properties_window();
+    assert!(app.props_win.want);
+    assert!(app.props_win.data.as_ref().unwrap().homo_eh.is_some());
+
+    // Now attach localized h2co_boys.molden while Properties window is already open:
+    // must refresh immediately, preserve dipole, and suppress non-canonical HOMO/LUMO!
+    app.open(Path::new("tests/molcas-molpro/h2co_boys.molden"));
+    let d = app.props_win.data.as_ref().unwrap();
+    assert!(d.homo_eh.is_none() && d.lumo_eh.is_none(), "LOCALI attached onto .xyz must suppress HOMO/LUMO");
+    assert!(d.dipole_total_debye.is_some());
+
+    // Opening a file with charges, switching to Charges tab, then opening a file without charges resets tab to Summary
+    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.toggle_properties_window();
+    app.props_win.tab = PropsTab::Charges;
+    app.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
+    app.toggle_properties_window();
+    assert_eq!(app.props_win.tab, PropsTab::Summary);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn parse_gbw_bytes_negative_occupations_and_unso_spin_density_semantics() {
+    use crate::app::{SurfaceTab, fields::DensityOption};
+    use crate::chem::{
+        basis::{DensityMatrix, OrbitalOccupationKind},
+        grid::FieldKind,
+        orbital_eval::{GridQuality, auto_grid_spec, eval_density_from_orbitals_on_grid},
+    };
+    use crate::io::volumetric::gbw::parse_gbw_bytes;
+    use crate::render::{Buffers, Canvas};
+
+    // Build a minimal v2 (0x2494f) GBW buffer with 3 well-separated H atoms (0, 6, 12 Bohr along Z),
+    // 1 normalized s-shell (alpha = 1.0) per atom (n_ao = 3, nearly orthogonal), and 3 MOs = I_3.
+    let build_v2_3ao_signed = |occs: [f64; 3]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4096);
+        buf.resize(0x80, 0);
+        buf[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
+        buf[0x08..0x10].copy_from_slice(&0x2494f_u64.to_le_bytes());
+
+        let geom_off = buf.len() as u64;
+        buf.extend_from_slice(&3_i32.to_le_bytes());
+        for idx in 0..3 {
+            let z_bohr = (idx as f64) * 6.0;
+            buf.extend_from_slice(&0.0_f64.to_le_bytes());
+            buf.extend_from_slice(&0.0_f64.to_le_bytes());
+            buf.extend_from_slice(&z_bohr.to_le_bytes());
+            buf.extend_from_slice(&1.0_f64.to_le_bytes()); // nuclear charge
+            buf.extend_from_slice(&0.0_f64.to_le_bytes());
+            buf.extend_from_slice(&1.008_f64.to_le_bytes());
+            buf.extend_from_slice(&1_i32.to_le_bytes()); // Z = 1
+            buf.extend_from_slice(&0_i32.to_le_bytes());
+        }
+
+        let basis_off = buf.len() as u64;
+        buf.extend_from_slice(&6_i32.to_le_bytes());
+        buf.extend_from_slice(&3_i32.to_le_bytes()); // 3 atom blocks
+        for idx in 0..3_i32 {
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&1_i32.to_le_bytes()); // 1 s-shell
+            buf.extend_from_slice(&0_i32.to_le_bytes()); // l = 0
+            buf.extend_from_slice(&idx.to_le_bytes()); // first_ao
+            buf.extend_from_slice(&1_i32.to_le_bytes()); // n_prim = 1
+            buf.extend_from_slice(&0_i32.to_le_bytes());
+            for p in 0..37 {
+                let e = if p == 0 { 1.0_f64 } else { 0.0 };
+                buf.extend_from_slice(&e.to_le_bytes());
+            }
+            for p in 0..37 {
+                let c = if p == 0 { 1.0_f64 } else { 0.0 };
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+
+        let mo_off = buf.len() as u64;
+        buf.extend_from_slice(&1_i32.to_le_bytes()); // n_spin = 1
+        buf.extend_from_slice(&3_i32.to_le_bytes()); // n_mo = 3
+        buf.extend_from_slice(&0_i32.to_le_bytes());
+        // [ao][mo] = 3x3 identity
+        for ao in 0..3 {
+            for mo in 0..3 {
+                let c = if ao == mo { 1.0_f64 } else { 0.0 };
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for &o in &occs {
+            buf.extend_from_slice(&o.to_le_bytes());
+        }
+        for (k, _) in occs.iter().enumerate() {
+            buf.extend_from_slice(&(-0.5 + k as f64 * 0.2).to_le_bytes());
+        }
+        buf.resize(buf.len() + 2 * 3 * 4, 0);
+
+        buf[0x20..0x28].copy_from_slice(&geom_off.to_le_bytes());
+        buf[0x28..0x30].copy_from_slice(&basis_off.to_le_bytes());
+        buf[0x30..0x38].copy_from_slice(&mo_off.to_le_bytes());
+        buf
+    };
+
+    // 1. Positive net sum (+1.40 - 0.40 = +1.00) WITH a negative spin-density occupation (-0.40)
+    //    AND all-negative net sum (-0.85 - 0.35 = -1.20): both must preserve signed `occ`,
+    //    classify `occ_kind == SpinDensity`, and set `(n_alpha, n_beta) == (0, 0)`.
+    let wf = parse_gbw_bytes(&build_v2_3ao_signed([1.40, -0.40, 0.0])).expect("parse signed UNSO bytes");
+    assert_eq!(wf.occ_kind, OrbitalOccupationKind::SpinDensity);
+    assert_eq!((wf.n_alpha, wf.n_beta), (0, 0), "UNSO spin weights must not be summed as electron counts");
+    assert_eq!(wf.orbitals[0].occ, 1.40);
+    assert_eq!(wf.orbitals[1].occ, -0.40);
+    assert_eq!(wf.orbitals[2].occ, 0.0);
+    assert!(wf.alpha_homo_index().is_none());
+    assert!(!wf.has_total_electron_density());
+    assert!(wf.total_density_lower_tri().is_none());
+
+    let wf_neg = parse_gbw_bytes(&build_v2_3ao_signed([-0.85, -0.35, 0.0])).expect("parse negative-sum bytes");
+    assert_eq!(wf_neg.occ_kind, OrbitalOccupationKind::SpinDensity);
+    assert_eq!((wf_neg.n_alpha, wf_neg.n_beta), (0, 0));
+    assert_eq!(wf_neg.orbitals[0].occ, -0.85);
+    assert_eq!(wf_neg.orbitals[1].occ, -0.35);
+
+    // 2. Orbitals table styling must use `mo.occ.abs() > 0.01` so MO #2 (`occ = -0.40`) renders
+    //    occupied row fill (`0xf8fafc`), while MO #3 (`occ = 0.0`) renders unoccupied (`0xffffff`).
+    let mut app = App::new();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf.clone());
+    app.surf_win.win.size = (840, 620);
+    app.surf_win.tab = SurfaceTab::Orbitals;
+    app.surf_win.selected_mo = Some(0);
+    app.surf_win.hover_mo = None;
+
+    let (w, h) = (840i32, 620i32);
+    let lay = app.surface_layout(w, h, 1.0);
+    let mut px = vec![0xffffff_u32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    app.paint_surfaces(&mut Canvas { px: &mut px, buf: &mut buf, w, h }, 1.0);
+    let sample_x = (lay.fields_r.0 + lay.fields_r.2 - 24) as usize;
+    let row1_y = (lay.mo_list_top + lay.mo_row_h + lay.mo_row_h / 2) as usize;
+    let row2_y = (lay.mo_list_top + 2 * lay.mo_row_h + lay.mo_row_h / 2) as usize;
+    assert_eq!(
+        px[row1_y * w as usize + sample_x],
+        0xf8fafc,
+        "negative-occupation UNSO row (occ = -0.40) must receive occupied row fill 0xf8fafc via mo.occ.abs() > 0.01"
+    );
+    assert_eq!(
+        px[row2_y * w as usize + sample_x],
+        0xffffff,
+        "zero-occupation UNSO row (occ = 0.0) must remain 0xffffff"
+    );
+
+    // 3. Density reconstruction exposes Spin Density only, refuses TotalOrbital, and reconstructs
+    //    both positive (+1.40) and negative (-0.40) spin lobes integrating to +1.00.
+    let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
+    assert!(
+        eval_density_from_orbitals_on_grid(&wf, false, spec, "tot".into(), None).is_none(),
+        "total electron density from orbitals must return None on SpinDensity wavefunctions"
+    );
+    assert_eq!(
+        app.fields.density_options(),
+        vec![(DensityOption::SpinOrbital, "Spin Density".to_string())]
+    );
+    assert!(app.fields.request_density(DensityOption::SpinOrbital, false, app.mol.origin));
+    for _ in 0..200 {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let fi = app.fields.selected_field.expect("computed UNSO spin density");
+    let spin_g = &app.fields.grids[fi];
+    assert_eq!(spin_g.kind, FieldKind::SpinDensity);
+    assert!(spin_g.max_val > 0.1 && spin_g.min_val < -0.05, "expected +/- spin lobes: [{}, {}]", spin_g.min_val, spin_g.max_val);
+    let spin_int = spin_g.integrate();
+    assert!((spin_int - 1.0).abs() < 0.03, "signed UNSO spin integral = {spin_int}, expected ~1.0");
+
+    // Without a separate total electron density, Compute ESP is disabled in both model & UI.
+    assert!(!app.fields.surfaces.is_empty());
+    assert!(!app.fields.can_compute_wavefunction_esp());
+    assert!(!app.fields.request_computed_esp(0, false, app.mol.origin));
+    app.surf_win.win.mouse = (
+        (lay.auto_esp_r.0 + lay.auto_esp_r.2 / 2) as f32,
+        (lay.auto_esp_r.1 + lay.auto_esp_r.3 / 2) as f32,
+    );
+    assert!(!app.surface_mouse_down(), "clicking disabled Compute ESP on UNSO must be a no-op");
+    assert!(app.fields.active_job.is_none());
+
+    // 4. Supplying a separate total electron DensityMatrix re-enables Total Density and Compute ESP!
+    let mut wf_with_tot = wf.clone();
+    // Lower-triangular 3x3 total density matrix with diagonal [1.0, 1.0, 1.0] (neutral 3e- on 3 H nuclei)
+    wf_with_tot.densities.push(DensityMatrix {
+        label: "Total SCF Density".into(),
+        is_spin: false,
+        lower_tri: vec![1.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+    });
+    app.fields.set_wavefunction(wf_with_tot);
+    assert!(app.fields.request_orbital(0, false, app.mol.origin));
+    for _ in 0..200 {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        app.fields.density_options(),
+        vec![
+            (DensityOption::Matrix(0), "Total SCF Density".to_string()),
+            (DensityOption::SpinOrbital, "Spin Density".to_string()),
+        ]
+    );
+    assert!(app.fields.can_compute_wavefunction_esp());
+    assert!(app.fields.request_computed_esp(0, false, app.mol.origin));
+    for _ in 0..200 {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.fields.surfaces[0].mapped_computed_esp);
+}
+
+#[test]
+fn comment5_unso_with_single_potential_cube_allows_clearing_map_button() {
+    use crate::chem::grid::{FieldKind, ScalarGrid};
+    use crate::render::{Buffers, Canvas};
+    use std::path::Path;
+
+    let mut app = App::new();
+    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    assert!(!app.fields.can_compute_wavefunction_esp());
+
+    // Attach a single Potential grid and create a surface on it (grids.len() == 1, can_wf_esp == false)
+    let mut data = vec![0.0_f32; 125];
+    for (i, v) in data.iter_mut().enumerate() {
+        *v = ((i as f32) - 62.0) * 0.01;
+    }
+    let grid = ScalarGrid::new(
+        [-2.0, -2.0, -2.0],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [5, 5, 5],
+        data,
+        FieldKind::Potential,
+        "Electrostatic Potential".into(),
+        false,
+    );
+    let range = app.fields.add_grids(vec![grid]);
+    assert_eq!(app.fields.grids.len(), 1);
+    assert!(app.fields.create_surface_for_field(range.start, app.mol.origin).is_some());
+    assert!(!app.fields.surfaces[0].is_mapped());
+
+    let (w, h) = (840_i32, 620_i32);
+    app.surf_win.win.size = (w, h);
+    let lay = app.surface_layout(w, h, 1.0);
+
+    // Click Auto ESP -> maps grid 0 onto surface 0
+    app.surf_win.win.mouse = (
+        (lay.auto_esp_r.0 + lay.auto_esp_r.2 / 2) as f32,
+        (lay.auto_esp_r.1 + lay.auto_esp_r.3 / 2) as f32,
+    );
+    assert!(app.surface_mouse_down(), "Auto ESP must map attached Potential cube");
+    assert_eq!(app.fields.surfaces[0].mapped_field, Some(0));
+    assert!(app.fields.surfaces[0].is_mapped());
+
+    // Map button must render enabled + active (#2563EB), NOT disabled (#F8FAFC)
+    app.surf_win.win.mouse = (0.0, 0.0);
+    let mut px = vec![0xffffff_u32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    app.paint_surfaces(&mut Canvas { px: &mut px, buf: &mut buf, w, h }, 1.0);
+    let map_bg = px[((lay.map_field_r.1 + 4) * w + (lay.map_field_r.0 + 5)) as usize];
+    assert_eq!(
+        map_bg, 0x2563eb,
+        "Map button must remain enabled (#2563EB) while mapped even when grids.len() == 1 and can_wf_esp == false (got #{map_bg:06x})"
+    );
+
+    // Clicking Map must clear the mapping back to None
+    app.surf_win.win.mouse = (
+        (lay.map_field_r.0 + lay.map_field_r.2 / 2) as f32,
+        (lay.map_field_r.1 + lay.map_field_r.3 / 2) as f32,
+    );
+    assert!(app.surface_mouse_down(), "clicking Map must clear existing mapping");
+    assert!(
+        !app.fields.surfaces[0].is_mapped(),
+        "Map click must reset surface mapping back to None"
     );
 }

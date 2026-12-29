@@ -670,6 +670,15 @@ impl App {
             self.uvvis.win.close();
         }
 
+        if self.props_win.want && self.props_win.data.is_some() {
+            let title = self.properties_window_title();
+            self.props_win.win.ensure_open(el, &title, (660, 520));
+        } else {
+            self.props_win.win.close();
+            self.props_win.scrollbar = crate::ui::ScrollbarState::default();
+            self.props_win.hover_row = None;
+        }
+
         if self.surf_win.want {
             let title = self.surface_window_title();
             self.surf_win.win.ensure_open(el, &title, (840, 620));
@@ -742,6 +751,7 @@ impl App {
         self.vib_win.win.request_redraw();
         self.spectra.win.request_redraw();
         self.uvvis.win.request_redraw();
+        self.props_win.win.request_redraw();
         self.surf_win.win.request_redraw();
         self.render_win.win.request_redraw();
         if self.dialogs.export_prompt.is_some() {

@@ -198,57 +198,59 @@ fn uvvis_and_ecd_window_ui_states_switching_rendering_and_csv() {
 
 #[test]
 fn properties_submenu_smart_positioning_availability_and_tooltips() {
-    use super::super::menu::{OpenSubmenu, PROPS_MENU_ROW};
+    use super::super::menu::{ANALYSE_MENU_ROW, OpenSubmenu};
 
     let mut app = App::new();
     app.open(Path::new("tests/gaussian-tddft/gaussian-tda-tddft-singlets.log"));
     app.view.last_size = (900, 700);
 
-    // Clicking Properties opens the flyout submenu to the right of the main menu
-    let prop_r = app.menu_item_rect(PROPS_MENU_ROW);
+    // Clicking Analyse opens the flyout submenu to the right of the main menu
+    let prop_r = app.menu_item_rect(ANALYSE_MENU_ROW);
     app.input.mouse = ((prop_r.0 + 12) as f32, (prop_r.1 + 12) as f32);
     assert!(app.click_menu());
-    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Properties));
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Analyse));
 
-    // Tall window (900x700): opens downward, top-aligned with Properties row
-    let sub_tall = app.submenu_layout_at(OpenSubmenu::Properties, 900, 700, 1.0);
+    // Tall window (900x700): opens downward, top-aligned with Analyse row
+    let sub_tall = app.submenu_layout_at(OpenSubmenu::Analyse, 900, 700, 1.0);
     let main_panel = app.menu_panel_rect_at(1.0);
     assert!(sub_tall.panel_r.0 > main_panel.0 + main_panel.2);
     assert_eq!(sub_tall.panel_r.1, prop_r.1 - 8);
     assert!(sub_tall.panel_r.1 + sub_tall.panel_r.3 <= 700 - 4);
 
     // Short window (900x160): downward would clip bottom -> automatically flips upward inside bounds
-    let sub_short = app.submenu_layout_at(OpenSubmenu::Properties, 900, 160, 1.0);
+    let sub_short = app.submenu_layout_at(OpenSubmenu::Analyse, 900, 160, 1.0);
     assert!(sub_short.panel_r.1 < prop_r.1 - 8, "submenu should flip upward on short window");
     assert!(sub_short.panel_r.1 >= 4);
     assert!(sub_short.panel_r.1 + sub_short.panel_r.3 <= 160 - 4);
 
-    // Availability: Vibrations disabled (#F8FAFC), UV-Vis / ECD enabled (#F3F4F6)
-    let pitems = app.props_menu_items();
-    assert!(!pitems[0].enabled, "Vibrations should be disabled on TD-DFT-only file");
-    assert!(pitems[1].enabled, "UV-Vis / ECD should be enabled on TD-DFT file");
+    // Availability: Properties (0) enabled, Vibrations (1) disabled (#F8FAFC), UV-Vis / ECD (2) enabled (#F3F4F6)
+    let pitems = app.analyse_menu_items();
+    assert_eq!(pitems[0].label, "Properties");
+    assert!(pitems[0].enabled, "Properties should be enabled on Gaussian TD-DFT log");
+    assert!(!pitems[1].enabled, "Vibrations should be disabled on TD-DFT-only file");
+    assert!(pitems[2].enabled, "UV-Vis / ECD should be enabled on TD-DFT file");
 
-    // Hovering disabled Vibrations item still shows explanatory tooltip after 450 ms
+    // Hovering disabled Vibrations item (idx 1) still shows explanatory tooltip after 450 ms
     let t0 = Instant::now();
-    app.input.mouse = ((sub_tall.items[0].0 + 8) as f32, (sub_tall.items[0].1 + 8) as f32);
+    app.input.mouse = ((sub_tall.items[1].0 + 8) as f32, (sub_tall.items[1].1 + 8) as f32);
     assert!(app.update_menu_hover_at(t0));
-    assert_eq!(app.view.sub_hover, Some(0));
+    assert_eq!(app.view.sub_hover, Some(1));
     assert!(app.view.sub_tooltip.tick_at(t0 + Duration::from_millis(450)));
     assert!(app.view.sub_tooltip.tick_at(t0 + Duration::from_millis(570)));
-    assert_eq!(app.view.sub_tooltip.render_state_at(t0 + Duration::from_secs(2)), Some((0, 1.0)));
+    assert_eq!(app.view.sub_tooltip.render_state_at(t0 + Duration::from_secs(2)), Some((1, 1.0)));
 
     // Render main window with submenu open: disabled Vibrations=#F8FAFC, enabled UV-Vis=#F3F4F6
     let px = render(&mut app, 900, 700);
-    assert_eq!(px[((sub_tall.items[0].1 + 4) * 900 + sub_tall.items[0].0 + 4) as usize], 0xf8fafc);
-    assert_eq!(px[((sub_tall.items[1].1 + 4) * 900 + sub_tall.items[1].0 + 4) as usize], 0xf3f4f6);
+    assert_eq!(px[((sub_tall.items[1].1 + 4) * 900 + sub_tall.items[1].0 + 4) as usize], 0xf8fafc);
+    assert_eq!(px[((sub_tall.items[2].1 + 4) * 900 + sub_tall.items[2].0 + 4) as usize], 0xf3f4f6);
 
     // Clicking disabled Vibrations does not close submenu or open vibrations
     assert!(app.click_menu());
-    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Properties));
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Analyse));
     assert!(!app.vib_win.want);
 
     // Clicking enabled UV-Vis / ECD opens UV-Vis window and closes submenu
-    app.input.mouse = ((sub_tall.items[1].0 + 8) as f32, (sub_tall.items[1].1 + 8) as f32);
+    app.input.mouse = ((sub_tall.items[2].0 + 8) as f32, (sub_tall.items[2].1 + 8) as f32);
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, None);
     assert!(app.uvvis.want);

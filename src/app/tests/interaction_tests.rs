@@ -348,10 +348,13 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
 
 #[test]
 fn box_menu_uniform_size_hover_and_active_rendering() {
-    use crate::app::menu::{FILE_MENU_ROW, MENU_COUNT, OpenSubmenu, PROPS_MENU_ROW, VIEW_MENU_ROW};
+    use crate::app::menu::{ANALYSE_MENU_ROW, FILE_MENU_ROW, MENU_COUNT, OpenSubmenu, VIEW_MENU_ROW};
 
     // Khi chưa nạp cấu trúc: File -> Open bật, còn Save/Render/Export bị vô hiệu hóa
     let empty_app = App::new();
+    let top_items = empty_app.menu_items();
+    assert_eq!(top_items[ANALYSE_MENU_ROW].label, "Analyse");
+    assert_eq!(top_items[4].label, "About");
     let fitems_empty = empty_app.file_menu_items();
     assert_eq!(fitems_empty.len(), 5);
     assert!(fitems_empty[0].enabled, "File -> Open must always be enabled");
@@ -481,15 +484,15 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     // Show H (idx 0) bật (#2563EB), Element (idx 1) tắt (#F3F4F6)
     assert_eq!(px_view[((vsub.items[0].1 + 4) * w + vsub.items[0].0 + 4) as usize], 0x2563eb);
     assert_eq!(px_view[((vsub.items[1].1 + 4) * w + vsub.items[1].0 + 4) as usize], 0xf3f4f6);
-    // Chuyển trực tiếp từ View submenu sang Properties submenu
-    let prop_r = app.menu_item_rect(PROPS_MENU_ROW);
+    // Chuyển trực tiếp từ View submenu sang Analyse submenu
+    let prop_r = app.menu_item_rect(ANALYSE_MENU_ROW);
     app.input.mouse = ((prop_r.0 + 12) as f32, (prop_r.1 + 12) as f32);
     assert!(app.click_menu());
-    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Properties));
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Analyse));
     // Đóng submenu khi nhấn ArrowLeft và mở lại View bằng ArrowRight
     assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowLeft)));
     assert_eq!(app.view.open_submenu, None);
-    assert_eq!(app.view.menu_focus, Some(PROPS_MENU_ROW));
+    assert_eq!(app.view.menu_focus, Some(ANALYSE_MENU_ROW));
     app.view.menu_focus = Some(VIEW_MENU_ROW);
     assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowRight)));
     assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
@@ -1548,15 +1551,17 @@ fn save_overwrites_current_file_save_as_switches_target_and_hotkeys_match_spec()
     assert_eq!(app.file_menu_items()[2].shortcut, "Ctrl+Shift+S");
     assert_eq!(app.file_menu_items()[3].shortcut, "Ctrl+R");
 
-    // Bare 'E' / 'e', bare 'P' / 'p', and Ctrl+P ('\u{0010}') are NOT active hotkeys
+    // Bare 'E' / 'e' and Ctrl+P ('\u{0010}') are NOT active hotkeys; bare 'P' / 'p' is now Analyse -> Properties (never Render)
     let orig_bytes = std::fs::read(&work_mol).unwrap();
     app.mol.atoms[0].p[0] += 0.75;
     assert!(!app.handle_main_key(&Key::Character("e".into())));
     assert!(!app.handle_main_key(&Key::Character("E".into())));
     assert_eq!(std::fs::read(&work_mol).unwrap(), orig_bytes, "bare E must not save");
 
-    assert!(!app.handle_main_key(&Key::Character("p".into())));
-    assert!(!app.handle_main_key(&Key::Character("P".into())));
+    assert!(app.handle_main_key(&Key::Character("p".into())));
+    assert!(!app.props_win.want, "editable.mol has no QM metadata so Properties stays closed");
+    assert!(app.handle_main_key(&Key::Character("P".into())));
+    assert!(!app.props_win.want);
     assert!(!app.handle_main_key(&Key::Character("\u{0010}".into())));
     app.input.mods = ModifiersState::CONTROL;
     assert!(!app.handle_main_key(&Key::Character("p".into())));
@@ -2397,9 +2402,12 @@ fn save_as_from_qm_output_retains_deferred_vibrations_optical_and_trajectory_loa
     app.save_coordinates_to_new_path(converted_xyz.clone(), true);
     assert!(converted_xyz.exists());
 
-    // Properties menu availability and V hotkey must still discover the original QM output's vibrations
-    let (has_vib, _, _) = app.ensure_props_availability();
-    assert!(has_vib, "Properties -> Vibrations must remain available after Save As to .xyz");
+    // Analyse menu availability and V hotkey must still discover the original QM output's metadata & vibrations
+    let (has_props, has_vib, _, _) = app.ensure_analyse_availability();
+    assert!(
+        has_props && has_vib,
+        "Analyse -> Properties & Vibrations must remain available after Save As to .xyz"
+    );
     assert!(app.handle_main_key(&Key::Character("v".into())));
     assert!(
         app.vib.vibrations.is_some(),
@@ -2538,6 +2546,295 @@ fn opening_multi_frame_trajectory_skips_fingerprinting_before_range_selection() 
     assert_eq!(
         app.mol.source_fingerprint,
         Some(crate::io::export::fingerprint_bytes(single_bytes))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
+    use crate::app::{PropsTab, menu::{ANALYSE_MENU_ROW, OpenSubmenu}};
+    use crate::render::{Buffers, Canvas};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_props_ui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Plain XYZ disables Analyse -> Properties (#F8FAFC) with explanatory tooltip
+    let mut app = App::new();
+    app.open(Path::new("tests/C2H4.xyz"));
+    app.view.last_size = (900, 700);
+    let an_r = app.menu_item_rect(ANALYSE_MENU_ROW);
+    app.input.mouse = ((an_r.0 + 10) as f32, (an_r.1 + 10) as f32);
+    assert!(app.click_menu());
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Analyse));
+    let aitems = app.analyse_menu_items();
+    assert_eq!(aitems[0].label, "Properties");
+    assert!(!aitems[0].enabled);
+    assert!(!app.handle_main_key(&Key::Character("p".into())) || !app.props_win.want);
+
+    // 2. Gaussian Raman output enables Analyse -> Properties (P), tabs, scheme cycle, picking & CSV
+    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    assert!(app.ensure_analyse_availability().0);
+    assert!(app.handle_main_key(&Key::Character("p".into())));
+    assert!(app.props_win.want);
+    assert_eq!(app.props_win.tab, PropsTab::Summary);
+
+    for &scale in &[1.0_f32, 2.0_f32] {
+        let (w, h) = ((660.0 * scale) as i32, (520.0 * scale) as i32);
+        app.props_win.win.size = (w, h);
+        let lay = app.props_layout(w, h, scale);
+        let tab_rects = [
+            (PropsTab::Summary, lay.summary_r),
+            (PropsTab::Charges, lay.charges_r),
+            (PropsTab::Forces, lay.forces_r),
+        ];
+        for (tab, _) in tab_rects {
+            app.props_win.tab = tab;
+            let mut px = vec![0xffffff_u32; (w * h) as usize];
+            let mut buf = Buffers::default();
+            let mut can = Canvas { px: &mut px, buf: &mut buf, w, h };
+            app.paint_properties(&mut can, scale);
+            for (cand_tab, r) in tab_rects {
+                let sample_x = r.0 + crate::ui::px(5, scale);
+                let sample_y = r.1 + crate::ui::px(4, scale);
+                let bg_col = px[(sample_y * w + sample_x) as usize];
+                if cand_tab == tab {
+                    assert_eq!(
+                        bg_col, 0x2563eb,
+                        "selected tab {tab:?} at scale {scale} must use #2563EB background (got #{bg_col:06x})"
+                    );
+                } else {
+                    assert_ne!(
+                        bg_col, 0x2563eb,
+                        "inactive tab {cand_tab:?} while {tab:?} is selected must not use #2563EB"
+                    );
+                    for yy in r.1..(r.1 + r.3) {
+                        for xx in r.0..(r.0 + r.2) {
+                            assert_ne!(
+                                px[(yy * w + xx) as usize], 0x2563eb,
+                                "inactive tab {cand_tab:?} rect must not contain active #2563EB pixels"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cycle charge scheme (Mulliken -> APT) and pick atom row 2 -> highlights atom 2 in 3D scene
+    app.props_win.win.size = (660, 520);
+    app.props_win.tab = PropsTab::Charges;
+    assert_eq!(app.props_win.charge_scheme, 0);
+    assert!(app.trigger_props_button(3));
+    assert_eq!(app.props_win.charge_scheme, 1);
+    let lay = app.props_layout(660, 520, 1.0);
+    app.props_win.win.mouse = (120.0, (lay.table_top + lay.row_h * 2 + 6) as f32);
+    assert!(app.props_mouse_down());
+    assert_eq!(app.props_win.selected_atom, Some(2));
+    assert_eq!(app.input.pick, vec![2]);
+
+    // Export CSV via button 4
+    let csv_out = tmp.join("oxirane_charges.csv");
+    app.dialogs.test_next_save_path = Some(csv_out.clone());
+    assert!(app.trigger_props_button(4));
+    assert!(csv_out.exists());
+
+    // 3. Uppercase ORCA .LOG file opens Properties cleanly, skips disabled Forces on Tab, and Esc clears focus before closing
+    let orca_log = tmp.join("WATER_RAMAN.LOG");
+    std::fs::copy("tests/Orca_7/raman-orca_rhf.out", &orca_log).unwrap();
+    app.open(&orca_log);
+    app.toggle_properties_window();
+    assert!(app.props_win.want);
+    let mask = app.props_enabled_mask();
+    assert_eq!(mask, [true, true, false, false, true], "Forces & Scheme disabled on Summary tab of single-point Freq ORCA log");
+    assert!(app.props_win.win.step_toolbar_focus_enabled(&mask, 1));
+    assert_eq!(app.props_win.win.btn_focus, Some(0));
+    assert!(app.props_win.win.step_toolbar_focus_enabled(&mask, 1));
+    assert_eq!(app.props_win.win.btn_focus, Some(1));
+    assert!(app.props_win.win.step_toolbar_focus_enabled(&mask, 1));
+    assert_eq!(app.props_win.win.btn_focus, Some(4), "Tab must skip disabled Forces (2) and Scheme (3)");
+
+    app.props_win.win.btn_focus = None;
+    app.props_win.win.tooltip.clear();
+    let t0 = Instant::now();
+    app.props_win.win.mouse = ((lay.forces_r.0 + 6) as f32, (lay.forces_r.1 + 6) as f32);
+    let btns = app.props_toolbar_buttons(&lay);
+    assert!(app.props_win.win.update_toolbar_hover_at(&btns, t0));
+    assert!(app.props_win.win.tooltip.tick_at(t0 + Duration::from_millis(450)));
+    assert!(app.props_win.win.tooltip.tick_at(t0 + Duration::from_millis(570)));
+    assert_eq!(app.props_win.win.tooltip.render_state_at(t0 + Duration::from_secs(1)), Some((2, 1.0)));
+
+    // Esc clears toolbar focus first, then closes on second Esc
+    app.props_win.win.btn_focus = Some(0);
+    assert!(app.handle_props_key_action(&Key::Named(NamedKey::Escape)));
+    assert!(app.props_win.win.btn_focus.is_none());
+    assert!(app.props_win.want, "first Esc must only clear focus/tooltip");
+    assert!(app.handle_props_key_action(&Key::Named(NamedKey::Escape)));
+    assert!(!app.props_win.want, "second Esc closes Properties subwindow");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn npa_charge_scheme_renders_exact_scheme_npa_toolbar_label() {
+    use crate::app::PropsTab;
+    use crate::io::properties::{ChargeScheme, MolecularProperties};
+
+    let mut app = App::new();
+    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    let n = app.mol.atoms.len();
+    app.props_win.data = Some(MolecularProperties {
+        program: Some("Gaussian 16".into()),
+        charge_sets: vec![
+            ChargeScheme {
+                name: "Mulliken".into(),
+                charges: vec![0.0; n],
+                aux_label: None,
+                aux_values: Vec::new(),
+            },
+            ChargeScheme {
+                name: "NPA".into(),
+                charges: vec![0.0; n],
+                aux_label: None,
+                aux_values: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    });
+    app.props_win.tab = PropsTab::Charges;
+    app.props_win.charge_scheme = 1;
+    let lay = app.props_layout(660, 520, 1.0);
+    let btns = app.props_toolbar_buttons(&lay);
+    assert_eq!(btns[3].label, "Scheme: NPA");
+}
+
+#[test]
+fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrollbar_drag() {
+    use crate::io::export::{PropsCsvTab, format_properties_csv};
+    use std::path::Path;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_c4_props_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Primary GBW fails properties::from_file -> falls back to attached Molden metadata
+    let mut app = App::new();
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    assert_eq!(app.mol.atoms.len(), 3);
+    let mut molden_txt = String::from(
+        "[Molden Format]\n\
+         [Molpro variables]\n\
+         _PROGRAM=RHF-SCF\n\
+         _LASTNELEC=  10.00000000000000\n\
+         _LASTSPIN=  0.00000000000000\n\
+         _ENERGY= -76.02680000000000\n\
+         _DMX=  0.00000000000000\n\
+         _DMY=  0.00000000000000\n\
+         _DMZ= -0.72900000000000\n\
+         _PGROUP=C2v\n\
+         [Atoms] Angs\n",
+    );
+    let z_of = |s: &str| if s == "O" { 8 } else { 1 };
+    for (i, a) in app.mol.atoms.iter().enumerate() {
+        let p = [
+            a.p[0] + app.mol.origin[0],
+            a.p[1] + app.mol.origin[1],
+            a.p[2] + app.mol.origin[2],
+        ];
+        molden_txt.push_str(&format!(
+            "{} {} {} {:.8} {:.8} {:.8}\n",
+            a.s,
+            i + 1,
+            z_of(&a.s),
+            p[0],
+            p[1],
+            p[2]
+        ));
+    }
+    molden_txt.push_str(
+        "[GTO]\n\
+         1 0\n s 1 1.00\n  1.00000000 1.00000000\n\n\
+         2 0\n s 1 1.00\n  1.00000000 1.00000000\n\n\
+         3 0\n s 1 1.00\n  1.00000000 1.00000000\n\n\
+         [MO]\n\
+         Sym= A1\n Ene= -0.5000\n Spin= Alpha\n Occup= 2.0\n  1  1.000000\n  2  0.000000\n  3  0.000000\n\
+         [CHARGE] (Mulliken)\n\
+         -0.660000\n\
+          0.330000\n\
+          0.330000\n",
+    );
+    let att_molden = tmp.join("attached_h2o.molden");
+    std::fs::write(&att_molden, &molden_txt).unwrap();
+    app.open(&att_molden);
+    assert_eq!(
+        app.props_win.attached_wf_path.as_deref(),
+        Some(att_molden.as_path()),
+        "same-geometry Molden must attach onto open GBW"
+    );
+    app.toggle_properties_window();
+    assert!(app.props_win.want);
+    let d1 = app.props_win.data.as_ref().expect("Properties data must load");
+    assert!(
+        (d1.final_energy_eh.expect("attached Molden energy must be parsed") - (-76.0268)).abs()
+            < 1e-6
+    );
+    assert!(d1.dipole_total_debye.is_some(), "attached Molden dipole must be parsed");
+    assert_eq!(d1.point_group.as_deref(), Some("C2v"));
+    assert_eq!(d1.charge_sets.len(), 1);
+    assert_eq!(d1.charge_sets[0].name, "Mulliken");
+    let chg_csv = format_properties_csv(d1, PropsCsvTab::Charges, 0);
+    assert!(chg_csv.contains("-0.660000"));
+
+    // 2. Primary ORCA .out (43 BF) + attached cc-pV6Z .gbw (322 BF): replace orbital metadata & attribute B
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.out"));
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.gbw"));
+    assert!(app.props_win.attached_wf_path.is_some(), "v6z GBW must attach onto raman-orca_rhf.out");
+    app.toggle_properties_window();
+    let d2 = app.props_win.data.as_ref().unwrap();
+    assert_eq!(d2.n_basis, Some(322), "attached wavefunction basis count must replace primary log's 43 BF");
+    assert_eq!(d2.n_mos, Some(322), "attached wavefunction MO count must replace primary log's 43 MOs");
+    assert!(d2.n_primitives.is_none(), "primary log primitive count must not mix with attached basis count");
+    let wf_homo = app.fields.wavefunction.as_ref().unwrap().orbitals[4].energy_eh;
+    assert!((d2.homo_eh.unwrap() - wf_homo).abs() < 1e-6, "frontier HOMO must match active attached wavefunction");
+    let sum_csv = format_properties_csv(d2, PropsCsvTab::Summary, 0);
+    assert!(
+        sum_csv.contains("raman-orca_rhf-v6z.gbw"),
+        "Summary CSV must attribute active attached wavefunction source: {sum_csv}"
+    );
+    assert!(sum_csv.contains("322 BF, 322 MOs"));
+
+    // Attaching non-canonical .unso onto canonical .log must clear canonical HOMO/LUMO from primary .log
+    app.open(Path::new("tests/Orca_7/orca_uno.log"));
+    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    assert!(app.props_win.attached_wf_path.is_some());
+    app.toggle_properties_window();
+    let d_unso = app.props_win.data.as_ref().unwrap();
+    assert!(d_unso.non_canonical_orbitals);
+    assert!(d_unso.homo_eh.is_none() && d_unso.lumo_eh.is_none());
+
+    // 3. Closing Properties while dragging the scrollbar must clear scrollbar.dragging
+    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.toggle_properties_window();
+    app.props_win.win.size = (660, 180);
+    assert!(app.props_scrollbar(660, 180, 1.0).is_some());
+    app.props_win.scrollbar.dragging = true;
+    assert!(app.handle_props_key_action(&Key::Character("p".into())));
+    assert!(!app.props_win.want);
+    assert!(
+        !app.props_win.scrollbar.dragging,
+        "closing Properties via P must reset scrollbar.dragging"
+    );
+    app.toggle_properties_window();
+    assert!(app.props_win.want);
+    app.props_win.scroll = 0;
+    app.props_win.win.mouse = (655.0, 160.0);
+    let _ = app.props_mouse_move();
+    assert_eq!(
+        app.props_win.scroll, 0,
+        "pointer movement after reopening Properties must not drag scrollbar without button press"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

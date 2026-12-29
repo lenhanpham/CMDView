@@ -803,3 +803,160 @@ Direct configuration=     3
     let md_ex1 = md_traj.load_frame(1, &mut md_buf).unwrap();
     assert!((md_ex1.cell.unwrap()[0] - 11.0).abs() < 1e-4);
 }
+
+#[test]
+fn molden_geoconv_and_geometries_load_energy_evolution_and_convergence() {
+    use crate::io::trajectory::CalcKind;
+
+    let mut app = App::new();
+    app.open(Path::new("tests/molcas-molpro/7a2.geo.molden"));
+    app.toggle_energy_plot();
+    assert!(app.plot.want);
+    let traj = app.traj.trajectory.as_ref().unwrap();
+    assert_eq!(traj.program, Program::Molden);
+    assert_eq!(traj.kind, CalcKind::Optimization);
+    assert_eq!(traj.len(), 53);
+    assert_eq!(app.traj.current_step, 52); // Opens at final optimization step
+    assert!((traj.energy(0) - (-4106.8107358577454)).abs() < 1e-8);
+    assert!((traj.energy(52) - (-4106.8149056414668)).abs() < 1e-8);
+    let c0 = traj.opt_conv(0).unwrap();
+    assert!((c0.max_force.unwrap() - 0.0351618).abs() < 1e-6);
+    assert!((c0.rms_force.unwrap() - 0.0248632).abs() < 1e-6);
+
+    // Selecting step 0 updates 3D Nb-Si distance to frame 1 (2.2780747 - 0.0 = 2.2780747 A)
+    app.select_step(0);
+    let dz = app.mol.atoms[1].p[2] - app.mol.atoms[0].p[2];
+    assert!((dz - 2.2780747).abs() < 1e-4);
+    assert!(app.message.contains("maxF="));
+
+    // AU geometries + comment-line fallback energies + truncated 3rd frame
+    let au_molden = b"[Molden Format]\n[GEOMETRIES] (AU)\n2\n-1.100\nH 0 0 0\nH 0 0 1.4\n2\n-1.150\nH 0 0 0\nH 0 0 1.5\n2\n-1.160\nH 0 0 0\n";
+    let mut t2 = Trajectory::from_bytes(au_molden).unwrap();
+    assert_eq!(t2.len(), 2);
+    assert!(t2.has_energy);
+    assert!((t2.energy(1) - (-1.150)).abs() < 1e-6);
+    let mut buf = vec![[0.0; 3]; 2];
+    t2.load_frame(1, &mut buf).unwrap();
+    assert!((buf[1][2] - (1.5 * crate::chem::grid::BOHR_TO_ANG) as f32).abs() < 1e-5);
+}
+
+#[test]
+fn comment4_molden_trajectory_preserves_metadata_alignment_and_bounds_huge_atom_count() {
+    // 1. Frames with atom counts [1, 2, 1]: retained frames 1 and 3 must pair with energies [-1, -3] and forces [0.1, 0.3]
+    let misaligned_probe = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-1.0
+-2.0
+-3.0
+max-force
+0.1
+0.2
+0.3
+[GEOMETRIES] (XYZ)
+1
+step 1
+H 0.0 0.0 0.0
+2
+step 2 mismatched
+H 0.0 0.0 0.0
+H 0.0 0.0 0.7
+1
+step 3
+H 0.0 0.0 0.1
+";
+    let traj = Trajectory::from_bytes(misaligned_probe).expect("valid 2-frame retained trajectory");
+    assert_eq!(traj.len(), 2);
+    assert_eq!(traj.step(0), 1);
+    assert!((traj.energy(0) - (-1.0)).abs() < 1e-8);
+    assert!((traj.opt_conv(0).unwrap().max_force.unwrap() - 0.1).abs() < 1e-8);
+    assert_eq!(traj.step(1), 3, "second retained frame must preserve original step index 3");
+    assert!(
+        (traj.energy(1) - (-3.0)).abs() < 1e-8,
+        "retained frame 3 must receive energy -3.0, not -2.0 (got {})",
+        traj.energy(1)
+    );
+    assert!(
+        (traj.opt_conv(1).unwrap().max_force.unwrap() - 0.3).abs() < 1e-8,
+        "retained frame 3 must receive max-force 0.3, not 0.2"
+    );
+
+    // 2. Huge declared atom count in [GEOMETRIES] XYZ must fail cleanly without capacity-overflow panic
+    let huge_geo = b"[Molden Format]\n[GEOMETRIES] XYZ\n18446744073709551615\ncomment\n";
+    let tmp = std::env::temp_dir().join(format!("cmdview_c4_huge_geo_{}.molden", std::process::id()));
+    std::fs::write(&tmp, huge_geo).unwrap();
+    assert!(
+        crate::io::volumetric::molden::load_molden_snapshot(&tmp).is_err(),
+        "geometry-only Molden loader must reject huge atom count without panicking"
+    );
+    assert!(
+        Trajectory::from_file(&tmp).is_none(),
+        "Molden trajectory loader must reject huge atom count without panicking"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn comment5_molden_trajectory_counts_discarded_incomplete_blocks_in_step_indices() {
+    // 1. Incomplete block 2 followed by a new [GEOMETRIES] header: block 3 must consume index 2 (step 3, energy -3.0, force 0.3)
+    let incomplete_mid = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-1.0
+-2.0
+-3.0
+max-force
+0.1
+0.2
+0.3
+[GEOMETRIES] (XYZ)
+1
+step 1
+H 0.0 0.0 0.0
+2
+step 2 truncated before next section
+H 0.0 0.0 0.0
+[GEOMETRIES] (XYZ)
+1
+step 3
+H 0.0 0.0 0.2
+";
+    let t1 = Trajectory::from_bytes(incomplete_mid).expect("retained frames 1 and 3");
+    assert_eq!(t1.len(), 2);
+    assert_eq!(t1.step(0), 1);
+    assert!((t1.energy(0) - (-1.0)).abs() < 1e-8);
+    assert_eq!(t1.step(1), 3, "discarded incomplete block 2 must still advance frame index");
+    assert!((t1.energy(1) - (-3.0)).abs() < 1e-8);
+    assert!((t1.opt_conv(1).unwrap().max_force.unwrap() - 0.3).abs() < 1e-8);
+
+    // 2. Block 2 discarded by `natom > remaining` check followed by [GEOMETRIES] and block 3
+    let over_rem_mid = b"\
+[Molden Format]
+[GEOCONV]
+energy
+-1.0
+-2.0
+-3.0
+max-force
+0.1
+0.2
+0.3
+[GEOMETRIES] (XYZ)
+1
+step 1
+H 0.0 0.0 0.0
+99
+step 2 exceeds remaining lines
+[GEOMETRIES] (XYZ)
+1
+step 3
+H 0.0 0.0 0.2
+";
+    let t2 = Trajectory::from_bytes(over_rem_mid).expect("retained frames 1 and 3 after natom > remaining");
+    assert_eq!(t2.len(), 2);
+    assert_eq!(t2.step(1), 3);
+    assert!((t2.energy(1) - (-3.0)).abs() < 1e-8);
+    assert!((t2.opt_conv(1).unwrap().max_force.unwrap() - 0.3).abs() < 1e-8);
+}

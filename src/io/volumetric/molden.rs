@@ -11,12 +11,249 @@ use crate::io::formats::Structure;
 use crate::io::volumetric::FieldSource;
 use std::path::Path;
 
+pub(crate) fn header_has_unit_token(header_line: &str, targets: &[&str]) -> bool {
+    let after_bracket = match header_line.find(']') {
+        Some(idx) => &header_line[idx + 1..],
+        None => header_line,
+    };
+    after_bracket
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '[' | ']'))
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| targets.iter().any(|t| tok.eq_ignore_ascii_case(t)))
+}
+
+pub(crate) fn parse_molden_atom_token(tok: &str) -> Option<String> {
+    if let Ok(z) = tok.parse::<i32>() {
+        if z >= 1 && (z as usize) <= elements::TABLE.len() {
+            return Some(elements::TABLE[(z - 1) as usize].0.to_string());
+        }
+        return None;
+    }
+    let sym = crate::chem::symbol(tok);
+    (!sym.is_empty()
+        && sym.as_bytes()[0].is_ascii_alphabetic()
+        && !matches!(sym.to_ascii_lowercase().as_str(), "bq" | "x" | "xx" | "da"))
+    .then_some(sym)
+}
+
+pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
+    parse_molden_fallback_atoms_with_indices(text).map(|(atoms, _, _)| atoms)
+}
+
+pub(crate) fn parse_molden_fallback_atoms_with_indices(
+    text: &str,
+) -> Option<(Vec<Atom>, Vec<usize>, usize)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum FallbackSec {
+        None,
+        Atoms(f64),
+        Geometries(f64),
+        FrCoord(f64),
+    }
+
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut atoms_sec: Vec<Atom> = Vec::new();
+    let mut atoms_keep: Vec<usize> = Vec::new();
+    let mut atoms_raw_rows = 0usize;
+    let mut last_geo_frame: Option<Vec<Atom>> = None;
+    let mut fr_atoms: Vec<Atom> = Vec::new();
+    let mut fr_keep: Vec<usize> = Vec::new();
+    let mut fr_raw_rows = 0usize;
+    let mut sec = FallbackSec::None;
+    let mut li = 0usize;
+
+    while li < lines.len() {
+        let trimmed = lines[li].trim();
+        li += 1;
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("[atoms]") {
+                let scale = if header_has_unit_token(trimmed, &["au", "bohr"]) {
+                    BOHR_TO_ANG
+                } else {
+                    1.0
+                };
+                atoms_sec.clear();
+                atoms_keep.clear();
+                atoms_raw_rows = 0;
+                sec = FallbackSec::Atoms(scale);
+            } else if lower.starts_with("[geometries]") {
+                let scale = if header_has_unit_token(trimmed, &["au", "bohr"]) {
+                    BOHR_TO_ANG
+                } else {
+                    1.0
+                };
+                sec = FallbackSec::Geometries(scale);
+            } else if lower.starts_with("[fr-coord]") {
+                let scale = if header_has_unit_token(
+                    trimmed,
+                    &["angs", "angstrom", "angstroms", "xyz"],
+                ) {
+                    1.0
+                } else {
+                    BOHR_TO_ANG
+                };
+                fr_atoms.clear();
+                fr_keep.clear();
+                fr_raw_rows = 0;
+                sec = FallbackSec::FrCoord(scale);
+            } else {
+                sec = FallbackSec::None;
+            }
+            continue;
+        }
+
+        match sec {
+            FallbackSec::Atoms(scale) => {
+                let w: Vec<&str> = trimmed.split_whitespace().collect();
+                if w.len() >= 6 {
+                    if let (Some(x), Some(y), Some(zc)) = (
+                        parse_f64_molden(w[3]),
+                        parse_f64_molden(w[4]),
+                        parse_f64_molden(w[5]),
+                    ) {
+                        let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                            return None;
+                        }
+                        let raw_idx = atoms_raw_rows;
+                        atoms_raw_rows += 1;
+                        if w[2].parse::<i32>().is_ok_and(|z| z <= 0) {
+                            continue;
+                        }
+                        if let Some(s) = parse_molden_atom_token(w[2])
+                            .or_else(|| parse_molden_atom_token(w[0]))
+                        {
+                            atoms_sec.push(Atom { s, p });
+                            atoms_keep.push(raw_idx);
+                        }
+                    }
+                } else if w.len() >= 4
+                    && let (Some(x), Some(y), Some(zc)) = (
+                        parse_f64_molden(w[1]),
+                        parse_f64_molden(w[2]),
+                        parse_f64_molden(w[3]),
+                    )
+                {
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return None;
+                    }
+                    let raw_idx = atoms_raw_rows;
+                    atoms_raw_rows += 1;
+                    if let Some(s) = parse_molden_atom_token(w[0]) {
+                        atoms_sec.push(Atom { s, p });
+                        atoms_keep.push(raw_idx);
+                    }
+                }
+            }
+            FallbackSec::Geometries(scale) => {
+                let Ok(natom) = trimmed.parse::<usize>() else {
+                    continue;
+                };
+                if natom == 0 || li >= lines.len() {
+                    sec = FallbackSec::None;
+                    continue;
+                }
+                let comment_trim = lines[li].trim();
+                if comment_trim.starts_with('[') {
+                    // Premature section header instead of comment line; re-dispatch header.
+                    continue;
+                }
+                li += 1; // consume XYZ comment/energy line
+                let remaining = lines.len().saturating_sub(li);
+                if natom > remaining {
+                    sec = FallbackSec::None;
+                    continue;
+                }
+                let mut frame = Vec::with_capacity(natom);
+                let mut complete = true;
+                for _ in 0..natom {
+                    if li >= lines.len() {
+                        complete = false;
+                        break;
+                    }
+                    let aline = lines[li].trim();
+                    if aline.starts_with('[') {
+                        complete = false;
+                        break;
+                    }
+                    li += 1;
+                    let w: Vec<&str> = aline.split_whitespace().collect();
+                    if w.len() < 4 {
+                        complete = false;
+                        break;
+                    }
+                    let (Some(s), Some(x), Some(y), Some(zc)) = (
+                        parse_molden_atom_token(w[0]),
+                        parse_f64_molden(w[1]),
+                        parse_f64_molden(w[2]),
+                        parse_f64_molden(w[3]),
+                    ) else {
+                        complete = false;
+                        break;
+                    };
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return None;
+                    }
+                    frame.push(Atom { s, p });
+                }
+                if complete && frame.len() == natom {
+                    last_geo_frame = Some(frame);
+                } else if li >= lines.len() || !lines[li].trim().starts_with('[') {
+                    sec = FallbackSec::None;
+                }
+            }
+            FallbackSec::FrCoord(scale) => {
+                let w: Vec<&str> = trimmed.split_whitespace().collect();
+                if w.len() >= 4
+                    && let (Some(x), Some(y), Some(zc)) = (
+                        parse_f64_molden(w[1]),
+                        parse_f64_molden(w[2]),
+                        parse_f64_molden(w[3]),
+                    )
+                {
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return None;
+                    }
+                    let raw_idx = fr_raw_rows;
+                    fr_raw_rows += 1;
+                    if let Some(s) = parse_molden_atom_token(w[0]) {
+                        fr_atoms.push(Atom { s, p });
+                        fr_keep.push(raw_idx);
+                    }
+                }
+            }
+            FallbackSec::None => {}
+        }
+    }
+
+    if !atoms_sec.is_empty() {
+        Some((atoms_sec, atoms_keep, atoms_raw_rows))
+    } else if let Some(last) = last_geo_frame {
+        let n = last.len();
+        Some((last, (0..n).collect(), n))
+    } else if !fr_atoms.is_empty() {
+        Some((fr_atoms, fr_keep, fr_raw_rows))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn load_molden_structure(path: &Path) -> Option<Structure> {
     let bytes = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    let wf = parse_molden_str(&text)?;
+    let atoms = match parse_molden_str(&text) {
+        Some(wf) => wf.atoms,
+        None => parse_molden_fallback_atoms(&text)?,
+    };
     Some(Structure {
-        atoms: wf.atoms,
+        atoms,
         bonds: Vec::new(),
         cell: None,
     })
@@ -31,16 +268,26 @@ pub(crate) fn load_molden_fields(path: &Path) -> Option<FieldSource> {
 
 pub(crate) fn load_molden_snapshot(
     path: &Path,
-) -> Result<(Structure, FieldSource), Option<String>> {
+) -> Result<(Structure, Option<FieldSource>), Option<String>> {
     let bytes = std::fs::read(path).map_err(|_| None)?;
     let text = String::from_utf8_lossy(&bytes);
-    let wf = parse_molden_str(&text).ok_or(None)?;
-    let structure = Structure {
-        atoms: wf.atoms.clone(),
-        bonds: Vec::new(),
-        cell: None,
-    };
-    Ok((structure, FieldSource::Wavefunction(wf)))
+    if let Some(wf) = parse_molden_str(&text) {
+        let structure = Structure {
+            atoms: wf.atoms.clone(),
+            bonds: Vec::new(),
+            cell: None,
+        };
+        return Ok((structure, Some(FieldSource::Wavefunction(wf))));
+    }
+    let atoms = parse_molden_fallback_atoms(&text).ok_or(None)?;
+    Ok((
+        Structure {
+            atoms,
+            bonds: Vec::new(),
+            cell: None,
+        },
+        None,
+    ))
 }
 
 struct RawShell {
@@ -104,7 +351,7 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
             let lower = trimmed.to_ascii_lowercase();
             if lower.starts_with("[atoms]") {
                 sec = Sec::Atoms;
-                atoms_au = lower.contains("au");
+                atoms_au = header_has_unit_token(trimmed, &["au", "bohr"]);
             } else if lower.starts_with("[gto]") {
                 sec = Sec::Gto;
                 cur_gto_atom = None;
@@ -183,6 +430,15 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                             [x as f32, y as f32, zc as f32],
                         )
                     };
+                    if !ang[0].is_finite()
+                        || !ang[1].is_finite()
+                        || !ang[2].is_finite()
+                        || !bohr[0].is_finite()
+                        || !bohr[1].is_finite()
+                        || !bohr[2].is_finite()
+                    {
+                        return None;
+                    }
                     atoms.push(Atom { s: sym, p: ang });
                     coords_bohr.push(bohr);
                     nuclear_charges.push(z.max(0) as f64);
@@ -199,8 +455,9 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                         continue;
                     };
                     let np: usize = w.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let mut exps = Vec::with_capacity(np);
-                    let mut c1 = Vec::with_capacity(np);
+                    let cap = np.min(lines.len().saturating_sub(li));
+                    let mut exps = Vec::with_capacity(cap);
+                    let mut c1 = Vec::with_capacity(cap);
                     let mut c2 = Vec::new();
                     for _ in 0..np {
                         while li < lines.len() && lines[li].trim().is_empty() {
@@ -464,6 +721,7 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
         n_alpha,
         n_beta,
         unrestricted: has_beta,
+        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
         orbitals,
         densities: Vec::new(),
     })
@@ -619,5 +877,90 @@ mod tests {
             full_err < 1e-8,
             "calibration must sample high-l MOs beyond core 12 and pick MoldenFlipFg, got full_err={full_err}"
         );
+    }
+
+    #[test]
+    fn molden_structure_opens_geo_only_freq_only_and_honors_section_units() {
+        // 1. OpenMolcas optimization-only fixture (no [Atoms]/[GTO]/[MO]): loads final frame #53 in Angstroms
+        let (s_geo, field_geo) = load_molden_snapshot(Path::new("tests/molcas-molpro/7a2.geo.molden"))
+            .expect("7a2.geo.molden must load final [GEOMETRIES] frame");
+        assert!(field_geo.is_none());
+        assert_eq!(s_geo.atoms.len(), 2);
+        assert_eq!(s_geo.atoms[0].s, "Nb");
+        assert_eq!(s_geo.atoms[1].s, "Si");
+        assert!((s_geo.atoms[1].p[2] - 2.344_365).abs() < 1e-5);
+
+        // 2. OpenMolcas frequency-only fixture ([FR-COORD] defaults to Bohr -> converted to Angstroms)
+        let (s_freq, field_freq) = load_molden_snapshot(Path::new("tests/molcas-molpro/2b1.freq.molden"))
+            .expect("2b1.freq.molden must load [FR-COORD] in Bohr converted to Angstroms");
+        assert!(field_freq.is_none());
+        assert_eq!(s_freq.atoms.len(), 4);
+        assert_eq!(s_freq.atoms[0].s, "Nb");
+        assert!((s_freq.atoms[0].p[2] - (-4.142621859350546e-2 * BOHR_TO_ANG) as f32).abs() < 1e-6);
+        assert!((s_freq.atoms[1].p[2] - (7.92874339203144 * BOHR_TO_ANG) as f32).abs() < 1e-5);
+
+        // 3. Explicit unit overrides: [GEOMETRIES] (AU), [FR-COORD] Angs, and truncated trailing frame
+        let custom_geo_au = "[Molden Format]\n[GEOMETRIES] (AU)\n2\nstep 1\nH 0.0 0.0 0.0\nH 0.0 0.0 1.4\n2\ntruncated\nH 0.0 0.0 0.0\n";
+        let atoms_au = parse_molden_fallback_atoms(custom_geo_au).unwrap();
+        assert_eq!(atoms_au.len(), 2);
+        assert!((atoms_au[1].p[2] - (1.4 * BOHR_TO_ANG) as f32).abs() < 1e-5);
+
+        let custom_fr_angs = "[Molden Format]\n[FR-COORD] (Angs)\nh 0.0 0.0 0.74\n";
+        let atoms_fr = parse_molden_fallback_atoms(custom_fr_angs).unwrap();
+        assert_eq!(atoms_fr[0].s, "H");
+        assert!((atoms_fr[0].p[2] - 0.74).abs() < 1e-5);
+    }
+
+    #[test]
+    fn molden_fallback_atoms_skips_zero_z_and_bq_dummy_centers() {
+        let snippet = "\
+[Molden Format]
+[Atoms] Angs
+O   1   8   0.000000   0.000000   0.000000
+Bq  2   0   0.000000   0.000000   1.500000
+C   3   0   0.000000   0.000000   2.500000
+X   4  -1   0.000000   0.000000   3.000000
+H   5   1   0.000000   0.757000   0.586000
+H   6   1   0.000000  -0.757000   0.586000
+";
+        let atoms = parse_molden_fallback_atoms(snippet).expect("real atoms");
+        assert_eq!(atoms.len(), 3, "Z <= 0 and Bq/X dummy centers must be skipped in fallback geometry");
+        assert_eq!(atoms[0].s, "O");
+        assert_eq!(atoms[1].s, "H");
+        assert_eq!(atoms[2].s, "H");
+    }
+
+    #[test]
+    fn comment5_molden_atoms_layout_selection_and_f32_coordinate_overflow_guards() {
+        // 1. Malformed 6-column [Atoms] rows must NOT fall through to the 4-column branch
+        let bad_6col = "[Molden Format]\n[Atoms] Angs\nH 1 1 0 0 bad\n";
+        assert!(
+            parse_molden_fallback_atoms(bad_6col).is_none(),
+            "malformed 6-column [Atoms] row must not be reinterpreted as 4-column [1, 1, 0]"
+        );
+
+        let dummy_nan_6col = "[Molden Format]\n[Atoms] Angs\nO 1 8 0.0 0.0 0.0\nC 2 0 0.0 0.0 NaN\n";
+        let atoms = parse_molden_fallback_atoms(dummy_nan_6col).expect("O atom");
+        assert_eq!(atoms.len(), 1, "C 2 0 0 0 NaN must not bypass Z <= 0 filter into a 4-column Carbon atom");
+        assert_eq!(atoms[0].s, "O");
+
+        // 2. Coordinates overflowing f32 (e.g. 1e40 -> inf) must fail parsing across all fallback sections
+        let tmp = std::env::temp_dir().join(format!("cmdview_c5_overflow_{}.molden", std::process::id()));
+        for bad in [
+            "[Molden Format]\n[FR-COORD] Angs\nH 0 0 1e40\n",
+            "[Molden Format]\n[Atoms] Angs\nH 1 1 0 0 1e40\n",
+            "[Molden Format]\n[GEOMETRIES] XYZ\n1\ncomment\nH 0 0 1e40\n",
+        ] {
+            assert!(
+                parse_molden_fallback_atoms(bad).is_none(),
+                "f32-overflowing coordinates must return None: {bad}"
+            );
+            std::fs::write(&tmp, bad).unwrap();
+            assert!(
+                load_molden_snapshot(&tmp).is_err(),
+                "load_molden_snapshot must reject f32-overflowing coordinates"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

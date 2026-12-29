@@ -46,8 +46,8 @@ const VIB_OVERLAP: usize = 64;
 
 impl Vibrations {
     pub fn from_file(path: &Path) -> Option<Self> {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if !matches!(ext.as_str(), "log" | "out" | "xml") {
+        let id = crate::io::formats::format_id(path);
+        if !matches!(id.as_str(), "log" | "out" | "xml" | "molden" | "molf" | "mold") {
             return None;
         }
         let mut file = std::fs::File::open(path).ok()?;
@@ -69,13 +69,22 @@ impl Vibrations {
         let mut vib = match program {
             Program::Gaussian => parse_gaussian_vibrations(file, len)?,
             Program::Orca => parse_orca_vibrations(file, len)?,
+            Program::Molden => parse_molden_vibrations(file)?,
             Program::Vasp => parse_vasp_vibrations(file)?,
             _ => return None,
         };
+        vib.modes.retain(|m| {
+            m.freq_cm1.is_finite()
+                && m.disp
+                    .iter()
+                    .all(|d| d[0].is_finite() && d[1].is_finite() && d[2].is_finite())
+        });
         if vib.base_atoms.is_empty() || vib.modes.is_empty() {
             return None;
         }
         for m in &mut vib.modes {
+            m.ir_intensity = m.ir_intensity.filter(|v| v.is_finite());
+            m.raman_activity = m.raman_activity.filter(|v| v.is_finite());
             normalize_disp(&mut m.disp);
         }
         Some(vib)
@@ -109,18 +118,28 @@ impl Vibrations {
 
     /// Cường độ phổ (IR hoặc Raman) mở rộng theo hàm Lorentzian tại số sóng `nu` (cm⁻¹) với độ rộng bán đỉnh `fwhm` và hệ số hiệu chỉnh `scale_factor`
     pub fn spectrum_intensity_at(&self, kind: SpectrumKind, nu: f32, fwhm: f32, scale_factor: f32) -> f32 {
-        let gamma = (fwhm * 0.5).max(1.0);
+        if !nu.is_finite() || !scale_factor.is_finite() {
+            return 0.0;
+        }
+        let gamma = ((fwhm as f64) * 0.5).max(1.0);
         let g2 = gamma * gamma;
-        let mut sum = 0.0f32;
+        let nu_d = nu as f64;
+        let sf_d = scale_factor as f64;
+        let mut sum = 0.0_f64;
         for m in &self.modes {
-            let f = m.freq_cm1 * scale_factor;
-            if f <= 0.0 { continue; }
-            let inten = self.mode_intensity(m, kind);
-            if inten <= 0.0 { continue; }
-            let d = nu - f;
+            let f = (m.freq_cm1 as f64) * sf_d;
+            if !f.is_finite() || f <= 0.0 {
+                continue;
+            }
+            let inten = self.mode_intensity(m, kind) as f64;
+            if !inten.is_finite() || inten <= 0.0 {
+                continue;
+            }
+            let d = nu_d - f;
             sum += inten * g2 / (d * d + g2);
         }
-        sum
+        let out = sum as f32;
+        if out.is_finite() { out } else { 0.0 }
     }
 
     /// Cường độ phổ IR mở rộng theo hàm Lorentzian tại số sóng `nu` (cm⁻¹) với độ rộng bán đỉnh `fwhm` và hệ số hiệu chỉnh `scale_factor`
@@ -150,6 +169,13 @@ fn detect_program<R: Read + Seek>(file: &mut R) -> Option<Program> {
     let mut buf = Vec::new();
     for _ in 0..2000 {
         let Some(line) = read_lossy_line(&mut reader, &mut buf) else { break };
+        let t_low = line.trim().to_ascii_lowercase();
+        if t_low.starts_with("[molden format]")
+            || t_low.starts_with("[freq]")
+            || t_low.starts_with("[fr-norm-coord]")
+        {
+            return Some(Program::Molden);
+        }
         if line.contains("<modeling>") {
             return Some(Program::Vasp);
         }
@@ -1056,4 +1082,213 @@ fn parse_vasp_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
         .collect();
 
     (!modes.is_empty()).then_some(Vibrations { program: Program::Vasp, base_atoms, modes })
+}
+
+/// Parses Molden vibrational frequencies (`[FREQ]`), intensities (`[INT]` / `[RAMAN]`),
+/// equilibrium geometry (`[FR-COORD]` in Bohr by default, or fallback `[Atoms]`/`[GEOMETRIES]`),
+/// and normal coordinates (`[FR-NORM-COORD]`).
+fn parse_molden_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
+    use crate::chem::grid::BOHR_TO_ANG;
+    use crate::io::volumetric::molden::{
+        header_has_unit_token, parse_molden_atom_token, parse_molden_fallback_atoms_with_indices,
+    };
+
+    fn parse_optional_f32_slot(s: &str) -> Option<Option<f32>> {
+        let parsed = s.parse::<f64>().ok().or_else(|| {
+            (s.contains('D') || s.contains('d'))
+                .then(|| s.replace(['D', 'd'], "E").parse::<f64>().ok())
+                .flatten()
+        })?;
+        let vf = parsed as f32;
+        Some(vf.is_finite().then_some(vf))
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Sec {
+        None,
+        Freq,
+        Int,
+        Raman,
+        FrCoord(f64),
+        FrNormCoord,
+    }
+
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+
+    let mut freqs: Vec<f32> = Vec::new();
+    let mut ir_vals: Vec<Option<f32>> = Vec::new();
+    let mut raman_from_int: Vec<Option<f32>> = Vec::new();
+    let mut raman_standalone: Vec<Option<f32>> = Vec::new();
+    let mut fr_atoms: Vec<Atom> = Vec::new();
+    let mut fr_keep_indices: Vec<usize> = Vec::new();
+    let mut fr_raw_rows = 0usize;
+    let mut disps: BTreeMap<usize, Vec<[f32; 3]>> = BTreeMap::new();
+
+    let mut sec = Sec::None;
+    let mut cur_vib_idx: Option<usize> = None;
+    let mut next_vib_idx: usize = 0;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let lower = trimmed.to_ascii_lowercase();
+            sec = if lower.starts_with("[freq]") {
+                Sec::Freq
+            } else if lower.starts_with("[int]") {
+                Sec::Int
+            } else if lower.starts_with("[raman]") {
+                Sec::Raman
+            } else if lower.starts_with("[fr-coord]") {
+                let scale = if header_has_unit_token(
+                    trimmed,
+                    &["angs", "angstrom", "angstroms", "xyz"],
+                ) {
+                    1.0
+                } else {
+                    BOHR_TO_ANG
+                };
+                fr_atoms.clear();
+                fr_keep_indices.clear();
+                fr_raw_rows = 0;
+                Sec::FrCoord(scale)
+            } else if lower.starts_with("[fr-norm-coord]") {
+                cur_vib_idx = None;
+                next_vib_idx = 0;
+                Sec::FrNormCoord
+            } else {
+                Sec::None
+            };
+            continue;
+        }
+
+        match sec {
+            Sec::Freq => {
+                if let Some(tok) = trimmed.split_whitespace().next()
+                    && let Some(v) = parse_f64(tok)
+                {
+                    let f = v as f32;
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    freqs.push(f);
+                }
+            }
+            Sec::Int => {
+                let w: Vec<&str> = trimmed.split_whitespace().collect();
+                let ir_slot = w.first().and_then(|s| parse_optional_f32_slot(s));
+                let rm_slot = w.get(1).and_then(|s| parse_optional_f32_slot(s));
+                if ir_slot.is_some() || rm_slot.is_some() {
+                    ir_vals.push(ir_slot.flatten());
+                    raman_from_int.push(rm_slot.flatten());
+                }
+            }
+            Sec::Raman => {
+                if let Some(tok) = trimmed.split_whitespace().next()
+                    && let Some(slot) = parse_optional_f32_slot(tok)
+                {
+                    raman_standalone.push(slot);
+                }
+            }
+            Sec::FrCoord(scale) => {
+                let w: Vec<&str> = trimmed.split_whitespace().collect();
+                if w.len() >= 4
+                    && let (Some(x), Some(y), Some(zc)) =
+                        (parse_f64(w[1]), parse_f64(w[2]), parse_f64(w[3]))
+                {
+                    let raw_row = fr_raw_rows;
+                    fr_raw_rows += 1;
+                    let p = [(x * scale) as f32, (y * scale) as f32, (zc * scale) as f32];
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return None;
+                    }
+                    if let Some(s) = parse_molden_atom_token(w[0]) {
+                        fr_atoms.push(Atom { s, p });
+                        fr_keep_indices.push(raw_row);
+                    }
+                }
+            }
+            Sec::FrNormCoord => {
+                let w: Vec<&str> = trimmed.split_whitespace().collect();
+                if w.first().is_some_and(|s| s.eq_ignore_ascii_case("vibration")) {
+                    let idx0 = w
+                        .get(1)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|k| k.checked_sub(1))
+                        .unwrap_or(next_vib_idx);
+                    cur_vib_idx = Some(idx0);
+                    next_vib_idx = idx0 + 1;
+                    disps.entry(idx0).or_default();
+                } else if w.len() >= 3
+                    && let Some(idx0) = cur_vib_idx
+                    && let (Some(dx), Some(dy), Some(dz)) =
+                        (parse_f64(w[0]), parse_f64(w[1]), parse_f64(w[2]))
+                {
+                    let row = [dx as f32, dy as f32, dz as f32];
+                    if !row[0].is_finite() || !row[1].is_finite() || !row[2].is_finite() {
+                        return None;
+                    }
+                    disps.entry(idx0).or_default().push(row);
+                }
+            }
+            Sec::None => {}
+        }
+    }
+
+    let (base_atoms, keep_indices, raw_atom_rows) = if !fr_atoms.is_empty() {
+        (fr_atoms, fr_keep_indices, fr_raw_rows)
+    } else {
+        parse_molden_fallback_atoms_with_indices(&text)?
+    };
+    let natom = base_atoms.len();
+    if natom == 0 || freqs.is_empty() || disps.is_empty() {
+        return None;
+    }
+
+    let mut modes = Vec::new();
+    for (raw_idx, &freq) in freqs.iter().enumerate() {
+        if !freq.is_finite() || freq.abs() < 0.05 {
+            continue;
+        }
+        let Some(raw_disp) = disps.remove(&raw_idx) else {
+            continue;
+        };
+        let disp: Vec<[f32; 3]> = if raw_disp.len() >= raw_atom_rows && keep_indices.len() == natom
+        {
+            keep_indices.iter().map(|&idx| raw_disp[idx]).collect()
+        } else if raw_disp.len() == natom {
+            raw_disp
+        } else {
+            continue;
+        };
+        let norm2: f32 = disp.iter().map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sum();
+        if norm2 < 1e-8 {
+            continue;
+        }
+        let ir_intensity = ir_vals.get(raw_idx).copied().flatten();
+        let raman_activity = raman_standalone
+            .get(raw_idx)
+            .copied()
+            .flatten()
+            .or_else(|| raman_from_int.get(raw_idx).copied().flatten());
+        modes.push(VibMode {
+            index: modes.len() + 1,
+            freq_cm1: freq,
+            symmetry: "A".into(),
+            ir_intensity,
+            raman_activity,
+            disp,
+        });
+    }
+
+    (!modes.is_empty()).then_some(Vibrations {
+        program: Program::Molden,
+        base_atoms,
+        modes,
+    })
 }

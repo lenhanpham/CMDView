@@ -411,27 +411,35 @@ impl FieldState {
         true
     }
 
+    /// Whether analytic electrostatic potential (ESP) can be computed from the loaded wavefunction.
+    pub(crate) fn can_compute_wavefunction_esp(&self) -> bool {
+        self.wavefunction
+            .as_ref()
+            .is_some_and(|wf| wf.has_total_electron_density())
+    }
+
     /// List available density computations for the loaded wavefunction.
     pub(crate) fn density_options(&self) -> Vec<(DensityOption, String)> {
+        use crate::chem::basis::OrbitalOccupationKind;
         let Some(wf) = &self.wavefunction else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if wf.densities.is_empty() {
+        for (i, dm) in wf.densities.iter().enumerate() {
+            out.push((DensityOption::Matrix(i), dm.label.clone()));
+        }
+        if wf.occ_kind == OrbitalOccupationKind::TotalElectron
+            && !wf.densities.iter().any(|d| !d.is_spin)
+        {
             out.push((DensityOption::TotalOrbital, "Total Electron Density".into()));
-            if wf.has_spin_density() {
-                out.push((DensityOption::SpinOrbital, "Spin Density (a - b)".into()));
-            }
-        } else {
-            for (i, dm) in wf.densities.iter().enumerate() {
-                out.push((DensityOption::Matrix(i), dm.label.clone()));
-            }
-            if !wf.densities.iter().any(|d| !d.is_spin) {
-                out.push((DensityOption::TotalOrbital, "Total Electron Density".into()));
-            }
-            if wf.has_spin_density() && !wf.densities.iter().any(|d| d.is_spin) {
-                out.push((DensityOption::SpinOrbital, "Spin Density (a - b)".into()));
-            }
+        }
+        if wf.has_spin_density() && !wf.densities.iter().any(|d| d.is_spin) {
+            let lbl = if wf.occ_kind == OrbitalOccupationKind::SpinDensity {
+                "Spin Density"
+            } else {
+                "Spin Density (a - b)"
+            };
+            out.push((DensityOption::SpinOrbital, lbl.into()));
         }
         out
     }
@@ -446,6 +454,11 @@ impl FieldState {
         let Some(wf) = self.wavefunction.clone() else {
             return false;
         };
+        if matches!(opt, DensityOption::TotalOrbital)
+            && wf.occ_kind != crate::chem::basis::OrbitalOccupationKind::TotalElectron
+        {
+            return false;
+        }
         let wf_gen = self.wf_gen;
         let quality = self.grid_quality;
         let (cache_key, label) = match opt {
@@ -647,6 +660,9 @@ impl FieldState {
         let Some(wf) = self.wavefunction.clone() else {
             return false;
         };
+        if !wf.has_total_electron_density() {
+            return false;
+        }
         let Some(surf) = self.surfaces.get(surf_idx) else {
             return false;
         };
@@ -685,7 +701,10 @@ impl FieldState {
         #[cfg(feature = "gpu")]
         let gpu_dev = self.gpu_compute.clone();
         std::thread::spawn(move || {
-            let dm = wf.total_density_lower_tri();
+            let Some(dm) = wf.total_density_lower_tri() else {
+                let _ = tx.send(JobResult::Cancelled);
+                return;
+            };
             let eval = EspEvaluator::new(&wf, &dm);
             let mut all_vals = Vec::with_capacity(mesh_pts.len());
             for pts in &mesh_pts {

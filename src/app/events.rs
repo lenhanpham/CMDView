@@ -5,6 +5,7 @@ mod export_window;
 mod keymap;
 mod main_window;
 mod plot_window;
+mod props_window;
 mod render_window;
 mod spectra_window;
 mod surface_window;
@@ -73,6 +74,10 @@ impl ApplicationHandler for App {
         }
         if self.uvvis.win.is(wid) {
             self.handle_uvvis_event(el, event);
+            return;
+        }
+        if self.props_win.win.is(wid) {
+            self.handle_props_event(el, event);
             return;
         }
         if self.surf_win.win.is(wid) {
@@ -166,6 +171,12 @@ impl ApplicationHandler for App {
             self.uvvis.win.request_redraw();
         }
         if let Some(t) = self.uvvis.win.tooltip.next_wake(now) {
+            schedule(t);
+        }
+        if self.props_win.win.tooltip.tick_at(now) {
+            self.props_win.win.request_redraw();
+        }
+        if let Some(t) = self.props_win.win.tooltip.next_wake(now) {
             schedule(t);
         }
         if self.surf_win.win.tooltip.tick_at(now) {

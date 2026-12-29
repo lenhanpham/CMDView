@@ -895,6 +895,7 @@ mod gpu_unit_tests {
             n_alpha: 1,
             n_beta: 1,
             unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
             orbitals: vec![Orbital {
                 index_1based: 1,
                 energy_eh: -0.5,
@@ -933,7 +934,7 @@ mod gpu_unit_tests {
             .expect("not cancelled");
         assert_eq!(g_dens.dims, spec.dims);
 
-        let dm = wf.total_density_lower_tri();
+        let dm = wf.total_density_lower_tri().unwrap();
         let g_dm = eval_density_matrix_gpu(&device, &queue, &wf, &dm, FieldKind::Density, spec, "DM".into(), None)
             .expect("GPU density matrix + CPU f64 validation")
             .expect("not cancelled");
@@ -1010,6 +1011,7 @@ mod gpu_unit_tests {
             n_alpha: 1,
             n_beta: 1,
             unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
             orbitals: vec![Orbital {
                 index_1based: 1,
                 energy_eh: -0.4,
@@ -1085,7 +1087,7 @@ mod gpu_unit_tests {
                 .expect("not cancelled");
         assert_eq!(g_dens.dims, spec.dims);
 
-        let dm = wf.total_density_lower_tri();
+        let dm = wf.total_density_lower_tri().unwrap();
         let g_dm = eval_density_matrix_gpu(
             &device,
             &queue,

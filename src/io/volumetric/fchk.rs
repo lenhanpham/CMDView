@@ -300,6 +300,7 @@ pub(crate) fn parse_fchk_str(text: &str) -> Option<Wavefunction> {
         n_alpha,
         n_beta,
         unrestricted,
+        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
         orbitals,
         densities,
     })

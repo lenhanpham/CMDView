@@ -163,3 +163,93 @@ pub fn save_uvvis_csv(path: &Path, spec: &UvVisSpectrum) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PropsCsvTab {
+    Summary,
+    Charges,
+    Forces,
+}
+
+pub fn format_properties_csv(
+    props: &crate::io::properties::MolecularProperties,
+    tab: PropsCsvTab,
+    scheme_idx: usize,
+) -> String {
+    let mut s = String::new();
+    match tab {
+        PropsCsvTab::Summary => {
+            s.push_str("Section,Property,Value\n");
+            for (sec, rows) in props.summary_sections() {
+                for (k, v) in rows {
+                    let _ = writeln!(s, "{},{},{}", csv_escape(sec), csv_escape(&k), csv_escape(&v));
+                }
+            }
+        }
+        PropsCsvTab::Charges => {
+            let _ = scheme_idx;
+            s.push_str("Index,Atom,X_Ang,Y_Ang,Z_Ang");
+            for cs in &props.charge_sets {
+                let col_name = cs.name.replace(' ', "_");
+                let _ = write!(s, ",{}_Charge_e", csv_escape(&col_name));
+                if let Some(aux) = cs.aux_label {
+                    let _ = write!(s, ",{}_{}", csv_escape(&col_name), csv_escape(aux));
+                }
+            }
+            s.push('\n');
+            let n = props
+                .atom_symbols
+                .len()
+                .max(props.charge_sets.first().map_or(0, |c| c.charges.len()));
+            for i in 0..n {
+                let sym = props.atom_symbols.get(i).map_or("", String::as_str);
+                let [x, y, z] = props.atom_coords_ang.get(i).copied().unwrap_or([0.0; 3]);
+                let _ = write!(s, "{},{},{:.6},{:.6},{:.6}", i + 1, csv_escape(sym), x, y, z);
+                for cs in &props.charge_sets {
+                    if let Some(&q) = cs.charges.get(i) {
+                        let _ = write!(s, ",{q:.6}");
+                    } else {
+                        s.push(',');
+                    }
+                    if cs.aux_label.is_some() {
+                        if let Some(&av) = cs.aux_values.get(i) {
+                            let _ = write!(s, ",{av:.6}");
+                        } else {
+                            s.push(',');
+                        }
+                    }
+                }
+                s.push('\n');
+            }
+        }
+        PropsCsvTab::Forces => {
+            s.push_str("Index,Atom,Fx_Eh_Bohr,Fy_Eh_Bohr,Fz_Eh_Bohr,F_Norm_Eh_Bohr\n");
+            for (i, &[fx, fy, fz]) in props.forces_eh_bohr.iter().enumerate() {
+                let sym = props.atom_symbols.get(i).map_or("", String::as_str);
+                let norm = (fx * fx + fy * fy + fz * fz).sqrt();
+                let _ = writeln!(
+                    s,
+                    "{},{},{:.8},{:.8},{:.8},{:.8}",
+                    i + 1,
+                    csv_escape(sym),
+                    fx,
+                    fy,
+                    fz,
+                    norm
+                );
+            }
+        }
+    }
+    s
+}
+
+pub fn save_properties_csv(
+    path: &Path,
+    props: &crate::io::properties::MolecularProperties,
+    tab: PropsCsvTab,
+    scheme_idx: usize,
+) -> Result<(), String> {
+    validate_csv_path(path)?;
+    let content = format_properties_csv(props, tab, scheme_idx);
+    std::fs::write(path, content).map_err(|e| format!("Failed to write CSV: {e}"))
+}
+

@@ -29,7 +29,7 @@ impl App {
         let (formats::Structure { mut atoms, bonds: file_bonds, cell }, mut decoded_field) =
             if let Some(open_snap) = loader.and_then(|l| l.open_snapshot) {
                 match open_snap(path) {
-                    Ok((structure, src)) => (structure, Some(src)),
+                    Ok((structure, src_opt)) => (structure, src_opt),
                     Err(Some(reason)) => {
                         self.show_open_error(&format!("Failed to read {}: {reason}", path.display()));
                         return;
@@ -61,7 +61,7 @@ impl App {
                     FieldSource::Grids(grids) => {
                         let count = grids.len();
                         let range = self.fields.add_grids(grids);
-                        self.view.props_avail = None;
+                        self.view.analyse_avail = None;
                         let added_first = range.start;
                         if self.fields.surfaces.is_empty() && !range.is_empty() {
                             let _ = self.fields.create_surface_for_field(added_first, self.mol.origin);
@@ -86,7 +86,13 @@ impl App {
                         self.surf_win.active_input = None;
                         self.surf_win.drag = None;
                         self.fields.set_wavefunction(wf);
-                        self.view.props_avail = None;
+                        self.view.analyse_avail = None;
+                        self.props_win.attached_wf_path = Some(path.to_path_buf());
+                        self.props_win.wf_format_id = Some(formats::format_id(path));
+                        self.props_win.data = None;
+                        if self.props_win.want {
+                            self.refresh_properties_data();
+                        }
                         self.surf_win.tab = super::SurfaceTab::Orbitals;
                         if !unrestricted {
                             self.surf_win.spin_filter = None;
@@ -180,6 +186,17 @@ impl App {
         self.uvvis.hover_row = None;
         self.uvvis.scroll = 0;
         self.uvvis.fwhm_input = None;
+        self.props_win.want = false;
+        self.props_win.data = None;
+        self.props_win.attached_wf_path = None;
+        self.props_win.wf_format_id = matches!(&decoded_field, Some(FieldSource::Wavefunction(_)))
+            .then(|| formats::format_id(path));
+        self.props_win.tab = super::PropsTab::Summary;
+        self.props_win.charge_scheme = 0;
+        self.props_win.scroll = 0;
+        self.props_win.hover_row = None;
+        self.props_win.selected_atom = None;
+        self.props_win.scrollbar = crate::ui::ScrollbarState::default();
         self.fields.clear();
         self.surf_win.want = false;
         self.surf_win.tab = super::SurfaceTab::Fields;
@@ -197,7 +214,7 @@ impl App {
         self.view.sub_hover = None;
         self.view.sub_focus = None;
         self.view.sub_tooltip.clear();
-        self.view.props_avail = None;
+        self.view.analyse_avail = None;
         self.mol.cell = cell;
         self.view.size = atoms.iter().map(|a| len(a.p)).fold(1.0, f32::max) + 1.0;
         self.message = format!("{}: {} atoms", path.display(), atoms.len());

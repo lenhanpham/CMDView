@@ -255,12 +255,87 @@ impl App {
     }
 
     pub(crate) fn spectra_wavenumber_range(&self) -> (f32, f32) {
-        let sf = self.vib.scale_factor;
-        let max_f = self.vib.vibrations.as_ref()
-            .map(|v| v.modes.iter().map(|m| m.freq_cm1 * sf).fold(0.0f32, f32::max))
+        let sf = if self.vib.scale_factor.is_finite() && self.vib.scale_factor > 0.0 {
+            self.vib.scale_factor as f64
+        } else {
+            1.0
+        };
+        let max_f = self
+            .vib
+            .vibrations
+            .as_ref()
+            .map(|v| {
+                v.modes
+                    .iter()
+                    .map(|m| (m.freq_cm1 as f64) * sf)
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .fold(0.0_f64, f64::max)
+            })
             .unwrap_or(4000.0);
-        let hi = (((max_f + 200.0) / 500.0).ceil() * 500.0).max(4000.0);
-        (0.0, hi)
+        let hi_f64 = (((max_f + 200.0) / 500.0).ceil() * 500.0).max(4000.0);
+        let hi = (hi_f64 as f32).min(f32::MAX / 4.0);
+        (
+            0.0,
+            if hi.is_finite() && hi >= 4000.0 {
+                hi
+            } else {
+                4000.0
+            },
+        )
+    }
+
+    pub(crate) fn spectra_x_ticks(nu_min: f32, nu_max: f32) -> Vec<f32> {
+        if !nu_min.is_finite() || !nu_max.is_finite() || nu_max <= nu_min {
+            return Vec::new();
+        }
+        let lo = nu_min as f64;
+        let hi = nu_max as f64;
+        let span = hi - lo;
+        let step = if span <= 10_000.0 {
+            500.0
+        } else {
+            let raw = (span / 8.0).max(500.0);
+            let mag = 10.0_f64.powf(raw.log10().floor());
+            let norm = raw / mag;
+            let mult = if norm <= 1.5 {
+                1.0
+            } else if norm <= 3.5 {
+                2.0
+            } else if norm <= 7.5 {
+                5.0
+            } else {
+                10.0
+            };
+            (mult * mag).max(500.0)
+        };
+        if !step.is_finite() || step <= 0.0 {
+            return Vec::new();
+        }
+        let start = (lo / step).ceil() * step;
+        let mut ticks = Vec::with_capacity(16);
+        for idx in 0..=32 {
+            let v = start + (idx as f64) * step;
+            if v > hi + step * 1e-6 {
+                break;
+            }
+            let vf = v as f32;
+            if !vf.is_finite() {
+                break;
+            }
+            if ticks.last().is_some_and(|&prev| vf <= prev) {
+                break;
+            }
+            ticks.push(vf);
+        }
+        ticks
+    }
+
+    fn format_spectra_tick(nu: f32) -> String {
+        if nu.abs() >= 1.0e6 {
+            format!("{nu:.1e}")
+        } else {
+            format!("{nu:.0}")
+        }
     }
 
     pub(crate) fn paint_spectra(&self, canvas: &mut Canvas, scale: f32) {
@@ -294,6 +369,7 @@ impl App {
         let prog = match vib.program {
             Program::Gaussian => "Gaussian",
             Program::Orca => "ORCA",
+            Program::Molden => "Molden",
             Program::Vasp => "VASP",
             _ => "",
         };
@@ -332,17 +408,18 @@ impl App {
             .map(|m| vib.spectrum_intensity_at(kind, m.freq_cm1 * sf, fwhm, sf))
             .fold(0.0f32, f32::max);
         for s in 0..=samples {
-            let frac = s as f32 / samples as f32;
+            let frac = s as f64 / samples as f64;
             // Uniform ascending wavenumber axis 0 -> max cm-1
-            let nu = nu_min + frac * (nu_max - nu_min);
+            let nu = (nu_min as f64 + frac * ((nu_max as f64) - (nu_min as f64))) as f32;
             let inten = vib.spectrum_intensity_at(kind, nu, fwhm, sf);
             y_max = y_max.max(inten);
             curve.push((nu, inten));
         }
         let y_scale_max = (y_max * 1.12).max(1.0);
 
+        let span_d = ((nu_max as f64) - (nu_min as f64)).max(1.0);
         let nu_to_x = |nu: f32| -> f32 {
-            let frac = ((nu - nu_min) / (nu_max - nu_min)).clamp(0.0, 1.0);
+            let frac = (((nu as f64) - (nu_min as f64)) / span_d).clamp(0.0, 1.0) as f32;
             plot_r.0 as f32 + frac * plot_r.2 as f32
         };
         let val_to_y = |inten: f32| -> f32 {
@@ -386,9 +463,8 @@ impl App {
             canvas.text((plot_r.0 - px(6, scale) - tw).max(4), py - px(4, scale), &lbl, 0x475569, scale);
         }
 
-        // Nhãn trục X (bội của 500 cm⁻¹) + lưới dọc hoặc vạch chia ngắn
-        let mut nu = nu_min;
-        while nu <= nu_max + 1.0 {
+        // Nhãn trục X (bội của 500 cm⁻¹ hoặc bước thích ứng hữu hạn) + lưới dọc hoặc vạch chia ngắn
+        for nu in Self::spectra_x_ticks(nu_min, nu_max) {
             let px_x = nu_to_x(nu) as i32;
             if nu > nu_min && nu < nu_max {
                 if self.spectra.show_grid {
@@ -407,10 +483,9 @@ impl App {
                     );
                 }
             }
-            let lbl = format!("{:.0}", nu);
+            let lbl = Self::format_spectra_tick(nu);
             let tw = Canvas::measure_text(&lbl, scale);
             canvas.text(px_x - tw / 2, plot_r.1 + plot_r.3 + px(6, scale), &lbl, 0x475569, scale);
-            nu += 500.0;
         }
         let x_title = match kind {
             SpectrumKind::Ir => "Wavenumber (cm-1)",
@@ -471,6 +546,7 @@ impl App {
         let prog = match vib.program {
             Program::Gaussian => "Gaussian",
             Program::Orca => "ORCA",
+            Program::Molden => "Molden",
             Program::Vasp => "VASP",
             _ => "",
         };
@@ -502,14 +578,16 @@ impl App {
             .map(|m| vib.spectrum_intensity_at(kind, m.freq_cm1 * sf, fwhm, sf))
             .fold(0.0f32, f32::max);
         for s in 0..=samples {
-            let frac = s as f32 / samples as f32;
-            let nu = nu_min + frac * (nu_max - nu_min);
+            let frac = s as f64 / samples as f64;
+            let nu = (nu_min as f64 + frac * ((nu_max as f64) - (nu_min as f64))) as f32;
             let inten = vib.spectrum_intensity_at(kind, nu, fwhm, sf);
             y_max = y_max.max(inten);
             raw.push((nu, inten));
         }
         let y_scale_max = (y_max * 1.12).max(1.0);
-        let nu_to_x = |nu: f32| px0 + ((nu - nu_min) / (nu_max - nu_min)).clamp(0.0, 1.0) * pw;
+        let span_d = ((nu_max as f64) - (nu_min as f64)).max(1.0);
+        let nu_to_x =
+            |nu: f32| px0 + ((((nu as f64) - (nu_min as f64)) / span_d).clamp(0.0, 1.0) as f32) * pw;
         let val_to_y = |inten: f32| {
             let frac = (inten / y_scale_max).clamp(0.0, 1.0);
             if use_trans {
@@ -535,8 +613,7 @@ impl App {
             texts.push(PlotText { x: px0 - 8.0, y: py + 4.0, size: 10.5, bold: false, anchor: PlotTextAnchor::End, color: 0x475569, text: lbl });
         }
 
-        let mut nu = nu_min;
-        while nu <= nu_max + 1.0 {
+        for nu in Self::spectra_x_ticks(nu_min, nu_max) {
             let x = nu_to_x(nu);
             if nu > nu_min && nu < nu_max {
                 if self.spectra.show_grid {
@@ -545,8 +622,7 @@ impl App {
                     grid_lines.push(PlotLine { x0: x, y0: py0 + ph, x1: x, y1: py0 + ph + 4.0, width: 1.0, color: 0x64748b });
                 }
             }
-            texts.push(PlotText { x, y: py0 + ph + 16.0, size: 10.5, bold: false, anchor: PlotTextAnchor::Middle, color: 0x475569, text: format!("{nu:.0}") });
-            nu += 500.0;
+            texts.push(PlotText { x, y: py0 + ph + 16.0, size: 10.5, bold: false, anchor: PlotTextAnchor::Middle, color: 0x475569, text: Self::format_spectra_tick(nu) });
         }
         let x_title = match kind {
             SpectrumKind::Ir => "Wavenumber (cm-1)",

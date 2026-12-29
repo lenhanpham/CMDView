@@ -528,3 +528,180 @@ fn vasp_dynmat_vibrations_parse_and_animate() {
     app.paint_vib(&mut vcan, 1.0);
     assert!(vpx.iter().any(|&c| c != 0xffffff));
 }
+
+#[test]
+fn molden_vibrations_parse_openmolcas_and_molpro_with_bohr_fr_coord_and_zero_mode_filtering() {
+    // 1. OpenMolcas 2b1.freq.molden: 3 modes, IR intensities [3.2711, 4.1168, 3.0378], [FR-COORD] in Bohr
+    let v_om = Vibrations::from_file(Path::new("tests/molcas-molpro/2b1.freq.molden")).unwrap();
+    assert_eq!(v_om.program, Program::Molden);
+    assert_eq!(v_om.base_atoms.len(), 4);
+    assert!(
+        (v_om.base_atoms[0].p[2] - (-4.142621859350546e-2 * crate::chem::grid::BOHR_TO_ANG) as f32).abs() < 1e-6
+    );
+    assert_eq!(v_om.modes.len(), 3);
+    assert!((v_om.modes[0].freq_cm1 - 215.69862).abs() < 1e-2);
+    assert!((v_om.modes[0].ir_intensity.unwrap() - 3.271135).abs() < 1e-4);
+    assert!(v_om.has_ir_intensities());
+    assert!(!v_om.has_raman_activities());
+
+    // 2. Molpro h2co_freq.molden: 12 raw modes (6 leading 0.00 trans/rot modes filtered -> 6 real modes 1..=6),
+    // and [FR-COORD] (Bohr) matches [Atoms] Angs within 1e-5 A!
+    let v_mp = Vibrations::from_file(Path::new("tests/molcas-molpro/h2co_freq.molden")).unwrap();
+    assert_eq!(v_mp.program, Program::Molden);
+    assert_eq!(v_mp.base_atoms.len(), 4);
+    assert!((v_mp.base_atoms[0].p[2] - (-0.608_350_2)).abs() < 1e-5);
+    assert_eq!(v_mp.modes.len(), 6);
+    assert_eq!(v_mp.modes[0].index, 1);
+    assert!((v_mp.modes[0].freq_cm1 - 1325.11).abs() < 1e-2);
+    assert!((v_mp.modes[5].freq_cm1 - 3183.20).abs() < 1e-2);
+
+    // 3. Imaginary mode + 2-column [INT] (IR + Raman) + standalone [RAMAN] override
+    let syn = b"[Molden Format]\n[FREQ]\n-412.5\n0.00\n1520.0\n[INT]\n12.0 5.5\n0.0 0.0\n45.0 18.2\n[FR-COORD]\nC 0 0 0\nO 0 0 2.2\n[FR-NORM-COORD]\nvibration 1\n0 0 -0.5\n0 0 0.5\nvibration 2\n0 0 0\n0 0 0\nvibration 3\n0 0 0.4\n0 0 -0.4\n";
+    let v_syn = Vibrations::from_bytes(syn).unwrap();
+    assert_eq!(v_syn.modes.len(), 2);
+    assert_eq!(v_syn.imaginary_count(), 1);
+    assert!(v_syn.has_raman_activities());
+    assert!((v_syn.modes[1].raman_activity.unwrap() - 18.2).abs() < 1e-4);
+
+    // End-to-end App workflow on h2co_freq.molden: open -> toggle_vibrations -> paint_vib & paint_spectra
+    let mut app = App::new();
+    app.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
+    app.toggle_vibrations();
+    assert!(app.vib_win.want);
+    app.select_vib_mode(3);
+    assert!(app.message.contains("2012.94 cm-1"));
+}
+
+#[test]
+fn comment4_vibrations_reject_f32_overflow_filter_dummy_displacements_and_bound_spectra_ticks() {
+    use crate::chem::Atom;
+    use crate::io::vibrations::VibMode;
+
+    // 1. Frequency overflowing f32 (1e39 -> inf) must be rejected by the Molden vibration parser
+    let overflow_molden = b"\
+[Molden Format]
+[FREQ]
+1e39
+[FR-COORD]
+H 0.0 0.0 0.0
+H 0.0 0.0 1.4
+[FR-NORM-COORD]
+vibration 1
+0.0 0.0 -0.5
+0.0 0.0  0.5
+";
+    assert!(
+        Vibrations::from_bytes(overflow_molden).is_none(),
+        "frequencies overflowing f32 must be rejected"
+    );
+
+    // 2. Dummy centers (Bq) in [FR-COORD] must filter the corresponding [FR-NORM-COORD] row
+    let dummy_molden = b"\
+[Molden Format]
+[FREQ]
+1500.0
+[FR-COORD]
+C  0.0 0.0 0.0
+Bq 0.0 0.0 1.0
+H  0.0 0.0 2.0
+[FR-NORM-COORD]
+vibration 1
+1.0 0.0 0.0
+0.0 0.0 0.0
+0.0 0.0 1.0
+";
+    let v_dummy = Vibrations::from_bytes(dummy_molden).expect("parse Molden vibrations with Bq dummy");
+    assert_eq!(v_dummy.base_atoms.len(), 2);
+    assert_eq!(v_dummy.base_atoms[0].s, "C");
+    assert_eq!(v_dummy.base_atoms[1].s, "H");
+    assert_eq!(v_dummy.modes.len(), 1);
+    assert!(
+        (v_dummy.modes[0].disp[0][0] - 1.0).abs() < 1e-5,
+        "C must keep row 0 displacement [1, 0, 0]"
+    );
+    assert!(
+        (v_dummy.modes[0].disp[1][2] - 1.0).abs() < 1e-5,
+        "H must keep row 2 displacement [0, 0, 1], not dummy row 1 [0, 0, 0]: got {:?}",
+        v_dummy.modes[0].disp[1]
+    );
+
+    // 3. Large accepted finite f32 frequencies (e.g. 1e20 where nu + 500.0 == nu in f32) must terminate tick loops
+    let mut app = App::new();
+    app.vib.vibrations = Some(Vibrations {
+        program: Program::Molden,
+        base_atoms: vec![
+            Atom { s: "H".into(), p: [0.0, 0.0, 0.0] },
+            Atom { s: "H".into(), p: [0.0, 0.0, 0.74] },
+        ],
+        modes: vec![VibMode {
+            index: 1,
+            freq_cm1: 1.0e20_f32,
+            symmetry: "A".into(),
+            ir_intensity: Some(10.0),
+            raman_activity: Some(5.0),
+            disp: vec![[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
+        }],
+    });
+    app.spectra.win.size = (700, 420);
+    let mut px = vec![0xffffff_u32; 700 * 420];
+    let mut buf = Buffers::default();
+    let mut can = Canvas { px: &mut px, buf: &mut buf, w: 700, h: 420 };
+    app.paint_spectra(&mut can, 1.0);
+    let doc = app.build_spectra_plot_doc().expect("spectra PlotDoc for large finite range");
+    assert!(doc.texts.iter().all(|t| t.x.is_finite() && t.y.is_finite()));
+}
+
+#[test]
+fn comment5_molden_vibrations_preserve_nan_and_overflow_intensity_slots() {
+    // 1. [INT] row `NaN 5.5` followed by `20.0 18.2`: mode 1 must get None / Some(5.5), mode 2 must get Some(20.0) / Some(18.2)
+    let int_nan_probe = b"\
+[Molden Format]
+[FREQ]
+100.0
+200.0
+[INT]
+NaN 5.5
+20.0 18.2
+[FR-COORD]
+H 0.0 0.0 0.0
+H 0.0 0.0 1.4
+[FR-NORM-COORD]
+vibration 1
+0.0 0.0 -0.5
+0.0 0.0  0.5
+vibration 2
+0.5 0.0  0.0
+-0.5 0.0 0.0
+";
+    let v1 = Vibrations::from_bytes(int_nan_probe).expect("parse Molden vibrations with NaN IR slot");
+    assert_eq!(v1.modes.len(), 2);
+    assert_eq!(v1.modes[0].ir_intensity, None, "mode 1 NaN IR must preserve None slot");
+    assert_eq!(v1.modes[0].raman_activity, Some(5.5), "mode 1 Raman column must parse independently of NaN IR");
+    assert_eq!(v1.modes[1].ir_intensity, Some(20.0), "mode 2 IR must not shift into mode 1");
+    assert_eq!(v1.modes[1].raman_activity, Some(18.2), "mode 2 Raman must not shift into mode 1");
+
+    // 2. Standalone [RAMAN] with NaN / 1e39 must preserve slot alignment too
+    let raman_nan_probe = b"\
+[Molden Format]
+[FREQ]
+100.0
+200.0
+[RAMAN]
+NaN
+9.25
+[FR-COORD]
+H 0.0 0.0 0.0
+H 0.0 0.0 1.4
+[FR-NORM-COORD]
+vibration 1
+0.0 0.0 -0.5
+0.0 0.0  0.5
+vibration 2
+0.5 0.0  0.0
+-0.5 0.0 0.0
+";
+    let v2 = Vibrations::from_bytes(raman_nan_probe).expect("parse Molden vibrations with NaN Raman slot");
+    assert_eq!(v2.modes.len(), 2);
+    assert_eq!(v2.modes[0].raman_activity, None);
+    assert_eq!(v2.modes[1].raman_activity, Some(9.25));
+}

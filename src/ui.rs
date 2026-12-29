@@ -9,7 +9,8 @@ pub(crate) mod tooltip;
 pub(crate) mod widgets;
 
 pub(crate) use layout::{
-    px, ExportBoxLayout, PlotLayout, SpectraLayout, TrajBoxLayout, UvVisLayout, VibLayout,
+    px, ExportBoxLayout, PlotLayout, PropsLayout, SpectraLayout, TrajBoxLayout, UvVisLayout,
+    VibLayout,
 };
 pub(crate) use scrollbar::{ScrollbarGeometry, ScrollbarState, VerticalScrollbar};
 pub(crate) use text_input::TextInput;

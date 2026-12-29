@@ -10,6 +10,7 @@ mod input;
 mod loading;
 mod menu;
 mod molecule;
+mod properties_view;
 mod render_backend;
 mod render_view;
 mod scene;
@@ -106,7 +107,7 @@ struct ViewState {
     sub_hover: Option<usize>,
     sub_focus: Option<usize>,
     sub_tooltip: crate::ui::TooltipState,
-    props_avail: Option<(bool, bool, bool)>,
+    analyse_avail: Option<(bool, bool, bool, bool)>,
     show_info: bool,
     projection: Projection,
     persp_fov_deg: f32,
@@ -232,6 +233,28 @@ struct UvVisWin {
     scroll: usize,
     scrollbar: crate::ui::ScrollbarState,
     want: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum PropsTab {
+    #[default]
+    Summary,
+    Charges,
+    Forces,
+}
+
+struct PropsWin {
+    win: SubWindow,
+    want: bool,
+    data: Option<crate::io::properties::MolecularProperties>,
+    attached_wf_path: Option<PathBuf>,
+    wf_format_id: Option<String>,
+    tab: PropsTab,
+    charge_scheme: usize,
+    scroll: usize,
+    hover_row: Option<usize>,
+    selected_atom: Option<usize>,
+    scrollbar: crate::ui::ScrollbarState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -431,6 +454,7 @@ pub(crate) struct App {
     vib_win: VibWin,
     spectra: SpectraWin,
     uvvis: UvVisWin,
+    props_win: PropsWin,
     surf_win: SurfaceWin,
     render_win: RenderWin,
     export_win: ExportWin,
@@ -522,7 +546,7 @@ impl App {
                 sub_hover: None,
                 sub_focus: None,
                 sub_tooltip: crate::ui::TooltipState::default(),
-                props_avail: None,
+                analyse_avail: None,
                 show_info: false,
                 projection: Projection::Orthographic,
                 persp_fov_deg: 35.0,
@@ -594,6 +618,19 @@ impl App {
                 scroll: 0,
                 scrollbar: crate::ui::ScrollbarState::default(),
                 want: false,
+            },
+            props_win: PropsWin {
+                win: SubWindow::new((660, 520)),
+                want: false,
+                data: None,
+                attached_wf_path: None,
+                wf_format_id: None,
+                tab: PropsTab::Summary,
+                charge_scheme: 0,
+                scroll: 0,
+                hover_row: None,
+                selected_atom: None,
+                scrollbar: crate::ui::ScrollbarState::default(),
             },
             surf_win: SurfaceWin {
                 win: SubWindow::new((840, 620)),

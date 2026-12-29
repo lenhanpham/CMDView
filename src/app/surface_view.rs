@@ -820,7 +820,7 @@ impl App {
                 (0x2563eb, 0x2563eb, 0xffffff)
             } else if hovered {
                 (0xdbeafe, 0x93c5fd, 0x1e40af)
-            } else if mo.occ > 0.01 {
+            } else if mo.occ.abs() > 0.01 {
                 (0xf8fafc, 0xf1f5f9, 0x1f2937)
             } else {
                 (0xffffff, 0xffffff, 0x64748b)
@@ -1196,12 +1196,12 @@ impl App {
                     |g| truncate_ui(&g.label, lay.map_field_r.2 - px(12, scale), 11.5 * scale, false),
                 )
         };
-        let can_cycle_map = has_surf && (self.fields.grids.len() >= 2 || self.fields.wavefunction.is_some());
+        let can_wf_esp = self.fields.can_compute_wavefunction_esp();
+        let can_cycle_map = has_surf && (is_mapped || self.fields.grids.len() >= 2 || can_wf_esp);
         canvas.text_ui(lbl_x, lay.map_field_r.1 + lay.map_field_r.3 / 2, "Map:", 0x334155, lbl_px, true, 1.0);
         draw_button_state(canvas, lay.map_field_r, &map_lbl, is_mapped, rect::contains(lay.map_field_r, m), can_cycle_map, scale);
 
         let has_esp_cube = self.find_potential_field().is_some();
-        let has_wf = self.fields.wavefunction.is_some();
         let esp_btn_lbl = if has_esp_cube { "Auto ESP" } else { "Compute ESP" };
         draw_button_state(
             canvas,
@@ -1209,7 +1209,7 @@ impl App {
             esp_btn_lbl,
             surf_opt.is_some_and(|s| s.mapped_computed_esp),
             rect::contains(lay.auto_esp_r, m),
-            has_surf && (has_esp_cube || has_wf),
+            has_surf && (has_esp_cube || can_wf_esp),
             scale,
         );
 
@@ -1749,7 +1749,11 @@ impl App {
         }
 
         // Mapping controls
-        if rect::contains(lay.map_field_r, pt) && (self.fields.grids.len() >= 2 || self.fields.wavefunction.is_some()) {
+        let can_wf_esp = self.fields.can_compute_wavefunction_esp();
+        let surf_is_mapped = self.fields.surfaces.get(si).is_some_and(|s| s.is_mapped());
+        if rect::contains(lay.map_field_r, pt)
+            && (surf_is_mapped || self.fields.grids.len() >= 2 || can_wf_esp)
+        {
             let cur_m = self.fields.surfaces.get(si).and_then(|s| s.mapped_field);
             let cur_esp = self.fields.surfaces.get(si).is_some_and(|s| s.mapped_computed_esp);
             let n = self.fields.grids.len();
@@ -1759,7 +1763,7 @@ impl App {
                 match cur_m {
                     None if n > 0 => self.fields.set_surface_mapping(si, Some(0), self.mol.origin),
                     Some(k) if k + 1 < n => self.fields.set_surface_mapping(si, Some(k + 1), self.mol.origin),
-                    _ if self.fields.wavefunction.is_some() => {
+                    _ if can_wf_esp => {
                         self.fields.request_computed_esp(si, false, self.mol.origin);
                     }
                     _ => self.fields.set_surface_mapping(si, None, self.mol.origin),
@@ -1775,7 +1779,7 @@ impl App {
                     s.appearance.colormap_reverse = false;
                 }
                 return true;
-            } else if self.fields.wavefunction.is_some() {
+            } else if can_wf_esp {
                 // Shift+click computes ESP on full grid as well (for Cube export)
                 let also_grid = self.input.mods.shift_key();
                 self.fields.request_computed_esp(si, also_grid, self.mol.origin);

@@ -29,6 +29,9 @@ impl App {
             Key::Character("\u{0005}") => self.export_visualization(),
             Key::Character("e" | "E") if self.input.mods.control_key() => self.export_visualization(),
             Key::Character("t" | "T") => self.toggle_energy_plot(),
+            Key::Character("p" | "P") if !self.input.mods.control_key() => {
+                self.toggle_properties_window()
+            }
             Key::Character("v" | "V") => self.toggle_vibrations(),
             Key::Character("\u{000f}") => self.open_file_dialog(),
             Key::Character("o" | "O") if self.input.mods.control_key() => self.open_file_dialog(),

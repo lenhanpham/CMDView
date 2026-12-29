@@ -29,7 +29,7 @@ pub struct Structure {
     pub cell: Option<[f64; 6]>,
 }
 
-pub(crate) type FieldSnapshotResult = Result<(Structure, FieldSource), Option<String>>;
+pub(crate) type FieldSnapshotResult = Result<(Structure, Option<FieldSource>), Option<String>>;
 
 /// Một bộ nạp định dạng cấu trúc (đăng ký trong `LOADERS` để tự động tích hợp vào kéo-thả, DCD topology và gợi ý UI)
 pub(crate) struct Loader {
@@ -144,12 +144,12 @@ fn load_vasp_grid_path(path: &Path) -> Option<Structure> {
 
 fn load_cube_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::cube::load_cube_snapshot(path)?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn load_fchk_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::fchk::load_fchk_snapshot(path)?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn load_molden_snapshot_path(path: &Path) -> FieldSnapshotResult {
@@ -159,17 +159,22 @@ fn load_molden_snapshot_path(path: &Path) -> FieldSnapshotResult {
 
 fn load_gbw_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::gbw::load_gbw_snapshot(path).map_err(|e| Some(e.to_string()))?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn load_vasp_grid_snapshot_path(path: &Path) -> FieldSnapshotResult {
     let (s, src) = volumetric::vasp_grid::load_vasp_grid_snapshot(path)?;
-    Ok((validate_structure(s).ok_or(None)?, src))
+    Ok((validate_structure(s).ok_or(None)?, Some(src)))
 }
 
 fn validate_structure(s: Structure) -> Option<Structure> {
     let n = s.atoms.len();
-    (n > 0 && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1)).then_some(s)
+    (n > 0
+        && s.atoms
+            .iter()
+            .all(|a| a.p[0].is_finite() && a.p[1].is_finite() && a.p[2].is_finite())
+        && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1))
+    .then_some(s)
 }
 
 /// Bảng đăng ký tập trung tất cả định dạng cấu trúc được hỗ trợ.
@@ -289,7 +294,7 @@ pub(crate) const LOADERS: &[Loader] = &[
     },
     Loader {
         label: "gbw",
-        matches: |id| matches!(id, "gbw" | "uno" | "qro" | "loc" | "uco"),
+        matches: |id| matches!(id, "gbw" | "uno" | "unso" | "qro" | "loc" | "uco"),
         load: load_gbw_path,
         range_trajectory: None,
         field_source: Some(volumetric::gbw::load_gbw_fields),
@@ -393,6 +398,7 @@ fn base_format_id(path: &Path) -> String {
                 | "mold"
                 | "gbw"
                 | "uno"
+                | "unso"
                 | "qro"
                 | "loc"
                 | "uco"
@@ -451,7 +457,7 @@ pub fn open(path: &Path) -> Option<Structure> {
 /// Return a format-specific failure explanation when opening `path` fails.
 pub(crate) fn diagnose_open_error(path: &Path) -> Option<String> {
     match format_id(path).as_str() {
-        "gbw" | "uno" | "qro" | "loc" | "uco" => volumetric::gbw::diagnose_gbw_error(path),
+        "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" => volumetric::gbw::diagnose_gbw_error(path),
         _ => None,
     }
 }

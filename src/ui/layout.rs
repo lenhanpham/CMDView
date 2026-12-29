@@ -88,3 +88,15 @@ pub(crate) struct UvVisLayout {
     pub(crate) table_top: i32,
     pub(crate) row_h: i32,
 }
+
+pub(crate) struct PropsLayout {
+    pub(crate) summary_r: Rect,
+    pub(crate) charges_r: Rect,
+    pub(crate) forces_r: Rect,
+    pub(crate) scheme_r: Rect,
+    pub(crate) csv_r: Rect,
+    pub(crate) body_top: i32,
+    pub(crate) table_hdr_y: i32,
+    pub(crate) table_top: i32,
+    pub(crate) row_h: i32,
+}
