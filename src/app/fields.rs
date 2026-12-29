@@ -27,12 +27,14 @@ pub(crate) enum DensityOption {
 
 pub(crate) enum JobResult {
     Grid {
+        wf_gen: u64,
         cache_key: String,
         grid: ScalarGrid,
         add_surface: bool,
     },
     EspVertices {
-        surf_idx: usize,
+        wf_gen: u64,
+        surface_id: usize,
         values: Vec<Vec<f32>>,
         grid_opt: Option<ScalarGrid>,
     },
@@ -40,6 +42,7 @@ pub(crate) enum JobResult {
 }
 
 pub(crate) struct ActiveJob {
+    pub(crate) wf_gen: u64,
     pub(crate) label: String,
     pub(crate) ctrl: EvalControl,
     pub(crate) rx: Receiver<JobResult>,
@@ -57,6 +60,8 @@ impl ActiveJob {
 
 pub(crate) struct FieldState {
     pub(crate) wavefunction: Option<Arc<Wavefunction>>,
+    /// Monotonic generation ID distinguishing successive wavefunctions attached to a scene.
+    pub(crate) wf_gen: u64,
     pub(crate) grids: Vec<ScalarGrid>,
     pub(crate) surfaces: Vec<Surface>,
     pub(crate) selected_field: Option<usize>,
@@ -73,8 +78,8 @@ pub(crate) struct FieldState {
     pub(crate) iso_locked: bool,
     /// Reference `max_abs` captured when `iso_locked` was enabled so the iso slider bar stays fixed across fields.
     pub(crate) iso_lock_max_abs: Option<f32>,
-    /// LRU cache of computed grids keyed by `(descriptor, quality)` capped at 256 MB.
-    grid_cache: Vec<(String, ScalarGrid)>,
+    /// LRU cache of computed grids keyed by `(wf_gen, descriptor:quality)` capped at 256 MB.
+    grid_cache: Vec<((u64, String), ScalarGrid)>,
     pub(crate) active_job: Option<ActiveJob>,
     pub(crate) surface_rev: u64,
     #[cfg(feature = "gpu")]
@@ -85,6 +90,7 @@ impl Default for FieldState {
     fn default() -> Self {
         Self {
             wavefunction: None,
+            wf_gen: 1,
             grids: Vec::new(),
             surfaces: Vec::new(),
             selected_field: None,
@@ -118,6 +124,7 @@ impl FieldState {
             job.cancel();
         }
         self.wavefunction = None;
+        self.wf_gen = self.wf_gen.wrapping_add(1).max(1);
         self.grids.clear();
         self.surfaces.clear();
         self.grid_cache.clear();
@@ -132,6 +139,42 @@ impl FieldState {
         self.iso_locked = false;
         self.iso_lock_max_abs = None;
         self.bump_surface_rev();
+    }
+
+    /// Install a new active wavefunction, retiring any pending jobs, cached grids, computed
+    /// grids/surfaces, and computed vertex ESP mappings from previous wavefunction generations
+    /// while preserving externally loaded scalar grids (`wf_gen == None`).
+    pub(crate) fn set_wavefunction(&mut self, wf: Wavefunction) {
+        self.cancel_job();
+        self.wf_gen = self.wf_gen.wrapping_add(1).max(1);
+        let new_gen = self.wf_gen;
+        self.grid_cache.clear();
+
+        for idx in (0..self.grids.len()).rev() {
+            if self.grids[idx].wf_gen.is_some_and(|g_gen| g_gen != new_gen) {
+                let _ = self.remove_field(idx);
+            }
+        }
+        for surf in &mut self.surfaces {
+            if surf.mapped_computed_esp {
+                surf.mapped_computed_esp = false;
+                for m in &mut surf.meshes {
+                    m.val.clear();
+                }
+            }
+        }
+
+        self.dens_diff_a = 0;
+        self.dens_diff_b = if wf.densities.len() >= 2 { 1 } else { 0 };
+        self.wavefunction = Some(Arc::new(wf));
+        self.bump_surface_rev();
+    }
+
+    /// True if `grid` is either an external volumetric grid (`wf_gen == None`) or was produced by
+    /// the currently active wavefunction generation.
+    pub(crate) fn is_grid_current(&self, grid: &ScalarGrid) -> bool {
+        grid.wf_gen
+            .is_none_or(|g_gen| self.wavefunction.is_some() && g_gen == self.wf_gen)
     }
 
     pub(crate) fn has_any(&self) -> bool {
@@ -165,19 +208,26 @@ impl FieldState {
         start..end
     }
 
-    fn cache_get(&mut self, key: &str) -> Option<ScalarGrid> {
-        let pos = self.grid_cache.iter().position(|(k, _)| k == key)?;
+    fn cache_get(&mut self, wf_gen: u64, key: &str) -> Option<ScalarGrid> {
+        let pos = self
+            .grid_cache
+            .iter()
+            .position(|((g, k), _)| *g == wf_gen && k == key)?;
         let entry = self.grid_cache.remove(pos);
         let grid = entry.1.clone();
         self.grid_cache.push(entry);
         Some(grid)
     }
 
-    fn cache_put(&mut self, key: String, grid: ScalarGrid) {
-        if let Some(pos) = self.grid_cache.iter().position(|(k, _)| k == &key) {
+    fn cache_put(&mut self, wf_gen: u64, key: String, grid: ScalarGrid) {
+        if let Some(pos) = self
+            .grid_cache
+            .iter()
+            .position(|((g, k), _)| *g == wf_gen && k == &key)
+        {
             self.grid_cache.remove(pos);
         }
-        self.grid_cache.push((key, grid));
+        self.grid_cache.push(((wf_gen, key), grid));
         let mut total_bytes: usize = self
             .grid_cache
             .iter()
@@ -190,18 +240,16 @@ impl FieldState {
     }
 
     /// Install a computed or cached grid into `self.grids` (reusing an existing slot with the same
-    /// label if present) and show or add a surface for it.
+    /// wavefunction generation, label, and dimensions if present) and show or add a surface for it.
     pub(crate) fn install_computed_grid(
         &mut self,
         grid: ScalarGrid,
         add_surface: bool,
         mol_origin_ang: [f32; 3],
     ) -> usize {
-        let fi = if let Some(pos) = self
-            .grids
-            .iter()
-            .position(|g| g.label == grid.label && g.dims == grid.dims)
-        {
+        let fi = if let Some(pos) = self.grids.iter().position(|g| {
+            g.wf_gen == grid.wf_gen && g.label == grid.label && g.dims == grid.dims
+        }) {
             self.grids[pos] = grid;
             pos
         } else {
@@ -294,6 +342,7 @@ impl FieldState {
         let Some(mo) = wf.orbitals.get(mo_idx) else {
             return false;
         };
+        let wf_gen = self.wf_gen;
         let quality = self.grid_quality;
         let spin_str = if wf.unrestricted {
             format!(" ({})", mo.spin.tag())
@@ -307,7 +356,7 @@ impl FieldState {
         };
         let label = format!("MO {}{spin_str}{sym_str}", mo.index_1based);
         let cache_key = format!("mo:{mo_idx}:{}", quality.label());
-        if let Some(cached) = self.cache_get(&cache_key) {
+        if let Some(cached) = self.cache_get(wf_gen, &cache_key) {
             self.install_computed_grid(cached, add_surface, mol_origin_ang);
             return true;
         }
@@ -344,8 +393,9 @@ impl FieldState {
             let grid_opt = eval_orbital_on_grid(&wf, mo_idx, spec, label, Some(&ctrl_bg));
             let res = match grid_opt {
                 Some(grid) => JobResult::Grid {
+                    wf_gen,
                     cache_key,
-                    grid,
+                    grid: grid.with_wf_gen(Some(wf_gen)),
                     add_surface,
                 },
                 None => JobResult::Cancelled,
@@ -353,6 +403,7 @@ impl FieldState {
             let _ = tx.send(res);
         });
         self.active_job = Some(ActiveJob {
+            wf_gen,
             label: job_label,
             ctrl,
             rx,
@@ -395,6 +446,7 @@ impl FieldState {
         let Some(wf) = self.wavefunction.clone() else {
             return false;
         };
+        let wf_gen = self.wf_gen;
         let quality = self.grid_quality;
         let (cache_key, label) = match opt {
             DensityOption::TotalOrbital => (
@@ -415,7 +467,7 @@ impl FieldState {
                 )
             }
         };
-        if let Some(cached) = self.cache_get(&cache_key) {
+        if let Some(cached) = self.cache_get(wf_gen, &cache_key) {
             self.install_computed_grid(cached, add_surface, mol_origin_ang);
             return true;
         }
@@ -477,8 +529,9 @@ impl FieldState {
             let grid_opt = eval_cpu(label);
             let res = match grid_opt {
                 Some(grid) => JobResult::Grid {
+                    wf_gen,
                     cache_key,
-                    grid,
+                    grid: grid.with_wf_gen(Some(wf_gen)),
                     add_surface,
                 },
                 None => JobResult::Cancelled,
@@ -486,6 +539,7 @@ impl FieldState {
             let _ = tx.send(res);
         });
         self.active_job = Some(ActiveJob {
+            wf_gen,
             label: job_label,
             ctrl,
             rx,
@@ -509,10 +563,11 @@ impl FieldState {
         if da.lower_tri.len() != db.lower_tri.len() {
             return false;
         }
+        let wf_gen = self.wf_gen;
         let quality = self.grid_quality;
         let label = format!("{} - {}", short_name(&da.label), short_name(&db.label));
         let cache_key = format!("dens:diff:{a}:{b}:{}", quality.label());
-        if let Some(cached) = self.cache_get(&cache_key) {
+        if let Some(cached) = self.cache_get(wf_gen, &cache_key) {
             self.install_computed_grid(cached, true, mol_origin_ang);
             return true;
         }
@@ -563,8 +618,9 @@ impl FieldState {
             );
             let res = match grid_opt {
                 Some(grid) => JobResult::Grid {
+                    wf_gen,
                     cache_key,
-                    grid,
+                    grid: grid.with_wf_gen(Some(wf_gen)),
                     add_surface: true,
                 },
                 None => JobResult::Cancelled,
@@ -572,6 +628,7 @@ impl FieldState {
             let _ = tx.send(res);
         });
         self.active_job = Some(ActiveJob {
+            wf_gen,
             label: job_label,
             ctrl,
             rx,
@@ -593,6 +650,8 @@ impl FieldState {
         let Some(surf) = self.surfaces.get(surf_idx) else {
             return false;
         };
+        let wf_gen = self.wf_gen;
+        let surface_id = surf.id;
         let ox = mol_origin_ang[0] as f64;
         let oy = mol_origin_ang[1] as f64;
         let oz = mol_origin_ang[2] as f64;
@@ -653,7 +712,7 @@ impl FieldState {
             let grid_opt = if also_grid {
                 let spec = auto_grid_spec(&wf.coords_bohr, quality);
                 match eval.eval_on_grid(spec, "Computed ESP".into(), Some(&ctrl_bg)) {
-                    Some(g) => Some(g),
+                    Some(g) => Some(g.with_wf_gen(Some(wf_gen))),
                     None => {
                         let _ = tx.send(JobResult::Cancelled);
                         return;
@@ -663,12 +722,14 @@ impl FieldState {
                 None
             };
             let _ = tx.send(JobResult::EspVertices {
-                surf_idx,
+                wf_gen,
+                surface_id,
                 values: all_vals,
                 grid_opt,
             });
         });
         self.active_job = Some(ActiveJob {
+            wf_gen,
             label: job_label,
             ctrl,
             rx,
@@ -678,37 +739,49 @@ impl FieldState {
 
     /// Poll the active background job; returns `Some(status_message)` when finished.
     pub(crate) fn poll_job(&mut self, mol_origin_ang: [f32; 3]) -> Option<String> {
-        let res = {
+        let (job_wf_gen, res) = {
             let job = self.active_job.as_ref()?;
             match job.rx.try_recv() {
-                Ok(r) => r,
+                Ok(r) => (job.wf_gen, r),
                 Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => JobResult::Cancelled,
+                Err(mpsc::TryRecvError::Disconnected) => (job.wf_gen, JobResult::Cancelled),
             }
         };
         self.active_job = None;
+        if job_wf_gen != self.wf_gen {
+            return Some("Surface computation cancelled".to_string());
+        }
         match res {
             JobResult::Grid {
+                wf_gen,
                 cache_key,
                 grid,
                 add_surface,
             } => {
+                if self.wavefunction.is_none() || wf_gen != self.wf_gen {
+                    return Some("Surface computation cancelled".to_string());
+                }
+                let grid = grid.with_wf_gen(Some(wf_gen));
                 let lbl = grid.label.clone();
-                self.cache_put(cache_key, grid.clone());
+                self.cache_put(wf_gen, cache_key, grid.clone());
                 self.install_computed_grid(grid, add_surface, mol_origin_ang);
                 Some(format!("Computed {lbl}"))
             }
             JobResult::EspVertices {
-                surf_idx,
+                wf_gen,
+                surface_id,
                 values,
                 grid_opt,
             } => {
+                if self.wavefunction.is_none() || wf_gen != self.wf_gen {
+                    return Some("Surface computation cancelled".to_string());
+                }
                 let mut added_grid_idx = None;
                 if let Some(g) = grid_opt {
-                    let range = self.add_grids(vec![g]);
+                    let range = self.add_grids(vec![g.with_wf_gen(Some(wf_gen))]);
                     added_grid_idx = Some(range.start);
                 }
-                if let Some(surf) = self.surfaces.get_mut(surf_idx) {
+                if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == surface_id) {
                     if surf.meshes.len() == values.len() {
                         for (m, vals) in surf.meshes.iter_mut().zip(values) {
                             if m.pos.len() == vals.len() {
@@ -728,6 +801,7 @@ impl FieldState {
                         }
                     }
                 }
+                self.bump_surface_rev();
                 Some("Mapped computed ESP onto surface".to_string())
             }
             JobResult::Cancelled => Some("Surface computation cancelled".to_string()),
@@ -873,6 +947,9 @@ impl FieldState {
     ) -> Option<usize> {
         let ga = self.grids.get(a_idx)?;
         let gb = self.grids.get(b_idx)?;
+        if !self.is_grid_current(ga) || !self.is_grid_current(gb) {
+            return None;
+        }
         let kind = if (scale_b + 1.0).abs() < 1e-4 && (scale_a - 1.0).abs() < 1e-4 {
             FieldKind::DensityDiff
         } else {

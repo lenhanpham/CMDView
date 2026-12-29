@@ -146,6 +146,8 @@ pub(crate) struct ScalarGrid {
     pub(crate) periodic: bool,
     /// True when values are stored natively in eV (e.g. VASP LOCPOT) rather than atomic units.
     pub(crate) native_ev: bool,
+    /// Wavefunction generation that produced this grid (`None` for externally loaded grids).
+    pub(crate) wf_gen: Option<u64>,
     pub(crate) min_val: f32,
     pub(crate) max_val: f32,
 }
@@ -507,6 +509,7 @@ impl ScalarGrid {
             label,
             periodic,
             native_ev: false,
+            wf_gen: None,
             min_val: mn,
             max_val: mx,
         }
@@ -514,6 +517,11 @@ impl ScalarGrid {
 
     pub(crate) fn with_native_ev(mut self, native_ev: bool) -> Self {
         self.native_ev = native_ev;
+        self
+    }
+
+    pub(crate) fn with_wf_gen(mut self, wf_gen: Option<u64>) -> Self {
+        self.wf_gen = wf_gen;
         self
     }
 
@@ -818,6 +826,12 @@ impl ScalarGrid {
         label: String,
         kind: FieldKind,
     ) -> Option<ScalarGrid> {
+        if let (Some(ga), Some(gb)) = (self.wf_gen, other.wf_gen)
+            && ga != gb
+        {
+            return None;
+        }
+        let wf_gen = self.wf_gen.or(other.wf_gen);
         let data = if self.same_grid(other) {
             self.data
                 .iter()
@@ -850,7 +864,8 @@ impl ScalarGrid {
                 label,
                 self.periodic,
             )
-            .with_native_ev(self.native_ev),
+            .with_native_ev(self.native_ev)
+            .with_wf_gen(wf_gen),
         )
     }
 

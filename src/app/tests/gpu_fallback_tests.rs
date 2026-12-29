@@ -811,6 +811,7 @@ mod gpu_unit_tests {
             label: "p-orbital".into(),
             periodic: false,
             native_ev: false,
+            wf_gen: None,
             min_val: -1.0,
             max_val: 1.0,
         };

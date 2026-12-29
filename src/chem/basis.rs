@@ -974,78 +974,140 @@ fn overlap_1d(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[f64; 7]; 
     s
 }
 
+/// Evaluate the contracted AO overlap block (`ta.len() * tb.len()`, row-major) for shell pair `(sha, shb)`.
+/// Returns `false` (leaving `block` untouched) when Gaussian distance screening proves the pair is negligible.
+fn eval_shell_pair_overlap_block(
+    sha: &Shell,
+    ta: &[Vec<CartTerm>],
+    min_ea: f64,
+    shb: &Shell,
+    tb: &[Vec<CartTerm>],
+    min_eb: f64,
+    block: &mut [f64],
+) -> bool {
+    let ab = [
+        sha.center[0] - shb.center[0],
+        sha.center[1] - shb.center[1],
+        sha.center[2] - shb.center[2],
+    ];
+    let rab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    if min_ea > 0.0 && min_eb > 0.0 {
+        let min_mu = min_ea * min_eb / (min_ea + min_eb);
+        if min_mu * rab2 > 60.0 {
+            return false;
+        }
+    }
+
+    let la = sha.l as usize;
+    let lb = shb.l as usize;
+    let nb_cart = (lb + 1) * (lb + 2) / 2;
+    let mut cart_s = [0.0f64; 28 * 28];
+    let mut any_prim = false;
+
+    for (&ea, &ca) in sha.exps.iter().zip(&sha.norm_coefs) {
+        for (&eb, &cb) in shb.exps.iter().zip(&shb.norm_coefs) {
+            let gamma = ea + eb;
+            let mu = ea * eb / gamma;
+            let arg = mu * rab2;
+            if arg > 60.0 {
+                continue;
+            }
+            any_prim = true;
+            let pref = ca * cb * (-arg).exp();
+            let p = [
+                (ea * sha.center[0] + eb * shb.center[0]) / gamma,
+                (ea * sha.center[1] + eb * shb.center[1]) / gamma,
+                (ea * sha.center[2] + eb * shb.center[2]) / gamma,
+            ];
+            let sx = overlap_1d(la, lb, p[0] - sha.center[0], p[0] - shb.center[0], gamma);
+            let sy = overlap_1d(la, lb, p[1] - sha.center[1], p[1] - shb.center[1], gamma);
+            let sz = overlap_1d(la, lb, p[2] - sha.center[2], p[2] - shb.center[2], gamma);
+
+            for sa_s in 0..=la {
+                let lza = la - sa_s;
+                let ra_base = sa_s * (sa_s + 1) / 2;
+                for lya in 0..=sa_s {
+                    let lxa = sa_s - lya;
+                    let ra = ra_base + lya;
+                    let row = &mut cart_s[ra * nb_cart..(ra + 1) * nb_cart];
+                    for sb_s in 0..=lb {
+                        let lzb = lb - sb_s;
+                        let sz_val = pref * sz[lza][lzb];
+                        let rb_base = sb_s * (sb_s + 1) / 2;
+                        for lyb in 0..=sb_s {
+                            let lxb = sb_s - lyb;
+                            row[rb_base + lyb] += sz_val * sx[lxa][lxb] * sy[lya][lyb];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_prim {
+        return false;
+    }
+
+    let nb = tb.len();
+    for (ia, list_a) in ta.iter().enumerate() {
+        for (ib, list_b) in tb.iter().enumerate() {
+            let mut val = 0.0;
+            for ca_t in list_a {
+                let sa_s = (ca_t.lx + ca_t.ly) as usize;
+                let ra = sa_s * (sa_s + 1) / 2 + ca_t.ly as usize;
+                let row = &cart_s[ra * nb_cart..(ra + 1) * nb_cart];
+                for cb_t in list_b {
+                    let sb_s = (cb_t.lx + cb_t.ly) as usize;
+                    let rb = sb_s * (sb_s + 1) / 2 + cb_t.ly as usize;
+                    val += ca_t.coeff * cb_t.coeff * row[rb];
+                }
+            }
+            block[ia * nb + ib] = val;
+        }
+    }
+    true
+}
+
 /// Compute the full symmetric analytic overlap matrix `S` (`nbf * nbf`, row-major) for `shells`.
+#[cfg(test)]
 pub(crate) fn compute_overlap_matrix(shells: &[Shell]) -> Vec<f64> {
     let mut offsets = Vec::with_capacity(shells.len());
     let mut terms_all = Vec::with_capacity(shells.len());
+    let mut min_exps = Vec::with_capacity(shells.len());
     let mut nbf = 0usize;
     for sh in shells {
         offsets.push(nbf);
         nbf += sh.nbf();
         terms_all.push(sh.basis_cart_terms());
+        min_exps.push(sh.exps.iter().copied().fold(f64::INFINITY, f64::min));
     }
     let mut s_mat = vec![0.0f64; nbf * nbf];
+    let mut block = [0.0f64; 28 * 28];
 
     for sa in 0..shells.len() {
         let sha = &shells[sa];
         let off_a = offsets[sa];
-        let la = sha.l as usize;
         let ta = &terms_all[sa];
 
         for sb in sa..shells.len() {
             let shb = &shells[sb];
             let off_b = offsets[sb];
-            let lb = shb.l as usize;
             let tb = &terms_all[sb];
-
-            let ab = [
-                sha.center[0] - shb.center[0],
-                sha.center[1] - shb.center[1],
-                sha.center[2] - shb.center[2],
-            ];
-            let rab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-
-            // Accumulate contracted Cartesian overlap block for primitive pairs
-            let mut block = vec![0.0f64; ta.len() * tb.len()];
-            for (&ea, &ca) in sha.exps.iter().zip(&sha.norm_coefs) {
-                for (&eb, &cb) in shb.exps.iter().zip(&shb.norm_coefs) {
-                    let gamma = ea + eb;
-                    let mu = ea * eb / gamma;
-                    let arg = mu * rab2;
-                    if arg > 42.0 {
-                        continue;
-                    }
-                    let pref = ca * cb * (-arg).exp();
-                    let p = [
-                        (ea * sha.center[0] + eb * shb.center[0]) / gamma,
-                        (ea * sha.center[1] + eb * shb.center[1]) / gamma,
-                        (ea * sha.center[2] + eb * shb.center[2]) / gamma,
-                    ];
-                    let sx = overlap_1d(la, lb, p[0] - sha.center[0], p[0] - shb.center[0], gamma);
-                    let sy = overlap_1d(la, lb, p[1] - sha.center[1], p[1] - shb.center[1], gamma);
-                    let sz = overlap_1d(la, lb, p[2] - sha.center[2], p[2] - shb.center[2], gamma);
-
-                    for (ia, list_a) in ta.iter().enumerate() {
-                        for (ib, list_b) in tb.iter().enumerate() {
-                            let mut val = 0.0;
-                            for ca_t in list_a {
-                                for cb_t in list_b {
-                                    val += ca_t.coeff
-                                        * cb_t.coeff
-                                        * sx[ca_t.lx as usize][cb_t.lx as usize]
-                                        * sy[ca_t.ly as usize][cb_t.ly as usize]
-                                        * sz[ca_t.lz as usize][cb_t.lz as usize];
-                                }
-                            }
-                            block[ia * tb.len() + ib] += pref * val;
-                        }
-                    }
-                }
+            let nb = tb.len();
+            if !eval_shell_pair_overlap_block(
+                sha,
+                ta,
+                min_exps[sa],
+                shb,
+                tb,
+                min_exps[sb],
+                &mut block[..ta.len() * nb],
+            ) {
+                continue;
             }
-
             for ia in 0..ta.len() {
-                for ib in 0..tb.len() {
-                    let v = block[ia * tb.len() + ib];
+                for ib in 0..nb {
+                    let v = block[ia * nb + ib];
                     s_mat[(off_a + ia) * nbf + (off_b + ib)] = v;
                     s_mat[(off_b + ib) * nbf + (off_a + ia)] = v;
                 }
@@ -1055,14 +1117,15 @@ pub(crate) fn compute_overlap_matrix(shells: &[Shell]) -> Vec<f64> {
     s_mat
 }
 
-/// Measure maximum deviation of `C^T S C` from identity on a sample of MOs (for calibration & tests).
+/// Measure maximum deviation of `C^T S C` from identity on a sample of MOs (for calibration & tests)
+/// by streaming shell-pair overlap blocks directly into `S * C_sample` (`O(k * nbf)` memory,
+/// avoiding any `nbf * nbf` dense overlap allocation).
 pub(crate) fn max_orthonormality_error(
     shells: &[Shell],
     orbitals: &[Orbital],
     spin: Spin,
     max_mos: usize,
 ) -> f64 {
-    let s = compute_overlap_matrix(shells);
     let nbf: usize = shells.iter().map(Shell::nbf).sum();
     let all_spin_mos: Vec<&Orbital> = orbitals
         .iter()
@@ -1099,17 +1162,92 @@ pub(crate) fn max_orthonormality_error(
             mos.push(all_spin_mos[idx]);
         }
     }
+
+    let mut offsets = Vec::with_capacity(shells.len());
+    let mut terms_all = Vec::with_capacity(shells.len());
+    let mut min_exps = Vec::with_capacity(shells.len());
+    let mut shell_active = Vec::with_capacity(shells.len());
+    let mut acc = 0usize;
+    for sh in shells {
+        let dim = sh.nbf();
+        offsets.push(acc);
+        let active = mos
+            .iter()
+            .any(|mo| mo.coefs[acc..acc + dim].iter().any(|&c| c != 0.0));
+        shell_active.push(active);
+        terms_all.push(if active {
+            sh.basis_cart_terms()
+        } else {
+            Vec::new()
+        });
+        min_exps.push(sh.exps.iter().copied().fold(f64::INFINITY, f64::min));
+        acc += dim;
+    }
+
     let mut sc = vec![vec![0.0f64; nbf]; mos.len()];
-    for (m_idx, mo) in mos.iter().enumerate() {
-        for i in 0..nbf {
-            let row = &s[i * nbf..(i + 1) * nbf];
-            let mut sum = 0.0;
-            for j in 0..nbf {
-                sum += row[j] * mo.coefs[j];
+    let mut block = [0.0f64; 28 * 28];
+
+    for sa in 0..shells.len() {
+        if !shell_active[sa] {
+            continue;
+        }
+        let sha = &shells[sa];
+        let off_a = offsets[sa];
+        let ta = &terms_all[sa];
+        let na = ta.len();
+
+        for sb in sa..shells.len() {
+            if !shell_active[sb] {
+                continue;
             }
-            sc[m_idx][i] = sum;
+            let shb = &shells[sb];
+            let off_b = offsets[sb];
+            let tb = &terms_all[sb];
+            let nb = tb.len();
+            if !eval_shell_pair_overlap_block(
+                sha,
+                ta,
+                min_exps[sa],
+                shb,
+                tb,
+                min_exps[sb],
+                &mut block[..na * nb],
+            ) {
+                continue;
+            }
+            if sa == sb {
+                for (m_idx, mo) in mos.iter().enumerate() {
+                    let sc_m = &mut sc[m_idx];
+                    let c_m = &mo.coefs;
+                    for ia in 0..na {
+                        let mut sum = 0.0;
+                        let row = &block[ia * nb..(ia + 1) * nb];
+                        for ib in 0..nb {
+                            sum += row[ib] * c_m[off_b + ib];
+                        }
+                        sc_m[off_a + ia] += sum;
+                    }
+                }
+            } else {
+                for (m_idx, mo) in mos.iter().enumerate() {
+                    let sc_m = &mut sc[m_idx];
+                    let c_m = &mo.coefs;
+                    for ia in 0..na {
+                        let row = &block[ia * nb..(ia + 1) * nb];
+                        let ca_val = c_m[off_a + ia];
+                        let mut sum_a = 0.0;
+                        for ib in 0..nb {
+                            let v = row[ib];
+                            sum_a += v * c_m[off_b + ib];
+                            sc_m[off_b + ib] += v * ca_val;
+                        }
+                        sc_m[off_a + ia] += sum_a;
+                    }
+                }
+            }
         }
     }
+
     let mut max_err = 0.0f64;
     for a in 0..mos.len() {
         for b in a..mos.len() {

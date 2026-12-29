@@ -1,6 +1,7 @@
 //! Native binary ORCA `.gbw` (Geometry-Basis-Wavefunction) checkpoint parser.
 
 use std::fmt;
+use std::io::Read as _;
 use std::path::Path;
 
 use crate::chem::{
@@ -21,6 +22,15 @@ const PREFIXED_HEADER_BYTES: usize = 24;
 const MAX_SUPPORTED_L: u32 = 6;
 const MAX_ATOMIC_NUMBER: i32 = 118;
 
+const MAX_GBW_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_GBW_ATOMS: usize = 8_192;
+const MAX_GBW_SHELLS: usize = 4_096;
+const MAX_GBW_BASIS_FUNCTIONS: usize = 4_096;
+const MAX_GBW_ORBITAL_FLOATS: usize = 16 * 1024 * 1024;
+const MAX_GBW_CALIBRATION_WORK: u64 = 400_000_000;
+/// Total non-zero Cartesian monomial terms summed across the `2l + 1` real solid harmonics (`l = 0..=6`).
+const SPH_CART_TERM_COUNT: [u64; 7] = [1, 3, 8, 17, 29, 45, 72];
+
 /// Structured load failure for binary `.gbw` checkpoint files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GbwError {
@@ -28,6 +38,7 @@ pub(crate) enum GbwError {
     InvalidMagic,
     UnsupportedVersion(u64),
     UnsupportedAngularMomentum { l: u32 },
+    LimitExceeded(String),
     Corrupt(String),
 }
 
@@ -55,22 +66,54 @@ impl fmt::Display for GbwError {
                     "unsupported basis angular momentum l={l} ({sym} shell); s..i shells (l <= 6) are currently supported"
                 )
             }
+            Self::LimitExceeded(msg) => {
+                write!(f, "checkpoint exceeds supported viewer limit: {msg}")
+            }
             Self::Corrupt(msg) => write!(f, "corrupt .gbw data: {msg}"),
         }
     }
 }
 
+fn read_gbw_file_bounded(path: &Path) -> Result<Vec<u8>, GbwError> {
+    let file = std::fs::File::open(path).map_err(|e| GbwError::Io(e.to_string()))?;
+    let hint_len = file.metadata().ok().map_or(0, |m| m.len());
+    if hint_len > MAX_GBW_FILE_BYTES {
+        return Err(GbwError::LimitExceeded(format!(
+            "file size ({hint_len} bytes) exceeds {} MiB limit",
+            MAX_GBW_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut bytes = Vec::with_capacity(hint_len as usize);
+    file.take(MAX_GBW_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| GbwError::Io(e.to_string()))?;
+    if bytes.len() as u64 > MAX_GBW_FILE_BYTES {
+        return Err(GbwError::LimitExceeded(format!(
+            "file size exceeds {} MiB limit",
+            MAX_GBW_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn load_gbw_structure(path: &Path) -> Option<Structure> {
-    let wf = parse_gbw_file(path).ok()?;
-    Some(Structure {
-        atoms: wf.atoms,
-        bonds: Vec::new(),
-        cell: None,
-    })
+    let bytes = read_gbw_file_bounded(path).ok()?;
+    parse_gbw_structure_bytes(&bytes).ok()
 }
 
 pub(crate) fn load_gbw_fields(path: &Path) -> Option<FieldSource> {
     parse_gbw_file(path).ok().map(FieldSource::Wavefunction)
+}
+
+pub(crate) fn load_gbw_snapshot(path: &Path) -> Result<(Structure, FieldSource), GbwError> {
+    let bytes = read_gbw_file_bounded(path)?;
+    let wf = parse_gbw_bytes(&bytes)?;
+    let structure = Structure {
+        atoms: wf.atoms.clone(),
+        bonds: Vec::new(),
+        cell: None,
+    };
+    Ok((structure, FieldSource::Wavefunction(wf)))
 }
 
 pub(crate) fn diagnose_gbw_error(path: &Path) -> Option<String> {
@@ -78,7 +121,7 @@ pub(crate) fn diagnose_gbw_error(path: &Path) -> Option<String> {
 }
 
 pub(crate) fn parse_gbw_file(path: &Path) -> Result<Wavefunction, GbwError> {
-    let bytes = std::fs::read(path).map_err(|e| GbwError::Io(e.to_string()))?;
+    let bytes = read_gbw_file_bounded(path)?;
     parse_gbw_bytes(&bytes)
 }
 
@@ -191,7 +234,67 @@ struct RawGbwShell {
     coefs: Vec<f64>,
 }
 
-pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
+struct GbwPreamble {
+    prefixed: bool,
+    atoms: Vec<Atom>,
+    coords_bohr: Vec<[f64; 3]>,
+    nuclear_charges: Vec<f64>,
+    mapped_shells: Vec<RawGbwShell>,
+    n_ao: usize,
+    mo_cursor: usize,
+    n_spin: usize,
+    n_mo: usize,
+    total_mos: usize,
+}
+
+fn check_calibration_work_budget(
+    mapped_shells: &[RawGbwShell],
+    coords_bohr: &[[f64; 3]],
+    max_trials: u64,
+) -> Result<(), GbwError> {
+    let min_exps: Vec<f64> = mapped_shells
+        .iter()
+        .map(|s| s.exps.iter().copied().fold(f64::INFINITY, f64::min))
+        .collect();
+    let mut total_work = 0_u64;
+    for (sa, sha) in mapped_shells.iter().enumerate() {
+        let ca = coords_bohr[sha.atom_idx];
+        let la = sha.l as usize;
+        let n_prim_a = sha.exps.len() as u64;
+        let n_cart_a = ((la as u64 + 1) * (la as u64 + 2)) / 2;
+        let sph_a = SPH_CART_TERM_COUNT[la.min(6)];
+        let min_ea = min_exps[sa];
+
+        for (sb, shb) in mapped_shells.iter().enumerate().skip(sa) {
+            let cb = coords_bohr[shb.atom_idx];
+            let dx = ca[0] - cb[0];
+            let dy = ca[1] - cb[1];
+            let dz = ca[2] - cb[2];
+            let rab2 = dx * dx + dy * dy + dz * dz;
+            let min_eb = min_exps[sb];
+            if min_ea > 0.0 && min_eb > 0.0 && (min_ea * min_eb / (min_ea + min_eb)) * rab2 > 60.0 {
+                continue;
+            }
+            let lb = shb.l as usize;
+            let n_prim_b = shb.exps.len() as u64;
+            let n_cart_b = ((lb as u64 + 1) * (lb as u64 + 2)) / 2;
+            let sph_b = SPH_CART_TERM_COUNT[lb.min(6)];
+            let pair_work = (n_prim_a * n_prim_b)
+                .saturating_mul(n_cart_a * n_cart_b)
+                .saturating_add(sph_a * sph_b);
+            total_work = total_work.saturating_add(pair_work.saturating_mul(max_trials));
+            if total_work > MAX_GBW_CALIBRATION_WORK {
+                return Err(GbwError::LimitExceeded(format!(
+                    "basis overlap calibration work exceeds budget ({} shells)",
+                    mapped_shells.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
     if bytes.len() < 8 {
         return Err(GbwError::InvalidMagic);
     }
@@ -228,6 +331,11 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
         return Err(GbwError::Corrupt(format!("invalid atom count {n_atoms_i}")));
     }
     let n_atoms = n_atoms_i as usize;
+    if n_atoms > MAX_GBW_ATOMS {
+        return Err(GbwError::LimitExceeded(format!(
+            "atom count ({n_atoms}) exceeds maximum ({MAX_GBW_ATOMS})"
+        )));
+    }
     let raw_atoms: Vec<RawGbwAtom> = if prefixed {
         let mut cur = geom_offset + 4;
         let (elem, _d1, _d2, count, next) = r.prefixed_header(cur)?;
@@ -314,6 +422,11 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
         let atom_idx = atom_idx_i as usize;
         let n_shells = n_shells_i as usize;
         r.check_span(cursor, n_shells, SHELL_RECORD_BYTES)?;
+        if raw_shells.len().saturating_add(n_shells) > MAX_GBW_SHELLS {
+            return Err(GbwError::LimitExceeded(format!(
+                "shell count exceeds maximum ({MAX_GBW_SHELLS})"
+            )));
+        }
         for _ in 0..n_shells {
             let l_i = r.i32_at(cursor)?;
             if l_i < 0 {
@@ -328,6 +441,11 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
             if first_ao_i < 0 || (first_ao_i as usize) != expected_first_ao {
                 return Err(GbwError::Corrupt(format!(
                     "shell (atom {atom_idx}, l={l_u}) has stored first-AO index {first_ao_i}, expected {expected_first_ao}; only spherical-harmonic basis sets are supported"
+                )));
+            }
+            if expected_first_ao + dim > MAX_GBW_BASIS_FUNCTIONS {
+                return Err(GbwError::LimitExceeded(format!(
+                    "basis function count exceeds maximum ({MAX_GBW_BASIS_FUNCTIONS})"
                 )));
             }
             let n_prim_i = r.i32_at(cursor + 8)?;
@@ -408,8 +526,8 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
         return Err(GbwError::Corrupt("basis set contains zero AOs".into()));
     }
 
-    // 3. Molecular orbitals section
-    let mut mo_cursor = r.check_span(mo_offset, 12, 1)?;
+    // 3. Molecular orbitals header & span/memory bounds
+    let mo_cursor = r.check_span(mo_offset, 12, 1)?;
     let n_spin_i = r.i32_at(mo_offset)?;
     let n_mo_i = r.i32_at(mo_offset + 4)?;
     if !(1..=2).contains(&n_spin_i) || n_mo_i <= 0 {
@@ -437,6 +555,66 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
         .and_then(|b| b.checked_add(hdr_bytes))
         .ok_or_else(|| GbwError::Corrupt("per-spin orbital block size overflow".into()))?;
     r.check_span(mo_cursor, n_spin, per_spin_min)?;
+
+    let total_mo_floats = total_mos
+        .checked_mul(n_ao)
+        .ok_or_else(|| GbwError::Corrupt("orbital coefficient count overflow".into()))?;
+    if total_mo_floats > MAX_GBW_ORBITAL_FLOATS {
+        return Err(GbwError::LimitExceeded(format!(
+            "decoded orbital matrix ({total_mos} MOs x {n_ao} AOs) exceeds memory budget"
+        )));
+    }
+
+    Ok(GbwPreamble {
+        prefixed,
+        atoms,
+        coords_bohr,
+        nuclear_charges,
+        mapped_shells,
+        n_ao,
+        mo_cursor,
+        n_spin,
+        n_mo,
+        total_mos,
+    })
+}
+
+/// Decode only the validated molecular geometry from a `.gbw` buffer without allocating the MO
+/// matrix or running basis overlap calibration.
+pub(crate) fn parse_gbw_structure_bytes(bytes: &[u8]) -> Result<Structure, GbwError> {
+    let pre = parse_gbw_preamble(bytes)?;
+    Ok(Structure {
+        atoms: pre.atoms,
+        bonds: Vec::new(),
+        cell: None,
+    })
+}
+
+pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
+    let GbwPreamble {
+        prefixed,
+        atoms,
+        coords_bohr,
+        nuclear_charges,
+        mapped_shells,
+        n_ao,
+        mut mo_cursor,
+        n_spin,
+        n_mo,
+        total_mos,
+    } = parse_gbw_preamble(bytes)?;
+    let r = BinSlice { buf: bytes };
+
+    let has_pure_fg = mapped_shells.iter().any(|s| s.l >= 3);
+    let convs: &[ShellConvention] = if has_pure_fg {
+        &[ShellConvention::MoldenFlipFg, ShellConvention::MoldenStandard]
+    } else {
+        &[ShellConvention::MoldenStandard]
+    };
+    let norm_modes = [(false, true), (false, false), (true, true), (true, false)];
+    let max_trials = (convs.len() * norm_modes.len()) as u64;
+    check_calibration_work_budget(&mapped_shells, &coords_bohr, max_trials)?;
+
     let mut orbitals = Vec::with_capacity(total_mos);
 
     for spin_idx in 0..n_spin {
@@ -536,14 +714,6 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
             })
             .collect()
     };
-
-    let has_pure_fg = mapped_shells.iter().any(|s| s.l >= 3);
-    let convs: &[ShellConvention] = if has_pure_fg {
-        &[ShellConvention::MoldenFlipFg, ShellConvention::MoldenStandard]
-    } else {
-        &[ShellConvention::MoldenStandard]
-    };
-    let norm_modes = [(false, true), (false, false), (true, true), (true, false)];
 
     let mut best_shells = build_shells(false, true, convs[0]);
     let mut best_err = f64::INFINITY;
@@ -1416,5 +1586,162 @@ mod tests {
                 other => panic!("expected Corrupt first-AO error, got: {}", other.is_ok()),
             }
         }
+    }
+
+    #[test]
+    fn gbw_bounds_calibration_memory_and_work_under_256_mib_address_space() {
+        // When running on Unix without the subprocess marker, re-invoke this exact test inside
+        // a 256 MiB virtual address-space limit (`ulimit -v 262144`) so any unbounded multi-GB
+        // overlap allocation aborts the child cleanly instead of OOM-killing the host.
+        #[cfg(unix)]
+        if std::env::var_os("CMDVIEW_GBW_256M_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("ulimit -v 262144 && exec \"$1\" --exact io::volumetric::gbw::tests::gbw_bounds_calibration_memory_and_work_under_256_mib_address_space --nocapture")
+                .arg("sh")
+                .arg(&exe)
+                .env("CMDVIEW_GBW_256M_CHILD", "1")
+                .status()
+                .expect("spawn 256 MiB bounded child");
+            assert!(
+                status.success(),
+                "256 MiB bounded GBW parser child aborted or failed: {status}"
+            );
+            return;
+        }
+
+        let atom = [TestAtomSpec {
+            z: 6,
+            nuclear_charge: 6.0,
+            mass: 12.0,
+            xyz_bohr: [0.0, 0.0, 0.0],
+        }];
+
+        // 1. Control: 1 normalized pure i-shell (13 AOs) and 1 MO parses cleanly under 256 MiB.
+        let one_i_shell = [TestShellSpec {
+            atom_idx: 0,
+            l: 6,
+            exps: vec![1.2],
+            raw_unnorm_coefs: vec![1.0],
+        }];
+        let mut one_mo = vec![0.0_f64; 13];
+        one_mo[0] = 1.0;
+        let ctrl_bytes = encode_synthetic_gbw(
+            0x2494f,
+            &atom,
+            &one_i_shell,
+            &[TestSpinSpec {
+                coefs_cmd: vec![one_mo],
+                occ: vec![2.0],
+                ene: vec![-0.5],
+            }],
+        );
+        let ctrl_wf = parse_gbw_bytes(&ctrl_bytes).expect("1-shell pure i control must parse");
+        assert_eq!(ctrl_wf.nbf, 13);
+        assert_eq!(ctrl_wf.orbitals.len(), 1);
+
+        // 2. Adversarial 1,424,240-byte v2 file: 2,000 pure i-shells (26,000 AOs) with 1 MO.
+        // Must return structured GbwError (not allocate 5.4 GB or abort under 256 MiB).
+        let many_i_shells: Vec<TestShellSpec> = (0..2_000)
+            .map(|k| TestShellSpec {
+                atom_idx: 0,
+                l: 6,
+                exps: vec![0.5 + (k % 17) as f64 * 0.1],
+                raw_unnorm_coefs: vec![1.0],
+            })
+            .collect();
+        let mut big_mo = vec![0.0_f64; 2_000 * 13];
+        big_mo[0] = 1.0;
+        let big_bytes = encode_synthetic_gbw(
+            0x2494f,
+            &atom,
+            &many_i_shells,
+            &[TestSpinSpec {
+                coefs_cmd: vec![big_mo],
+                occ: vec![2.0],
+                ene: vec![-0.5],
+            }],
+        );
+        assert_eq!(big_bytes.len(), 1_424_240);
+        assert!(
+            matches!(parse_gbw_bytes(&big_bytes), Err(GbwError::LimitExceeded(_))),
+            "2,000 pure i-shell checkpoint must return GbwError::LimitExceeded instead of allocating 5.4 GB"
+        );
+        assert!(
+            matches!(
+                parse_gbw_structure_bytes(&big_bytes),
+                Err(GbwError::LimitExceeded(_))
+            ),
+            "geometry-only GBW decoder must also enforce basis limits"
+        );
+
+        // 3. Concentric high-contraction work bomb within moderate AO count (300 concentric
+        // 37-primitive pure i-shells = 3,900 AOs, 1 MO): must fail fast via calibration work budget,
+        // while geometry-only decoding skips MO/calibration work altogether.
+        let exps_37: Vec<f64> = (0..37).map(|p| 0.15 * 1.22_f64.powi(p)).collect();
+        let coefs_37 = vec![1.0 / 37.0; 37];
+        let work_bomb_shells: Vec<TestShellSpec> = (0..300)
+            .map(|_| TestShellSpec {
+                atom_idx: 0,
+                l: 6,
+                exps: exps_37.clone(),
+                raw_unnorm_coefs: coefs_37.clone(),
+            })
+            .collect();
+        let mut bomb_mo = vec![0.0_f64; 300 * 13];
+        bomb_mo[0] = 0.5; // intentionally non-unit so all calibration trials would run if unbounded
+        let bomb_bytes = encode_synthetic_gbw(
+            0x2494f,
+            &atom,
+            &work_bomb_shells,
+            &[TestSpinSpec {
+                coefs_cmd: vec![bomb_mo],
+                occ: vec![2.0],
+                ene: vec![-0.5],
+            }],
+        );
+        let t0 = std::time::Instant::now();
+        assert!(
+            matches!(parse_gbw_bytes(&bomb_bytes), Err(GbwError::LimitExceeded(_))),
+            "300x37-prim concentric i-shell work bomb must return GbwError::LimitExceeded"
+        );
+        let geom_only = parse_gbw_structure_bytes(&bomb_bytes)
+            .expect("geometry-only leg must not run overlap calibration");
+        assert_eq!(geom_only.atoms.len(), 1);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "work bomb check took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // 4. Streaming max_orthonormality_error directly on 5,000 s-shells (5,000 AOs, 1 MO;
+        // dense S would be 200 MiB -> OOM under 256 MiB!) must succeed in O(k * nbf) memory.
+        let spread_s_shells: Vec<Shell> = (0..5_000)
+            .map(|i| {
+                Shell::new(
+                    [i as f64 * 12.0, 0.0, 0.0],
+                    0,
+                    false,
+                    ShellConvention::MoldenStandard,
+                    vec![2.0],
+                    &[1.0],
+                    true,
+                    true,
+                )
+            })
+            .collect();
+        let mut s_mo_coefs = vec![0.0_f64; 5_000];
+        s_mo_coefs[0] = 1.0;
+        let s_mos = [Orbital {
+            index_1based: 1,
+            energy_eh: -0.5,
+            occ: 2.0,
+            spin: Spin::Alpha,
+            sym: String::new(),
+            coefs: s_mo_coefs,
+        }];
+        let s_err = max_orthonormality_error(&spread_s_shells, &s_mos, Spin::Alpha, 12);
+        assert!(s_err < 1e-12, "streaming max_orthonormality_error on 5,000 AOs = {s_err}");
     }
 }

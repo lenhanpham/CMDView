@@ -2699,3 +2699,396 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
         );
     }
 }
+
+#[test]
+fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
+    use std::path::Path;
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_gbw_snap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Scene replacement failure atomicity: a .gbw with valid geometry & basis headers but a
+    // corrupt NaN MO payload must NOT wipe the active scene or leave a geometry-only scene without
+    // a wavefunction error modal.
+    let mut corrupt_mo_bytes = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let mo_off = u64::from_le_bytes(corrupt_mo_bytes[0x30..0x38].try_into().unwrap()) as usize;
+    // ORCA 7 prefixed MO matrix payload starts after 12-byte MO header + 24-byte prefixed header.
+    let first_mo_f64_off = mo_off + 12 + 24;
+    corrupt_mo_bytes[first_mo_f64_off..first_mo_f64_off + 8]
+        .copy_from_slice(&f64::NAN.to_le_bytes());
+    let corrupt_mo_path = tmp_dir.join("corrupt_mo_payload.gbw");
+    std::fs::write(&corrupt_mo_path, &corrupt_mo_bytes).unwrap();
+
+    let mut app = App::new();
+    app.open(Path::new("tests/C2H4.xyz"));
+    assert_eq!(app.mol.atoms.len(), 6);
+
+    app.open(&corrupt_mo_path);
+    assert_eq!(
+        app.mol.atoms.len(),
+        6,
+        "corrupt MO payload in .gbw must not commit a geometry-only replacement scene"
+    );
+    assert_eq!(
+        app.dialogs.error_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Cannot Open File"),
+        "corrupt MO payload in .gbw must report Cannot Open File diagnostic"
+    );
+
+    // 2. Concurrent-writer TOCTOU proof via Unix FIFO: if another writer replaces the checkpoint
+    // immediately after the first read, App::open must have bound both geometry validation and
+    // wavefunction installation to a single read of the file.
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let fifo_path = tmp_dir.join("live_writer.gbw");
+        let mkfifo_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(mkfifo_ok, "mkfifo must succeed in temp_dir");
+
+        let h2o_gbw = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+        // Build a valid 1-atom He ORCA 6 .gbw payload for a hypothetical second read.
+        let mut one_atom_gbw = vec![0u8; 0x80];
+        one_atom_gbw[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
+        one_atom_gbw[0x08..0x10].copy_from_slice(&0x2494f_u64.to_le_bytes());
+        let g_off = one_atom_gbw.len() as u64;
+        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
+        let mut arec = [0u8; 56];
+        arec[24..32].copy_from_slice(&2.0_f64.to_le_bytes());
+        arec[40..48].copy_from_slice(&4.0_f64.to_le_bytes());
+        arec[48..52].copy_from_slice(&2_i32.to_le_bytes());
+        one_atom_gbw.extend_from_slice(&arec);
+        let b_off = one_atom_gbw.len() as u64;
+        one_atom_gbw.extend_from_slice(&6_i32.to_le_bytes());
+        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
+        one_atom_gbw.extend_from_slice(&0_i32.to_le_bytes());
+        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
+        let mut srec = vec![0u8; 608];
+        srec[8..12].copy_from_slice(&1_i32.to_le_bytes()); // n_prim = 1, l = 0, first_ao = 0
+        srec[16..24].copy_from_slice(&1.5_f64.to_le_bytes());
+        srec[16 + 37 * 8..24 + 37 * 8].copy_from_slice(&1.0_f64.to_le_bytes());
+        one_atom_gbw.extend_from_slice(&srec);
+        let m_off = one_atom_gbw.len() as u64;
+        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes()); // n_spin = 1
+        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes()); // n_mo = 1
+        one_atom_gbw.extend_from_slice(&0_i32.to_le_bytes());
+        one_atom_gbw.extend_from_slice(&1.0_f64.to_le_bytes()); // coef
+        one_atom_gbw.extend_from_slice(&2.0_f64.to_le_bytes()); // occ
+        one_atom_gbw.extend_from_slice(&(-0.9_f64).to_le_bytes()); // ene
+        one_atom_gbw.extend_from_slice(&0_u64.to_le_bytes()); // sym
+        one_atom_gbw[0x20..0x28].copy_from_slice(&g_off.to_le_bytes());
+        one_atom_gbw[0x28..0x30].copy_from_slice(&b_off.to_le_bytes());
+        one_atom_gbw[0x30..0x38].copy_from_slice(&m_off.to_le_bytes());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let fifo_bg = fifo_path.clone();
+        let done_bg = done.clone();
+        let opens_bg = opens.clone();
+        let writer = std::thread::spawn(move || {
+            {
+                let mut f1 = std::fs::OpenOptions::new().write(true).open(&fifo_bg).unwrap();
+                opens_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = f1.write_all(&h2o_gbw);
+            }
+            {
+                let mut f2 = std::fs::OpenOptions::new().write(true).open(&fifo_bg).unwrap();
+                if !done_bg.load(Ordering::SeqCst) {
+                    opens_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = f2.write_all(&one_atom_gbw);
+                }
+            }
+        });
+
+        let mut app_attach = App::new();
+        app_attach.open(Path::new("tests/Orca_7/raman-orca_uhf.out"));
+        assert_eq!(app_attach.mol.atoms.len(), 3);
+
+        app_attach.open(&fifo_path);
+        done.store(true, Ordering::SeqCst);
+        let observed_opens = opens.load(Ordering::SeqCst);
+        if observed_opens < 2 {
+            let _ = std::fs::read(&fifo_path);
+        }
+        writer.join().unwrap();
+
+        assert_eq!(
+            observed_opens, 1,
+            "App::open must read .gbw from a single snapshot (observed {observed_opens} opens)"
+        );
+        let wf = app_attach
+            .fields
+            .wavefunction
+            .as_ref()
+            .expect("attached wavefunction from FIFO snapshot");
+        assert_eq!(
+            wf.atoms.len(),
+            app_attach.mol.atoms.len(),
+            "attached wavefunction must belong to the same 3-atom geometry validated by attach"
+        );
+        assert_eq!(wf.nbf, 43);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() {
+    use crate::chem::orbital_eval::GridQuality;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_wf_gen_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let wait_job = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.fields.active_job.is_some() {
+            if app.fields.poll_job(app.mol.origin).is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for surface job");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Open wavefunction A (ORCA 7 RHF H2O) and compute MO 5 (index 4) at Coarse quality.
+    let mut app = App::new();
+    app.fields.grid_quality = GridQuality::Coarse;
+    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    assert!(app.fields.request_orbital(4, false, app.mol.origin));
+    wait_job(&mut app);
+    assert_eq!(app.fields.grids.len(), 1);
+    let mo5_from_wf_a = app.fields.grids[0].data.clone();
+
+    // Attach an external .cube file at the matching geometry so we also verify external grids survive.
+    let ext_cube_path = tmp_dir.join("external_probe.cube");
+    crate::io::export::save_cube(
+        &ext_cube_path,
+        &app.mol.atoms,
+        app.mol.origin,
+        &app.fields.grids[0],
+    )
+    .unwrap();
+    app.open(&ext_cube_path);
+    assert_eq!(app.fields.grids.len(), 2, "computed MO 5 + attached external .cube");
+
+    // Start an in-flight orbital job on wavefunction A right before attaching wavefunction B.
+    assert!(app.fields.request_orbital(2, true, app.mol.origin));
+    assert!(app.fields.active_job.is_some());
+
+    // Build wavefunction B at the identical H2O geometry by permuting the on-disk MO columns of
+    // `raman-orca_rhf.gbw` (swap MO column 4 with MO column 0 in the [ao][mo] matrix).
+    let mut wf_b_bytes = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let mo_off = u64::from_le_bytes(wf_b_bytes[0x30..0x38].try_into().unwrap()) as usize;
+    let n_mo = 43usize;
+    let n_ao = 43usize;
+    let mat_start = mo_off + 12 + 24; // 12-byte MO header + 24-byte prefixed array header
+    for ao in 0..n_ao {
+        let c0_off = mat_start + (ao * n_mo) * 8;
+        let c4_off = mat_start + (ao * n_mo + 4) * 8;
+        let mut b0 = [0u8; 8];
+        let mut b4 = [0u8; 8];
+        b0.copy_from_slice(&wf_b_bytes[c0_off..c0_off + 8]);
+        b4.copy_from_slice(&wf_b_bytes[c4_off..c4_off + 8]);
+        wf_b_bytes[c0_off..c0_off + 8].copy_from_slice(&b4);
+        wf_b_bytes[c4_off..c4_off + 8].copy_from_slice(&b0);
+    }
+    let wf_b_path = tmp_dir.join("swapped_orbitals.gbw");
+    std::fs::write(&wf_b_path, &wf_b_bytes).unwrap();
+
+    // Attach wavefunction B onto the matching H2O scene.
+    app.open(&wf_b_path);
+    assert!(
+        app.fields.active_job.is_none(),
+        "attaching a new wavefunction must retire any pending job from the previous wavefunction"
+    );
+    assert_eq!(
+        app.fields.grids.len(),
+        1,
+        "previous wavefunction's computed grids must be retired while keeping external .cube grids"
+    );
+
+    // Requesting the SAME orbital index (4) and SAME quality (Coarse) must compute wavefunction B's
+    // orbital rather than reusing wavefunction A's cached MO 5 grid.
+    assert!(app.fields.request_orbital(4, false, app.mol.origin));
+    wait_job(&mut app);
+    let mo5_idx = app.fields.selected_field.expect("installed MO 5 from wf B");
+    let mo5_from_wf_b = &app.fields.grids[mo5_idx].data;
+    let diff_ab = if mo5_from_wf_a.len() == mo5_from_wf_b.len() {
+        mo5_from_wf_a
+            .iter()
+            .zip(mo5_from_wf_b)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max)
+    } else {
+        1.0
+    };
+    assert!(
+        diff_ab > 0.05,
+        "MO 5 after attaching wavefunction B must reflect B's swapped orbital, not A's cached grid (max diff = {diff_ab})"
+    );
+
+    // Late-arriving background job result tagged with a stale wavefunction generation must be
+    // discarded by `poll_job` without polluting `grids` or `grid_cache`.
+    let cur_gen = app.fields.wf_gen;
+    let stale_gen = cur_gen.saturating_sub(1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut stale_grid = app.fields.grids[mo5_idx].clone();
+    stale_grid.label = "Stale MO".into();
+    stale_grid.wf_gen = Some(stale_gen);
+    tx.send(crate::app::fields::JobResult::Grid {
+        wf_gen: stale_gen,
+        cache_key: "mo:0:Coarse".into(),
+        grid: stale_grid.clone(),
+        add_surface: true,
+    })
+    .unwrap();
+    app.fields.active_job = Some(crate::app::fields::ActiveJob {
+        wf_gen: stale_gen,
+        label: "Stale job".into(),
+        ctrl: crate::chem::orbital_eval::EvalControl::default(),
+        rx,
+    });
+    let grids_before = app.fields.grids.len();
+    let _ = app.fields.poll_job(app.mol.origin);
+    assert_eq!(
+        app.fields.grids.len(),
+        grids_before,
+        "poll_job must reject JobResult from a superseded wavefunction generation"
+    );
+
+    // Cube export must allow current-generation wavefunction grids and external .cube grids,
+    // while refusing any grid tagged with a stale wavefunction generation.
+    let valid_cube_out = tmp_dir.join("valid_wf_b_mo5.cube");
+    app.fields.selected_field = Some(mo5_idx);
+    app.dialogs.test_next_save_path = Some(valid_cube_out.clone());
+    app.export_active_cube();
+    assert!(valid_cube_out.exists(), "current-generation MO 5 Cube export must succeed");
+
+    let stale_slot = app.fields.grids.len();
+    app.fields.grids.push(stale_grid);
+    app.fields.selected_field = Some(stale_slot);
+    let stale_cube_out = tmp_dir.join("stale_should_not_exist.cube");
+    app.dialogs.test_next_save_path = Some(stale_cube_out.clone());
+    app.export_active_cube();
+    assert!(
+        !stale_cube_out.exists(),
+        "Cube export must refuse grids produced by a superseded wavefunction generation"
+    );
+    assert!(
+        app.message.contains("previous wavefunction"),
+        "expected stale wavefunction warning, got: {}",
+        app.message
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
+    use crate::io::{export, formats};
+    use std::path::Path;
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_molden_inp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Existing Molden wavefunction named `*.molden.inp` imports as Molden wavefunction with DirectSaveAs.
+    let orca_molden_inp = tmp_dir.join("orca_wf.molden.inp");
+    std::fs::copy("tests/Orca_7/raman-orca_rhf.molden.input", &orca_molden_inp).unwrap();
+    let mut app_wf = App::new();
+    app_wf.open(&orca_molden_inp);
+    assert_eq!(app_wf.mol.atoms.len(), 3);
+    assert!(
+        app_wf.fields.wavefunction.is_some(),
+        "Molden wavefunction named *.molden.inp must load its wavefunction"
+    );
+    assert_eq!(app_wf.mol.save_policy, export::SaveTargetPolicy::DirectSaveAs);
+
+    // 2. Genuine single-set Gaussian input named `*.molden.inp` opens as Gaussian input and
+    // supports coordinate-only in-place Save (Ctrl+S) preserving route & trailing blocks verbatim.
+    let gau_src = concat!(
+        "%chk=opt_job.chk\n",
+        "# opt freq wb97xd/6-31G(d) geom=connectivity\n",
+        "\n",
+        "Gaussian input with .molden.inp filename\n",
+        "\n",
+        "0 1\n",
+        "O    0.00000000    0.00000000    0.11730000\n",
+        "H    0.00000000    0.75720000   -0.46920000\n",
+        "H    0.00000000   -0.75720000   -0.46920000\n",
+        "\n",
+        "1 2 1.0 3 1.0\n",
+        "2\n",
+        "3\n",
+    );
+    let gau_molden_inp = tmp_dir.join("opt_job.molden.inp");
+    std::fs::write(&gau_molden_inp, gau_src).unwrap();
+
+    let mut app_gau = App::new();
+    app_gau.open(&gau_molden_inp);
+    assert_eq!(
+        app_gau.mol.atoms.len(),
+        3,
+        "genuine Gaussian input named *.molden.inp must open cleanly"
+    );
+    assert!(app_gau.fields.wavefunction.is_none());
+    assert_eq!(
+        app_gau.mol.save_policy,
+        export::SaveTargetPolicy::InPlaceSingleSet,
+        "single-set Gaussian input named *.molden.inp must preserve InPlaceSingleSet save policy"
+    );
+    app_gau.mol.atoms[0].p[2] += 0.25;
+    app_gau.save_coordinates();
+    let spliced = std::fs::read_to_string(&gau_molden_inp).unwrap();
+    assert!(spliced.contains("%chk=opt_job.chk"));
+    assert!(spliced.contains("# opt freq wb97xd/6-31G(d) geom=connectivity"));
+    assert!(spliced.contains("H    0.00000000    0.75720000   -0.46920000"));
+    assert!(spliced.contains("1 2 1.0 3 1.0"));
+    let reloaded_spliced = formats::open(&gau_molden_inp).expect("reload spliced *.molden.inp");
+    assert!(
+        (reloaded_spliced.atoms[0].p[2] - 0.3673).abs() < 1e-6,
+        "in-place Save must update shifted O z-coordinate in *.molden.inp, got:\n{spliced}"
+    );
+
+    // 3. Save As and trajectory-coordinate export (`export::save_structure`) to new `*.molden.inp`
+    // destinations must write Gaussian input files cleanly.
+    let mut app_xyz = App::new();
+    app_xyz.open(Path::new("tests/C2H4.xyz"));
+    assert_eq!(app_xyz.mol.atoms.len(), 6);
+
+    let save_as_dest = tmp_dir.join("saved_as.molden.inp");
+    app_xyz.save_coordinates_to_new_path(save_as_dest.clone(), true);
+    assert!(
+        save_as_dest.exists(),
+        "Save As to *.molden.inp must succeed (msg = {})",
+        app_xyz.message
+    );
+    assert_eq!(app_xyz.mol.save_policy, export::SaveTargetPolicy::InPlaceSingleSet);
+    let reloaded_save_as = formats::open(&save_as_dest).expect("reload Save As *.molden.inp");
+    assert_eq!(reloaded_save_as.atoms.len(), 6);
+
+    let traj_dest = tmp_dir.join("frame1.molden.inp");
+    export::save_structure(
+        &traj_dest,
+        &app_xyz.mol.atoms,
+        &app_xyz.mol.bonds,
+        app_xyz.mol.origin,
+        app_xyz.mol.cell,
+    )
+    .expect("trajectory coordinate export to *.molden.inp must succeed as Gaussian input");
+    let reloaded_traj = formats::open(&traj_dest).expect("reload trajectory-exported *.molden.inp");
+    assert_eq!(reloaded_traj.atoms.len(), 6);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

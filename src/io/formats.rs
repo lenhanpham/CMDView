@@ -29,6 +29,8 @@ pub struct Structure {
     pub cell: Option<[f64; 6]>,
 }
 
+pub(crate) type FieldSnapshotResult = Result<(Structure, FieldSource), Option<String>>;
+
 /// Một bộ nạp định dạng cấu trúc (đăng ký trong `LOADERS` để tự động tích hợp vào kéo-thả, DCD topology và gợi ý UI)
 pub(crate) struct Loader {
     pub(crate) label: &'static str,
@@ -38,6 +40,9 @@ pub(crate) struct Loader {
     pub(crate) range_trajectory: Option<fn(&Path) -> Option<Trajectory>>,
     /// Volumetric scalar fields / wavefunctions loader for orbital & surface plotting
     pub(crate) field_source: Option<fn(&Path) -> Option<FieldSource>>,
+    /// Atomic single-read `(Structure, FieldSource)` decoder used by `App::open` so geometry
+    /// checks and installed wavefunctions/grids always come from one consistent file snapshot.
+    pub(crate) open_snapshot: Option<fn(&Path) -> FieldSnapshotResult>,
 }
 
 fn load_xyz_path(path: &Path) -> Option<Structure> {
@@ -137,6 +142,31 @@ fn load_vasp_grid_path(path: &Path) -> Option<Structure> {
     validate_structure(volumetric::vasp_grid::load_vasp_grid_structure(path)?)
 }
 
+fn load_cube_snapshot_path(path: &Path) -> FieldSnapshotResult {
+    let (s, src) = volumetric::cube::load_cube_snapshot(path)?;
+    Ok((validate_structure(s).ok_or(None)?, src))
+}
+
+fn load_fchk_snapshot_path(path: &Path) -> FieldSnapshotResult {
+    let (s, src) = volumetric::fchk::load_fchk_snapshot(path)?;
+    Ok((validate_structure(s).ok_or(None)?, src))
+}
+
+fn load_molden_snapshot_path(path: &Path) -> FieldSnapshotResult {
+    let (s, src) = volumetric::molden::load_molden_snapshot(path)?;
+    Ok((validate_structure(s).ok_or(None)?, src))
+}
+
+fn load_gbw_snapshot_path(path: &Path) -> FieldSnapshotResult {
+    let (s, src) = volumetric::gbw::load_gbw_snapshot(path).map_err(|e| Some(e.to_string()))?;
+    Ok((validate_structure(s).ok_or(None)?, src))
+}
+
+fn load_vasp_grid_snapshot_path(path: &Path) -> FieldSnapshotResult {
+    let (s, src) = volumetric::vasp_grid::load_vasp_grid_snapshot(path)?;
+    Ok((validate_structure(s).ok_or(None)?, src))
+}
+
 fn validate_structure(s: Structure) -> Option<Structure> {
     let n = s.atoms.len();
     (n > 0 && s.bonds.iter().all(|b| b.0 < n && b.1 < n && b.0 != b.1)).then_some(s)
@@ -151,6 +181,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_xyz_path,
         range_trajectory: Some(Trajectory::from_file),
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "pdb",
@@ -158,6 +189,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_pdb_path,
         range_trajectory: Some(Trajectory::from_file),
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "gro",
@@ -165,6 +197,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_gro_path,
         range_trajectory: Some(Trajectory::from_file),
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "mol, sdf",
@@ -172,6 +205,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_mol_path,
         range_trajectory: None,
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "mol2",
@@ -179,6 +213,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_mol2_path,
         range_trajectory: None,
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "cif",
@@ -186,6 +221,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_cif_path,
         range_trajectory: None,
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "com, gjf, inp, gau",
@@ -193,6 +229,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_gaussian_input_path,
         range_trajectory: None,
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "log, out",
@@ -200,6 +237,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_qm_output_path,
         range_trajectory: None,
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "POSCAR, CONTCAR, vasp",
@@ -207,6 +245,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_poscar_path,
         range_trajectory: None,
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "XDATCAR",
@@ -214,6 +253,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_xdatcar_path,
         range_trajectory: Some(Trajectory::from_file),
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "vasprun.xml",
@@ -221,6 +261,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_vasprun_path,
         range_trajectory: None,
         field_source: None,
+        open_snapshot: None,
     },
     Loader {
         label: "cube, cub",
@@ -228,6 +269,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_cube_path,
         range_trajectory: None,
         field_source: Some(volumetric::cube::load_cube_fields),
+        open_snapshot: Some(load_cube_snapshot_path),
     },
     Loader {
         label: "fchk, fch",
@@ -235,6 +277,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_fchk_path,
         range_trajectory: None,
         field_source: Some(volumetric::fchk::load_fchk_fields),
+        open_snapshot: Some(load_fchk_snapshot_path),
     },
     Loader {
         label: "molden",
@@ -242,6 +285,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_molden_path,
         range_trajectory: None,
         field_source: Some(volumetric::molden::load_molden_fields),
+        open_snapshot: Some(load_molden_snapshot_path),
     },
     Loader {
         label: "gbw",
@@ -249,6 +293,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_gbw_path,
         range_trajectory: None,
         field_source: Some(volumetric::gbw::load_gbw_fields),
+        open_snapshot: Some(load_gbw_snapshot_path),
     },
     Loader {
         label: "CHGCAR, LOCPOT, ELFCAR, PARCHG",
@@ -256,6 +301,7 @@ pub(crate) const LOADERS: &[Loader] = &[
         load: load_vasp_grid_path,
         range_trajectory: None,
         field_source: Some(volumetric::vasp_grid::load_vasp_grid_fields),
+        open_snapshot: Some(load_vasp_grid_snapshot_path),
     },
 ];
 
@@ -264,16 +310,48 @@ pub(crate) fn supported_formats_label() -> String {
     LOADERS.iter().map(|l| l.label).collect::<Vec<_>>().join(", ")
 }
 
-/// Nhận diện định dạng từ đường dẫn (hỗ trợ cả đuôi mở rộng lẫn tên file đặc biệt như POSCAR/CONTCAR/XDATCAR)
-pub fn format_id(path: &Path) -> String {
+fn existing_file_is_gaussian_input(path: &Path) -> bool {
+    use std::io::BufRead as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(8 * 1024, file);
+    let mut raw = Vec::with_capacity(256);
+    let mut total_bytes = 0usize;
+    for _ in 0..256 {
+        raw.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut raw) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        total_bytes += n;
+        if total_bytes > 64 * 1024 {
+            return false;
+        }
+        let s = String::from_utf8_lossy(&raw);
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('!')
+            || trimmed.starts_with('%')
+            || trimmed
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("--link1--"))
+        {
+            continue;
+        }
+        return trimmed.starts_with('#');
+    }
+    false
+}
+
+fn base_format_id(path: &Path) -> String {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if name.ends_with(".molden.input") || name.ends_with(".molden.inp") {
-        return "molden".to_string();
-    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -325,6 +403,31 @@ pub fn format_id(path: &Path) -> String {
         }
     }
     ext.unwrap_or(name)
+}
+
+/// Nhận diện định dạng từ đường dẫn (hỗ trợ cả đuôi mở rộng lẫn tên file đặc biệt như POSCAR/CONTCAR/XDATCAR)
+pub fn format_id(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".molden.input") {
+        return "molden".to_string();
+    }
+    if name.ends_with(".molden.inp") {
+        if existing_file_is_gaussian_input(path) {
+            return "inp".to_string();
+        }
+        return "molden".to_string();
+    }
+    base_format_id(path)
+}
+
+/// Identify coordinate output format for Save As and trajectory-coordinate export destinations
+/// without applying import-only wavefunction aliases (preserving `*.molden.inp` as Gaussian `.inp`).
+pub(crate) fn output_format_id(path: &Path) -> String {
+    base_format_id(path)
 }
 
 pub(crate) fn find_loader(path: &Path) -> Option<&'static Loader> {

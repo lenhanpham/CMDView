@@ -3,7 +3,7 @@
 use crate::chem::bonds::Bond;
 use crate::chem::Atom;
 use crate::io::cell::{cart_to_frac, cell_vectors};
-use crate::io::formats::format_id;
+use crate::io::formats::output_format_id;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -308,7 +308,7 @@ pub fn format_gaussian_input(
 }
 
 pub(crate) fn is_gaussian_input_path(path: &Path) -> bool {
-    matches!(format_id(path).as_str(), "com" | "gjf" | "inp" | "gau")
+    matches!(output_format_id(path).as_str(), "com" | "gjf" | "inp" | "gau")
 }
 
 pub(crate) fn save_gaussian_with_template(
@@ -349,7 +349,7 @@ pub fn save_structure(
     origin: [f32; 3],
     cell: Option<[f64; 6]>,
 ) -> Result<(), String> {
-    let id = format_id(path);
+    let id = output_format_id(path);
     if matches!(id.as_str(), "com" | "gjf" | "inp" | "gau") {
         return save_gaussian_with_template(path, atoms, origin, cell, None).map(|_| ());
     }
