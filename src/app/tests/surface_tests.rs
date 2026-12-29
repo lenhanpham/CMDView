@@ -2736,106 +2736,114 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
         "corrupt MO payload in .gbw must report Cannot Open File diagnostic"
     );
 
-    // 2. Concurrent-writer TOCTOU proof via Unix FIFO: if another writer replaces the checkpoint
-    // immediately after the first read, App::open must have bound both geometry validation and
-    // wavefunction installation to a single read of the file.
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        };
+    // 2. Deterministic TOCTOU single-snapshot proof (cross-platform): overwrite the .gbw file on
+    // disk immediately after the first read completes, verifying that both attach and scene
+    // replacement read the checkpoint exactly once and bind geometry + wavefunction to that snapshot.
+    let h2o_gbw = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    // Build a valid 1-atom He ORCA 6 .gbw payload that an external writer swaps onto disk after read #1.
+    let mut one_atom_gbw = vec![0u8; 0x80];
+    one_atom_gbw[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
+    one_atom_gbw[0x08..0x10].copy_from_slice(&0x2494f_u64.to_le_bytes());
+    let g_off = one_atom_gbw.len() as u64;
+    one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
+    let mut arec = [0u8; 56];
+    arec[24..32].copy_from_slice(&2.0_f64.to_le_bytes());
+    arec[40..48].copy_from_slice(&4.0_f64.to_le_bytes());
+    arec[48..52].copy_from_slice(&2_i32.to_le_bytes());
+    one_atom_gbw.extend_from_slice(&arec);
+    let b_off = one_atom_gbw.len() as u64;
+    one_atom_gbw.extend_from_slice(&6_i32.to_le_bytes());
+    one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
+    one_atom_gbw.extend_from_slice(&0_i32.to_le_bytes());
+    one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
+    let mut srec = vec![0u8; 608];
+    srec[8..12].copy_from_slice(&1_i32.to_le_bytes()); // n_prim = 1, l = 0, first_ao = 0
+    srec[16..24].copy_from_slice(&1.5_f64.to_le_bytes());
+    srec[16 + 37 * 8..24 + 37 * 8].copy_from_slice(&1.0_f64.to_le_bytes());
+    one_atom_gbw.extend_from_slice(&srec);
+    let m_off = one_atom_gbw.len() as u64;
+    one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes()); // n_spin = 1
+    one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes()); // n_mo = 1
+    one_atom_gbw.extend_from_slice(&0_i32.to_le_bytes());
+    one_atom_gbw.extend_from_slice(&1.0_f64.to_le_bytes()); // coef
+    one_atom_gbw.extend_from_slice(&2.0_f64.to_le_bytes()); // occ
+    one_atom_gbw.extend_from_slice(&(-0.9_f64).to_le_bytes()); // ene
+    one_atom_gbw.extend_from_slice(&0_u64.to_le_bytes()); // sym
+    one_atom_gbw[0x20..0x28].copy_from_slice(&g_off.to_le_bytes());
+    one_atom_gbw[0x28..0x30].copy_from_slice(&b_off.to_le_bytes());
+    one_atom_gbw[0x30..0x38].copy_from_slice(&m_off.to_le_bytes());
 
-        let fifo_path = tmp_dir.join("live_writer.gbw");
-        let mkfifo_ok = std::process::Command::new("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(mkfifo_ok, "mkfifo must succeed in temp_dir");
+    // 2a. Attach path: file is replaced with 1-atom He immediately after read #1.
+    let attach_gbw_path = tmp_dir.join("live_attach.gbw");
+    std::fs::write(&attach_gbw_path, &h2o_gbw).unwrap();
+    let mut app_attach = App::new();
+    app_attach.open(Path::new("tests/Orca_7/raman-orca_uhf.out"));
+    assert_eq!(app_attach.mol.atoms.len(), 3);
 
-        let h2o_gbw = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
-        // Build a valid 1-atom He ORCA 6 .gbw payload for a hypothetical second read.
-        let mut one_atom_gbw = vec![0u8; 0x80];
-        one_atom_gbw[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
-        one_atom_gbw[0x08..0x10].copy_from_slice(&0x2494f_u64.to_le_bytes());
-        let g_off = one_atom_gbw.len() as u64;
-        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
-        let mut arec = [0u8; 56];
-        arec[24..32].copy_from_slice(&2.0_f64.to_le_bytes());
-        arec[40..48].copy_from_slice(&4.0_f64.to_le_bytes());
-        arec[48..52].copy_from_slice(&2_i32.to_le_bytes());
-        one_atom_gbw.extend_from_slice(&arec);
-        let b_off = one_atom_gbw.len() as u64;
-        one_atom_gbw.extend_from_slice(&6_i32.to_le_bytes());
-        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
-        one_atom_gbw.extend_from_slice(&0_i32.to_le_bytes());
-        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes());
-        let mut srec = vec![0u8; 608];
-        srec[8..12].copy_from_slice(&1_i32.to_le_bytes()); // n_prim = 1, l = 0, first_ao = 0
-        srec[16..24].copy_from_slice(&1.5_f64.to_le_bytes());
-        srec[16 + 37 * 8..24 + 37 * 8].copy_from_slice(&1.0_f64.to_le_bytes());
-        one_atom_gbw.extend_from_slice(&srec);
-        let m_off = one_atom_gbw.len() as u64;
-        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes()); // n_spin = 1
-        one_atom_gbw.extend_from_slice(&1_i32.to_le_bytes()); // n_mo = 1
-        one_atom_gbw.extend_from_slice(&0_i32.to_le_bytes());
-        one_atom_gbw.extend_from_slice(&1.0_f64.to_le_bytes()); // coef
-        one_atom_gbw.extend_from_slice(&2.0_f64.to_le_bytes()); // occ
-        one_atom_gbw.extend_from_slice(&(-0.9_f64).to_le_bytes()); // ene
-        one_atom_gbw.extend_from_slice(&0_u64.to_le_bytes()); // sym
-        one_atom_gbw[0x20..0x28].copy_from_slice(&g_off.to_le_bytes());
-        one_atom_gbw[0x28..0x30].copy_from_slice(&b_off.to_le_bytes());
-        one_atom_gbw[0x30..0x38].copy_from_slice(&m_off.to_le_bytes());
-
-        let done = Arc::new(AtomicBool::new(false));
-        let opens = Arc::new(AtomicUsize::new(0));
-        let fifo_bg = fifo_path.clone();
-        let done_bg = done.clone();
-        let opens_bg = opens.clone();
-        let writer = std::thread::spawn(move || {
-            {
-                let mut f1 = std::fs::OpenOptions::new().write(true).open(&fifo_bg).unwrap();
-                opens_bg.fetch_add(1, Ordering::SeqCst);
-                let _ = f1.write_all(&h2o_gbw);
+    let attach_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let attach_reads_hook = attach_reads.clone();
+    let attach_target = attach_gbw_path.clone();
+    let replacement_he = one_atom_gbw.clone();
+    crate::io::volumetric::gbw::with_test_gbw_read_hook(
+        move |p| {
+            if p == attach_target.as_path() {
+                attach_reads_hook.set(attach_reads_hook.get() + 1);
+                std::fs::write(&attach_target, &replacement_he).unwrap();
             }
-            {
-                let mut f2 = std::fs::OpenOptions::new().write(true).open(&fifo_bg).unwrap();
-                if !done_bg.load(Ordering::SeqCst) {
-                    opens_bg.fetch_add(1, Ordering::SeqCst);
-                    let _ = f2.write_all(&one_atom_gbw);
-                }
+        },
+        || {
+            app_attach.open(&attach_gbw_path);
+        },
+    );
+    assert_eq!(
+        attach_reads.get(),
+        1,
+        "App::open attach must read .gbw from a single snapshot"
+    );
+    let wf = app_attach
+        .fields
+        .wavefunction
+        .as_ref()
+        .expect("attached wavefunction from single snapshot");
+    assert_eq!(
+        wf.atoms.len(),
+        app_attach.mol.atoms.len(),
+        "attached wavefunction must match the 3-atom geometry validated by attach"
+    );
+    assert_eq!(wf.nbf, 43);
+
+    // 2b. Scene-replacement path: file is replaced with corrupt MO bytes immediately after read #1.
+    let replace_gbw_path = tmp_dir.join("live_replace.gbw");
+    std::fs::write(&replace_gbw_path, &h2o_gbw).unwrap();
+    let mut app_replace = App::new();
+    app_replace.open(Path::new("tests/C2H4.xyz"));
+    assert_eq!(app_replace.mol.atoms.len(), 6);
+
+    let replace_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let replace_reads_hook = replace_reads.clone();
+    let replace_target = replace_gbw_path.clone();
+    crate::io::volumetric::gbw::with_test_gbw_read_hook(
+        move |p| {
+            if p == replace_target.as_path() {
+                replace_reads_hook.set(replace_reads_hook.get() + 1);
+                std::fs::write(&replace_target, &corrupt_mo_bytes).unwrap();
             }
-        });
-
-        let mut app_attach = App::new();
-        app_attach.open(Path::new("tests/Orca_7/raman-orca_uhf.out"));
-        assert_eq!(app_attach.mol.atoms.len(), 3);
-
-        app_attach.open(&fifo_path);
-        done.store(true, Ordering::SeqCst);
-        let observed_opens = opens.load(Ordering::SeqCst);
-        if observed_opens < 2 {
-            let _ = std::fs::read(&fifo_path);
-        }
-        writer.join().unwrap();
-
-        assert_eq!(
-            observed_opens, 1,
-            "App::open must read .gbw from a single snapshot (observed {observed_opens} opens)"
-        );
-        let wf = app_attach
-            .fields
-            .wavefunction
-            .as_ref()
-            .expect("attached wavefunction from FIFO snapshot");
-        assert_eq!(
-            wf.atoms.len(),
-            app_attach.mol.atoms.len(),
-            "attached wavefunction must belong to the same 3-atom geometry validated by attach"
-        );
-        assert_eq!(wf.nbf, 43);
-    }
+        },
+        || {
+            app_replace.open(&replace_gbw_path);
+        },
+    );
+    assert_eq!(
+        replace_reads.get(),
+        1,
+        "App::open scene replacement must read .gbw from a single snapshot"
+    );
+    assert_eq!(app_replace.mol.atoms.len(), 3);
+    assert_eq!(
+        app_replace.fields.wavefunction.as_ref().map(|w| w.nbf),
+        Some(43),
+        "scene replacement must install the wavefunction decoded in the first snapshot"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

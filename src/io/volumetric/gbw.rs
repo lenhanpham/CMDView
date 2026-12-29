@@ -74,6 +74,35 @@ impl fmt::Display for GbwError {
     }
 }
 
+#[cfg(test)]
+type GbwReadHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_AFTER_GBW_READ_HOOK: std::cell::RefCell<Option<GbwReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_gbw_read_hook<R>(
+    hook: impl FnMut(&Path) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TEST_AFTER_GBW_READ_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    TEST_AFTER_GBW_READ_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _guard = ResetGuard;
+    f()
+}
+
 fn read_gbw_file_bounded(path: &Path) -> Result<Vec<u8>, GbwError> {
     let file = std::fs::File::open(path).map_err(|e| GbwError::Io(e.to_string()))?;
     let hint_len = file.metadata().ok().map_or(0, |m| m.len());
@@ -93,6 +122,12 @@ fn read_gbw_file_bounded(path: &Path) -> Result<Vec<u8>, GbwError> {
             MAX_GBW_FILE_BYTES / (1024 * 1024)
         )));
     }
+    #[cfg(test)]
+    TEST_AFTER_GBW_READ_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
     Ok(bytes)
 }
 
@@ -1590,10 +1625,10 @@ mod tests {
 
     #[test]
     fn gbw_bounds_calibration_memory_and_work_under_256_mib_address_space() {
-        // When running on Unix without the subprocess marker, re-invoke this exact test inside
-        // a 256 MiB virtual address-space limit (`ulimit -v 262144`) so any unbounded multi-GB
-        // overlap allocation aborts the child cleanly instead of OOM-killing the host.
-        #[cfg(unix)]
+        // On Linux (where RLIMIT_AS / `ulimit -v` caps process virtual memory without macOS's
+        // multi-GiB dyld shared cache), re-invoke this exact test inside a 256 MiB address-space
+        // limit (`ulimit -v 262144`) so any unbounded multi-GB overlap allocation aborts cleanly.
+        #[cfg(target_os = "linux")]
         if std::env::var_os("CMDVIEW_GBW_256M_CHILD").is_none() {
             let exe = std::env::current_exe().expect("test binary path");
             let status = std::process::Command::new("sh")
