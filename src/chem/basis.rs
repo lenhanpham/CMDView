@@ -161,7 +161,18 @@ pub(crate) struct DensityMatrix {
     pub(crate) lower_tri: Vec<f64>,
 }
 
-/// Complete molecular wavefunction loaded from `.fchk`/`.fch` or `.molden`.
+/// Physical meaning of `Orbital::occ` weights when reconstructing densities from orbitals.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum OrbitalOccupationKind {
+    /// Standard electron occupations (`sum_k occ_k * |psi_k|^2` reconstructs total electron density).
+    #[default]
+    TotalElectron,
+    /// Unrestricted Natural Spin-Orbitals (`.unso`): `occ_k` are spin-density eigenvalues
+    /// (`sum_k occ_k * |psi_k|^2` reconstructs spin density `rho_alpha - rho_beta`, not total density).
+    SpinDensity,
+}
+
+/// Complete molecular wavefunction loaded from `.fchk`/`.fch`, `.molden`, or `.gbw`/`.unso`.
 #[derive(Clone, Debug)]
 pub(crate) struct Wavefunction {
     pub(crate) atoms: Vec<Atom>,
@@ -174,6 +185,7 @@ pub(crate) struct Wavefunction {
     pub(crate) n_alpha: usize,
     pub(crate) n_beta: usize,
     pub(crate) unrestricted: bool,
+    pub(crate) occ_kind: OrbitalOccupationKind,
     pub(crate) orbitals: Vec<Orbital>,
     pub(crate) densities: Vec<DensityMatrix>,
 }
@@ -181,6 +193,9 @@ pub(crate) struct Wavefunction {
 impl Wavefunction {
     /// Index of the Alpha HOMO in `self.orbitals`, if present.
     pub(crate) fn alpha_homo_index(&self) -> Option<usize> {
+        if self.occ_kind == OrbitalOccupationKind::SpinDensity {
+            return None;
+        }
         // Prefer highest occupied orbital with occ > 0.25, fallback to n_alpha - 1
         let mut best = None;
         for (i, o) in self.orbitals.iter().enumerate() {
@@ -202,31 +217,46 @@ impl Wavefunction {
         })
     }
 
+    /// Whether a total electron density is available (either an explicit non-spin density matrix
+    /// or standard total-electron orbital occupations).
+    pub(crate) fn has_total_electron_density(&self) -> bool {
+        self.densities.iter().any(|d| !d.is_spin)
+            || self.occ_kind == OrbitalOccupationKind::TotalElectron
+    }
+
     /// Build or retrieve the Total SCF (or total occupied orbital) density matrix in lower-triangular form.
-    pub(crate) fn total_density_lower_tri(&self) -> Vec<f64> {
+    /// Returns `None` when the wavefunction carries spin-density weights only (`.unso`) without a separate
+    /// total electron density matrix.
+    pub(crate) fn total_density_lower_tri(&self) -> Option<Vec<f64>> {
         if let Some(dm) = self
             .densities
             .iter()
             .find(|d| !d.is_spin && d.label.to_ascii_lowercase().contains("scf"))
         {
-            return dm.lower_tri.clone();
+            return Some(dm.lower_tri.clone());
         }
         if let Some(dm) = self.densities.iter().find(|d| !d.is_spin) {
-            return dm.lower_tri.clone();
+            return Some(dm.lower_tri.clone());
         }
-        self.density_from_orbitals(false)
+        (self.occ_kind == OrbitalOccupationKind::TotalElectron)
+            .then(|| self.density_from_orbitals(false))
     }
 
     /// Build lower-triangular density matrix `P_ij = sum_k occ_k * C_{ik} * C_{jk}` from occupied orbitals.
-    /// If `spin_diff` is true, computes `P_alpha - P_beta`.
+    /// If `spin_diff` is true, computes `P_alpha - P_beta` (or direct UNSO spin density).
     pub(crate) fn density_from_orbitals(&self, spin_diff: bool) -> Vec<f64> {
         let n = self.nbf;
         let mut tri = vec![0.0f64; n * (n + 1) / 2];
+        if !spin_diff && self.occ_kind == OrbitalOccupationKind::SpinDensity {
+            return tri;
+        }
         for mo in &self.orbitals {
             if mo.occ.abs() < 1e-10 || mo.coefs.len() != n {
                 continue;
             }
-            let w = if spin_diff {
+            let w = if self.occ_kind == OrbitalOccupationKind::SpinDensity {
+                mo.occ
+            } else if spin_diff {
                 match mo.spin {
                     Spin::Alpha => mo.occ,
                     Spin::Beta => -mo.occ,
@@ -248,9 +278,10 @@ impl Wavefunction {
         tri
     }
 
-    /// Whether spin density is meaningful (unrestricted or explicit spin density matrix present).
+    /// Whether spin density is meaningful (UNSO spin orbitals, unrestricted, or explicit spin density matrix).
     pub(crate) fn has_spin_density(&self) -> bool {
-        self.unrestricted
+        self.occ_kind == OrbitalOccupationKind::SpinDensity
+            || self.unrestricted
             || self.n_alpha != self.n_beta
             || self.densities.iter().any(|d| d.is_spin)
     }
@@ -1383,6 +1414,7 @@ mod tests {
                     n_alpha: 1,
                     n_beta: 0,
                     unrestricted: false,
+                    occ_kind: OrbitalOccupationKind::TotalElectron,
                     orbitals: vec![Orbital {
                         index_1based: 1,
                         energy_eh: -0.5,

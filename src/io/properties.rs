@@ -354,8 +354,10 @@ impl MolecularProperties {
                     "Restricted Wavefunction".into()
                 });
             }
-            let has_signed_occ = w.orbitals.iter().any(|o| o.occ < -1e-4);
-            if !has_signed_occ {
+            let is_spin_only =
+                w.occ_kind == crate::chem::basis::OrbitalOccupationKind::SpinDensity
+                    || w.orbitals.iter().any(|o| o.occ < -1e-4);
+            if !is_spin_only {
                 let tot_e: f64 = w.orbitals.iter().map(|o| o.occ.max(0.0)).sum();
                 if tot_e > 0.0 {
                     self.total_electrons.get_or_insert(tot_e);
@@ -385,7 +387,7 @@ impl MolecularProperties {
             let (ah, al, bh, bl, non_canon) = evaluate_canonical_frontier_orbitals(
                 &w.orbitals,
                 w.unrestricted,
-                self.non_canonical_orbitals,
+                self.non_canonical_orbitals || is_spin_only,
             );
             if non_canon {
                 self.non_canonical_orbitals = true;

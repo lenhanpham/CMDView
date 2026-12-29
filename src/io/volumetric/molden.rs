@@ -673,6 +673,7 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
         n_alpha,
         n_beta,
         unrestricted: has_beta,
+        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
         orbitals,
         densities: Vec::new(),
     })

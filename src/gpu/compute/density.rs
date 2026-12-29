@@ -1,7 +1,7 @@
 //! Screened GPU compute evaluation of electron/spin densities (orbital sum and lower-triangular density matrix),
 //! cross-checked against CPU f64 reference with automatic fallback.
 
-use crate::chem::basis::{Spin, Wavefunction};
+use crate::chem::basis::{OrbitalOccupationKind, Spin, Wavefunction};
 use crate::chem::grid::{FieldKind, ScalarGrid};
 use crate::chem::orbital_eval::{eval_density_matrix_at_point, eval_orbital_at_point, EvalControl, GridSpec};
 use crate::gpu::block_on::block_on;
@@ -23,6 +23,9 @@ pub(crate) fn eval_density_from_orbitals_gpu(
     label: String,
     ctrl: Option<&EvalControl>,
 ) -> Result<Option<ScalarGrid>, String> {
+    if !spin_diff && wf.occ_kind == OrbitalOccupationKind::SpinDensity {
+        return Ok(None);
+    }
     let mut occ_weights = Vec::new();
     let mut occ_coefs = Vec::new();
     let mut occ_indices = Vec::new();
@@ -30,7 +33,9 @@ pub(crate) fn eval_density_from_orbitals_gpu(
         if o.occ.abs() <= 1e-10 || o.coefs.len() != wf.nbf {
             continue;
         }
-        let w = if spin_diff {
+        let w = if wf.occ_kind == OrbitalOccupationKind::SpinDensity {
+            o.occ
+        } else if spin_diff {
             match o.spin {
                 Spin::Alpha => o.occ,
                 Spin::Beta => -o.occ,

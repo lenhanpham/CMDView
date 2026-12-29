@@ -6,7 +6,9 @@ use std::path::Path;
 
 use crate::chem::{
     Atom, Wavefunction,
-    basis::{Orbital, Shell, ShellConvention, Spin, max_orthonormality_error},
+    basis::{
+        Orbital, OrbitalOccupationKind, Shell, ShellConvention, Spin, max_orthonormality_error,
+    },
     elements,
     grid::BOHR_TO_ANG,
 };
@@ -138,13 +140,21 @@ pub(crate) fn load_gbw_structure(path: &Path) -> Option<Structure> {
     parse_gbw_structure_bytes(&bytes).ok()
 }
 
+fn occ_kind_for_path(path: &Path) -> OrbitalOccupationKind {
+    if crate::io::formats::format_id(path) == "unso" {
+        OrbitalOccupationKind::SpinDensity
+    } else {
+        OrbitalOccupationKind::TotalElectron
+    }
+}
+
 pub(crate) fn load_gbw_fields(path: &Path) -> Option<FieldSource> {
     parse_gbw_file(path).ok().map(FieldSource::Wavefunction)
 }
 
 pub(crate) fn load_gbw_snapshot(path: &Path) -> Result<(Structure, FieldSource), GbwError> {
     let bytes = read_gbw_file_bounded(path)?;
-    let wf = parse_gbw_bytes(&bytes)?;
+    let wf = parse_gbw_bytes_with_kind(&bytes, occ_kind_for_path(path))?;
     let structure = Structure {
         atoms: wf.atoms.clone(),
         bonds: Vec::new(),
@@ -159,7 +169,7 @@ pub(crate) fn diagnose_gbw_error(path: &Path) -> Option<String> {
 
 pub(crate) fn parse_gbw_file(path: &Path) -> Result<Wavefunction, GbwError> {
     let bytes = read_gbw_file_bounded(path)?;
-    parse_gbw_bytes(&bytes)
+    parse_gbw_bytes_with_kind(&bytes, occ_kind_for_path(path))
 }
 
 struct BinSlice<'a> {
@@ -653,7 +663,15 @@ pub(crate) fn parse_gbw_structure_bytes(bytes: &[u8]) -> Result<Structure, GbwEr
     })
 }
 
+#[cfg(test)]
 pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
+    parse_gbw_bytes_with_kind(bytes, OrbitalOccupationKind::TotalElectron)
+}
+
+fn parse_gbw_bytes_with_kind(
+    bytes: &[u8],
+    hint_kind: OrbitalOccupationKind,
+) -> Result<Wavefunction, GbwError> {
     let GbwPreamble {
         prefixed,
         atoms,
@@ -799,8 +817,18 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
         }
     }
 
+    let occ_kind = if hint_kind == OrbitalOccupationKind::SpinDensity
+        || orbitals.iter().any(|o| o.occ < -1e-3)
+    {
+        OrbitalOccupationKind::SpinDensity
+    } else {
+        OrbitalOccupationKind::TotalElectron
+    };
+
     let unrestricted = n_spin >= 2;
-    let (n_alpha, n_beta) = if unrestricted {
+    let (n_alpha, n_beta) = if occ_kind == OrbitalOccupationKind::SpinDensity {
+        (0, 0)
+    } else if unrestricted {
         let na = orbitals
             .iter()
             .filter(|o| o.spin == Spin::Alpha)
@@ -835,6 +863,7 @@ pub(crate) fn parse_gbw_bytes(bytes: &[u8]) -> Result<Wavefunction, GbwError> {
         n_alpha,
         n_beta,
         unrestricted,
+        occ_kind,
         orbitals,
         densities: Vec::new(),
     })

@@ -1,7 +1,7 @@
 //! Shell-screened, multithreaded evaluation of molecular orbitals and electron/spin/post-SCF
 //! densities on 3D volumetric grids (`ScalarGrid`).
 
-use crate::chem::basis::{Shell, Spin, Wavefunction};
+use crate::chem::basis::{OrbitalOccupationKind, Shell, Spin, Wavefunction};
 use crate::chem::grid::{FieldKind, ScalarGrid};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -427,6 +427,9 @@ pub(crate) fn eval_density_from_orbitals_on_grid(
     label: String,
     ctrl: Option<&EvalControl>,
 ) -> Option<ScalarGrid> {
+    if !spin_diff && wf.occ_kind == OrbitalOccupationKind::SpinDensity {
+        return None;
+    }
     let [nx, ny, nz] = spec.dims;
     let offs = shell_offsets(&wf.shells);
     let occ_mos: Vec<(f64, &[f64])> = wf
@@ -434,7 +437,9 @@ pub(crate) fn eval_density_from_orbitals_on_grid(
         .iter()
         .filter(|o| o.occ.abs() > 1e-10 && o.coefs.len() == wf.nbf)
         .map(|o| {
-            let w = if spin_diff {
+            let w = if wf.occ_kind == OrbitalOccupationKind::SpinDensity {
+                o.occ
+            } else if spin_diff {
                 match o.spin {
                     Spin::Alpha => o.occ,
                     Spin::Beta => -o.occ,

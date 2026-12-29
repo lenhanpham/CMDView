@@ -393,6 +393,7 @@ pub(crate) fn eval_single_shell_esp(shell: &Shell, c: [f64; 3]) -> f64 {
         n_alpha: 0,
         n_beta: 0,
         unrestricted: false,
+        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
         orbitals: Vec::new(),
         densities: Vec::new(),
     };
@@ -631,6 +632,7 @@ mod tests {
             n_alpha: 1,
             n_beta: 1,
             unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
             orbitals: vec![Orbital {
                 index_1based: 1,
                 energy_eh: -0.5,
@@ -641,7 +643,7 @@ mod tests {
             }],
             densities: Vec::new(),
         };
-        let dm = wf.total_density_lower_tri();
+        let dm = wf.total_density_lower_tri().unwrap();
         let esp = EspEvaluator::new(&wf, &dm);
         assert!(
             !esp.pairs.is_empty(),
@@ -690,6 +692,7 @@ mod tests {
             n_alpha: 1,
             n_beta: 1,
             unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
             orbitals: vec![Orbital {
                 index_1based: 1,
                 energy_eh: -0.8,
@@ -700,7 +703,7 @@ mod tests {
             }],
             densities: Vec::new(),
         };
-        let dm2 = wf2.total_density_lower_tri();
+        let dm2 = wf2.total_density_lower_tri().unwrap();
         let esp2 = EspEvaluator::new(&wf2, &dm2);
         assert!(esp2.pairs.iter().any(|p| p.l_sum >= 11));
         // Antisymmetric average 0.5*(V(+R) + V(-R)) around charge centroid cancels O(1/R^2) dipole,
@@ -753,6 +756,7 @@ mod tests {
                 n_alpha: 0,
                 n_beta: 0,
                 unrestricted: false,
+                occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
                 orbitals: Vec::new(),
                 densities: Vec::new(),
             };
