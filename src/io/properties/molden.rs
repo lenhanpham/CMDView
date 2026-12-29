@@ -7,7 +7,7 @@ use super::{
 };
 use crate::chem::{
     Atom,
-    basis::{Orbital, Spin},
+    basis::{Orbital, Spin, Wavefunction},
     grid::BOHR_TO_ANG,
 };
 use crate::io::text::parse_f64;
@@ -32,7 +32,15 @@ enum GeoconvSub {
     RmsStep,
 }
 
+#[cfg(test)]
 pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<MolecularProperties> {
+    parse_molden_properties_with_wf(reader, None)
+}
+
+pub(super) fn parse_molden_properties_with_wf<R: BufRead>(
+    reader: &mut R,
+    loaded_wf: Option<&Wavefunction>,
+) -> Option<MolecularProperties> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Sec {
         None,
@@ -87,10 +95,15 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
     let mut freqs: Vec<f64> = Vec::new();
     let mut force_blocks_raw: Vec<(usize, Vec<[f64; 3]>)> = Vec::new();
 
-    // Pre-resolve atom list and retained non-dummy indices for `[CHARGE]` and `[FORCES]`
-    let wf_opt = parse_molden_str(&text);
+    // Reuse already-loaded wavefunction when provided to avoid redundant basis/MO calibration
+    let owned_wf = if loaded_wf.is_none() {
+        parse_molden_str(&text)
+    } else {
+        None
+    };
+    let wf_ref = loaded_wf.or(owned_wf.as_ref());
     let (resolved_atoms, keep_indices, source_natom): (Vec<Atom>, Vec<usize>, usize) =
-        match &wf_opt {
+        match wf_ref {
             Some(wf) => {
                 let n = wf.atoms.len();
                 (wf.atoms.clone(), (0..n).collect(), n)
@@ -388,7 +401,7 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
                 }
             }
             Sec::Mo => {
-                if wf_opt.is_none() {
+                if wf_ref.is_none() {
                     let low = trimmed.to_ascii_lowercase();
                     if low.starts_with("sym=")
                         || low.starts_with("ene=")
@@ -548,7 +561,7 @@ pub(super) fn parse_molden_properties<R: BufRead>(reader: &mut R) -> Option<Mole
     }
 
     // Wavefunction / [MO] metadata (with 4-clause non-canonical/multi-reference HOMO/LUMO guard)
-    if let Some(wf) = &wf_opt {
+    if let Some(wf) = wf_ref {
         props.enrich_from_molecule_and_wavefunction(&resolved_atoms, Some(wf), Some("molden"));
     } else if !raw_mo_orbs.is_empty() {
         let unrestricted = raw_mo_orbs.iter().any(|o| o.spin == Spin::Beta);

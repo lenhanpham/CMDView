@@ -705,3 +705,38 @@ vibration 2
     assert_eq!(v2.modes[0].raman_activity, None);
     assert_eq!(v2.modes[1].raman_activity, Some(9.25));
 }
+
+#[test]
+fn comment6_molden_vibrations_reject_invalid_freq_and_use_unknown_symmetry_placeholder() {
+    // 1. Invalid or NaN [FREQ] row must fail parsing instead of compacting and shifting mode 2 onto vibration 1
+    for bad_freq in ["NaN", "bad_token"] {
+        let probe = format!(
+            "[Molden Format]\n\
+             [FREQ]\n\
+             {bad_freq}\n\
+             200.0\n\
+             [FR-COORD]\n\
+             H 0.0 0.0 0.0\n\
+             H 0.0 0.0 1.4\n\
+             [FR-NORM-COORD]\n\
+             vibration 1\n\
+             0.0 0.0 -0.5\n\
+             0.0 0.0  0.5\n\
+             vibration 2\n\
+             0.5 0.0  0.0\n\
+             -0.5 0.0 0.0\n"
+        );
+        assert!(
+            Vibrations::from_bytes(probe.as_bytes()).is_none(),
+            "invalid [FREQ] token '{bad_freq}' must fail parsing instead of shifting mode alignment"
+        );
+    }
+
+    // 2. Molden modes without symmetry labels must report "-" rather than fabricated "A"
+    let v_om = Vibrations::from_file(Path::new("tests/molcas-molpro/2b1.freq.molden")).unwrap();
+    assert!(
+        v_om.modes.iter().all(|m| m.symmetry == "-"),
+        "Molden vibrations without symmetry labels must use '-' placeholder, got {:?}",
+        v_om.modes[0].symmetry
+    );
+}

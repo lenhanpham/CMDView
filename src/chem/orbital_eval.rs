@@ -427,7 +427,7 @@ pub(crate) fn eval_density_from_orbitals_on_grid(
     label: String,
     ctrl: Option<&EvalControl>,
 ) -> Option<ScalarGrid> {
-    if !spin_diff && wf.occ_kind == OrbitalOccupationKind::SpinDensity {
+    if !spin_diff && !wf.has_total_electron_orbitals() {
         return None;
     }
     let [nx, ny, nz] = spec.dims;

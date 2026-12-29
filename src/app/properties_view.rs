@@ -74,17 +74,36 @@ impl App {
             .as_deref()
             .or(self.mol.source_path.as_deref());
         let attached = self.props_win.attached_wf_path.as_deref();
-        let primary_props = primary.and_then(properties::from_file);
-        let attached_props = attached
-            .filter(|ap| Some(*ap) != primary)
-            .and_then(properties::from_file);
-        let used_primary = primary_props.is_some();
-        let mut props = primary_props.or(attached_props.clone()).unwrap_or_default();
         let has_distinct_attached =
             attached.is_some_and(|ap| Some(ap) != primary) && self.fields.wavefunction.is_some();
+        let primary_wf = if !has_distinct_attached {
+            self.fields.wavefunction.as_deref()
+        } else {
+            None
+        };
+        let primary_props = primary.and_then(|p| properties::from_file_with_wf(p, primary_wf));
+        let attached_props = attached
+            .filter(|ap| Some(*ap) != primary)
+            .and_then(|p| properties::from_file_with_wf(p, self.fields.wavefunction.as_deref()));
+        let used_primary = primary_props.is_some();
+        let mut props = primary_props.or(attached_props.clone()).unwrap_or_default();
         let replace_wf_metadata = used_primary && has_distinct_attached;
+        let origin = self.mol.origin;
+        let file_atoms: Vec<crate::chem::Atom> = self
+            .mol
+            .atoms
+            .iter()
+            .map(|a| crate::chem::Atom {
+                s: a.s.clone(),
+                p: [
+                    a.p[0] + origin[0],
+                    a.p[1] + origin[1],
+                    a.p[2] + origin[2],
+                ],
+            })
+            .collect();
         props.enrich_from_molecule_and_wavefunction_ex(
-            &self.mol.atoms,
+            &file_atoms,
             self.fields.wavefunction.as_deref(),
             self.props_win.wf_format_id.as_deref(),
             replace_wf_metadata,

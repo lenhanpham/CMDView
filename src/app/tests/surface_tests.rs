@@ -3678,3 +3678,125 @@ fn comment5_unso_with_single_potential_cube_allows_clearing_map_button() {
         "Map click must reset surface mapping back to None"
     );
 }
+
+#[test]
+fn comment6_empty_mo_esp_guard_signed_molden_spindensity_attached_vibs_and_wf_reuse() {
+    use crate::app::fields::DensityOption;
+    use crate::chem::basis::OrbitalOccupationKind;
+    use crate::io::volumetric::molden::parse_molden_str;
+    use std::path::Path;
+
+    let tmp = std::env::temp_dir().join(format!("cmdview_c6_surf_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. [Atoms] + [GTO] without [MO]: must NOT enable total density or wavefunction ESP
+    let atoms_gto_only = "\
+[Molden Format]
+[Atoms] Angs
+H 1 1 0.0 0.0 0.0
+H 2 1 0.0 0.0 0.74
+[GTO]
+1 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+2 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+";
+    let wf_no_mo = parse_molden_str(atoms_gto_only).expect("parse basis-only Molden");
+    assert!(wf_no_mo.orbitals.is_empty());
+    assert!(
+        !wf_no_mo.has_total_electron_density(),
+        "basis-only Molden without occupied [MO]s must not claim total electron density"
+    );
+    assert!(wf_no_mo.total_density_lower_tri().is_none());
+    let mut app = App::new();
+    app.mol.atoms = wf_no_mo.atoms.clone();
+    app.fields.set_wavefunction(wf_no_mo);
+    assert!(!app.fields.can_compute_wavefunction_esp());
+    assert!(app.fields.density_options().is_empty());
+    assert!(!app.fields.request_density(DensityOption::TotalOrbital, false, app.mol.origin));
+
+    // 2. Signed Molden occupations (e.g. UNSO exported to Molden) must classify as SpinDensity
+    let signed_molden = "\
+[Molden Format]
+[Atoms] Angs
+H 1 1 0.0 0.0 0.0
+H 2 1 0.0 0.0 3.0
+[GTO]
+1 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+2 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+[MO]
+Sym= 1a
+Ene= -0.5000
+Spin= Alpha
+Occup= 1.250000
+ 1 1.0000000
+ 2 0.0000000
+Sym= 2a
+Ene= -0.2000
+Spin= Alpha
+Occup= -0.350000
+ 1 0.0000000
+ 2 1.0000000
+";
+    let wf_signed = parse_molden_str(signed_molden).expect("parse signed-occupation Molden");
+    assert_eq!(wf_signed.occ_kind, OrbitalOccupationKind::SpinDensity);
+    assert_eq!((wf_signed.n_alpha, wf_signed.n_beta), (0, 0));
+    assert!(!wf_signed.has_total_electron_density());
+    assert!(wf_signed.has_spin_density());
+
+    // 3. Attaching a Molden file with [FREQ] onto a matching .xyz must enable and load Vibrations
+    let h2co_xyz = tmp.join("h2co.xyz");
+    std::fs::write(
+        &h2co_xyz,
+        "4\nh2co\nC 0.0000000000 0.0000000000 -0.6083502449\nO 0.0000000000 0.0000000000 0.5737175020\nH 0.9324833891 0.0000000000 -1.1952051307\nH -0.9324833891 0.0000000000 -1.1952051307\n",
+    )
+    .unwrap();
+    let mut app_vib = App::new();
+    app_vib.open(&h2co_xyz);
+    assert!(!app_vib.ensure_analyse_availability().1);
+    app_vib.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
+    assert_eq!(
+        app_vib.props_win.attached_wf_path.as_deref(),
+        Some(Path::new("tests/molcas-molpro/h2co_freq.molden"))
+    );
+    assert!(
+        app_vib.ensure_analyse_availability().1,
+        "Analyse -> Vibrational Frequencies must check attached Molden fallback"
+    );
+    app_vib.toggle_vibrations();
+    assert!(app_vib.vib_win.want);
+    assert_eq!(app_vib.vib.vibrations.as_ref().unwrap().modes.len(), 6);
+
+    // 4. Opening Properties must reuse already-loaded self.fields.wavefunction without reparsing [GTO]/[MO] from disk
+    let reuse_molden = tmp.join("reuse_wf.molden");
+    std::fs::copy("tests/molcas-molpro/h2co_can.molden", &reuse_molden).unwrap();
+    let mut app_reuse = App::new();
+    app_reuse.open(&reuse_molden);
+    assert_eq!(app_reuse.fields.wavefunction.as_ref().unwrap().nbf, 40);
+    // Replace disk file with a 1-BF Molden stub before opening Properties:
+    // if Properties reuses self.fields.wavefunction, n_basis remains 40 instead of reparsing 1 BF from disk!
+    std::fs::write(
+        &reuse_molden,
+        "[Molden Format]\n[Molpro variables]\n_PROGRAM=RHF-SCF\n_ENERGY=-113.87554428\n[Atoms] Angs\nC 1 6 0.0 0.0 -0.62\n[GTO]\n1 0\ns 1 1.0\n1.0 1.0\n\n[MO]\nSym= 1a\nEne= -0.5\nSpin= Alpha\nOccup= 2.0\n1 1.0\n",
+    )
+    .unwrap();
+    app_reuse.toggle_properties_window();
+    assert_eq!(
+        app_reuse.props_win.data.as_ref().unwrap().n_basis,
+        Some(40),
+        "Properties must reuse loaded self.fields.wavefunction rather than reparsing Molden basis from disk"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

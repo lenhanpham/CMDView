@@ -217,16 +217,34 @@ impl Wavefunction {
         })
     }
 
+    /// Whether at least one occupied orbital with full AO coefficient length is present.
+    pub(crate) fn has_usable_occupied_orbitals(&self) -> bool {
+        self.nbf > 0
+            && self
+                .orbitals
+                .iter()
+                .any(|o| o.occ.abs() > 1e-10 && o.coefs.len() == self.nbf)
+    }
+
+    /// Whether usable total-electron occupied orbitals exist for density/ESP reconstruction.
+    pub(crate) fn has_total_electron_orbitals(&self) -> bool {
+        self.occ_kind == OrbitalOccupationKind::TotalElectron
+            && self.nbf > 0
+            && self
+                .orbitals
+                .iter()
+                .any(|o| o.occ > 1e-10 && o.coefs.len() == self.nbf)
+    }
+
     /// Whether a total electron density is available (either an explicit non-spin density matrix
-    /// or standard total-electron orbital occupations).
+    /// or usable total-electron occupied orbitals).
     pub(crate) fn has_total_electron_density(&self) -> bool {
-        self.densities.iter().any(|d| !d.is_spin)
-            || self.occ_kind == OrbitalOccupationKind::TotalElectron
+        self.densities.iter().any(|d| !d.is_spin) || self.has_total_electron_orbitals()
     }
 
     /// Build or retrieve the Total SCF (or total occupied orbital) density matrix in lower-triangular form.
-    /// Returns `None` when the wavefunction carries spin-density weights only (`.unso`) without a separate
-    /// total electron density matrix.
+    /// Returns `None` when the wavefunction lacks an explicit total density matrix and has no usable
+    /// total-electron occupied orbitals (e.g., `.unso` spin-only weights or basis-only Molden files).
     pub(crate) fn total_density_lower_tri(&self) -> Option<Vec<f64>> {
         if let Some(dm) = self
             .densities
@@ -238,7 +256,7 @@ impl Wavefunction {
         if let Some(dm) = self.densities.iter().find(|d| !d.is_spin) {
             return Some(dm.lower_tri.clone());
         }
-        (self.occ_kind == OrbitalOccupationKind::TotalElectron)
+        self.has_total_electron_orbitals()
             .then(|| self.density_from_orbitals(false))
     }
 
@@ -280,10 +298,11 @@ impl Wavefunction {
 
     /// Whether spin density is meaningful (UNSO spin orbitals, unrestricted, or explicit spin density matrix).
     pub(crate) fn has_spin_density(&self) -> bool {
-        self.occ_kind == OrbitalOccupationKind::SpinDensity
-            || self.unrestricted
-            || self.n_alpha != self.n_beta
-            || self.densities.iter().any(|d| d.is_spin)
+        let has_coefs = self.nbf > 0 && self.orbitals.iter().any(|o| o.coefs.len() == self.nbf);
+        self.densities.iter().any(|d| d.is_spin)
+            || (self.occ_kind == OrbitalOccupationKind::SpinDensity && has_coefs)
+            || (self.has_usable_occupied_orbitals()
+                && (self.unrestricted || self.n_alpha != self.n_beta))
     }
 }
 

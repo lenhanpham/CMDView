@@ -1169,15 +1169,13 @@ fn parse_molden_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
 
         match sec {
             Sec::Freq => {
-                if let Some(tok) = trimmed.split_whitespace().next()
-                    && let Some(v) = parse_f64(tok)
-                {
-                    let f = v as f32;
-                    if !f.is_finite() {
-                        return None;
-                    }
-                    freqs.push(f);
+                let tok = trimmed.split_whitespace().next()?;
+                let v = parse_f64(tok)?;
+                let f = v as f32;
+                if !f.is_finite() {
+                    return None;
                 }
+                freqs.push(f);
             }
             Sec::Int => {
                 let w: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1279,7 +1277,7 @@ fn parse_molden_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
         modes.push(VibMode {
             index: modes.len() + 1,
             freq_cm1: freq,
-            symmetry: "A".into(),
+            symmetry: "-".into(),
             ir_intensity,
             raman_activity,
             disp,
