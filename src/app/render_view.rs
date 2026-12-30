@@ -2,14 +2,15 @@
 //! Follows CMDView UI design rules: `SubWindow`, `ToolbarButton`, `TooltipSpec`, disabled states, keyboard focus.
 
 use super::{App, MaterialScope, RenderDrag, RenderTab};
-use crate::app::settings::RendererPreference;
+use crate::app::settings::{self, ComputePreference, RendererPreference};
+use crate::chem::screening::ScreeningAccuracy;
 use crate::render::camera::Projection;
 use crate::render::material::{BackgroundStyle, LightPreset, MaterialPreset, QualityPreset, RenderSettings};
 use crate::render::Canvas;
 use crate::ui::{
     layout::Rect,
     px, rect,
-    widgets::{ToolbarButton, TooltipSpec},
+    widgets::{wrap_text_ui, ToolbarButton, TooltipSpec},
 };
 
 /// Logical action associated with a clickable button in the `Render` subwindow.
@@ -20,6 +21,11 @@ pub(crate) enum RenderAction {
     SetQuality(QualityPreset),
     SaveDefaults,
     ResetDefaults,
+    SetCompute(ComputePreference),
+    StepCpuThreads(i16),
+    SetCpuThreadsAuto,
+    SetScreening(ScreeningAccuracy),
+    ResetGpuCompute,
     SetMatScope(MaterialScope),
     ToggleAutoMetal,
     SetMaterial(MaterialPreset),
@@ -66,6 +72,47 @@ pub(crate) struct RenderLayout {
     pub(crate) controls: Vec<RenderControl>,
     pub(crate) sliders: Vec<RenderSlider>,
     pub(crate) content_y: i32,
+}
+
+struct ComputeSectionGeometry {
+    div_y: i32,
+    section_heading_y: i32,
+    status_card_rect: Rect,
+    device_heading_y: i32,
+    device_btn_y: i32,
+    threads_heading_y: i32,
+    threads_row_y: i32,
+    readout_rect: Rect,
+    screening_heading_y: i32,
+    screening_btn_y: i32,
+    reset_btn_y: i32,
+}
+
+fn compute_section_geometry(
+    pad: i32,
+    avail_w: i32,
+    gap: i32,
+    bh: i32,
+    content_y: i32,
+    scale: f32,
+) -> ComputeSectionGeometry {
+    let bw_step = px(44, scale);
+    let bw_auto = px(76, scale);
+    let readout_w = (avail_w - bw_step * 2 - bw_auto - gap * 3).max(px(80, scale));
+    let threads_row_y = content_y + px(366, scale);
+    ComputeSectionGeometry {
+        div_y: content_y + px(224, scale),
+        section_heading_y: content_y + px(230, scale),
+        status_card_rect: (pad, content_y + px(248, scale), avail_w, px(44, scale)),
+        device_heading_y: content_y + px(300, scale),
+        device_btn_y: content_y + px(318, scale),
+        threads_heading_y: content_y + px(348, scale),
+        threads_row_y,
+        readout_rect: (pad + bw_step + gap, threads_row_y, readout_w, bh),
+        screening_heading_y: content_y + px(396, scale),
+        screening_btn_y: content_y + px(414, scale),
+        reset_btn_y: content_y + px(448, scale),
+    }
 }
 
 const BG_PRESETS: [(&str, BackgroundStyle, &str); 6] = [
@@ -210,7 +257,7 @@ impl App {
                     tooltip: TooltipSpec {
                         title: "Save settings",
                         shortcut: "",
-                        desc: "Persist renderer, quality, lighting, materials, and background to settings.ini.",
+                        desc: "Persist renderer, compute, quality, lighting, materials, and background to settings.ini.",
                     },
                     action: RenderAction::SaveDefaults,
                 });
@@ -225,6 +272,98 @@ impl App {
                         desc: "Restore default Headlight lighting, Plastic material, and white background.",
                     },
                     action: RenderAction::ResetDefaults,
+                });
+
+                // Compute section
+                let cs = compute_section_geometry(pad, avail_w, gap, bh, content_y, scale);
+                let compute_modes: [(ComputePreference, &str, bool); 3] = [
+                    (ComputePreference::Auto, "Auto", true),
+                    (ComputePreference::Gpu, "GPU", gpu_compiled),
+                    (ComputePreference::Cpu, "CPU", true),
+                ];
+                let compute_tip = || TooltipSpec {
+                    title: "Compute device",
+                    shortcut: "",
+                    desc: "Where surface fields (ESP, densities, orbitals) are calculated. Auto uses a hardware GPU when available.",
+                };
+                for (i, &(pref, label, enabled)) in compute_modes.iter().enumerate() {
+                    controls.push(RenderControl {
+                        rect: (pad + i as i32 * (bw3 + gap), cs.device_btn_y, bw3, bh),
+                        label,
+                        active: self.compute_pref == pref,
+                        enabled,
+                        tooltip: compute_tip(),
+                        action: RenderAction::SetCompute(pref),
+                    });
+                }
+
+                let avail_threads = settings::available_cpu_threads().clamp(1, u16::MAX as usize) as u16;
+                let bw_step = px(44, scale);
+                let bw_auto = px(76, scale);
+                let threads_tip = || TooltipSpec {
+                    title: "CPU threads",
+                    shortcut: "",
+                    desc: "Maximum CPU threads used when calculating on the CPU. Auto keeps one core free for the interface.",
+                };
+                controls.push(RenderControl {
+                    rect: (pad, cs.threads_row_y, bw_step, bh),
+                    label: "-",
+                    active: false,
+                    enabled: self.settings.cpu_threads > 0,
+                    tooltip: threads_tip(),
+                    action: RenderAction::StepCpuThreads(-1),
+                });
+                let plus_x = cs.readout_rect.0 + cs.readout_rect.2 + gap;
+                controls.push(RenderControl {
+                    rect: (plus_x, cs.threads_row_y, bw_step, bh),
+                    label: "+",
+                    active: false,
+                    enabled: self.settings.cpu_threads < avail_threads,
+                    tooltip: threads_tip(),
+                    action: RenderAction::StepCpuThreads(1),
+                });
+                controls.push(RenderControl {
+                    rect: (plus_x + bw_step + gap, cs.threads_row_y, bw_auto, bh),
+                    label: "Auto",
+                    active: self.settings.cpu_threads == 0,
+                    enabled: true,
+                    tooltip: threads_tip(),
+                    action: RenderAction::SetCpuThreadsAuto,
+                });
+
+                let screening_modes: [(ScreeningAccuracy, &str); 3] = [
+                    (ScreeningAccuracy::Exact, "Exact"),
+                    (ScreeningAccuracy::Standard, "Standard"),
+                    (ScreeningAccuracy::Fast, "Fast"),
+                ];
+                let screening_tip = || TooltipSpec {
+                    title: "Screening accuracy",
+                    shortcut: "",
+                    desc: "Controls how aggressively negligible contributions are skipped. Exact skips only exact zeros; Fast is quickest within the validation tolerance.",
+                };
+                for (i, &(acc, label)) in screening_modes.iter().enumerate() {
+                    controls.push(RenderControl {
+                        rect: (pad + i as i32 * (bw3 + gap), cs.screening_btn_y, bw3, bh),
+                        label,
+                        active: self.settings.screening == acc,
+                        enabled: true,
+                        tooltip: screening_tip(),
+                        action: RenderAction::SetScreening(acc),
+                    });
+                }
+
+                let lock_exists = self.compute_lock_exists();
+                controls.push(RenderControl {
+                    rect: (pad, cs.reset_btn_y, avail_w, bh),
+                    label: "Reset GPU compute",
+                    active: false,
+                    enabled: lock_exists,
+                    tooltip: TooltipSpec {
+                        title: "Reset GPU compute",
+                        shortcut: "",
+                        desc: "Clears the record of a previous GPU compute crash so the GPU is tried again.",
+                    },
+                    action: RenderAction::ResetGpuCompute,
                 });
             }
 
@@ -801,6 +940,53 @@ impl App {
                 self.reset_gpu_refinement();
                 self.message = "Restored default render settings".into();
             }
+            RenderAction::SetCompute(pref) => {
+                self.compute_pref = pref;
+                self.settings.compute = pref;
+                self.persist_settings();
+                self.refresh_compute_source();
+                self.message = format!("Compute device: {}", pref.as_str().to_ascii_uppercase());
+            }
+            RenderAction::StepCpuThreads(delta) => {
+                let avail = settings::available_cpu_threads().clamp(1, u16::MAX as usize) as u16;
+                let cur = self.settings.cpu_threads;
+                let next = if delta > 0 {
+                    if cur >= avail {
+                        cur
+                    } else {
+                        cur.saturating_add(1).min(avail)
+                    }
+                } else {
+                    cur.min(avail).saturating_sub(1)
+                };
+                if next != cur {
+                    self.settings.cpu_threads = next;
+                    self.persist_settings();
+                    self.refresh_compute_source();
+                    let resolved = settings::resolve_cpu_threads(next, avail as usize);
+                    self.message = if next == 0 {
+                        format!("CPU threads: Auto ({resolved})")
+                    } else {
+                        format!("CPU threads: {next}")
+                    };
+                }
+            }
+            RenderAction::SetCpuThreadsAuto => {
+                self.settings.cpu_threads = 0;
+                self.persist_settings();
+                self.refresh_compute_source();
+                let resolved = settings::resolve_cpu_threads(0, settings::available_cpu_threads());
+                self.message = format!("CPU threads: Auto ({resolved})");
+            }
+            RenderAction::SetScreening(acc) => {
+                self.settings.screening = acc;
+                self.persist_settings();
+                self.refresh_compute_source();
+                self.message = format!("Screening accuracy: {}", acc.as_str());
+            }
+            RenderAction::ResetGpuCompute => {
+                self.reset_gpu_compute_action();
+            }
             RenderAction::SetMatScope(sc) => {
                 self.render_win.mat_scope = sc;
             }
@@ -960,14 +1146,59 @@ impl App {
         }
     }
 
+    pub(crate) fn compute_lock_exists(&self) -> bool {
+        #[cfg(test)]
+        if let Some(p) = &self.test_compute_marker_path {
+            return p.exists();
+        }
+        #[cfg(not(test))]
+        if settings::has_compute_marker() {
+            return true;
+        }
+        self.compute_crash_locked
+    }
+
+    fn persist_settings(&self) {
+        #[cfg(test)]
+        if let Some(p) = &self.test_settings_path {
+            let _ = self.settings.save_to(p);
+        }
+        #[cfg(not(test))]
+        self.settings.save();
+    }
+
+    fn reset_gpu_compute_action(&mut self) {
+        #[cfg(test)]
+        let res = settings::reset_gpu_compute_at(self.test_compute_marker_path.as_deref());
+        #[cfg(not(test))]
+        let res = settings::reset_gpu_compute();
+        match res {
+            Ok(()) => {
+                self.compute_crash_locked = false;
+                #[cfg(feature = "gpu")]
+                {
+                    self.compute_headless_disabled = false;
+                }
+                self.persist_settings();
+                self.refresh_compute_source();
+                self.message = "GPU compute crash lock cleared".into();
+            }
+            Err(err) => {
+                self.compute_crash_locked = true;
+                self.message = err;
+            }
+        }
+    }
+
     pub(crate) fn save_current_settings(&mut self) {
         self.settings.renderer = self.renderer_pref;
+        self.settings.compute = self.compute_pref;
         self.settings.quality = self.render_settings.quality;
         self.settings.light_preset = self.render_settings.light_preset;
         self.settings.atom_material = self.render_settings.atom_material;
         self.settings.bond_material = self.render_settings.bond_material;
         self.settings.background_rgb = self.render_settings.background.primary_rgb();
-        self.settings.save();
+        self.persist_settings();
         self.message = "Saved render defaults to settings.ini".into();
     }
 
@@ -1043,6 +1274,70 @@ impl App {
                 heading(canvas, pad, layout.content_y + px(66, scale), "Renderer Backend");
                 heading(canvas, pad, layout.content_y + px(118, scale), "Real-Time Quality Tier (Shortcut: Q)");
                 heading(canvas, pad, layout.content_y + px(174, scale), "Preferences");
+
+                let gap = px(6, scale);
+                let bh = px(22, scale);
+                let cs = compute_section_geometry(pad, avail_w, gap, bh, layout.content_y, scale);
+                for x in pad..(w - pad) {
+                    canvas.set(x, cs.div_y, 0xe2e8f0);
+                }
+                heading(canvas, pad, cs.section_heading_y, "Compute");
+
+                let (sx, sy, sw, sh) = cs.status_card_rect;
+                canvas.rounded_rect(sx, sy, sw, sh, 6.0 * scale, 0xffffff, 0xcbd5e1, 1.0);
+                let compute_status = self.fields.compute.status_text();
+                let status_col = if self.compute_lock_exists() {
+                    0xb45309
+                } else {
+                    0x0f172a
+                };
+                let font_px = 11.5 * scale;
+                let lines = wrap_text_ui(&compute_status, sw - px(20, scale), font_px, false);
+                if lines.len() <= 1 {
+                    let line = lines.first().map(String::as_str).unwrap_or("");
+                    canvas.text_ui(sx + px(10, scale), sy + sh / 2, line, status_col, font_px, false, 1.0);
+                } else {
+                    canvas.text_ui(sx + px(10, scale), sy + px(15, scale), &lines[0], status_col, font_px, false, 1.0);
+                    let second = if lines.len() == 2 {
+                        lines[1].clone()
+                    } else {
+                        lines[1..].join(" ")
+                    };
+                    canvas.text_ui(sx + px(10, scale), sy + px(30, scale), &second, status_col, font_px, false, 1.0);
+                }
+
+                heading(canvas, pad, cs.device_heading_y, "Compute Device");
+                heading(canvas, pad, cs.threads_heading_y, "CPU Threads");
+
+                let (rx, ry, rw, rh) = cs.readout_rect;
+                canvas.rounded_rect(rx, ry, rw, rh, 4.0 * scale, 0xffffff, 0xcbd5e1, 1.0);
+                let avail_threads = settings::available_cpu_threads();
+                let resolved_threads = settings::resolve_cpu_threads(self.settings.cpu_threads, avail_threads);
+                let thread_label = if self.settings.cpu_threads == 0 {
+                    if resolved_threads == 1 {
+                        "Auto (1 thread)".to_string()
+                    } else {
+                        format!("Auto ({resolved_threads} threads)")
+                    }
+                } else if self.settings.cpu_threads as usize > avail_threads {
+                    format!("{} (capped to {})", self.settings.cpu_threads, resolved_threads)
+                } else if self.settings.cpu_threads == 1 {
+                    "1 thread".to_string()
+                } else {
+                    format!("{} threads", self.settings.cpu_threads)
+                };
+                let tw = Canvas::measure_text_ui(&thread_label, 11.5 * scale, true);
+                canvas.text_ui(
+                    rx + (rw - tw) / 2,
+                    ry + rh / 2,
+                    &thread_label,
+                    0x1f2937,
+                    11.5 * scale,
+                    true,
+                    1.0,
+                );
+
+                heading(canvas, pad, cs.screening_heading_y, "Screening Accuracy");
             }
             RenderTab::Materials => {
                 heading(canvas, pad, layout.content_y + px(4, scale), "Apply Material To");

@@ -30,46 +30,82 @@ const CORNER_OFFSETS: [[f64; 3]; 8] = [
     [1.0, 1.0, 1.0],
 ];
 
+type SlabVertex = (usize, [f32; 3], [f32; 3]);
+
 /// Extract positive and/or negative isosurface lobes according to `lobe_mode`.
+#[cfg(test)]
 pub(crate) fn extract_surface_meshes(
     grid: &ScalarGrid,
     iso: f32,
     lobe_mode: LobeMode,
     mol_origin_ang: [f32; 3],
 ) -> Vec<SurfaceMesh> {
+    extract_surface_meshes_cancelable(grid, iso, lobe_mode, mol_origin_ang, &|| false)
+        .unwrap_or_default()
+}
+
+/// Extract positive and/or negative isosurface lobes, checking `is_cancelled` between extraction
+/// passes, between lobes, and across x-slabs so superseded builds exit promptly.
+pub(crate) fn extract_surface_meshes_cancelable(
+    grid: &ScalarGrid,
+    iso: f32,
+    lobe_mode: LobeMode,
+    mol_origin_ang: [f32; 3],
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<SurfaceMesh>> {
     let iso = iso.abs().max(1e-7);
     let mut out = Vec::with_capacity(2);
     if matches!(lobe_mode, LobeMode::Both | LobeMode::PositiveOnly) && grid.max_val >= iso {
-        let m = extract_lobe(grid, iso, 1, mol_origin_ang);
+        if is_cancelled() {
+            return None;
+        }
+        let m = extract_lobe_cancelable(grid, iso, 1, mol_origin_ang, is_cancelled)?;
         if !m.is_empty() {
             out.push(m);
         }
     }
     if matches!(lobe_mode, LobeMode::Both | LobeMode::NegativeOnly) && grid.min_val <= -iso {
-        let m = extract_lobe(grid, iso, -1, mol_origin_ang);
+        if is_cancelled() {
+            return None;
+        }
+        let m = extract_lobe_cancelable(grid, iso, -1, mol_origin_ang, is_cancelled)?;
         if !m.is_empty() {
             out.push(m);
         }
     }
-    out
+    Some(out)
 }
 
 /// Extract a single isosurface lobe using dual Surface Nets:
 /// `sign = +1` extracts `f >= +iso`, `sign = -1` extracts `f <= -iso`.
 /// For `grid.periodic == true`, pads by one periodic cell along each positive axis so
 /// every crossing edge on the 3-torus is emitted exactly once with zero boundary seam.
+#[allow(dead_code)]
 pub(crate) fn extract_lobe(
     grid: &ScalarGrid,
     iso: f32,
     sign: i8,
     mol_origin_ang: [f32; 3],
 ) -> SurfaceMesh {
+    extract_lobe_cancelable(grid, iso, sign, mol_origin_ang, &|| false).unwrap_or_default()
+}
+
+fn extract_lobe_cancelable(
+    grid: &ScalarGrid,
+    iso: f32,
+    sign: i8,
+    mol_origin_ang: [f32; 3],
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<SurfaceMesh> {
+    if is_cancelled() {
+        return None;
+    }
     let [nx, ny, nz] = grid.dims;
     if nx < 2 || ny < 2 || nz < 2 {
-        return SurfaceMesh {
+        return Some(SurfaceMesh {
             sign,
             ..SurfaceMesh::default()
-        };
+        });
     }
     let periodic = grid.periodic;
     let cx = if periodic { nx + 1 } else { nx - 1 };
@@ -107,8 +143,8 @@ pub(crate) fn extract_lobe(
         1
     };
 
-    let slab_results: Vec<Vec<(usize, [f32; 3], [f32; 3])>> = if n_threads <= 1 {
-        vec![extract_vertices_slab(
+    let slab_results: Option<Vec<Vec<SlabVertex>>> = if n_threads <= 1 {
+        extract_vertices_slab(
             grid,
             0..cx,
             [cy, cz],
@@ -116,7 +152,9 @@ pub(crate) fn extract_lobe(
             sign_f,
             &inv_t,
             origin_ang,
-        )]
+            is_cancelled,
+        )
+        .map(|s| vec![s])
     } else {
         let chunk = cx.div_ceil(n_threads);
         std::thread::scope(|s| {
@@ -128,22 +166,37 @@ pub(crate) fn extract_lobe(
                     continue;
                 }
                 handles.push(s.spawn(move || {
-                    extract_vertices_slab(grid, i0..i1, [cy, cz], iso, sign_f, &inv_t, origin_ang)
+                    extract_vertices_slab(
+                        grid,
+                        i0..i1,
+                        [cy, cz],
+                        iso,
+                        sign_f,
+                        &inv_t,
+                        origin_ang,
+                        is_cancelled,
+                    )
                 }));
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
+            let mut collected = Vec::with_capacity(handles.len());
+            for h in handles {
+                collected.push(h.join().ok()??);
+            }
+            Some(collected)
         })
     };
 
+    let slab_results = slab_results?;
+    if is_cancelled() {
+        return None;
+    }
+
     let total_verts: usize = slab_results.iter().map(Vec::len).sum();
     if total_verts == 0 {
-        return SurfaceMesh {
+        return Some(SurfaceMesh {
             sign,
             ..SurfaceMesh::default()
-        };
+        });
     }
 
     let mut cell_to_vert = vec![u32::MAX; cx * cy * cz];
@@ -196,6 +249,9 @@ pub(crate) fn extract_lobe(
 
     // X-edges: (i, j, k) -> (i+1, j, k)
     for i in 0..x_edge_i_end {
+        if is_cancelled() {
+            return None;
+        }
         for j in 1..cy {
             for k in 1..cz {
                 let c2 = cell_to_vert[cell_idx(i, j, k)];
@@ -220,6 +276,9 @@ pub(crate) fn extract_lobe(
 
     // Y-edges: (i, j, k) -> (i, j+1, k)
     for i in 1..cx {
+        if is_cancelled() {
+            return None;
+        }
         for j in 0..y_edge_j_end {
             for k in 1..cz {
                 let c2 = cell_to_vert[cell_idx(i, j, k)];
@@ -244,6 +303,9 @@ pub(crate) fn extract_lobe(
 
     // Z-edges: (i, j, k) -> (i, j, k+1)
     for i in 1..cx {
+        if is_cancelled() {
+            return None;
+        }
         for j in 1..cy {
             for k in 0..z_edge_k_end {
                 let c2 = cell_to_vert[cell_idx(i, j, k)];
@@ -268,15 +330,16 @@ pub(crate) fn extract_lobe(
 
     fix_zero_normals(&pos, &mut nrm, &tri);
 
-    SurfaceMesh {
+    Some(SurfaceMesh {
         pos,
         nrm,
         val: Vec::new(),
         tri,
         sign,
-    }
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_vertices_slab(
     grid: &ScalarGrid,
     i_range: std::ops::Range<usize>,
@@ -285,7 +348,8 @@ fn extract_vertices_slab(
     sign_f: f32,
     inv_t: &[[f64; 3]; 3],
     origin_ang: [f64; 3],
-) -> Vec<(usize, [f32; 3], [f32; 3])> {
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<SlabVertex>> {
     let [nx, ny, nz] = grid.dims;
     let periodic = grid.periodic;
     let mut out = Vec::new();
@@ -301,6 +365,9 @@ fn extract_vertices_slab(
     };
 
     for i in i_range {
+        if is_cancelled() {
+            return None;
+        }
         for j in 0..cy {
             for k in 0..cz {
                 let vals = [
@@ -380,7 +447,7 @@ fn extract_vertices_slab(
             }
         }
     }
-    out
+    Some(out)
 }
 
 fn fix_zero_normals(pos: &[[f32; 3]], nrm: &mut [[f32; 3]], tri: &[[u32; 3]]) {

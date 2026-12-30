@@ -25,12 +25,15 @@ impl SurfaceMesh {
 pub(crate) struct Surface {
     #[allow(dead_code)]
     pub(crate) id: usize,
+    pub(crate) build_gen: u64,
     pub(crate) field_idx: usize,
     pub(crate) iso: f32,
     pub(crate) meshes: Vec<SurfaceMesh>,
     pub(crate) mapped_field: Option<usize>,
     /// True when vertex values were computed directly from the loaded wavefunction's ESP.
     pub(crate) mapped_computed_esp: bool,
+    /// True when previously computed vertex ESP was cleared by a rebuild while no compute device was ready.
+    pub(crate) esp_stale: bool,
     pub(crate) appearance: Appearance,
     pub(crate) visible: bool,
 }

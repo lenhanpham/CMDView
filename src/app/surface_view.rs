@@ -15,7 +15,8 @@ use crate::surface::{
 use crate::ui::layout::{px, Rect};
 use crate::ui::rect;
 use crate::ui::widgets::{
-    draw_button_state, draw_progress, draw_slider, draw_swatch, ToolbarButton, TooltipSpec,
+    draw_button_ex, draw_button_state, draw_progress, draw_slider, draw_swatch, ToolbarButton,
+    TooltipSpec,
 };
 use crate::ui::{ScrollbarGeometry, TextInput, VerticalScrollbar};
 use std::time::Instant;
@@ -87,6 +88,7 @@ pub(crate) struct SurfaceLayout {
     pub(crate) map_max_r: Rect,
     pub(crate) map_auto_r: Rect,
     pub(crate) unit_r: [Rect; 3],
+    pub(crate) recompute_esp_r: Rect,
 
     pub(crate) strip_r: Rect,
     pub(crate) job_cancel_r: Rect,
@@ -332,6 +334,8 @@ impl App {
         for i in 0..3 {
             unit_r[i] = (cx + i as i32 * (u_w + px(6, scale)), y, u_w, bh);
         }
+        y += bh + px(6, scale);
+        let recompute_esp_r = (cx, y, px(126, scale), bh);
 
         SurfaceLayout {
             tab_orb_r,
@@ -390,13 +394,19 @@ impl App {
             map_max_r,
             map_auto_r,
             unit_r,
+            recompute_esp_r,
             strip_r,
             job_cancel_r,
             job_bar_r,
         }
     }
 
-    pub(crate) fn surface_toolbar_buttons(&self, lay: &SurfaceLayout) -> [ToolbarButton<'static>; 10] {
+    pub(crate) fn show_recompute_esp_button(&self) -> bool {
+        self.fields.can_compute_wavefunction_esp()
+            && self.fields.active_surface().is_some_and(|s| s.esp_stale)
+    }
+
+    pub(crate) fn surface_toolbar_buttons(&self, lay: &SurfaceLayout) -> Vec<ToolbarButton<'static>> {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
         let has_exportable_field = self
@@ -405,7 +415,7 @@ impl App {
             .and_then(|fi| self.fields.grids.get(fi))
             .is_some_and(|g| self.fields.is_grid_current(g));
         let has_surf = self.fields.selected_surface.is_some();
-        [
+        let mut btns = vec![
             ToolbarButton {
                 rect: lay.tab_orb_r,
                 label: "Orbitals",
@@ -546,10 +556,24 @@ impl App {
                     },
                 },
             },
-        ]
+        ];
+        if self.show_recompute_esp_button() {
+            btns.push(ToolbarButton {
+                rect: lay.recompute_esp_r,
+                label: "Recompute ESP",
+                active: false,
+                enabled: true,
+                tooltip: TooltipSpec {
+                    title: "Recompute ESP",
+                    shortcut: "",
+                    desc: "ESP colouring needs recomputing after the isovalue change.",
+                },
+            });
+        }
+        btns
     }
 
-    pub(crate) fn surface_toolbar_enabled_mask(&self) -> [bool; 10] {
+    pub(crate) fn surface_toolbar_enabled_mask(&self) -> Vec<bool> {
         let has_wf = self.fields.wavefunction.is_some();
         let has_field = self.fields.selected_field.is_some();
         let has_exportable_field = self
@@ -558,7 +582,7 @@ impl App {
             .and_then(|fi| self.fields.grids.get(fi))
             .is_some_and(|g| self.fields.is_grid_current(g));
         let has_surf = self.fields.selected_surface.is_some();
-        [
+        let mut mask = vec![
             has_wf,
             has_wf,
             true,
@@ -569,7 +593,11 @@ impl App {
             has_surf && !self.fields.iso_locked,
             has_surf,
             has_surf,
-        ]
+        ];
+        if self.show_recompute_esp_button() {
+            mask.push(true);
+        }
+        mask
     }
 
     pub(crate) fn trigger_surface_toolbar(&mut self, idx: usize) -> bool {
@@ -626,6 +654,7 @@ impl App {
                         }
                         if self.surf_win.drag == Some(SurfaceDrag::Iso) {
                             self.surf_win.drag = None;
+                            self.flush_pending_iso_rebuild();
                         }
                     }
                     self.message = if self.fields.iso_locked {
@@ -648,6 +677,18 @@ impl App {
             }
             8 => self.open_surface_color_picker(ColorTarget::SurfacePos),
             9 => self.open_surface_color_picker(ColorTarget::SurfaceNeg),
+            10 => {
+                if self.show_recompute_esp_button()
+                    && let Some(si) = self.fields.selected_surface
+                    && self.fields.request_computed_esp(si, false, self.mol.origin)
+                {
+                    self.surf_win.win.btn_focus = None;
+                    self.surf_win.win.tooltip.clear();
+                    self.message = "Recomputing ESP on surface...".into();
+                    return true;
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -750,7 +791,12 @@ impl App {
         self.paint_bottom_strip(canvas, &lay, m, scale);
 
         // Toolbar buttons (top bar + Iso Lock/Suggest + Color Wheel Pick buttons) painted over panel cards
-        self.surf_win.win.paint_toolbar(canvas, &btns, scale);
+        self.surf_win.win.paint_toolbar(canvas, &btns[..10], scale);
+        if let Some(btn) = btns.get(10) {
+            let hovered = self.surf_win.win.btn_hover == Some(10)
+                || self.surf_win.win.btn_focus == Some(10);
+            draw_button_ex(canvas, btn.rect, btn.label, btn.active, hovered, scale);
+        }
 
         // Live color chips inside the (+) and (-) color picker buttons
         let surf_opt = self.fields.active_surface();
@@ -1433,7 +1479,7 @@ impl App {
 
         // Cancel running job button
         if self.fields.active_job.is_some() && rect::contains(lay.job_cancel_r, pt) {
-            self.fields.cancel_job();
+            self.fields.cancel_user_job();
             self.message = "Cancelled surface computation".into();
             return true;
         }
@@ -1838,6 +1884,12 @@ impl App {
         false
     }
 
+    pub(crate) fn flush_pending_iso_rebuild(&mut self) {
+        if let Some(si) = self.fields.pending_iso_rebuild.take() {
+            self.fields.rebuild_surface(si, self.mol.origin);
+        }
+    }
+
     pub(crate) fn surface_mouse_up(&mut self) -> bool {
         let mut changed = false;
         if let Some((_, inp)) = &mut self.surf_win.active_input {
@@ -1845,9 +1897,7 @@ impl App {
         }
         if let Some(drag) = self.surf_win.drag.take() {
             if drag == SurfaceDrag::Iso {
-                if let Some(si) = self.fields.selected_surface {
-                    self.fields.rebuild_surface(si, self.mol.origin);
-                }
+                self.flush_pending_iso_rebuild();
             } else if drag == SurfaceDrag::ListScroll {
                 VerticalScrollbar::mouse_up(&mut self.surf_win.scrollbar);
             }
@@ -1969,10 +2019,14 @@ impl App {
                 let t = slider_t(lay.iso_slider_r);
                 let max_abs = self.fields.surfaces.get(si).and_then(|s| self.fields.grids.get(s.field_idx)).map_or(1.0, |g| g.max_abs());
                 let new_iso = slider_to_iso(t, max_abs);
-                if let Some(s) = self.fields.surfaces.get_mut(si) {
-                    s.iso = new_iso;
+                if self.uses_gpu_iso_preview() {
+                    self.fields.stage_iso_drag(si, new_iso);
+                } else {
+                    if let Some(s) = self.fields.surfaces.get_mut(si) {
+                        s.iso = new_iso;
+                    }
+                    self.fields.rebuild_surface(si, self.mol.origin);
                 }
-                self.fields.rebuild_surface(si, self.mol.origin);
             }
             SurfaceDrag::Opacity => {
                 let t = slider_t(lay.opacity_slider_r);
@@ -2079,6 +2133,9 @@ impl App {
         let Some(si) = self.fields.selected_surface else {
             return;
         };
+        if self.fields.is_auto_iso_pending(si) {
+            return;
+        }
         if let Some(s) = self.fields.surfaces.get_mut(si) {
             let max_abs = self.fields.grids.get(s.field_idx).map_or(10.0, |g| g.max_abs()).max(1e-3);
             s.iso = (s.iso * factor).clamp(1e-5, max_abs * 0.98);

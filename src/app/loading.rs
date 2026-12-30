@@ -86,6 +86,7 @@ impl App {
                         self.surf_win.active_input = None;
                         self.surf_win.drag = None;
                         self.fields.set_wavefunction(wf);
+                        self.refresh_compute_source();
                         self.view.analyse_avail = None;
                         self.props_win.attached_wf_path = Some(path.to_path_buf());
                         self.props_win.wf_format_id = Some(formats::format_id(path));
@@ -263,6 +264,7 @@ impl App {
                     let nbf = wf.nbf;
                     let homo = wf.alpha_homo_index();
                     self.fields.set_wavefunction(wf);
+                    self.refresh_compute_source();
                     self.surf_win.tab = super::SurfaceTab::Orbitals;
                     self.surf_win.selected_mo = homo;
                     let max_scroll = nmo.saturating_sub(self.surface_visible_list_rows());

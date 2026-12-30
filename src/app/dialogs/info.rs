@@ -14,6 +14,7 @@ impl App {
             "Developer: Le Nhan Pham".to_string(),
             "GitHub: github.com/lenhanpham/CMDView".to_string(),
             format!("Renderer: {}", self.renderer_status_line()),
+            format!("Compute: {}", self.fields.compute.status_text()),
         ];
         if let Some(p) = &self.mol.source_path {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");

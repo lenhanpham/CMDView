@@ -1,5 +1,7 @@
 //! Bộ kiểm thử cấp ứng dụng cho `App`.
 
+#[cfg(feature = "gpu")]
+mod compute_parity_tests;
 mod gpu_fallback_tests;
 mod interaction_tests;
 mod perf_golden_tests;

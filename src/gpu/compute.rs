@@ -3,11 +3,17 @@
 //! via `EvalControl`, and cross-checks a probe set against the CPU `f64` reference before returning.
 
 pub(crate) mod density;
+pub(crate) mod device;
 pub(crate) mod esp;
+pub(crate) mod esp_buffers;
+pub(crate) mod kernels;
 pub(crate) mod orbitals;
+pub(crate) mod stream;
+pub(crate) mod validate;
 
 use crate::chem::basis::{ShellConvention, Wavefunction};
 use crate::chem::orbital_eval::GridSpec;
+use crate::chem::screening::{angular_sum_max, f64_to_f32_up};
 use crate::gpu::bytes::PodBytes;
 
 #[repr(C)]
@@ -28,6 +34,8 @@ unsafe impl PodBytes for GridUniform {}
 pub(crate) struct GpuShell {
     pub(crate) center_cutoff: [f32; 4],
     pub(crate) meta: [u32; 4],
+    /// `[G_A, K(l, pure, conv), 0.0, 0.0]`
+    pub(crate) bound: [f32; 4],
 }
 
 unsafe impl PodBytes for GpuShell {}
@@ -69,6 +77,7 @@ pub(crate) fn pack_wavefunction_shells(wf: &Wavefunction) -> Result<(Vec<GpuShel
             ShellConvention::MoldenFlipFg => 2u32,
         };
         let packed_flags = (sh.l as u32 & 7) | (u32::from(sh.pure) << 3) | ((conv_code & 3) << 4);
+        let k_ang = f64_to_f32_up(angular_sum_max(sh.l as usize, sh.pure, sh.convention));
         gpu_shells.push(GpuShell {
             center_cutoff: [
                 sh.center[0] as f32,
@@ -77,6 +86,7 @@ pub(crate) fn pack_wavefunction_shells(wf: &Wavefunction) -> Result<(Vec<GpuShel
                 sh.cutoff_r2 as f32,
             ],
             meta: [prim_start, prim_count, bf_off, packed_flags],
+            bound: [0.0, k_ang, 0.0, 0.0],
         });
         bf_off += sh.nbf() as u32;
     }
@@ -85,6 +95,7 @@ pub(crate) fn pack_wavefunction_shells(wf: &Wavefunction) -> Result<(Vec<GpuShel
         gpu_shells.push(GpuShell {
             center_cutoff: [0.0; 4],
             meta: [0; 4],
+            bound: [0.0; 4],
         });
     }
     if gpu_prims.is_empty() {
@@ -138,31 +149,4 @@ pub(crate) fn create_storage_init(
         queue.write_buffer(&buf, 0, bytes);
     }
     Ok(buf)
-}
-
-pub(crate) fn readback_f32_buffer(
-    device: &wgpu::Device,
-    staging: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<f32>, String> {
-    let byte_len = (count * 4) as u64;
-    let slice = staging.slice(..byte_len);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    rx.recv()
-        .map_err(|e| format!("GPU compute readback channel failed: {e}"))?
-        .map_err(|e| format!("GPU compute buffer map failed: {e}"))?;
-    let mapped = slice
-        .get_mapped_range()
-        .map_err(|e| format!("GPU compute get_mapped_range failed: {e}"))?;
-    let mut out = Vec::with_capacity(count);
-    for chunk in mapped.chunks_exact(4) {
-        out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
-    }
-    drop(mapped);
-    staging.unmap();
-    Ok(out)
 }

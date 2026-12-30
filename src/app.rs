@@ -2,8 +2,9 @@
 
 mod camera_views;
 mod color_picker;
+pub(crate) mod compute_slot;
 pub(crate) mod dialogs;
-mod events;
+pub(crate) mod events;
 mod export_actions;
 pub(crate) mod fields;
 mod input;
@@ -16,6 +17,7 @@ mod render_view;
 mod scene;
 pub(crate) mod settings;
 mod spectra_view;
+pub(crate) mod surface_build;
 mod surface_view;
 mod trajectory_view;
 mod uvvis_view;
@@ -25,6 +27,7 @@ mod windows;
 mod tests;
 
 pub(crate) use dialogs::{PendingTraj, SaveWarnPrompt, TrajPrompt};
+pub(crate) use events::{UserEvent, Waker};
 pub(crate) use windows::SubWindow;
 
 use crate::chem::bonds::{Bond, Method};
@@ -438,6 +441,9 @@ pub(crate) struct App {
     settings: settings::Settings,
     #[allow(dead_code)]
     renderer_pref: settings::RendererPreference,
+    #[allow(dead_code)]
+    compute_pref: settings::ComputePreference,
+    compute_crash_locked: bool,
     renderer_reason: String,
     #[cfg(feature = "gpu")]
     gpu_probe: Option<crate::gpu::probe::PendingGpuProbe>,
@@ -445,6 +451,14 @@ pub(crate) struct App {
     gpu_loss_tracker: crate::gpu::context::LossTracker,
     #[cfg(feature = "gpu")]
     gpu_last_adapter: Option<(crate::gpu::probe::AdapterSummary, crate::gpu::probe::GpuTier)>,
+    #[cfg(feature = "gpu")]
+    compute_headless_loss: crate::gpu::context::LossTracker,
+    #[cfg(feature = "gpu")]
+    compute_headless_disabled: bool,
+    #[cfg(feature = "gpu")]
+    compute_headless_inflight: Option<u64>,
+    #[cfg(feature = "gpu")]
+    compute_init_rx: Option<(u64, std::sync::mpsc::Receiver<u64>)>,
     scene_cache: SceneCache,
     message: String,
     mol: Molecule,
@@ -459,7 +473,13 @@ pub(crate) struct App {
     render_win: RenderWin,
     export_win: ExportWin,
     color_win: ColorPickerWin,
-    fields: fields::FieldState,
+    pub(crate) fields: fields::FieldState,
+    #[cfg(test)]
+    pub(crate) test_force_gpu_preview: bool,
+    #[cfg(test)]
+    pub(crate) test_compute_marker_path: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) test_settings_path: Option<PathBuf>,
     vib: VibState,
     dialogs: Dialogs,
     input: InputState,
@@ -468,17 +488,34 @@ pub(crate) struct App {
 impl App {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::new_internal(settings::Settings::default(), settings::RendererPreference::Cpu)
+        Self::new_internal(
+            settings::Settings::default(),
+            settings::RendererPreference::Cpu,
+            settings::ComputePreference::Cpu,
+            false,
+        )
     }
 
-    pub(crate) fn new_with_cli(cli_renderer: Option<settings::RendererPreference>) -> Self {
+    pub(crate) fn new_with_cli(
+        cli_renderer: Option<settings::RendererPreference>,
+        cli_compute: Option<settings::ComputePreference>,
+    ) -> Self {
         let saved = settings::Settings::load();
         let env_val = settings::env_renderer_override();
         let pref = settings::resolve_renderer_preference(cli_renderer, env_val.as_deref(), saved.renderer);
-        Self::new_internal(saved, pref)
+        let compute_env = settings::env_compute_override();
+        let compute_pref =
+            settings::resolve_compute_preference(cli_compute, compute_env, saved.compute);
+        let compute_crash_locked = settings::has_compute_marker();
+        Self::new_internal(saved, pref, compute_pref, compute_crash_locked)
     }
 
-    fn new_internal(saved: settings::Settings, renderer_pref: settings::RendererPreference) -> Self {
+    fn new_internal(
+        saved: settings::Settings,
+        renderer_pref: settings::RendererPreference,
+        compute_pref: settings::ComputePreference,
+        compute_crash_locked: bool,
+    ) -> Self {
         let render_settings = saved.to_render_settings();
         #[cfg(not(feature = "gpu"))]
         let initial_reason = "Built without GPU feature".to_string();
@@ -488,12 +525,16 @@ impl App {
         } else {
             "Probing GPU...".to_string()
         };
+        let mut fields = fields::FieldState::default();
+        fields.sync_compute_settings(saved.cpu_threads, saved.screening);
         let mut a = App {
             window: None,
             backend: render_backend::RenderBackend::default(),
             render_settings,
             settings: saved,
             renderer_pref,
+            compute_pref,
+            compute_crash_locked,
             renderer_reason: initial_reason,
             #[cfg(feature = "gpu")]
             gpu_probe: None,
@@ -501,6 +542,14 @@ impl App {
             gpu_loss_tracker: crate::gpu::context::LossTracker::default(),
             #[cfg(feature = "gpu")]
             gpu_last_adapter: None,
+            #[cfg(feature = "gpu")]
+            compute_headless_loss: crate::gpu::context::LossTracker::default(),
+            #[cfg(feature = "gpu")]
+            compute_headless_disabled: false,
+            #[cfg(feature = "gpu")]
+            compute_headless_inflight: None,
+            #[cfg(feature = "gpu")]
+            compute_init_rx: None,
             scene_cache: SceneCache::default(),
             message: format!(
                 "Drag and drop a coordinate file ({}) into the window",
@@ -670,7 +719,13 @@ impl App {
                 val: 0.92,
                 drag: None,
             },
-            fields: fields::FieldState::default(),
+            fields,
+            #[cfg(test)]
+            test_force_gpu_preview: false,
+            #[cfg(test)]
+            test_compute_marker_path: None,
+            #[cfg(test)]
+            test_settings_path: None,
             vib: VibState {
                 vibrations: None,
                 mode: None,
@@ -707,8 +762,20 @@ impl App {
                 pick: vec![],
             },
         };
+        a.refresh_compute_source();
         a.reset();
         a
+    }
+
+    pub(crate) fn uses_gpu_iso_preview(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.backend.is_gpu() || self.test_force_gpu_preview
+        }
+        #[cfg(not(test))]
+        {
+            self.backend.is_gpu()
+        }
     }
 
     pub(crate) fn reset(&mut self) {

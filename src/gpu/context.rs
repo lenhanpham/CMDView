@@ -97,10 +97,11 @@ impl GpuContext {
 
         let adapter_limits = adapter.limits();
         let mut required_limits = match tier {
-            GpuTier::TierA => wgpu::Limits::default(),
-            GpuTier::TierB => wgpu::Limits::downlevel_webgl2_defaults(),
+            GpuTier::TierA => crate::gpu::compute::device::compute_required_limits(&adapter_limits),
+            GpuTier::TierB => {
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits.clone())
+            }
         };
-        required_limits = required_limits.using_resolution(adapter_limits.clone());
         required_limits.max_texture_dimension_2d =
             required_limits.max_texture_dimension_2d.min(adapter_limits.max_texture_dimension_2d);
 
@@ -125,7 +126,7 @@ impl GpuContext {
                 if let Ok(mut guard) = err_msg.lock() {
                     *guard = Some(msg);
                 }
-                err_flag.store(true, Ordering::Relaxed);
+                err_flag.store(true, Ordering::Release);
             }));
         }
         {
@@ -137,7 +138,7 @@ impl GpuContext {
                 if let Ok(mut guard) = lost_msg.lock() {
                     *guard = Some(text);
                 }
-                lost_flag.store(true, Ordering::Relaxed);
+                lost_flag.store(true, Ordering::Release);
             });
         }
 
@@ -206,15 +207,31 @@ impl GpuContext {
     }
 
     pub(crate) fn has_uncaptured_error(&self) -> bool {
-        self.uncaptured_error.load(Ordering::Relaxed)
+        self.uncaptured_error.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_device_lost(&self) -> bool {
-        self.device_lost.load(Ordering::Relaxed)
+        self.device_lost.load(Ordering::Acquire)
     }
 
     pub(crate) fn last_error(&self) -> Option<String> {
         self.last_error_msg.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Clone shared error and device-lost handles without replacing this context's callbacks.
+    #[allow(dead_code)]
+    pub(crate) fn error_handles(
+        &self,
+    ) -> (
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        Arc<Mutex<Option<String>>>,
+    ) {
+        (
+            self.uncaptured_error.clone(),
+            self.device_lost.clone(),
+            self.last_error_msg.clone(),
+        )
     }
 
     /// Acquire the next presentable swapchain texture, automatically reconfiguring on Outdated/Lost.
