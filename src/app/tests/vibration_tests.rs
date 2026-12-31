@@ -298,7 +298,7 @@ IR SPECTRUM
 #[test]
 fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
     // 1. Gaussian 16 water-raman.log (3 modes với cả IR và Raman Activity)
-    let water = Vibrations::from_file(Path::new("tests/water-raman.log")).unwrap();
+    let water = Vibrations::from_file(Path::new("tests/gaussian_outputs/water-raman.log")).unwrap();
     assert_eq!(water.program, Program::Gaussian);
     assert_eq!(water.modes.len(), 3);
     assert!(water.has_ir_intensities());
@@ -309,20 +309,20 @@ fn raman_spectra_gaussian_orca_parsing_switching_ui_and_csv() {
     assert!((water.modes[2].raman_activity.unwrap() - 37.2721).abs() < 1e-2);
 
     // 2. Gaussian 09 2-methyloxirane_Raman.out (.out extension) và Gaussian 16 raman.log (nhiều block)
-    let oxirane = Vibrations::from_file(Path::new("tests/2-methyloxirane_Raman.out")).unwrap();
+    let oxirane = Vibrations::from_file(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out")).unwrap();
     assert_eq!(oxirane.program, Program::Gaussian);
     assert!(oxirane.has_raman_activities());
     assert_eq!(oxirane.modes.len(), 24);
     assert!((oxirane.modes[0].raman_activity.unwrap() - 0.1552).abs() < 1e-2);
 
-    let cluster = Vibrations::from_file(Path::new("tests/raman.log")).unwrap();
+    let cluster = Vibrations::from_file(Path::new("tests/gaussian_outputs/raman.log")).unwrap();
     assert_eq!(cluster.program, Program::Gaussian);
     assert!(cluster.has_raman_activities());
     assert!(cluster.modes.len() >= 48);
     assert!((cluster.modes[0].raman_activity.unwrap() - 6.8374).abs() < 1e-2);
 
     // 3. ORCA raman-orca.out (RAMAN SPECTRUM section)
-    let orca = Vibrations::from_file(Path::new("tests/raman-orca.out")).unwrap();
+    let orca = Vibrations::from_file(Path::new("tests/Orca_outputs/raman-orca.out")).unwrap();
     assert_eq!(orca.program, Program::Orca);
     assert_eq!(orca.modes.len(), 3);
     assert!(orca.has_ir_intensities());

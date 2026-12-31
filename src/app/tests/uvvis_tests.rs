@@ -71,7 +71,7 @@ fn gaussian_tddft_and_tda_fixtures_parse_singlets_triplets_and_ecd() {
 #[test]
 fn orca_5_and_6_tddft_fixtures_parse_uvvis_ecd_and_handle_aborted_runs() {
     // 1. ORCA 5 TDA mixed singlets + spin-forbidden triplets
-    let o5 = UvVisSpectrum::from_file(Path::new("tests/tddft-orca/orca-tda-tddft-1.out")).unwrap();
+    let o5 = UvVisSpectrum::from_file(Path::new("tests/tddft_orca/orca-tda-tddft-1.out")).unwrap();
     assert_eq!(o5.program, Program::Orca);
     assert_eq!(o5.states().len(), 20);
     assert!(o5.has_mixed_spin());
@@ -86,7 +86,7 @@ fn orca_5_and_6_tddft_fixtures_parse_uvvis_ecd_and_handle_aborted_runs() {
     assert!(triplets.iter().all(|t| t.f_osc == 0.0));
 
     // 2. ORCA 6 mixed singlets + triplets
-    let o6_mix = UvVisSpectrum::from_file(Path::new("tests/tddft-orca/orca-tddft-mix.out")).unwrap();
+    let o6_mix = UvVisSpectrum::from_file(Path::new("tests/tddft_orca/orca-tddft-mix.out")).unwrap();
     assert_eq!(o6_mix.program, Program::Orca);
     assert_eq!(o6_mix.states().len(), 10);
     assert!(o6_mix.has_mixed_spin());
@@ -97,13 +97,13 @@ fn orca_5_and_6_tddft_fixtures_parse_uvvis_ecd_and_handle_aborted_runs() {
     assert!(!bright.transitions.is_empty());
 
     // 3. ORCA 6 singlets only
-    let o6_s = UvVisSpectrum::from_file(Path::new("tests/tddft-orca/orca-tddft-singlets.out")).unwrap();
+    let o6_s = UvVisSpectrum::from_file(Path::new("tests/tddft_orca/orca-tddft-singlets.out")).unwrap();
     assert_eq!(o6_s.states().len(), 5);
     assert!(!o6_s.has_mixed_spin());
 
     // 4. Aborted / unconverged ORCA CIS runs return None cleanly without panicking
-    assert!(UvVisSpectrum::from_file(Path::new("tests/tddft-orca/orca-full-tddft-mix.out")).is_none());
-    assert!(UvVisSpectrum::from_file(Path::new("tests/tddft-orca/orca-full-tddft-singlets.out")).is_none());
+    assert!(UvVisSpectrum::from_file(Path::new("tests/tddft_orca/orca-full-tddft-mix.out")).is_none());
+    assert!(UvVisSpectrum::from_file(Path::new("tests/tddft_orca/orca-full-tddft-singlets.out")).is_none());
 }
 
 #[test]

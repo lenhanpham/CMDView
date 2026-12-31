@@ -16,9 +16,9 @@ use std::path::PathBuf;
 fn cli_and_env_override_priority_works() {
     let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
 
-    let c1 = CliOptions::parse_args(args(&["cmdview", "tests/C2H4.xyz"]));
+    let c1 = CliOptions::parse_args(args(&["cmdview", "tests/xyz/C2H4.xyz"]));
     assert_eq!(c1.renderer, None);
-    assert_eq!(c1.file, Some(PathBuf::from("tests/C2H4.xyz")));
+    assert_eq!(c1.file, Some(PathBuf::from("tests/xyz/C2H4.xyz")));
 
     let c2 = CliOptions::parse_args(args(&["cmdview", "--cpu", "mol.xyz"]));
     assert_eq!(c2.renderer, Some(RendererPreference::Cpu));

@@ -9,7 +9,7 @@ use winit::keyboard::{Key, NamedKey};
 fn left_click_on_menu_options_toggles_state() {
     use crate::app::menu::{OpenSubmenu, VIEW_MENU_ROW};
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (900, 700);
     app.view.axes = true;
@@ -194,7 +194,7 @@ fn dihedral_measurement_for_four_selected_atoms() {
 
 #[test]
 fn export_publication_png_has_high_resolution_and_valid_chunks() {
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (900, 700);
     app.rotate(0.5, 0.7);
@@ -290,7 +290,7 @@ fn export_publication_png_has_high_resolution_and_valid_chunks() {
 
 #[test]
 fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.mol.origin = [-2.0, -0.4, 0.4];
     let ref_cc = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
@@ -368,7 +368,7 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     assert_eq!(fitems_empty[4].label, "Export");
     assert_eq!(empty_app.view_menu_items()[9].label, "Settings");
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.plot.want = true; // Trajectory row (2) active (#2563EB) while File row (0) inactive (#F3F4F6)
 
@@ -633,7 +633,7 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
 #[test]
 fn reset_centers_quantum_dot_in_main_window() {
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/QD.mol2"));
+    app.open(std::path::Path::new("tests/mol/QD.mol2"));
     assert_eq!(app.mol.atoms.len(), 1960);
 
     // Di chuyển, thu phóng và xoay lệch khỏi tâm rồi bấm Reset
@@ -745,7 +745,7 @@ fn smooth_truetype_font_renders_cleanly_at_150_percent_dpi() {
     use crate::render::{Buffers, Canvas};
     assert!(crate::render::font::has_ttf(), "system TrueType font should be discovered");
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.axes = true;
     app.view.symbols = true;
@@ -771,7 +771,7 @@ fn smooth_truetype_font_renders_cleanly_at_150_percent_dpi() {
 
 #[test]
 fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (640, 480);
     app.view.symbols = true;
@@ -887,7 +887,7 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
 #[test]
 fn build_export_scene_populates_radii_lighting_and_respects_outlines_flag() {
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
     app.render_settings.outlines = false;
     app.render_settings.depth_cue = true;
@@ -913,7 +913,7 @@ fn build_export_scene_populates_radii_lighting_and_respects_outlines_flag() {
 #[test]
 fn export_orbital_surface_emits_gouraud_svg_and_eps() {
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
     app.render_settings.outlines = false;
     let mut scene = app.build_export_scene();
@@ -1092,7 +1092,7 @@ fn build_export_scene_preserves_surface_group_outlines_and_lighting_rig_parity()
     use crate::surface::{Appearance, Surface, SurfaceMesh, SurfacePreset};
 
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
 
     let mut appearance = Appearance::from_preset(SurfacePreset::SoftOutline);
@@ -1166,7 +1166,7 @@ fn export_all_eight_surface_presets_to_svg_and_eps_preserves_translucency_outlin
     use crate::surface::{Appearance, Surface, SurfaceMesh, SurfacePreset};
 
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
 
     let tmp = std::env::temp_dir().join(format!("cmdview_all8_surf_{}", std::process::id()));
@@ -1279,7 +1279,7 @@ fn typed_extensions_under_all_files_dispatch_supported_formats_and_reject_unknow
     use crate::chem::grid::{FieldKind, ScalarGrid};
     use crate::io::trajectory::Trajectory;
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (320, 240);
 
@@ -1409,12 +1409,12 @@ fn gaussian_input_loads_fixtures_ignores_trailing_keywords_and_roundtrips_export
     use crate::chem::Atom;
     use std::path::Path;
 
-    // 1. Real fixtures in tests/gaussian-inputs (.com, .gau, .gjf) with ModRedundant ("B 102 108 F") & --link1--
+    // 1. Real fixtures in tests/gaussian_inputs (.com, .gau, .gjf) with ModRedundant ("B 102 108 F") & --link1--
     for (fixture, expected_atoms) in [
-        ("tests/gaussian-inputs/gau-1.com", 131usize),
-        ("tests/gaussian-inputs/gau-2.gau", 131usize),
-        ("tests/gaussian-inputs/gau-3.gjf", 101usize),
-        ("tests/gaussian-inputs/gau-4.gjf", 131usize),
+        ("tests/gaussian_inputs/gau-1.com", 131usize),
+        ("tests/gaussian_inputs/gau-2.gau", 131usize),
+        ("tests/gaussian_inputs/gau-3.gjf", 101usize),
+        ("tests/gaussian_inputs/gau-4.gjf", 131usize),
     ] {
         let s = formats::open(Path::new(fixture))
             .unwrap_or_else(|| panic!("failed to load fixture {fixture}"));
@@ -1476,7 +1476,7 @@ C H O 0
     }
 
     // 3. Export coordinates to .com, .gjf, .inp, .gau with wB97XD/6-31G(d) opt + freq template
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.mol.origin = [1.25, -0.5, 0.75];
 
@@ -1545,7 +1545,7 @@ fn save_overwrites_current_file_save_as_switches_target_and_hotkeys_match_spec()
 
     // 1. Open a writable coordinate file (.mol), mutate coordinates, and press Ctrl+S -> overwrites in place
     let work_mol = tmp.join("editable.mol");
-    std::fs::copy("tests/mol.mol", &work_mol).unwrap();
+    std::fs::copy("tests/mol/mol.mol", &work_mol).unwrap();
 
     let mut app = App::new();
     app.open(&work_mol);
@@ -1603,7 +1603,7 @@ fn save_overwrites_current_file_save_as_switches_target_and_hotkeys_match_spec()
 
     // 2. Read-only QM output (.out): Save activates Save As directly without modifying the .out file
     let work_out = tmp.join("raman.out");
-    std::fs::copy("tests/2-methyloxirane_Raman.out", &work_out).unwrap();
+    std::fs::copy("tests/gaussian_outputs/2-methyloxirane_Raman.out", &work_out).unwrap();
     let out_bytes_before = std::fs::read(&work_out).unwrap();
 
     app.open(&work_out);
@@ -1644,8 +1644,8 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
 
     // 1. Untouched geometry: Ctrl+S on charged ModRedundant/--link1-- fixture & CRLF fixture preserves exact bytes
     for fixture_rel in [
-        "tests/gaussian-inputs/gau-1.com",
-        "tests/gaussian-inputs/gau-3.gjf",
+        "tests/gaussian_inputs/gau-1.com",
+        "tests/gaussian_inputs/gau-3.gjf",
     ] {
         let fname = std::path::Path::new(fixture_rel).file_name().unwrap();
         let work = tmp.join(fname);
@@ -1668,7 +1668,7 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
     // 2. Moved atom on gau-1.com: updates moved atom's coordinates while preserving %chk, route,
     //    title, "1 1" charge/multiplicity, untouched atoms' 12-decimal coordinates, "B 102 108 F", and "--link1--"
     let work_com = tmp.join("charged_modred.com");
-    std::fs::copy("tests/gaussian-inputs/gau-1.com", &work_com).unwrap();
+    std::fs::copy("tests/gaussian_inputs/gau-1.com", &work_com).unwrap();
     let orig_had_crlf = std::fs::read_to_string(&work_com).unwrap().contains("\r\n");
     let mut app = App::new();
     app.open(&work_com);
@@ -1684,7 +1684,7 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
     );
 
     // Explicitly test both CRLF and LF preservation regardless of git core.autocrlf checkout OS
-    let lf_fixture = std::fs::read_to_string("tests/gaussian-inputs/gau-1.com")
+    let lf_fixture = std::fs::read_to_string("tests/gaussian_inputs/gau-1.com")
         .unwrap()
         .replace("\r\n", "\n");
     let crlf_fixture = lf_fixture.replace('\n', "\r\n");
@@ -1811,7 +1811,7 @@ fn multi_frame_save_warns_and_routes_to_save_as_without_data_loss() {
 
     // 1. Active multi-frame GRO trajectory: File -> Save is enabled, Ctrl+S opens warning modal instead of overwriting
     let work_gro = tmp.join("traj.gro");
-    std::fs::copy("tests/traj.gro", &work_gro).unwrap();
+    std::fs::copy("tests/gromacs/traj.gro", &work_gro).unwrap();
     let orig_gro_bytes = std::fs::read(&work_gro).unwrap();
 
     let mut app = App::new();
@@ -1909,7 +1909,7 @@ fn multi_frame_save_warns_and_routes_to_save_as_without_data_loss() {
     assert_eq!(std::fs::read(&work_gro).unwrap(), orig_gro_bytes);
 
     // 3. Multi-record .sdf library (multiple $$$$ records) is also protected from single-record overwrite
-    let one_mol = std::fs::read_to_string("tests/mol.mol").unwrap();
+    let one_mol = std::fs::read_to_string("tests/mol/mol.mol").unwrap();
     let multi_sdf_text = format!("{one_mol}\n$$$$\n{one_mol}\n$$$$\n");
     let multi_sdf_path = tmp.join("library.sdf");
     std::fs::write(&multi_sdf_path, &multi_sdf_text).unwrap();
@@ -2192,9 +2192,9 @@ fn non_coord_and_multi_set_files_route_save_to_save_as_without_modifying_origina
 
     // 1. Non-coordinate / non-input formats (.fchk, .cub, .out) -> DirectSaveAs (never overwritten)
     for src_rel in [
-        "tests/orbitals/ethene.fchk",
-        "tests/orbitals/homo-.cub",
-        "tests/2-methyloxirane_Raman.out",
+        "tests/cube_fchk/ethene.fchk",
+        "tests/cube_fchk/homo-.cub",
+        "tests/gaussian_outputs/2-methyloxirane_Raman.out",
     ] {
         let fname = std::path::Path::new(src_rel).file_name().unwrap();
         let copy_path = tmp.join(fname);
@@ -2399,7 +2399,7 @@ fn save_as_from_qm_output_retains_deferred_vibrations_optical_and_trajectory_loa
     // 1. Open QM output with deferred vibrational data, Save As to converted.xyz BEFORE pressing V,
     //    then press V and verify Vibrations still load from the original output while Ctrl+S updates converted.xyz.
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(std::path::Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     assert!(app.vib.vibrations.is_none(), "vibrations are deferred until requested");
 
     let converted_xyz = tmp.join("converted.xyz");
@@ -2428,7 +2428,7 @@ fn save_as_from_qm_output_retains_deferred_vibrations_optical_and_trajectory_loa
 
     // 2. Also verify deferred optical / trajectory loaders on an ORCA output after Save As
     let mut app_orca = App::new();
-    app_orca.open(std::path::Path::new("tests/Orca_7/raman-orca_rhf.out"));
+    app_orca.open(std::path::Path::new("tests/Orca_gbw/raman-orca_rhf.out"));
     let orca_xyz = tmp.join("orca_geom.xyz");
     app_orca.save_coordinates_to_new_path(orca_xyz, true);
     assert!(app_orca.handle_main_key(&Key::Character("v".into())));
@@ -2530,13 +2530,13 @@ fn opening_multi_frame_trajectory_skips_fingerprinting_before_range_selection() 
         crate::io::export::SaveTargetPolicy::MultiSetWarnSaveAs
     );
 
-    app.open(std::path::Path::new("tests/traj.gro"));
+    app.open(std::path::Path::new("tests/gromacs/traj.gro"));
     assert_eq!(
         app.mol.source_fingerprint, None,
         "multi-frame GRO trajectory must not compute whole-file source_fingerprint on open"
     );
 
-    app.open(std::path::Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(std::path::Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     assert_eq!(
         app.mol.source_fingerprint, None,
         "non-coordinate QM output must not compute source_fingerprint on open"
@@ -2568,7 +2568,7 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
 
     // 1. Plain XYZ disables Analyse -> Properties (#F8FAFC) with explanatory tooltip
     let mut app = App::new();
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (900, 700);
     let an_r = app.menu_item_rect(ANALYSE_MENU_ROW);
     app.input.mouse = ((an_r.0 + 10) as f32, (an_r.1 + 10) as f32);
@@ -2580,7 +2580,7 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
     assert!(!app.handle_main_key(&Key::Character("p".into())) || !app.props_win.want);
 
     // 2. Gaussian Raman output enables Analyse -> Properties (P), tabs, scheme cycle, picking & CSV
-    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     assert!(app.ensure_analyse_availability().0);
     assert!(app.handle_main_key(&Key::Character("p".into())));
     assert!(app.props_win.want);
@@ -2648,7 +2648,7 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
 
     // 3. Uppercase ORCA .LOG file opens Properties cleanly, skips disabled Forces on Tab, and Esc clears focus before closing
     let orca_log = tmp.join("WATER_RAMAN.LOG");
-    std::fs::copy("tests/Orca_7/raman-orca_rhf.out", &orca_log).unwrap();
+    std::fs::copy("tests/Orca_gbw/raman-orca_rhf.out", &orca_log).unwrap();
     app.open(&orca_log);
     app.toggle_properties_window();
     assert!(app.props_win.want);
@@ -2688,7 +2688,7 @@ fn npa_charge_scheme_renders_exact_scheme_npa_toolbar_label() {
     use crate::io::properties::{ChargeScheme, MolecularProperties};
 
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     let n = app.mol.atoms.len();
     app.props_win.data = Some(MolecularProperties {
         program: Some("Gaussian 16".into()),
@@ -2726,7 +2726,7 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
 
     // 1. Primary GBW fails properties::from_file -> falls back to attached Molden metadata
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert_eq!(app.mol.atoms.len(), 3);
     let mut molden_txt = String::from(
         "[Molden Format]\n\
@@ -2793,8 +2793,8 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
     assert!(chg_csv.contains("-0.660000"));
 
     // 2. Primary ORCA .out (43 BF) + attached cc-pV6Z .gbw (322 BF): replace orbital metadata & attribute B
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.out"));
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.out"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf-v6z.gbw"));
     assert!(app.props_win.attached_wf_path.is_some(), "v6z GBW must attach onto raman-orca_rhf.out");
     app.toggle_properties_window();
     let d2 = app.props_win.data.as_ref().unwrap();
@@ -2811,8 +2811,8 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
     assert!(sum_csv.contains("322 BF, 322 MOs"));
 
     // Attaching non-canonical .unso onto canonical .log must clear canonical HOMO/LUMO from primary .log
-    app.open(Path::new("tests/Orca_7/orca_uno.log"));
-    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    app.open(Path::new("tests/Orca_gbw/orca_uno.log"));
+    app.open(Path::new("tests/Orca_gbw/orca_uno.unso"));
     assert!(app.props_win.attached_wf_path.is_some());
     app.toggle_properties_window();
     let d_unso = app.props_win.data.as_ref().unwrap();
@@ -2820,7 +2820,7 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
     assert!(d_unso.homo_eh.is_none() && d_unso.lumo_eh.is_none());
 
     // 3. Closing Properties while dragging the scrollbar must clear scrollbar.dragging
-    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     app.toggle_properties_window();
     app.props_win.win.size = (660, 180);
     assert!(app.props_scrollbar(660, 180, 1.0).is_some());
@@ -2852,7 +2852,7 @@ fn comment6_properties_restores_file_origin_coordinates_in_charges_and_csv() {
 
     // raman-orca_rhf.gbw has non-zero center (`origin != [0, 0, 0]`) with O at (-2.093385, 0.796824, -0.264697) A
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert!(
         app.mol.origin[0].abs() > 1.0,
         "fixture must have non-zero centering origin: {:?}",

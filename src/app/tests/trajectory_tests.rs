@@ -92,8 +92,8 @@ FINAL SINGLE POINT ENERGY       -39.95000000
 
 #[test]
 fn xyz_and_pdb_trajectory_files_load_all_frames_with_straight_line() {
-    // 1. File quỹ đạo XYZ thực tế (tests/traj.xyz: 24 khung hình, 10 nguyên tử mỗi khung)
-    let mut xyz_traj = Trajectory::from_file(Path::new("tests/traj.xyz")).unwrap();
+    // 1. File quỹ đạo XYZ thực tế (tests/xyz/traj.xyz: 24 khung hình, 10 nguyên tử mỗi khung)
+    let mut xyz_traj = Trajectory::from_file(Path::new("tests/xyz/traj.xyz")).unwrap();
     assert_eq!(xyz_traj.program, Program::Xyz);
     assert_eq!(xyz_traj.kind, CalcKind::Trajectory);
     assert!(!xyz_traj.has_energy);
@@ -112,12 +112,12 @@ fn xyz_and_pdb_trajectory_files_load_all_frames_with_straight_line() {
     // Mọi điểm có năng lượng 0.0 -> đường thẳng ngang trong biểu đồ
     assert!((0..xyz_traj.len()).all(|i| xyz_traj.energy(i) == 0.0));
 
-    // 2. File quỹ đạo PDB thực tế (tests/cp2k-traj.pdb: CP2K PDB tách khung bằng END)
-    let first_pdb = formats::open(Path::new("tests/cp2k-traj.pdb")).unwrap();
+    // 2. File quỹ đạo PDB thực tế (tests/CP2K/cp2k-traj.pdb: CP2K PDB tách khung bằng END)
+    let first_pdb = formats::open(Path::new("tests/CP2K/cp2k-traj.pdb")).unwrap();
     assert_eq!(first_pdb.atoms.len(), 83, "formats::open should load only the first PDB frame (83 atoms)");
     assert!(first_pdb.cell.is_some(), "PDB CRYST1 cell should be parsed");
 
-    let mut pdb_traj = Trajectory::from_file(Path::new("tests/cp2k-traj.pdb")).unwrap();
+    let mut pdb_traj = Trajectory::from_file(Path::new("tests/CP2K/cp2k-traj.pdb")).unwrap();
     assert_eq!(pdb_traj.program, Program::Pdb);
     assert_eq!(pdb_traj.kind, CalcKind::Trajectory);
     assert!(!pdb_traj.has_energy);
@@ -149,7 +149,7 @@ fn xyz_and_pdb_trajectory_files_load_all_frames_with_straight_line() {
 #[test]
 fn uracil_cif_and_dcd_attach_step_cell_and_export() {
     let mut app = App::new();
-    app.open(Path::new("tests/Uracil.cif"));
+    app.open(Path::new("tests/CP2K/Uracil.cif"));
     assert_eq!(app.mol.atoms.len(), 837);
     assert_eq!(app.mol.atoms[0].s, "O");
     assert_eq!(app.mol.atoms[836].s, "H");
@@ -162,7 +162,7 @@ fn uracil_cif_and_dcd_attach_step_cell_and_export() {
         app.mol.atoms[0].p[2] + app.mol.origin[2],
     ];
 
-    app.open(Path::new("tests/Uracil.dcd"));
+    app.open(Path::new("tests/CP2K/Uracil.dcd"));
     assert!(app.dialogs.traj_prompt.is_some(), "dropping a valid DCD should open the frame-range prompt");
     assert_eq!(app.parsed_traj_range(), (1, 44, 1, 44));
     app.confirm_traj_prompt();
@@ -200,7 +200,7 @@ fn uracil_cif_and_dcd_attach_step_cell_and_export() {
 #[test]
 fn dcd_app_workflow_requires_preloaded_matching_topology() {
     let mut app = App::new();
-    app.open(Path::new("tests/Uracil.dcd"));
+    app.open(Path::new("tests/CP2K/Uracil.dcd"));
     assert!(app.mol.atoms.is_empty());
     assert!(app.traj.trajectory.is_none());
     assert!(app.message.contains("coordinate file"));
@@ -208,10 +208,10 @@ fn dcd_app_workflow_requires_preloaded_matching_topology() {
     app.click();
     assert!(app.dialogs.error_prompt.is_none(), "clicking should dismiss error modal");
 
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app.mol.atoms.len(), 6);
     let prev_p0 = app.mol.atoms[0].p;
-    app.open(Path::new("tests/Uracil.dcd"));
+    app.open(Path::new("tests/CP2K/Uracil.dcd"));
     assert!(app.traj.trajectory.is_none());
     assert_eq!(app.mol.atoms.len(), 6);
     assert_eq!(app.mol.atoms[0].p, prev_p0);
@@ -311,11 +311,11 @@ fn plot_decimation_large_trajectory_and_unit_cell_occlusion() {
 #[test]
 fn dcd_range_prompt_start_stop_interval_and_cancel() {
     let mut app = App::new();
-    app.open(Path::new("tests/Uracil.cif"));
+    app.open(Path::new("tests/CP2K/Uracil.cif"));
     assert_eq!(app.mol.atoms.len(), 837);
 
     // 1. Open DCD -> modal appears with defaults (1, 44, 1); Escape cancels without attaching
-    app.open(Path::new("tests/Uracil.dcd"));
+    app.open(Path::new("tests/CP2K/Uracil.dcd"));
     assert!(app.dialogs.traj_prompt.is_some());
     assert_eq!(app.parsed_traj_range(), (1, 44, 1, 44));
     let modal_px = render(&mut app, 600, 420);
@@ -325,7 +325,7 @@ fn dcd_range_prompt_start_stop_interval_and_cancel() {
     assert!(app.traj.trajectory.is_none());
 
     // 2. Re-open DCD, enter Start=5, Tab, Stop=40, Tab, Interval=5, Enter -> loads 8 frames (5,10,...,40)
-    app.open(Path::new("tests/Uracil.dcd"));
+    app.open(Path::new("tests/CP2K/Uracil.dcd"));
     assert!(app.handle_traj_prompt_key(&Key::Character("5".into())));
     assert!(app.handle_traj_prompt_key(&Key::Named(NamedKey::Tab)));
     assert!(app.handle_traj_prompt_key(&Key::Character("4".into())));
@@ -343,7 +343,7 @@ fn dcd_range_prompt_start_stop_interval_and_cancel() {
     assert_eq!(app.traj.step_label.as_deref(), Some("DCD #5"));
 
     // Verify coordinates of sliced frame 0 and 7 match direct DcdReader reads of frames 4 and 39
-    let f = std::fs::File::open("tests/Uracil.dcd").unwrap();
+    let f = std::fs::File::open("tests/CP2K/Uracil.dcd").unwrap();
     let flen = f.metadata().unwrap().len();
     let mut raw_reader = dcd::DcdReader::open(f, flen).unwrap();
     let mut ref_coords = vec![[0.0f32; 3]; 837];
@@ -365,13 +365,13 @@ fn dcd_range_prompt_start_stop_interval_and_cancel() {
 fn xyz_and_pdb_trajectories_prompt_for_range_while_single_frame_does_not() {
     // 1. Single-frame XYZ (C2H4.xyz) must NOT trigger the trajectory range modal
     let mut app = App::new();
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app.mol.atoms.len(), 6);
     assert!(app.dialogs.traj_prompt.is_none());
     assert!(app.traj.trajectory.is_none());
 
-    // 2. Multi-frame XYZ (tests/traj.xyz: 24 frames) opens range modal; slice 3..=23 step 4 -> 6 frames
-    app.open(Path::new("tests/traj.xyz"));
+    // 2. Multi-frame XYZ (tests/xyz/traj.xyz: 24 frames) opens range modal; slice 3..=23 step 4 -> 6 frames
+    app.open(Path::new("tests/xyz/traj.xyz"));
     assert_eq!(app.mol.atoms.len(), 10);
     assert!(app.dialogs.traj_prompt.is_some());
     assert_eq!(app.parsed_traj_range(), (1, 24, 1, 24));
@@ -395,9 +395,9 @@ fn xyz_and_pdb_trajectories_prompt_for_range_while_single_frame_does_not() {
     let (_, _, _, _, info_lines) = app.info_box();
     assert!(info_lines.iter().any(|l| l.contains("XYZ Trajectory: 6/24 frames, 3..=23 step 4")));
 
-    // 3. Multi-frame PDB (tests/cp2k-traj.pdb): cancel keeps frame 0, T reopens prompt
+    // 3. Multi-frame PDB (tests/CP2K/cp2k-traj.pdb): cancel keeps frame 0, T reopens prompt
     let mut pdb_app = App::new();
-    pdb_app.open(Path::new("tests/cp2k-traj.pdb"));
+    pdb_app.open(Path::new("tests/CP2K/cp2k-traj.pdb"));
     assert_eq!(pdb_app.mol.atoms.len(), 83);
     assert!(pdb_app.dialogs.traj_prompt.is_some());
     assert!(pdb_app.handle_traj_prompt_key(&Key::Named(NamedKey::Escape)));
@@ -429,7 +429,7 @@ fn xyz_and_pdb_trajectories_prompt_for_range_while_single_frame_does_not() {
 fn gro_single_and_multi_frame_trajectory_workflow() {
     // 1. Single-frame GRO opens directly without trajectory range modal
     let mut app = App::new();
-    app.open(Path::new("tests/AlphaHelixR.gro"));
+    app.open(Path::new("tests/gromacs/AlphaHelixR.gro"));
     assert_eq!(app.mol.atoms.len(), 212);
     assert!(app.mol.cell.is_some());
     assert!(app.dialogs.traj_prompt.is_none());
@@ -540,7 +540,7 @@ fn xtc_workflow_matches_dcd_topology_mismatch_range_and_dynamic_cell() {
     assert!(app.message.contains("gro"));
 
     // 2. Dropping XTC with mismatched atom count shows modal error and preserves loaded scene
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app.mol.atoms.len(), 6);
     app.open(&tmp_xtc);
     assert_eq!(app.mol.atoms.len(), 6);
@@ -589,14 +589,14 @@ fn xtc_workflow_matches_dcd_topology_mismatch_range_and_dynamic_cell() {
 
 #[test]
 fn real_gro_and_xtc_fixtures_decode_accurately_and_step_cleanly() {
-    // 1. tests/antimicrobial-peptide-traj.gro (344 atoms) + tests/antimicrobial-peptide-traj.xtc (2,001 frames)
-    let gro_pep = formats::open(Path::new("tests/antimicrobial-peptide-traj.gro"))
-        .expect("tests/antimicrobial-peptide-traj.gro must parse");
+    // 1. tests/gromacs/antimicrobial-peptide-traj.gro (344 atoms) + tests/gromacs/antimicrobial-peptide-traj.xtc (2,001 frames)
+    let gro_pep = formats::open(Path::new("tests/gromacs/antimicrobial-peptide-traj.gro"))
+        .expect("tests/gromacs/antimicrobial-peptide-traj.gro must parse");
     assert_eq!(gro_pep.atoms.len(), 344);
 
     let mut app = App::new();
-    app.open(Path::new("tests/antimicrobial-peptide-traj.gro"));
-    app.open(Path::new("tests/antimicrobial-peptide-traj.xtc"));
+    app.open(Path::new("tests/gromacs/antimicrobial-peptide-traj.gro"));
+    app.open(Path::new("tests/gromacs/antimicrobial-peptide-traj.xtc"));
     assert!(app.dialogs.traj_prompt.is_some());
     assert_eq!(app.parsed_traj_range(), (1, 2001, 1, 2001));
     app.confirm_traj_prompt();
@@ -604,7 +604,7 @@ fn real_gro_and_xtc_fixtures_decode_accurately_and_step_cleanly() {
         .traj
         .trajectory
         .as_ref()
-        .expect("tests/antimicrobial-peptide-traj.xtc must attach");
+        .expect("tests/gromacs/antimicrobial-peptide-traj.xtc must attach");
     assert_eq!(traj.program, Program::Xtc);
     assert_eq!(traj.len(), 2001);
     let bonds_frame0 = app.mol.bonds.len();
@@ -620,18 +620,18 @@ fn real_gro_and_xtc_fixtures_decode_accurately_and_step_cleanly() {
     let c2n3_last = len(sub(app.mol.atoms[1].p, app.mol.atoms[2].p));
     assert!((1.15..=1.65).contains(&c2n3_last), "XTC frame 2000 C2-N3 bond out of range: {c2n3_last:.4} A");
 
-    // 2. tests/10ns-QD-ace.gro: mixed-case PbQD -> Pb, SQD -> S
-    let qd = formats::open(Path::new("tests/10ns-QD-ace.gro")).unwrap();
+    // 2. tests/gromacs/10ns-QD-ace.gro: mixed-case PbQD -> Pb, SQD -> S
+    let qd = formats::open(Path::new("tests/gromacs/10ns-QD-ace.gro")).unwrap();
     assert_eq!(qd.atoms.len(), 1660);
     assert_eq!(qd.atoms[0].s, "Pb");
     assert_eq!(qd.atoms[1].s, "S");
 
-    // 3. tests/traj.gro: multi-frame GRO trajectory indexes cleanly
-    app.open(Path::new("tests/traj.gro"));
+    // 3. tests/gromacs/traj.gro: multi-frame GRO trajectory indexes cleanly
+    app.open(Path::new("tests/gromacs/traj.gro"));
     assert_eq!(app.mol.atoms.len(), 1851);
     assert!(app.dialogs.traj_prompt.is_some());
     let (_, stop, _, _) = app.parsed_traj_range();
-    assert!(stop >= 20, "expected >= 20 frames in tests/traj.gro, got {stop}");
+    assert!(stop >= 20, "expected >= 20 frames in tests/gromacs/traj.gro, got {stop}");
 }
 
 #[test]

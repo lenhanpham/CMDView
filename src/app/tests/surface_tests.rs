@@ -18,34 +18,34 @@ use std::path::Path;
 #[test]
 fn parse_all_sample_cubes_in_tests_orbitals() {
     let cases: &[(&str, usize, [usize; 3], FieldKind)] = &[
-        ("tests/orbitals/test_homo.cube", 3, [40, 40, 40], FieldKind::Orbital),
-        ("tests/orbitals/orca.cube", 3, [40, 40, 40], FieldKind::Orbital),
+        ("tests/cube_fchk/test_homo.cube", 3, [40, 40, 40], FieldKind::Orbital),
+        ("tests/cube_fchk/orca.cube", 3, [40, 40, 40], FieldKind::Orbital),
         (
-            "tests/orbitals/218-NTO-complex_9b-ext-td-singlets-S2.cube",
+            "tests/cube_fchk/218-NTO-complex_9b-ext-td-singlets-S2.cube",
             113,
             [84, 84, 73],
             FieldKind::Orbital,
         ),
         (
-            "tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube",
+            "tests/cube_fchk/Re2LClCO6-2minus-SCFDensity.cube",
             55,
             [106, 72, 67],
             FieldKind::Density,
         ),
         (
-            "tests/orbitals/Re2LClCO6-2minus-potential.cube",
+            "tests/cube_fchk/Re2LClCO6-2minus-potential.cube",
             55,
             [106, 72, 67],
             FieldKind::Potential,
         ),
         (
-            "tests/orbitals/Re2LClCO6-2minus-spin.cube",
+            "tests/cube_fchk/Re2LClCO6-2minus-spin.cube",
             55,
             [106, 72, 67],
             FieldKind::SpinDensity,
         ),
-        ("tests/orbitals/homo-.cub", 4, [46, 53, 67], FieldKind::Orbital),
-        ("tests/orbitals/h2o-elf.cube", 3, [40, 40, 40], FieldKind::Elf),
+        ("tests/cube_fchk/homo-.cub", 4, [46, 53, 67], FieldKind::Orbital),
+        ("tests/cube_fchk/h2o-elf.cube", 3, [40, 40, 40], FieldKind::Elf),
     ];
 
     for &(path, exp_atoms, exp_dims, exp_kind) in cases {
@@ -234,7 +234,7 @@ fn trilinear_mapping_is_exact_for_linear_field_on_skewed_grid() {
 
 #[test]
 fn grid_arithmetic_and_cube_export_round_trip() {
-    let bytes = std::fs::read("tests/orbitals/test_homo.cube").unwrap();
+    let bytes = std::fs::read("tests/cube_fchk/test_homo.cube").unwrap();
     let parsed = parse_cube_bytes(&bytes, "test_homo.cube").unwrap();
     let g1 = &parsed.grids[0];
     let g2 = g1.scale(0.5, "half".into());
@@ -265,7 +265,7 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     assert!(!pitems0[3].enabled);
 
     // Load SCF density cube — Surfaces subwindow stays closed until explicitly opened via Surfaces menu
-    app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube"));
+    app.open(Path::new("tests/cube_fchk/Re2LClCO6-2minus-SCFDensity.cube"));
     assert_eq!(app.mol.atoms.len(), 55);
     assert_eq!(app.fields.grids.len(), 1);
     assert_eq!(app.fields.surfaces.len(), 1);
@@ -277,7 +277,7 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     assert!(pitems1[3].enabled);
 
     // Drop matching potential cube -> attaches as second field WITHOUT resetting molecule or auto-opening Surfaces
-    app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-potential.cube"));
+    app.open(Path::new("tests/cube_fchk/Re2LClCO6-2minus-potential.cube"));
     assert_eq!(app.mol.atoms.len(), 55);
     assert_eq!(app.mol.origin, orig_origin);
     assert_eq!(app.fields.grids.len(), 2);
@@ -395,7 +395,7 @@ fn fchk_and_molden_parsers_and_orthonormality() {
     use crate::io::volumetric::{fchk::parse_fchk_str, molden::parse_molden_str};
 
     // 1. 4.fch (water, def2-TZVP with pure 5d and pure 7f)
-    let txt_4 = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let txt_4 = std::fs::read_to_string("tests/cube_fchk/4.fch").unwrap();
     let wf_4 = parse_fchk_str(&txt_4).expect("parse 4.fch");
     assert_eq!(wf_4.atoms.len(), 3);
     assert_eq!(wf_4.nbf, 43);
@@ -406,7 +406,7 @@ fn fchk_and_molden_parsers_and_orthonormality() {
     assert!(err_4 < 1e-4, "4.fch C^T S C error too large: {err_4}");
 
     // 2. ethene.fchk (6 atoms, 48 BF)
-    let txt_eth = std::fs::read_to_string("tests/orbitals/ethene.fchk").unwrap();
+    let txt_eth = std::fs::read_to_string("tests/cube_fchk/ethene.fchk").unwrap();
     let wf_eth = parse_fchk_str(&txt_eth).expect("parse ethene.fchk");
     assert_eq!(wf_eth.atoms.len(), 6);
     assert_eq!(wf_eth.nbf, 48);
@@ -416,7 +416,7 @@ fn fchk_and_molden_parsers_and_orthonormality() {
     assert!(err_eth < 1e-4, "ethene.fchk C^T S C error too large: {err_eth}");
 
     // 3. 1a1.rasscf.molden (4 atoms NbSi3, 75 MOs, [5D])
-    let txt_m = std::fs::read_to_string("tests/orbitals/1a1.rasscf.molden").unwrap();
+    let txt_m = std::fs::read_to_string("tests/molden/1a1.rasscf.molden").unwrap();
     let wf_m = parse_molden_str(&txt_m).expect("parse 1a1.rasscf.molden");
     assert_eq!(wf_m.atoms.len(), 4);
     assert_eq!(wf_m.orbitals.len(), 75);
@@ -435,8 +435,8 @@ fn wavefunction_orbital_and_density_integrals_and_equivalence() {
     use crate::io::volumetric::fchk::parse_fchk_str;
 
     for (path, exp_ne, mo_checks) in [
-        ("tests/orbitals/4.fch", 10.0_f64, &[3usize, 4, 5][..]),
-        ("tests/orbitals/ethene.fchk", 16.0_f64, &[6usize, 7, 8][..]),
+        ("tests/cube_fchk/4.fch", 10.0_f64, &[3usize, 4, 5][..]),
+        ("tests/cube_fchk/ethene.fchk", 16.0_f64, &[6usize, 7, 8][..]),
     ] {
         let txt = std::fs::read_to_string(path).unwrap();
         let wf = parse_fchk_str(&txt).unwrap();
@@ -507,11 +507,11 @@ fn molden_homo_crosschecks_against_reference_cube() {
     use crate::chem::orbital_eval::{eval_orbital_on_grid, GridSpec};
     use crate::io::volumetric::molden::parse_molden_str;
 
-    let cube_bytes = std::fs::read("tests/orbitals/homo-.cub").unwrap();
+    let cube_bytes = std::fs::read("tests/cube_fchk/homo-.cub").unwrap();
     let ref_cube = parse_cube_bytes(&cube_bytes, "homo-.cub").unwrap();
     let ref_grid = &ref_cube.grids[0];
 
-    let txt = std::fs::read_to_string("tests/orbitals/1a1.rasscf.molden").unwrap();
+    let txt = std::fs::read_to_string("tests/molden/1a1.rasscf.molden").unwrap();
     let wf = parse_molden_str(&txt).unwrap();
 
     // Check active / frontier orbitals (1a1.rasscf.molden is grouped by C2v symmetry irrep)
@@ -578,7 +578,7 @@ fn computed_esp_point_charge_water_dipole_and_symmetry() {
     );
 
     // 2. Neutral water (4.fch): far-field dipole decay & mirror symmetry across H-O-H plane
-    let txt = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let txt = std::fs::read_to_string("tests/cube_fchk/4.fch").unwrap();
     let wf = parse_fchk_str(&txt).unwrap();
     let dm = wf.total_density_lower_tri().unwrap();
     let esp = EspEvaluator::new(&wf, &dm);
@@ -637,7 +637,7 @@ fn wavefunction_ui_background_jobs_and_computed_esp_mapping() {
     use crate::chem::orbital_eval::GridQuality;
 
     let mut app = App::new();
-    app.open(Path::new("tests/orbitals/4.fch"));
+    app.open(Path::new("tests/cube_fchk/4.fch"));
     assert_eq!(app.mol.atoms.len(), 3);
     assert!(app.fields.wavefunction.is_some());
     assert_eq!(app.surf_win.tab, SurfaceTab::Orbitals);
@@ -1929,10 +1929,10 @@ fn orbital_suggested_iso_and_box_produce_closed_full_shape_lobes() {
     assert_eq!(mist_meshes.len(), 2, "both (+) and (-) p_x lobes must remain distinct above diffuse mist");
     assert_eq!(count_open_boundary_edges(&mist_meshes), 0);
 
-    // 4. Real-world RASSCF Molden orbital (`tests/orbitals/22.rasscf.molden`, MO 56 / 56a' on NbSi3
+    // 4. Real-world RASSCF Molden orbital (`tests/molden/22.rasscf.molden`, MO 56 / 56a' on NbSi3
     //    with diffuse ANO-RCC shells): previously sliced open with >200 boundary edges under fixed 5 Bohr
     //    box + 85% quantile; must now render as complete closed 3D lobes (`open_edges == 0`).
-    let molden_txt = std::fs::read_to_string("tests/orbitals/22.rasscf.molden").unwrap();
+    let molden_txt = std::fs::read_to_string("tests/molden/22.rasscf.molden").unwrap();
     let rwf = crate::io::volumetric::molden::parse_molden_str(&molden_txt).unwrap();
     let mi = 55usize; // MO 56 (56a')
     let new_spec = crate::chem::orbital_eval::auto_orbital_grid_spec(&rwf, mi, GridQuality::Coarse);
@@ -1963,7 +1963,7 @@ fn molden_near_end_homo_hover_and_click_align_with_painted_rows() {
     // Load `1a1.rasscf.molden` (75 MOs, last occupied > 0.25 at index 71 near the end of the list)
     // and open the Surfaces window WITHOUT scrolling first.
     let mut app = App::new();
-    app.open(Path::new("tests/orbitals/1a1.rasscf.molden"));
+    app.open(Path::new("tests/molden/1a1.rasscf.molden"));
     app.surf_win.want = true;
     app.surf_win.win.size = (840, 620);
 
@@ -2129,7 +2129,7 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
     std::fs::write(&l5_path, &l5_bytes).unwrap();
 
     let mut app = App::new();
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app.mol.atoms.len(), 6);
 
     app.open(&v1_path);
@@ -2197,7 +2197,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
 
     // 1. Real ORCA 7 RHF .gbw vs ground-truth .molden.input parity (orbitals, density, ESP)
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert_eq!(app.mol.atoms.len(), 3);
     assert!(!app.surf_win.want, "opening .gbw must not auto-pop Surfaces window");
     assert_eq!(app.surf_win.selected_mo, Some(4), "Alpha HOMO must be selected");
@@ -2210,7 +2210,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     assert!(!wf_gbw_rhf.unrestricted);
 
     let mut app_molden = App::new();
-    app_molden.open(Path::new("tests/Orca_7/raman-orca_rhf.molden.input"));
+    app_molden.open(Path::new("tests/Orca_gbw/raman-orca_rhf.molden.input"));
     let wf_mol_rhf = app_molden
         .fields
         .wavefunction
@@ -2273,12 +2273,12 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
 
     // 2. Real ORCA 7 UHF: open .out structure first, then attach .gbw without resetting source_path
     let mut app_uhf = App::new();
-    let uhf_out = Path::new("tests/Orca_7/raman-orca_uhf.out");
+    let uhf_out = Path::new("tests/Orca_gbw/raman-orca_uhf.out");
     app_uhf.open(uhf_out);
     assert_eq!(app_uhf.mol.atoms.len(), 3);
     assert!(app_uhf.fields.wavefunction.is_none());
 
-    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf.gbw"));
+    app_uhf.open(Path::new("tests/Orca_gbw/raman-orca_uhf.gbw"));
     assert_eq!(
         app_uhf.mol.source_path.as_deref(),
         Some(uhf_out),
@@ -2295,7 +2295,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     );
 
     let mut app_uhf_mol = App::new();
-    app_uhf_mol.open(Path::new("tests/Orca_7/raman-orca_uhf.molden.input"));
+    app_uhf_mol.open(Path::new("tests/Orca_gbw/raman-orca_uhf.molden.input"));
     let wf_uhf_mol = app_uhf_mol.fields.wavefunction.clone().unwrap();
     for mo_idx in [4usize, 43 + 4] {
         let g_a = eval_orbital_on_grid(&wf_uhf, mo_idx, spec, "uhf_mo".into(), None).unwrap();
@@ -2313,7 +2313,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     let tmp_dir = std::env::temp_dir().join(format!("cmdview_gbw_e2e_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
 
-    let fch_txt = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let fch_txt = std::fs::read_to_string("tests/cube_fchk/4.fch").unwrap();
     let wf_fch = parse_fchk_str(&fch_txt).unwrap();
 
     #[derive(Clone, Copy)]
@@ -2582,7 +2582,7 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
 
     // 1. Real aug-cc-pV6Z RHF (322 AOs, incl. g, h, and i shells): .gbw vs .molden.input
     let mut app_gbw = App::new();
-    app_gbw.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.gbw"));
+    app_gbw.open(Path::new("tests/Orca_gbw/raman-orca_rhf-v6z.gbw"));
     let wf_gbw = app_gbw
         .fields
         .wavefunction
@@ -2603,7 +2603,7 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
     );
 
     let mut app_mol = App::new();
-    app_mol.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.molden.input"));
+    app_mol.open(Path::new("tests/Orca_gbw/raman-orca_rhf-v6z.molden.input"));
     let wf_mol = app_mol
         .fields
         .wavefunction
@@ -2681,9 +2681,9 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
 
     // 2. Real aug-cc-pV6Z UHF (644 MOs: 322 Alpha + 322 Beta) attached onto .out vs .molden.input
     let mut app_uhf = App::new();
-    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.out"));
+    app_uhf.open(Path::new("tests/Orca_gbw/raman-orca_uhf-v6z.out"));
     assert_eq!(app_uhf.mol.atoms.len(), 3);
-    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.gbw"));
+    app_uhf.open(Path::new("tests/Orca_gbw/raman-orca_uhf-v6z.gbw"));
     let wf_uhf = app_uhf
         .fields
         .wavefunction
@@ -2696,7 +2696,7 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
     assert!(err_uhf_b < 1e-8, "aug-cc-pV6Z UHF full 322 Beta C^T S C error = {err_uhf_b}");
 
     let mut app_uhf_mol = App::new();
-    app_uhf_mol.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.molden.input"));
+    app_uhf_mol.open(Path::new("tests/Orca_gbw/raman-orca_uhf-v6z.molden.input"));
     let wf_uhf_mol = app_uhf_mol
         .fields
         .wavefunction
@@ -2732,7 +2732,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     // 1. Scene replacement failure atomicity: a .gbw with valid geometry & basis headers but a
     // corrupt NaN MO payload must NOT wipe the active scene or leave a geometry-only scene without
     // a wavefunction error modal.
-    let mut corrupt_mo_bytes = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let mut corrupt_mo_bytes = std::fs::read("tests/Orca_gbw/raman-orca_rhf.gbw").unwrap();
     let mo_off = u64::from_le_bytes(corrupt_mo_bytes[0x30..0x38].try_into().unwrap()) as usize;
     // ORCA 7 prefixed MO matrix payload starts after 12-byte MO header + 24-byte prefixed header.
     let first_mo_f64_off = mo_off + 12 + 24;
@@ -2742,7 +2742,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     std::fs::write(&corrupt_mo_path, &corrupt_mo_bytes).unwrap();
 
     let mut app = App::new();
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app.mol.atoms.len(), 6);
 
     app.open(&corrupt_mo_path);
@@ -2760,7 +2760,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     // 2. Deterministic TOCTOU single-snapshot proof (cross-platform): overwrite the .gbw file on
     // disk immediately after the first read completes, verifying that both attach and scene
     // replacement read the checkpoint exactly once and bind geometry + wavefunction to that snapshot.
-    let h2o_gbw = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let h2o_gbw = std::fs::read("tests/Orca_gbw/raman-orca_rhf.gbw").unwrap();
     // Build a valid 1-atom He ORCA 6 .gbw payload that an external writer swaps onto disk after read #1.
     let mut one_atom_gbw = vec![0u8; 0x80];
     one_atom_gbw[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
@@ -2798,7 +2798,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     let attach_gbw_path = tmp_dir.join("live_attach.gbw");
     std::fs::write(&attach_gbw_path, &h2o_gbw).unwrap();
     let mut app_attach = App::new();
-    app_attach.open(Path::new("tests/Orca_7/raman-orca_uhf.out"));
+    app_attach.open(Path::new("tests/Orca_gbw/raman-orca_uhf.out"));
     assert_eq!(app_attach.mol.atoms.len(), 3);
 
     let attach_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -2837,7 +2837,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     let replace_gbw_path = tmp_dir.join("live_replace.gbw");
     std::fs::write(&replace_gbw_path, &h2o_gbw).unwrap();
     let mut app_replace = App::new();
-    app_replace.open(Path::new("tests/C2H4.xyz"));
+    app_replace.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app_replace.mol.atoms.len(), 6);
 
     let replace_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -2893,7 +2893,7 @@ fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() 
     // Open wavefunction A (ORCA 7 RHF H2O) and compute MO 5 (index 4) at Coarse quality.
     let mut app = App::new();
     app.fields.grid_quality = GridQuality::Coarse;
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert!(app.fields.request_orbital(4, false, app.mol.origin));
     wait_job(&mut app);
     assert_eq!(app.fields.grids.len(), 1);
@@ -2917,7 +2917,7 @@ fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() 
 
     // Build wavefunction B at the identical H2O geometry by permuting the on-disk MO columns of
     // `raman-orca_rhf.gbw` (swap MO column 4 with MO column 0 in the [ao][mo] matrix).
-    let mut wf_b_bytes = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let mut wf_b_bytes = std::fs::read("tests/Orca_gbw/raman-orca_rhf.gbw").unwrap();
     let mo_off = u64::from_le_bytes(wf_b_bytes[0x30..0x38].try_into().unwrap()) as usize;
     let n_mo = 43usize;
     let n_ao = 43usize;
@@ -3038,7 +3038,7 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
 
     // 1. Existing Molden wavefunction named `*.molden.inp` imports as Molden wavefunction with DirectSaveAs.
     let orca_molden_inp = tmp_dir.join("orca_wf.molden.inp");
-    std::fs::copy("tests/Orca_7/raman-orca_rhf.molden.input", &orca_molden_inp).unwrap();
+    std::fs::copy("tests/Orca_gbw/raman-orca_rhf.molden.input", &orca_molden_inp).unwrap();
     let mut app_wf = App::new();
     app_wf.open(&orca_molden_inp);
     assert_eq!(app_wf.mol.atoms.len(), 3);
@@ -3097,7 +3097,7 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
     // 3. Save As and trajectory-coordinate export (`export::save_structure`) to new `*.molden.inp`
     // destinations must write Gaussian input files cleanly.
     let mut app_xyz = App::new();
-    app_xyz.open(Path::new("tests/C2H4.xyz"));
+    app_xyz.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app_xyz.mol.atoms.len(), 6);
 
     let save_as_dest = tmp_dir.join("saved_as.molden.inp");
@@ -3141,7 +3141,7 @@ fn attaching_wavefunction_cancels_pending_surface_edit_before_retiring_surface()
 
     let mut app = App::new();
     app.fields.grid_quality = GridQuality::Coarse;
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert!(app.fields.request_orbital(4, false, app.mol.origin));
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.fields.active_job.is_some() {
@@ -3175,7 +3175,7 @@ fn attaching_wavefunction_cancels_pending_surface_edit_before_retiring_surface()
     app.surf_win.drag = Some(SurfaceDrag::Iso);
 
     // Attach a matching wavefunction: computed surface 0 is retired and external surface becomes selected.
-    app.open(Path::new("tests/Orca_7/raman-orca_uhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_uhf.gbw"));
     assert_eq!(app.fields.surfaces.len(), 1, "only external surface should survive");
     assert!(
         app.surf_win.active_input.is_none() && app.surf_win.drag.is_none(),
@@ -3268,7 +3268,7 @@ fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
     use std::path::Path;
 
     // 1. Direct open of real ORCA 7 aug-cc-pV6Z `.unso` (Unrestricted Natural Spin-Orbitals)
-    let unso_path = Path::new("tests/Orca_7/orca_uno.unso");
+    let unso_path = Path::new("tests/Orca_gbw/orca_uno.unso");
     let mut app = App::new();
     app.open(unso_path);
     assert_eq!(app.mol.atoms.len(), 3, "orca_uno.unso must load 3-atom H2O geometry");
@@ -3333,7 +3333,7 @@ fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
     );
 
     // 2. Attach `.unso` (and companion `.uno` / `.qro` / `.loc` / `.uco`) onto `orca_uno.log`
-    let out_path = Path::new("tests/Orca_7/orca_uno.log");
+    let out_path = Path::new("tests/Orca_gbw/orca_uno.log");
     let mut app_attach = App::new();
     app_attach.open(out_path);
     assert_eq!(app_attach.mol.atoms.len(), 3);
@@ -3427,7 +3427,7 @@ fn attaching_noncanonical_wavefunction_onto_xyz_refreshes_open_properties_window
     assert!(d.dipole_total_debye.is_some());
 
     // Opening a file with charges, switching to Charges tab, then opening a file without charges resets tab to Summary
-    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     app.toggle_properties_window();
     app.props_win.tab = PropsTab::Charges;
     app.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
@@ -3641,7 +3641,7 @@ fn comment5_unso_with_single_potential_cube_allows_clearing_map_button() {
     use std::path::Path;
 
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    app.open(Path::new("tests/Orca_gbw/orca_uno.unso"));
     assert!(!app.fields.can_compute_wavefunction_esp());
 
     // Attach a single Potential grid and create a surface on it (grids.len() == 1, can_wf_esp == false)
