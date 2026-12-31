@@ -66,6 +66,8 @@ pub(crate) struct GpuRenderer {
     labels: GpuLabels,
     post: Option<PostPipelines>,
     targets: Option<FrameTargets>,
+    accum_frame_sig: Option<u64>,
+    accum_samples: u32,
     next_depth_gen: u64,
     target_format: wgpu::TextureFormat,
     tier: GpuTier,
@@ -174,6 +176,8 @@ impl GpuRenderer {
             labels,
             post,
             targets: None,
+            accum_frame_sig: None,
+            accum_samples: 0,
             next_depth_gen: 1,
             target_format,
             tier,
@@ -406,7 +410,30 @@ impl GpuRenderer {
         let use_pbr = frame.look.uses_pbr();
         let surface_use_rig = use_pbr && frame.look.surface_uses_pbr_lighting();
         let scene_is_linear = if use_hdr { use_pbr } else { swapchain_is_srgb };
-        let eff_sample = if use_hdr { sample_index } else { 0 };
+        if self.targets.as_ref().is_none_or(|t| t.size != (w, h)) {
+            self.targets = None;
+            self.accum_frame_sig = None;
+            self.accum_samples = 0;
+        }
+        let frame_sig = buffers::accum_frame_signature(w, h, swapchain_is_srgb, frame);
+        let (eff_sample, accum_reset) = if use_hdr {
+            if sample_index == 0
+                || self.accum_frame_sig != Some(frame_sig)
+                || self.accum_samples == 0
+            {
+                self.accum_frame_sig = Some(frame_sig);
+                self.accum_samples = 1;
+                (0, true)
+            } else {
+                let s = sample_index.min(self.accum_samples);
+                self.accum_samples = s + 1;
+                (s, false)
+            }
+        } else {
+            self.accum_frame_sig = Some(frame_sig);
+            self.accum_samples = 1;
+            (0, true)
+        };
 
         let (shadow_u, use_shadows) = self.buffers.update_camera_and_lights(
             queue,
@@ -420,7 +447,7 @@ impl GpuRenderer {
         self.labels.sync_atom_labels(device, queue, frame);
 
         // Pass 0: Key-light depth shadow map (resized lazily to quality tier)
-        if use_shadows && run_shadows {
+        if use_shadows && (run_shadows || accum_reset) {
             let desired_sz = frame.look.quality.shadow_map_size().max(512);
             let clamped_sz = if self.tier == GpuTier::TierB {
                 desired_sz.min(1024)
