@@ -398,9 +398,24 @@ mod gpu_unit_tests {
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
             );
-            validator
+            let info = validator
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name} failed naga validation: {e:?}"));
+            let mut hlsl_out = String::new();
+            let hlsl_opts = naga::back::hlsl::Options::default();
+            for ep in &module.entry_points {
+                hlsl_out.clear();
+                let pipe_opts = naga::back::hlsl::PipelineOptions {
+                    entry_point: Some((ep.stage, ep.name.clone())),
+                    multisampled: false,
+                };
+                let mut writer =
+                    naga::back::hlsl::Writer::new(&mut hlsl_out, &hlsl_opts, &pipe_opts);
+                writer
+                    .write(&module, &info, None)
+                    .unwrap_or_else(|e| panic!("{name} ({}) failed HLSL translation: {e:?}", ep.name));
+                assert!(!hlsl_out.is_empty());
+            }
         }
         let ids = crate::gpu::compute::kernels::KernelId::ALL;
         assert_eq!(ids.len(), 13, "expected 13 KernelId::ALL variants");
@@ -461,9 +476,68 @@ mod gpu_unit_tests {
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
             );
-            validator
+            let info = validator
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{id:?} failed naga validation: {e:?}"));
+            let (ep_name, bindings): (&str, &[u32]) = match id {
+                crate::gpu::compute::kernels::KernelId::OrbitalGrid => ("cs_orbital", &[0, 1, 2, 3, 4, 5]),
+                crate::gpu::compute::kernels::KernelId::DensityOrbitalsGrid => {
+                    ("cs_density_orbitals", &[0, 1, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::DensityMatrixGrid => {
+                    ("cs_density_matrix", &[0, 1, 2, 3, 4, 5, 6, 7])
+                }
+                crate::gpu::compute::kernels::KernelId::EspMultipolePoints => {
+                    ("cs_esp_multipole_points", &[0, 1, 2, 3, 5])
+                }
+                crate::gpu::compute::kernels::KernelId::EspMultipoleGrid => {
+                    ("cs_esp_multipole_grid", &[0, 2, 3, 5])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Points => {
+                    ("cs_esp_tier0_points", &[0, 1, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Points
+                | crate::gpu::compute::kernels::KernelId::EspTier2Points
+                | crate::gpu::compute::kernels::KernelId::EspTier3Points => {
+                    ("cs_esp_tier_points", &[0, 1, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Grid => {
+                    ("cs_esp_tier0_grid", &[0, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Grid
+                | crate::gpu::compute::kernels::KernelId::EspTier2Grid
+                | crate::gpu::compute::kernels::KernelId::EspTier3Grid => {
+                    ("cs_esp_tier_grid", &[0, 2, 3, 4, 5, 6])
+                }
+            };
+            let mut binding_map = naga::back::hlsl::BindingMap::default();
+            for &b in bindings {
+                binding_map.insert(
+                    naga::ResourceBinding { group: 0, binding: b },
+                    naga::back::hlsl::BindTarget {
+                        space: 0,
+                        register: b,
+                        binding_array_size: None,
+                        dynamic_storage_buffer_offsets_index: None,
+                        restrict_indexing: true,
+                    },
+                );
+            }
+            let hlsl_opts = naga::back::hlsl::Options {
+                fake_missing_bindings: false,
+                binding_map,
+                ..naga::back::hlsl::Options::default()
+            };
+            let pipe_opts = naga::back::hlsl::PipelineOptions {
+                entry_point: Some((naga::ShaderStage::Compute, ep_name.to_string())),
+                multisampled: false,
+            };
+            let mut hlsl_out = String::new();
+            let mut writer = naga::back::hlsl::Writer::new(&mut hlsl_out, &hlsl_opts, &pipe_opts);
+            writer
+                .write(&module, &info, None)
+                .unwrap_or_else(|e| panic!("{id:?} failed DX12 HLSL translation: {e:?}"));
+            assert!(!hlsl_out.is_empty());
         }
     }
 

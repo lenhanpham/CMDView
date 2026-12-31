@@ -120,22 +120,48 @@ impl GpuRenderer {
             ],
         });
 
-        let buffers = GpuSceneBuffers::new(device);
-        let shadow = ShadowPass::new(device, 1)?;
-        let camera_bg = build_camera_bg(device, &camera_bgl, &buffers, &shadow);
-
         let use_hdr = tier == GpuTier::TierA;
         let scene_format = if use_hdr { HDR_FORMAT } else { target_format };
 
-        let impostors = ImpostorPipelines::new(device, &camera_bgl, scene_format, target_format, DEPTH_FORMAT)?;
-        let surfaces = SurfacePipelines::new(device, &camera_bgl, scene_format, DEPTH_FORMAT, tier)?;
-        let iso_preview = IsoPreviewPipeline::new(device, &camera_bgl, scene_format)?;
-        let labels = GpuLabels::new(device, queue, &camera_bgl, scene_format, target_format, DEPTH_FORMAT)?;
-        let post = if use_hdr {
-            Some(PostPipelines::new(device, HDR_FORMAT, target_format)?)
-        } else {
-            None
-        };
+        let (buffers, shadow, camera_bg, impostors, surfaces, iso_preview, labels, post) =
+            crate::gpu::with_shader_compile_lock(|| -> Result<_, String> {
+                let buffers = GpuSceneBuffers::new(device);
+                let shadow = ShadowPass::new(device, 1)?;
+                let camera_bg = build_camera_bg(device, &camera_bgl, &buffers, &shadow);
+                let impostors = ImpostorPipelines::new(
+                    device,
+                    &camera_bgl,
+                    scene_format,
+                    target_format,
+                    DEPTH_FORMAT,
+                )?;
+                let surfaces =
+                    SurfacePipelines::new(device, &camera_bgl, scene_format, DEPTH_FORMAT, tier)?;
+                let iso_preview = IsoPreviewPipeline::new(device, &camera_bgl, scene_format)?;
+                let labels = GpuLabels::new(
+                    device,
+                    queue,
+                    &camera_bgl,
+                    scene_format,
+                    target_format,
+                    DEPTH_FORMAT,
+                )?;
+                let post = if use_hdr {
+                    Some(PostPipelines::new(device, HDR_FORMAT, target_format)?)
+                } else {
+                    None
+                };
+                Ok((
+                    buffers,
+                    shadow,
+                    camera_bg,
+                    impostors,
+                    surfaces,
+                    iso_preview,
+                    labels,
+                    post,
+                ))
+            })?;
 
         Ok(Self {
             camera_bgl,
@@ -1522,40 +1548,55 @@ fn bg_clear_color(bg: BackgroundStyle, is_srgb: bool) -> wgpu::Color {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue, GpuTier)> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::all();
-    // Keep WebGPU/API validation enabled in tests, but omit `DEBUG` so DX12 FXC/DXC does not
-    // pass `D3DCOMPILE_SKIP_OPTIMIZATION` + shader debug info (which breaks/stalls complex compute shaders on WARP).
-    desc.flags = wgpu::InstanceFlags::default().difference(wgpu::InstanceFlags::DEBUG);
-    let instance = wgpu::Instance::new(desc);
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .ok()?;
-    let limits = adapter.limits();
-    let downlevel = adapter.get_downlevel_capabilities();
-    let tier = if downlevel
-        .flags
-        .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-        && limits.max_texture_dimension_2d >= 8192
-    {
-        GpuTier::TierA
-    } else {
-        GpuTier::TierB
-    };
-    let required_limits = match tier {
-        GpuTier::TierA => wgpu::Limits::default().using_resolution(limits),
-        GpuTier::TierB => wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits),
-    };
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("CMDView Headless Test Device"),
-        required_features: wgpu::Features::empty(),
-        required_limits,
-        ..Default::default()
-    }))
-    .ok()?;
-    Some((device, queue, tier))
+    use std::sync::OnceLock;
+
+    struct CachedRenderTestDevice {
+        _instance: wgpu::Instance,
+        dev: Option<(wgpu::Device, wgpu::Queue, GpuTier)>,
+    }
+
+    static CACHED: OnceLock<CachedRenderTestDevice> = OnceLock::new();
+    let cached = CACHED.get_or_init(|| {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::all();
+        desc.flags = crate::gpu::safe_instance_flags();
+        let instance = wgpu::Instance::new(desc);
+        let dev = (|| {
+            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+            .ok()?;
+            let limits = adapter.limits();
+            let downlevel = adapter.get_downlevel_capabilities();
+            let tier = if downlevel
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+                && limits.max_texture_dimension_2d >= 8192
+            {
+                GpuTier::TierA
+            } else {
+                GpuTier::TierB
+            };
+            let required_limits = match tier {
+                GpuTier::TierA => wgpu::Limits::default().using_resolution(limits),
+                GpuTier::TierB => wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits),
+            };
+            let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("CMDView Headless Test Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits,
+                ..Default::default()
+            }))
+            .ok()?;
+            Some((device, queue, tier))
+        })();
+        CachedRenderTestDevice {
+            _instance: instance,
+            dev,
+        }
+    });
+    cached.dev.clone()
 }

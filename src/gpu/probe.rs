@@ -1,7 +1,6 @@
 //! Non-blocking GPU hardware probe and pure, unit-testable CPU/GPU fallback policy.
 
 use crate::app::settings::RendererPreference;
-use crate::gpu::block_on::block_on;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -202,23 +201,7 @@ pub(crate) fn decide(inputs: &ProbeInputs) -> Decision {
 
 /// Query hardware adapters off-thread (never creates a surface; safe off main thread on macOS).
 fn probe_adapter_blocking() -> Option<AdapterSummary> {
-    let env_backend = std::env::var("WGPU_BACKEND").ok().filter(|s| !s.trim().is_empty());
-    let adapter = if env_backend.is_some() {
-        let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        let instance = wgpu::Instance::new(desc);
-        request_best_adapter(&instance)
-    } else {
-        // Prefer native modern APIs (DX12 / Metal / Vulkan) before falling back to OpenGL.
-        let mut primary_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        primary_desc.backends = wgpu::Backends::PRIMARY;
-        let primary_instance = wgpu::Instance::new(primary_desc);
-        request_best_adapter(&primary_instance).or_else(|| {
-            let mut secondary_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            secondary_desc.backends = wgpu::Backends::SECONDARY;
-            let secondary_instance = wgpu::Instance::new(secondary_desc);
-            request_best_adapter(&secondary_instance)
-        })
-    }?;
+    let adapter = crate::gpu::request_headless_adapter()?;
 
     let info = adapter.get_info();
     let limits = adapter.limits();
@@ -250,15 +233,7 @@ fn probe_adapter_blocking() -> Option<AdapterSummary> {
     })
 }
 
-fn request_best_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
-    let opts = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    };
-    block_on(instance.request_adapter(&opts)).ok()
-}
+
 
 /// Handle to an in-flight background GPU probe with a hard timeout deadline.
 pub(crate) struct PendingGpuProbe {

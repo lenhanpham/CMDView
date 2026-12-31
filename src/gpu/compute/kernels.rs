@@ -59,10 +59,13 @@ pub(crate) struct Kernel {
     pub(crate) uniform_kind: UniformKind,
 }
 
+pub(crate) type SharedKernelMap = Arc<Mutex<HashMap<KernelId, Arc<Kernel>>>>;
+
 /// Per-device cache of compiled compute kernels; caches only after error-free compilation.
 #[derive(Default)]
 pub(crate) struct KernelCache {
     entries: Mutex<HashMap<KernelId, Arc<Kernel>>>,
+    shared_pool: Option<SharedKernelMap>,
 }
 
 /// Return the WGSL source string for `id`, applying binding remaps and tier angular constants.
@@ -350,17 +353,19 @@ fn compile_kernel(device: &wgpu::Device, id: KernelId) -> Result<Kernel, (String
         bind_group_layouts: &[Some(&bgl)],
         immediate_size: 0,
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(src.into()),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &shader,
-        entry_point: Some(entry_point),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
-        cache: None,
+    let pipeline = crate::gpu::with_shader_compile_lock(|| {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: Some(entry_point),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
     });
 
     let oom_err = block_on(oom_scope.pop());
@@ -380,6 +385,14 @@ fn compile_kernel(device: &wgpu::Device, id: KernelId) -> Result<Kernel, (String
 }
 
 impl KernelCache {
+    #[cfg(test)]
+    pub(crate) fn with_shared_pool(pool: SharedKernelMap) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            shared_pool: Some(pool),
+        }
+    }
+
     /// Retrieve or compile and cache the requested compute kernel on `device`.
     #[cfg(test)]
     pub(crate) fn get(&self, device: &wgpu::Device, id: KernelId) -> Result<Arc<Kernel>, String> {
@@ -389,6 +402,20 @@ impl KernelCache {
             .map_err(|_| "Kernel cache mutex poisoned".to_string())?;
         if let Some(k) = entries.get(&id) {
             return Ok(Arc::clone(k));
+        }
+        if let Some(pool) = &self.shared_pool {
+            let mut shared = pool
+                .lock()
+                .map_err(|_| "Shared kernel pool mutex poisoned".to_string())?;
+            if let Some(k) = shared.get(&id) {
+                let cloned = Arc::clone(k);
+                entries.insert(id, Arc::clone(&cloned));
+                return Ok(cloned);
+            }
+            let compiled = Arc::new(compile_kernel(device, id).map_err(|(msg, _)| msg)?);
+            shared.insert(id, Arc::clone(&compiled));
+            entries.insert(id, Arc::clone(&compiled));
+            return Ok(compiled);
         }
         let compiled = Arc::new(compile_kernel(device, id).map_err(|(msg, _)| msg)?);
         entries.insert(id, Arc::clone(&compiled));
@@ -408,6 +435,30 @@ impl KernelCache {
             .map_err(|_| "Kernel cache mutex poisoned".to_string())?;
         if let Some(k) = entries.get(&id) {
             return Ok(Arc::clone(k));
+        }
+        if let Some(pool) = &self.shared_pool {
+            let mut shared = pool
+                .lock()
+                .map_err(|_| "Shared kernel pool mutex poisoned".to_string())?;
+            if let Some(k) = shared.get(&id) {
+                let cloned = Arc::clone(k);
+                entries.insert(id, Arc::clone(&cloned));
+                return Ok(cloned);
+            }
+            return match compile_kernel(&dev.device, id) {
+                Ok(kernel) => {
+                    let compiled = Arc::new(kernel);
+                    shared.insert(id, Arc::clone(&compiled));
+                    entries.insert(id, Arc::clone(&compiled));
+                    Ok(compiled)
+                }
+                Err((msg, is_scope_err)) => {
+                    if is_scope_err {
+                        dev.mark_failed(msg.clone());
+                    }
+                    Err(msg)
+                }
+            };
         }
         match compile_kernel(&dev.device, id) {
             Ok(kernel) => {

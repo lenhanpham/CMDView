@@ -16,7 +16,7 @@ font8x8 = "0.3"
 wgpu = { version = "31", optional = true, default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 
 [dev-dependencies]
-naga = { version = "31", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }
 
 # Enable X11 only when compiling on Linux
 [target.'cfg(target_os = "linux")'.dependencies]

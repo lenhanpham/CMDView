@@ -4750,7 +4750,7 @@ fn device_loss_mid_run_falls_back_and_slot_recovers() {
     }
 
     let allow_sw = crate::app::settings::env_allow_software_gpu();
-    let Ok(raw_dev) = ComputeDevice::open_headless(allow_sw) else {
+    let Ok(raw_dev) = ComputeDevice::open_headless_isolated(allow_sw) else {
         eprintln!(
             "SKIP device_loss_mid_run_falls_back_and_slot_recovers: no compatible compute adapter"
         );
@@ -4859,6 +4859,27 @@ fn device_loss_mid_run_falls_back_and_slot_recovers() {
 
 #[test]
 fn repeated_gpu_calculations_do_not_grow_caches() {
+    // Run in an isolated child process so process-wide RSS (`/proc/self/statm`) is not
+    // polluted by concurrent tests loading large fixtures and 250 dispatches do not monopolize
+    // the shared software-GPU queue.
+    if std::env::var_os("CMDVIEW_RSS_CACHE_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "app::tests::compute_parity_tests::repeated_gpu_calculations_do_not_grow_caches",
+                "--nocapture",
+            ])
+            .env("CMDVIEW_RSS_CACHE_CHILD", "1")
+            .status()
+            .expect("spawn isolated RSS cache child");
+        assert!(
+            status.success(),
+            "repeated_gpu_calculations_do_not_grow_caches child failed: {status}"
+        );
+        return;
+    }
+
     let Some(dev) = test_device() else {
         eprintln!("SKIP repeated_gpu_calculations_do_not_grow_caches: no compatible compute adapter");
         return;

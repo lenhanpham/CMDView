@@ -29,7 +29,21 @@ pub(crate) struct ComputeDevice {
     budget_override: Option<u64>,
     esp_cache_ceiling_override: Option<u64>,
     #[cfg(test)]
+    hw_error: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<Mutex<Option<String>>>)>,
+    #[cfg(test)]
     after_chunk_hook: Mutex<Option<(usize, AfterChunkHook)>>,
+}
+
+#[cfg(test)]
+struct PooledHeadlessDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    info: wgpu::AdapterInfo,
+    has_compute: bool,
+    hw_uncaptured: Arc<AtomicBool>,
+    hw_lost: Arc<AtomicBool>,
+    hw_last_error: Arc<Mutex<Option<String>>>,
+    shared_kernels: super::kernels::SharedKernelMap,
 }
 
 /// Pure adapter acceptance policy for compute offload.
@@ -65,16 +79,7 @@ pub(crate) fn compute_required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     limits
 }
 
-#[allow(dead_code)]
-fn request_headless_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
-    let opts = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    };
-    block_on(instance.request_adapter(&opts)).ok()
-}
+
 
 #[allow(dead_code)]
 fn install_error_callbacks(
@@ -148,6 +153,8 @@ impl ComputeDevice {
             budget_override: None,
             esp_cache_ceiling_override: None,
             #[cfg(test)]
+            hw_error: None,
+            #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
         })
     }
@@ -172,35 +179,17 @@ impl ComputeDevice {
             budget_override: None,
             esp_cache_ceiling_override: None,
             #[cfg(test)]
+            hw_error: None,
+            #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
         })
     }
 
-    /// Open a surface-less hardware compute device following the same backend priority as probing.
-    pub(crate) fn open_headless(allow_software: bool) -> Result<Arc<Self>, String> {
-        let env_backend = std::env::var("WGPU_BACKEND")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let no_debug_flags = wgpu::InstanceFlags::default().difference(wgpu::InstanceFlags::DEBUG);
-        let adapter = if env_backend.is_some() {
-            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-            desc.flags = no_debug_flags;
-            let instance = wgpu::Instance::new(desc);
-            request_headless_adapter(&instance)
-        } else {
-            let mut primary_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            primary_desc.backends = wgpu::Backends::PRIMARY;
-            primary_desc.flags = no_debug_flags;
-            let primary_instance = wgpu::Instance::new(primary_desc);
-            request_headless_adapter(&primary_instance).or_else(|| {
-                let mut secondary_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-                secondary_desc.backends = wgpu::Backends::SECONDARY;
-                secondary_desc.flags = no_debug_flags;
-                let secondary_instance = wgpu::Instance::new(secondary_desc);
-                request_headless_adapter(&secondary_instance)
-            })
-        }
-        .ok_or_else(|| "No compatible GPU adapter found for compute".to_string())?;
+    fn open_headless_fresh(
+        allow_software: bool,
+    ) -> Result<(Arc<Self>, wgpu::AdapterInfo, bool), String> {
+        let adapter = crate::gpu::request_headless_adapter()
+            .ok_or_else(|| "No compatible GPU adapter found for compute".to_string())?;
 
         let info = adapter.get_info();
         let downlevel = adapter.get_downlevel_capabilities();
@@ -229,10 +218,10 @@ impl ComputeDevice {
         let device_lost = Arc::new(AtomicBool::new(false));
         install_error_callbacks(&device, &last_error, &uncaptured_error, &device_lost);
 
-        Ok(Arc::new(Self {
+        let dev = Arc::new(Self {
             device,
             queue,
-            adapter_name: info.name,
+            adapter_name: info.name.clone(),
             shared_with_renderer: false,
             #[allow(clippy::default_constructed_unit_structs)]
             kernels: KernelCache::default(),
@@ -243,6 +232,79 @@ impl ComputeDevice {
             budget_override: None,
             esp_cache_ceiling_override: None,
             #[cfg(test)]
+            hw_error: None,
+            #[cfg(test)]
+            after_chunk_hook: Mutex::new(None),
+        });
+        Ok((dev, info, has_compute))
+    }
+
+    /// Open a dedicated unpooled headless `ComputeDevice` for destructive device-loss testing.
+    #[cfg(test)]
+    pub(crate) fn open_headless_isolated(allow_software: bool) -> Result<Arc<Self>, String> {
+        Self::open_headless_fresh(allow_software).map(|(dev, _, _)| dev)
+    }
+
+    /// Open a surface-less hardware compute device following the same backend priority as probing.
+    #[cfg(not(test))]
+    pub(crate) fn open_headless(allow_software: bool) -> Result<Arc<Self>, String> {
+        Self::open_headless_fresh(allow_software).map(|(dev, _, _)| dev)
+    }
+
+    /// In tests, reuse a single healthy pooled raw `wgpu::Device` + `Queue` + compiled kernel map
+    /// across parallel test threads (avoiding 80+ concurrent WARP/Lavapipe driver instances) while
+    /// giving each caller an isolated per-wrapper `KernelCache` view, `esp_plan_cache`, budget,
+    /// and `mark_failed` flag.
+    #[cfg(test)]
+    pub(crate) fn open_headless(allow_software: bool) -> Result<Arc<Self>, String> {
+        static HEADLESS_TEST_POOL: Mutex<Option<PooledHeadlessDevice>> = Mutex::new(None);
+
+        let mut guard = HEADLESS_TEST_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let needs_init = match guard.as_ref() {
+            Some(p) => error_state_failed(&p.hw_uncaptured, &p.hw_lost, &p.hw_last_error),
+            None => true,
+        };
+        if needs_init {
+            let (raw, info, has_compute) = Self::open_headless_fresh(allow_software)?;
+            *guard = Some(PooledHeadlessDevice {
+                device: raw.device.clone(),
+                queue: raw.queue.clone(),
+                info,
+                has_compute,
+                hw_uncaptured: Arc::clone(&raw.uncaptured_error),
+                hw_lost: Arc::clone(&raw.device_lost),
+                hw_last_error: Arc::clone(&raw.last_error),
+                shared_kernels: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            });
+        }
+        let p = guard.as_ref().expect("headless pool initialized");
+        adapter_allowed_for_compute(&p.info.name, p.info.device_type, p.has_compute, allow_software)?;
+        if !allow_software && is_software_adapter_name(&p.info.name, &p.info.driver) {
+            return Err(format!(
+                "Software/virtual adapter '{}' (driver '{}') is not allowed for GPU compute",
+                p.info.name, p.info.driver
+            ));
+        }
+
+        Ok(Arc::new(Self {
+            device: p.device.clone(),
+            queue: p.queue.clone(),
+            adapter_name: p.info.name.clone(),
+            shared_with_renderer: false,
+            kernels: KernelCache::with_shared_pool(Arc::clone(&p.shared_kernels)),
+            esp_plan_cache: Mutex::new(None),
+            last_error: Arc::new(Mutex::new(None)),
+            uncaptured_error: Arc::new(AtomicBool::new(false)),
+            device_lost: Arc::new(AtomicBool::new(false)),
+            budget_override: None,
+            esp_cache_ceiling_override: None,
+            hw_error: Some((
+                Arc::clone(&p.hw_uncaptured),
+                Arc::clone(&p.hw_lost),
+                Arc::clone(&p.hw_last_error),
+            )),
             after_chunk_hook: Mutex::new(None),
         }))
     }
@@ -341,7 +403,21 @@ impl ComputeDevice {
 
     /// Returns `true` if the device has reported an uncaptured error or device loss.
     pub(crate) fn has_failed(&self) -> bool {
-        error_state_failed(&self.uncaptured_error, &self.device_lost, &self.last_error)
+        if error_state_failed(&self.uncaptured_error, &self.device_lost, &self.last_error) {
+            return true;
+        }
+        #[cfg(test)]
+        if let Some((u, l, msg)) = &self.hw_error
+            && error_state_failed(u, l, msg)
+        {
+            if let (Ok(mut dst), Ok(src)) = (self.last_error.lock(), msg.lock())
+                && dst.is_none()
+            {
+                *dst = src.clone();
+            }
+            return true;
+        }
+        false
     }
 
     /// Record a captured Validation or OutOfMemory scope failure on this device.
@@ -455,5 +531,60 @@ mod tests {
 
         *ctx_last_error.lock().unwrap() = Some("boom".into());
         assert!(error_state_failed(&uncaptured, &lost, &last_error));
+    }
+
+    #[test]
+    fn safe_instance_flags_strips_debug_and_windows_validation() {
+        let flags = crate::gpu::safe_instance_flags();
+        assert!(
+            !flags.contains(wgpu::InstanceFlags::DEBUG),
+            "safe_instance_flags must never enable shader DEBUG / skip-opt flags"
+        );
+        #[cfg(windows)]
+        assert!(
+            !flags.contains(wgpu::InstanceFlags::VALIDATION),
+            "safe_instance_flags on Windows must omit VALIDATION so D3D12 EnableDebugLayer never removes active devices"
+        );
+    }
+
+    #[test]
+    fn headless_pool_reuses_raw_device_isolates_local_failure_and_supports_isolated_destroy() {
+        use crate::gpu::compute::kernels::KernelId;
+
+        let allow_sw = crate::app::settings::env_allow_software_gpu();
+        let Ok(d1) = ComputeDevice::open_headless(allow_sw) else {
+            return;
+        };
+        let d2 = ComputeDevice::open_headless(allow_sw).expect("second pooled headless device");
+        assert_eq!(d1.device, d2.device, "pooled headless devices must share raw wgpu::Device");
+        assert_eq!(d1.kernels.len(), 0);
+        assert_eq!(d2.kernels.len(), 0);
+
+        let k1 = d1
+            .kernels
+            .get_checked(&d1, KernelId::OrbitalGrid)
+            .expect("compile OrbitalGrid on d1");
+        assert_eq!(d1.kernels.len(), 1);
+        assert_eq!(d2.kernels.len(), 0, "per-wrapper KernelCache view must start empty");
+        let k2 = d2
+            .kernels
+            .get_checked(&d2, KernelId::OrbitalGrid)
+            .expect("reuse compiled OrbitalGrid on d2");
+        assert!(
+            Arc::ptr_eq(&k1, &k2),
+            "pooled wrappers must share compiled Arc<Kernel> pipelines across tests"
+        );
+
+        // Local mark_failed on d1 must not poison d2 or the shared raw device.
+        d1.mark_failed("simulated local wrapper failure".into());
+        assert!(d1.has_failed());
+        assert!(!d2.has_failed(), "local mark_failed on d1 must not poison sibling wrapper d2");
+
+        // Isolated headless device must hold an independent wgpu::Device safe to destroy().
+        let iso =
+            ComputeDevice::open_headless_isolated(allow_sw).expect("isolated headless device");
+        assert_ne!(iso.device, d2.device, "isolated device must not alias pooled wgpu::Device");
+        iso.device.destroy();
+        assert!(!d2.has_failed(), "destroying isolated device must leave pooled device healthy");
     }
 }

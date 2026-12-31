@@ -1240,12 +1240,13 @@ fn cs_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_df[idx] = vec2<f32>(-1500.0 + packed, 2.50e-5 + f32(gid.x) * 1e-6);
 }
 "#;
-        let module = dev
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("df32 test shader"),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
+        let module = crate::gpu::with_shader_compile_lock(|| {
+            dev.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("df32 test shader"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                })
+        });
         let make_kernel = |entry: &str, with_points: bool, out_binding: u32, wg_size: [u32; 3]| {
             let mut entries = vec![wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -1292,16 +1293,17 @@ fn cs_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
                     bind_group_layouts: &[Some(&bgl)],
                     immediate_size: 0,
                 });
-            let pipeline = dev
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("df32 test pipeline"),
-                    layout: Some(&layout),
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                });
+            let pipeline = crate::gpu::with_shader_compile_lock(|| {
+                dev.device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("df32 test pipeline"),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
+            });
             Kernel {
                 bgl,
                 pipeline,

@@ -4028,7 +4028,7 @@ fn sample_esp_job_progress(app: &mut App, also_grid: bool) -> (Vec<u32>, String)
         .progress
         .clone();
     let mut samples = vec![progress.load(Ordering::Relaxed)];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let msg = loop {
         samples.push(progress.load(Ordering::Relaxed));
         if let Some(m) = app.fields.poll_job(app.mol.origin) {
