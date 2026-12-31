@@ -660,32 +660,39 @@ impl App {
                 for k in 0..3 {
                     canvas.circle_2d(dot_x0 + k as f32 * 4.0 * scale, dot_y as f32, dot_r, 0x64748b, 0x64748b);
                 }
+                let draw_chevron = |canvas: &mut Canvas, r: (i32, i32, i32, i32), is_active: bool, is_hovered: bool| {
+                    let chev_color = if is_active {
+                        0xffffff
+                    } else if is_hovered {
+                        0x1e40af
+                    } else {
+                        0x64748b
+                    };
+                    let cx = r.0 + r.2 - px(10, scale);
+                    let cy = r.1 + r.3 / 2;
+                    let half = px(3, scale).max(2);
+                    for step in 0..=half {
+                        let x = cx - half + step;
+                        let span = half - step;
+                        for dy in -span..=span {
+                            canvas.set(x, cy + dy, chev_color);
+                        }
+                    }
+                };
                 let items = self.menu_items();
                 for (row, item) in items.iter().enumerate() {
                     let r = self.menu_item_rect_at(row, scale);
                     let is_active = item.active == Some(true);
                     let is_hovered = self.view.menu_hover == Some(row) || self.view.menu_focus == Some(row);
                     crate::ui::widgets::draw_menu_button(canvas, r, &item.label, is_active, is_hovered, scale);
-                    // Right-pointing chevron indicator on flyout submenu rows (View, Properties)
                     if super::menu::OpenSubmenu::from_menu_row(row).is_some() {
-                        let chev_color = if is_active {
-                            0xffffff
-                        } else if is_hovered {
-                            0x1e40af
-                        } else {
-                            0x64748b
-                        };
-                        let cx = r.0 + r.2 - px(10, scale);
-                        let cy = r.1 + r.3 / 2;
-                        let half = px(3, scale).max(2);
-                        for step in 0..=half {
-                            let x = cx - half + step;
-                            let span = half - step;
-                            for dy in -span..=span {
-                                canvas.set(x, cy + dy, chev_color);
-                            }
-                        }
+                        draw_chevron(canvas, r, is_active, is_hovered);
                     }
+                }
+                let r0 = self.menu_item_rect_at(0, scale);
+                let main_div_y = self.menu_divider_y_at(scale);
+                for x in r0.0..(r0.0 + r0.2) {
+                    canvas.set(x, main_div_y, 0xe2e8f0);
                 }
                 let modal_clear = !self.view.show_info
                     && self.dialogs.traj_prompt.is_none()
@@ -695,7 +702,6 @@ impl App {
                     if let Some(kind) = self.view.open_submenu {
                         let sub = self.submenu_layout_at(kind, canvas.w, canvas.h, scale);
                         let sp = sub.panel_r;
-                        // Subtle drop shadow + rounded flyout card matching main menu style
                         canvas.rounded_rect(
                             sp.0 + px(2, scale),
                             sp.1 + px(2, scale),
@@ -707,6 +713,13 @@ impl App {
                             0.12,
                         );
                         canvas.rounded_rect(sp.0, sp.1, sp.2, sp.3, 8.0 * scale, 0xffffff, 0xe2e8f0, 0.98);
+                        if let Some(&first_sub_r) = sub.items.first() {
+                            for &dy in &sub.dividers {
+                                for x in first_sub_r.0..(first_sub_r.0 + first_sub_r.2) {
+                                    canvas.set(x, dy, 0xe2e8f0);
+                                }
+                            }
+                        }
                         let sub_items = self.submenu_items(kind);
                         for (idx, sitem) in sub_items.iter().enumerate() {
                             let r = sub.items[idx];
@@ -721,9 +734,82 @@ impl App {
                                 true,
                                 scale,
                             );
+                            if sitem.flyout.is_some() {
+                                draw_chevron(canvas, r, sitem.active, is_hovered);
+                            }
                         }
-                        if let Some((row, opacity)) = self.view.sub_tooltip.render_state_at(std::time::Instant::now()) {
-                            if let Some(sitem) = sub_items.get(row) {
+
+                        // Level 3 flyout (Style ▸ / Bonds ▸ inside View ▸)
+                        if kind == super::menu::OpenSubmenu::View
+                            && let Some(fkind) = self.view.open_flyout
+                        {
+                            let fly = self.flyout_layout_at(fkind, canvas.w, canvas.h, scale);
+                            let fp = fly.panel_r;
+                            canvas.rounded_rect(
+                                fp.0 + px(2, scale),
+                                fp.1 + px(2, scale),
+                                fp.2,
+                                fp.3,
+                                8.0 * scale,
+                                0x0f172a,
+                                0x0f172a,
+                                0.12,
+                            );
+                            canvas.rounded_rect(
+                                fp.0, fp.1, fp.2, fp.3, 8.0 * scale, 0xffffff, 0xe2e8f0, 0.98,
+                            );
+                            if let Some(&first_fly_r) = fly.items.first() {
+                                for &dy in &fly.dividers {
+                                    for x in first_fly_r.0..(first_fly_r.0 + first_fly_r.2) {
+                                        canvas.set(x, dy, 0xe2e8f0);
+                                    }
+                                }
+                            }
+                            let fly_items = self.flyout_items(fkind);
+                            for (fidx, fitem) in fly_items.iter().enumerate() {
+                                let fr = fly.items[fidx];
+                                let f_hovered = self.view.fly_hover == Some(fidx)
+                                    || self.view.fly_focus == Some(fidx);
+                                crate::ui::widgets::draw_ui_button_state(
+                                    canvas,
+                                    fr,
+                                    &fitem.label,
+                                    fitem.active,
+                                    f_hovered,
+                                    fitem.enabled,
+                                    true,
+                                    scale,
+                                );
+                            }
+                            if let Some((frow, fopacity)) =
+                                self.view.fly_tooltip.render_state_at(std::time::Instant::now())
+                                && let Some(fitem) = fly_items.get(frow)
+                            {
+                                let (tip_r, lines) = self.flyout_tooltip_layout_at(
+                                    fkind, frow, canvas.w, canvas.h, scale,
+                                );
+                                crate::ui::widgets::draw_tooltip_box(
+                                    canvas,
+                                    tip_r,
+                                    &fitem.tooltip_spec(),
+                                    &lines,
+                                    fopacity,
+                                    scale,
+                                );
+                            }
+                        }
+
+                        if let Some((row, opacity)) =
+                            self.view.sub_tooltip.render_state_at(std::time::Instant::now())
+                        {
+                            let open_fly_row = if kind == super::menu::OpenSubmenu::View {
+                                self.view.open_flyout.map(super::menu::OpenFlyout::view_row)
+                            } else {
+                                None
+                            };
+                            if open_fly_row != Some(row)
+                                && let Some(sitem) = sub_items.get(row)
+                            {
                                 let (tip_r, lines) =
                                     self.submenu_tooltip_layout_at(kind, row, canvas.w, canvas.h, scale);
                                 crate::ui::widgets::draw_tooltip_box(

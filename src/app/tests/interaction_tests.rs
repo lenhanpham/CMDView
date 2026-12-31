@@ -7,7 +7,9 @@ use winit::keyboard::{Key, NamedKey};
 
 #[test]
 fn left_click_on_menu_options_toggles_state() {
-    use crate::app::menu::{OpenSubmenu, VIEW_MENU_ROW};
+    use crate::app::menu::{
+        ABOUT_MENU_ROW, OpenFlyout, OpenSubmenu, VIEW_BONDS_ROW, VIEW_MENU_ROW, VIEW_STYLE_ROW,
+    };
 
     let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
@@ -29,16 +31,30 @@ fn left_click_on_menu_options_toggles_state() {
         app.click();
         assert_eq!(app.view.open_submenu, None);
     };
+    let click_view_flyout_item =
+        |app: &mut App, parent_row: usize, expected: OpenFlyout, fly_idx: usize| {
+            click_row(app, VIEW_MENU_ROW);
+            assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
+            let sub = app.submenu_layout_at(OpenSubmenu::View, 900, 700, 1.0);
+            let pr = sub.items[parent_row];
+            app.input.mouse = ((pr.0 + pr.2 / 2) as f32, (pr.1 + pr.3 / 2) as f32);
+            app.click();
+            assert_eq!(app.view.open_flyout, Some(expected));
+            let fly = app.flyout_layout_at(expected, 900, 700, 1.0);
+            let fr = fly.items[fly_idx];
+            app.input.mouse = ((fr.0 + fr.2 / 2) as f32, (fr.1 + fr.3 / 2) as f32);
+            app.click();
+            assert_eq!(app.view.open_flyout, None);
+            assert_eq!(app.view.open_submenu, None);
+        };
 
-    // Nhấp biểu tượng 3 gạch ở góc trên trái để ẩn/hiện toàn bộ menu
+    // Toggle entire menu via top-left header
     assert!(app.view.show_menu);
     app.input.mouse = (14.0, 12.0);
     app.click();
     assert!(!app.view.show_menu);
-    // Khi menu đang ẩn, nhấp vào vị trí dòng cũ không mở View submenu
     click_row(&mut app, VIEW_MENU_ROW);
     assert_eq!(app.view.open_submenu, None);
-    // Nhấp lại biểu tượng 3 gạch để hiện menu
     app.input.mouse = (14.0, 12.0);
     app.click();
     assert!(app.view.show_menu);
@@ -55,44 +71,42 @@ fn left_click_on_menu_options_toggles_state() {
     click_view_item(&mut app, 2); // Number
     assert!(app.view.numbers);
 
-    assert_eq!(app.view.style, Style::BallAndStick);
-    click_view_item(&mut app, 3); // Display style
-    assert_eq!(app.view.style, Style::Sphere);
-    click_view_item(&mut app, 3);
-    assert_eq!(app.view.style, Style::Stick);
-    click_view_item(&mut app, 3);
-    assert_eq!(app.view.style, Style::BallAndStick);
-
     assert!(app.view.axes);
-    click_view_item(&mut app, 4); // Axes
+    click_view_item(&mut app, 3); // Axes
     assert!(!app.view.axes);
 
-    assert_eq!(app.view.zoom, 2.0);
-    click_view_item(&mut app, 5); // Reset
-    assert_eq!(app.view.zoom, 1.0);
+    assert!(app.view.show_cell);
+    click_view_item(&mut app, 4); // Unit Cell
+    assert!(!app.view.show_cell);
+
+    assert_eq!(app.view.style, Style::BallAndStick);
+    click_view_flyout_item(&mut app, VIEW_STYLE_ROW, OpenFlyout::Style, 1); // Sphere
+    assert_eq!(app.view.style, Style::Sphere);
+    click_view_flyout_item(&mut app, VIEW_STYLE_ROW, OpenFlyout::Style, 2); // Stick
+    assert_eq!(app.view.style, Style::Stick);
+    click_view_flyout_item(&mut app, VIEW_STYLE_ROW, OpenFlyout::Style, 0); // Ball & Stick
+    assert_eq!(app.view.style, Style::BallAndStick);
 
     assert!(app.mol.method == Method::Valence);
-    click_view_item(&mut app, 6); // Bond perception
+    click_view_flyout_item(&mut app, VIEW_BONDS_ROW, OpenFlyout::Bonds, 1); // Bond Length
     assert!(app.mol.method == Method::Length);
 
     assert!(!app.view.kekule);
-    click_view_item(&mut app, 7); // Kekule
+    click_view_flyout_item(&mut app, VIEW_BONDS_ROW, OpenFlyout::Bonds, 4); // Kekule Rings
     assert!(app.view.kekule);
 
-    assert!(app.view.show_cell);
-    click_view_item(&mut app, 8); // Unit Cell
-    assert!(!app.view.show_cell);
+    assert_eq!(app.view.zoom, 2.0);
+    click_view_item(&mut app, 7); // Reset View
+    assert_eq!(app.view.zoom, 1.0);
 
     assert!(!app.view.show_info);
-    click_row(&mut app, 4); // I: Info
+    click_row(&mut app, ABOUT_MENU_ROW); // About
     assert!(app.view.show_info);
     let px = render(&mut app, 500, 300);
     assert!(px.iter().any(|&c| c == 0x94a3b8), "info panel border should be rendered");
-    // Nhấp bên trong hộp thông tin: giữ nguyên hộp mở
     app.input.mouse = (250.0, 150.0);
     app.click();
     assert!(app.view.show_info);
-    // Nhấp bên ngoài hộp thông tin: tự động đóng hộp
     app.input.mouse = (10.0, 290.0);
     app.click();
     assert!(!app.view.show_info);
@@ -348,25 +362,30 @@ fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
 
 #[test]
 fn box_menu_uniform_size_hover_and_active_rendering() {
-    use crate::app::menu::{ANALYSE_MENU_ROW, FILE_MENU_ROW, MENU_COUNT, OpenSubmenu, VIEW_MENU_ROW};
+    use crate::app::menu::{
+        ABOUT_MENU_ROW, ANALYSE_MENU_ROW, FILE_MENU_ROW, MENU_COUNT, OpenSubmenu,
+        SETTINGS_MENU_ROW, VIEW_MENU_ROW,
+    };
 
-    // Khi chưa nạp cấu trúc: File -> Open bật, còn Save/Render/Export bị vô hiệu hóa
+    // Khi chưa nạp cấu trúc: File -> Open... bật, còn Save/Save As.../Render Image.../Export Scene... bị vô hiệu hóa
     let empty_app = App::new();
     let top_items = empty_app.menu_items();
     assert_eq!(top_items[ANALYSE_MENU_ROW].label, "Analyse");
-    assert_eq!(top_items[4].label, "About");
+    assert_eq!(top_items[SETTINGS_MENU_ROW].label, "Settings...");
+    assert_eq!(top_items[ABOUT_MENU_ROW].label, "About");
     let fitems_empty = empty_app.file_menu_items();
     assert_eq!(fitems_empty.len(), 5);
-    assert!(fitems_empty[0].enabled, "File -> Open must always be enabled");
+    assert!(fitems_empty[0].enabled, "File -> Open... must always be enabled");
     assert!(!fitems_empty[1].enabled, "File -> Save should be disabled when no atoms loaded");
-    assert!(!fitems_empty[2].enabled, "File -> Save As should be disabled when no atoms loaded");
-    assert!(!fitems_empty[3].enabled, "File -> Render should be disabled when no atoms loaded");
-    assert!(!fitems_empty[4].enabled, "File -> Export should be disabled when no atoms loaded");
+    assert!(!fitems_empty[2].enabled, "File -> Save As... should be disabled when no atoms loaded");
+    assert!(!fitems_empty[3].enabled, "File -> Render Image... should be disabled when no atoms loaded");
+    assert!(!fitems_empty[4].enabled, "File -> Export Scene... should be disabled when no atoms loaded");
+    assert_eq!(fitems_empty[0].label, "Open...");
     assert_eq!(fitems_empty[1].label, "Save");
-    assert_eq!(fitems_empty[2].label, "Save As");
-    assert_eq!(fitems_empty[3].label, "Render");
-    assert_eq!(fitems_empty[4].label, "Export");
-    assert_eq!(empty_app.view_menu_items()[9].label, "Settings");
+    assert_eq!(fitems_empty[2].label, "Save As...");
+    assert_eq!(fitems_empty[3].label, "Render Image...");
+    assert_eq!(fitems_empty[4].label, "Export Scene...");
+    assert_eq!(empty_app.view_menu_items()[8].label, "Appearance...");
 
     let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
@@ -478,7 +497,7 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
     let vsub = app.submenu_layout_at(OpenSubmenu::View, w, 460, 1.0);
-    assert_eq!(vsub.items.len(), 10);
+    assert_eq!(vsub.items.len(), 9);
     assert!(vsub.panel_r.0 > panel.0 + panel.2);
     let px_view = render(&mut app, w, 460);
     // Show H (idx 0) bật (#2563EB), Element (idx 1) tắt (#F3F4F6)
@@ -2575,7 +2594,7 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
     assert!(app.click_menu());
     assert_eq!(app.view.open_submenu, Some(OpenSubmenu::Analyse));
     let aitems = app.analyse_menu_items();
-    assert_eq!(aitems[0].label, "Properties");
+    assert_eq!(aitems[0].label, "Properties...");
     assert!(!aitems[0].enabled);
     assert!(!app.handle_main_key(&Key::Character("p".into())) || !app.props_win.want);
 
@@ -3563,7 +3582,7 @@ fn render_window_compute_section_controls() {
     app.test_compute_marker_path = Some(lock_path.clone());
     app.test_settings_path = Some(settings_path.clone());
     app.render_win.want = true;
-    app.render_win.tab = RenderTab::Renderer;
+    app.render_win.tab = RenderTab::Compute;
     app.render_win.win.size = (520, 560);
 
     // Check layout geometry at 1x and 2x DPI: zero overlap, in bounds, uniform 22*scale height.
@@ -3854,7 +3873,7 @@ fn reset_gpu_compute_failure_preserves_crash_lock() {
     app.refresh_compute_source();
     assert!(!app.fields.compute.is_ready(), "crash-locked app must stay on CPU");
     app.render_win.want = true;
-    app.render_win.tab = RenderTab::Renderer;
+    app.render_win.tab = RenderTab::Compute;
     app.render_win.win.size = (520, 560);
 
     let lay = app.render_layout(520, 560, 1.0);
@@ -3926,7 +3945,7 @@ fn compute_settings_propagate_into_eval_control_and_jobs() {
     app.settings.screening = ScreeningAccuracy::Fast;
     app.refresh_compute_source();
     app.render_win.want = true;
-    app.render_win.tab = RenderTab::Renderer;
+    app.render_win.tab = RenderTab::Compute;
     app.render_win.win.size = (520, 560);
 
     let click_action = |app: &mut App, action: RenderAction| {
@@ -4010,4 +4029,519 @@ fn compute_settings_propagate_into_eval_control_and_jobs() {
     assert_eq!(app.fields.screening, ScreeningAccuracy::Exact);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn settings_window_six_tabs_global_footer_and_contextual_entry_points() {
+    use crate::app::render_view::RenderAction;
+    use crate::app::settings::ComputePreference;
+    use crate::app::RenderTab;
+    use crate::render::{Buffers, Canvas};
+    use crate::ui::px;
+    use winit::keyboard::{Key, ModifiersState};
+
+    assert_eq!(
+        RenderTab::ALL,
+        [
+            RenderTab::Renderer,
+            RenderTab::Materials,
+            RenderTab::Lighting,
+            RenderTab::Effects,
+            RenderTab::Camera,
+            RenderTab::Compute,
+        ]
+    );
+    for tab in RenderTab::ALL {
+        assert_eq!(tab.is_visual(), tab != RenderTab::Compute);
+    }
+
+    let mut app = App::new();
+    app.render_win.want = true;
+
+    for &(w, h, scale) in &[(520i32, 560i32, 1.0f32), (1040, 1120, 2.0)] {
+        let pad = px(12, scale);
+        let expected_h = px(22, scale);
+        for tab in RenderTab::ALL {
+            app.render_win.tab = tab;
+            let lay = app.render_layout(w, h, scale);
+
+            // Top 6 tabs always visible with shortcuts "1".."6".
+            let expected_tabs = [
+                (RenderTab::Renderer, "Renderer", "1"),
+                (RenderTab::Materials, "Materials", "2"),
+                (RenderTab::Lighting, "Lighting", "3"),
+                (RenderTab::Effects, "Effects", "4"),
+                (RenderTab::Camera, "Camera", "5"),
+                (RenderTab::Compute, "Compute", "6"),
+            ];
+            for (idx, &(t, lbl, sc)) in expected_tabs.iter().enumerate() {
+                assert_eq!(lay.controls[idx].action, RenderAction::Tab(t));
+                assert_eq!(lay.controls[idx].label, lbl);
+                assert_eq!(lay.controls[idx].tooltip.shortcut, sc);
+                assert_eq!(lay.controls[idx].active, t == tab);
+            }
+
+            // Global footer buttons present on every tab.
+            let save_btn = lay
+                .controls
+                .iter()
+                .find(|c| c.action == RenderAction::SaveDefaults)
+                .unwrap_or_else(|| panic!("missing SaveDefaults on {tab:?}"));
+            let reset_btn = lay
+                .controls
+                .iter()
+                .find(|c| c.action == RenderAction::ResetDefaults)
+                .unwrap_or_else(|| panic!("missing ResetDefaults on {tab:?}"));
+            assert_eq!(save_btn.label, "Save as Defaults");
+            assert_eq!(reset_btn.label, "Reset Defaults");
+            assert_eq!(save_btn.rect.1, h - pad - expected_h);
+            assert_eq!(reset_btn.rect.1, h - pad - expected_h);
+
+            // Bounds, uniform button height, and zero control/slider overlaps.
+            for (i, a) in lay.controls.iter().enumerate() {
+                assert!(a.rect.0 >= pad && a.rect.1 >= pad, "out of bounds: {:?}", a.rect);
+                assert!(
+                    a.rect.0 + a.rect.2 <= w - pad && a.rect.1 + a.rect.3 <= h - pad,
+                    "out of bounds: {:?} in {w}x{h}",
+                    a.rect
+                );
+                assert_eq!(a.rect.3, expected_h);
+                for b in &lay.controls[i + 1..] {
+                    let ox = a.rect.0 < b.rect.0 + b.rect.2 && b.rect.0 < a.rect.0 + a.rect.2;
+                    let oy = a.rect.1 < b.rect.1 + b.rect.3 && b.rect.1 < a.rect.1 + a.rect.3;
+                    assert!(!(ox && oy), "overlap on {tab:?}: {:?} vs {:?}", a.label, b.label);
+                }
+                for sl in &lay.sliders {
+                    let ox =
+                        a.rect.0 < sl.track.0 + sl.track.2 && sl.track.0 < a.rect.0 + a.rect.2;
+                    let oy =
+                        a.rect.1 < sl.track.1 + sl.track.3 && sl.track.1 < a.rect.1 + a.rect.3;
+                    assert!(!(ox && oy), "control/slider overlap on {tab:?}: {:?}", a.label);
+                }
+            }
+
+            let mut px_buf = vec![0xffffffu32; (w * h) as usize];
+            let mut buf = Buffers::default();
+            let mut canvas = Canvas { px: &mut px_buf, buf: &mut buf, w, h };
+            app.paint_render_window(&mut canvas, scale);
+            // Global footer divider (#E2E8F0) sits 10*scale px above footer buttons.
+            let footer_div_y = (h - pad - expected_h) - px(10, scale);
+            assert_eq!(px_buf[(footer_div_y * w + w / 2) as usize], 0xe2e8f0);
+        }
+    }
+
+    // Compute controls moved exclusively from Renderer tab to Compute tab.
+    app.render_win.tab = RenderTab::Renderer;
+    let renderer_lay = app.render_layout(520, 560, 1.0);
+    assert!(
+        !renderer_lay
+            .controls
+            .iter()
+            .any(|c| matches!(c.action, RenderAction::SetCompute(_))),
+        "Renderer tab must not contain Compute device controls"
+    );
+    app.render_win.tab = RenderTab::Compute;
+    let compute_lay = app.render_layout(520, 560, 1.0);
+    assert!(
+        compute_lay
+            .controls
+            .iter()
+            .any(|c| c.action == RenderAction::SetCompute(ComputePreference::Auto))
+    );
+    assert!(
+        compute_lay
+            .controls
+            .iter()
+            .any(|c| c.action == RenderAction::ResetGpuCompute)
+    );
+
+    // Contextual entry-point transitions and last_visual_tab memory.
+    let mut app2 = App::new();
+    assert!(!app2.render_win.want);
+    app2.open_appearance_settings();
+    assert!(app2.render_win.want);
+    assert_eq!(app2.render_win.tab, RenderTab::Renderer);
+
+    assert!(app2.trigger_render_action(RenderAction::Tab(RenderTab::Lighting)));
+    assert_eq!(app2.render_win.last_visual_tab, RenderTab::Lighting);
+
+    // Compute Settings while open on Lighting switches to Compute without closing.
+    app2.open_compute_settings();
+    assert!(app2.render_win.want);
+    assert_eq!(app2.render_win.tab, RenderTab::Compute);
+    assert_eq!(app2.render_win.last_visual_tab, RenderTab::Lighting);
+
+    // Pressing G while open on Compute switches back to last_visual_tab (Lighting) without closing.
+    assert!(app2.handle_main_key(&Key::Character("g".into())));
+    assert!(app2.render_win.want);
+    assert_eq!(app2.render_win.tab, RenderTab::Lighting);
+
+    // Pressing G again while on a visual tab closes Settings.
+    assert!(app2.handle_main_key(&Key::Character("g".into())));
+    assert!(!app2.render_win.want);
+
+    // Ctrl+, toggles Settings on the last active tab overall (Lighting, then Compute).
+    app2.input.mods = ModifiersState::CONTROL;
+    assert!(app2.handle_main_key(&Key::Character(",".into())));
+    assert!(app2.render_win.want);
+    assert_eq!(app2.render_win.tab, RenderTab::Lighting);
+
+    assert!(app2.trigger_render_action(RenderAction::Tab(RenderTab::Compute)));
+    assert!(app2.handle_main_key(&Key::Character(",".into())));
+    assert!(!app2.render_win.want);
+    assert!(app2.handle_main_key(&Key::Character(",".into())));
+    assert!(app2.render_win.want);
+    assert_eq!(app2.render_win.tab, RenderTab::Compute);
+
+    // Calling open_compute_settings while already viewing Compute toggles it closed.
+    app2.open_compute_settings();
+    assert!(!app2.render_win.want);
+}
+
+#[test]
+fn three_level_menu_flyouts_dividers_hover_bridge_and_keyboard() {
+    use crate::app::menu::{
+        ABOUT_MENU_ROW, ANALYSE_MENU_ROW, FILE_MENU_ROW, MENU_COUNT, OpenFlyout, OpenSubmenu,
+        SETTINGS_MENU_ROW, TRAJECTORY_MENU_ROW, VIEW_BONDS_ROW, VIEW_MENU_ROW, VIEW_STYLE_ROW,
+    };
+    use crate::app::RenderTab;
+    use crate::render::Canvas;
+    use std::time::{Duration, Instant};
+
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+    app.view.last_size = (900, 700);
+
+    // 1. Exact Level 1, Level 2, and Level 3 labels, counts, and divider positions.
+    assert_eq!(MENU_COUNT, 6);
+    assert_eq!(TRAJECTORY_MENU_ROW, 2);
+    assert_eq!(SETTINGS_MENU_ROW, 4);
+    assert_eq!(ABOUT_MENU_ROW, 5);
+    let top_labels: Vec<String> = app.menu_items().into_iter().map(|m| m.label).collect();
+    assert_eq!(
+        top_labels,
+        ["File", "View", "Trajectory", "Analyse", "Settings...", "About"]
+    );
+    let row3 = app.menu_item_rect(ANALYSE_MENU_ROW);
+    let row4 = app.menu_item_rect(SETTINGS_MENU_ROW);
+    let div_y = app.menu_divider_y_at(1.0);
+    assert!(
+        div_y > row3.1 + row3.3 && div_y < row4.1,
+        "Level 1 divider ({div_y}) must sit strictly between Analyse ({:?}) and Settings... ({:?})",
+        row3,
+        row4
+    );
+
+    let file_labels: Vec<String> = app.file_menu_items().into_iter().map(|m| m.label).collect();
+    assert_eq!(
+        file_labels,
+        ["Open...", "Save", "Save As...", "Render Image...", "Export Scene..."]
+    );
+    let flay = app.submenu_layout_at(OpenSubmenu::File, 900, 700, 1.0);
+    assert_eq!(flay.dividers.len(), 1);
+    assert!(flay.dividers[0] > flay.items[2].1 + flay.items[2].3 && flay.dividers[0] < flay.items[3].1);
+
+    let view_items = app.view_menu_items();
+    let view_labels: Vec<&str> = view_items.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(
+        view_labels,
+        [
+            "Show H",
+            "Element",
+            "Number",
+            "Axes",
+            "Unit Cell",
+            "Style",
+            "Bonds",
+            "Reset View",
+            "Appearance...",
+        ]
+    );
+    assert_eq!(view_items[VIEW_STYLE_ROW].flyout, Some(OpenFlyout::Style));
+    assert_eq!(view_items[VIEW_BONDS_ROW].flyout, Some(OpenFlyout::Bonds));
+    let vlay = app.submenu_layout_at(OpenSubmenu::View, 900, 700, 1.0);
+    assert_eq!(vlay.dividers.len(), 2);
+    assert!(vlay.dividers[0] > vlay.items[4].1 + vlay.items[4].3 && vlay.dividers[0] < vlay.items[5].1);
+    assert!(vlay.dividers[1] > vlay.items[6].1 + vlay.items[6].3 && vlay.dividers[1] < vlay.items[7].1);
+
+    let style_items = app.flyout_items(OpenFlyout::Style);
+    let style_labels: Vec<&str> = style_items.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(style_labels, ["Ball & Stick", "Sphere", "Stick"]);
+    assert_eq!(app.flyout_layout_at(OpenFlyout::Style, 900, 700, 1.0).dividers.len(), 0);
+
+    let bond_items = app.flyout_items(OpenFlyout::Bonds);
+    let bond_labels: Vec<&str> = bond_items.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(
+        bond_labels,
+        ["Valence", "Bond Length", "Single Only", "From File", "Kekule Rings"]
+    );
+    let blay = app.flyout_layout_at(OpenFlyout::Bonds, 900, 700, 1.0);
+    assert_eq!(blay.dividers.len(), 1);
+    assert!(blay.dividers[0] > blay.items[3].1 + blay.items[3].3 && blay.dividers[0] < blay.items[4].1);
+
+    let empty = App::new();
+    let analyse_empty = empty.analyse_menu_items();
+    let analyse_labels: Vec<&str> = analyse_empty.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(
+        analyse_labels,
+        [
+            "Properties...",
+            "Vibrations...",
+            "UV-Vis / ECD...",
+            "Surfaces & Orbitals...",
+            "Compute Settings...",
+        ]
+    );
+    assert!(
+        analyse_empty[4].enabled,
+        "Compute Settings... must always be enabled even when no molecule is loaded"
+    );
+    let alay = app.submenu_layout_at(OpenSubmenu::Analyse, 900, 700, 1.0);
+    assert_eq!(alay.dividers.len(), 2);
+    let min_surf_w = Canvas::measure_text_ui("Surfaces & Orbitals...", 13.0, true) + 20;
+    assert!(
+        alay.items[3].2 > 124 && alay.items[3].2 >= min_surf_w,
+        "Analyse flyout must auto-widen to fit 'Surfaces & Orbitals...': got {}",
+        alay.items[3].2
+    );
+
+    // 2. Hover-open Level 3 flyout, 6 px gap bridge retention, Level 2 parent tooltip suppression,
+    // Level 3 tooltip next_wake + render, and sibling close.
+    let view_btn = app.menu_item_rect(VIEW_MENU_ROW);
+    app.input.mouse = ((view_btn.0 + 10) as f32, (view_btn.1 + 10) as f32);
+    assert!(app.click_menu());
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
+
+    let t0 = Instant::now();
+    let style_row_r = vlay.items[VIEW_STYLE_ROW];
+    app.input.mouse = ((style_row_r.0 + 10) as f32, (style_row_r.1 + 10) as f32);
+    assert!(app.update_menu_hover_at(t0));
+    assert_eq!(app.view.open_flyout, Some(OpenFlyout::Style));
+    assert_eq!(
+        app.view.sub_tooltip.active_row(),
+        None,
+        "Level 2 parent row tooltip must be suppressed while its Level 3 flyout is open"
+    );
+
+    // Crossing the 6 px horizontal gap between View and Style flyout keeps Style flyout open.
+    let slay = app.flyout_layout_at(OpenFlyout::Style, 900, 700, 1.0);
+    assert!(slay.panel_r.0 > vlay.panel_r.0 + vlay.panel_r.2);
+    let gap_x = (vlay.panel_r.0 + vlay.panel_r.2 + slay.panel_r.0) as f32 * 0.5;
+    app.input.mouse = (gap_x, (style_row_r.1 + 10) as f32);
+    app.update_menu_hover_at(t0 + Duration::from_millis(30));
+    assert_eq!(app.view.open_flyout, Some(OpenFlyout::Style));
+
+    // Hover Sphere (row 1) inside Style flyout -> fly_tooltip schedules wakeup and renders after 450 ms.
+    let sphere_r = slay.items[1];
+    app.input.mouse = ((sphere_r.0 + 12) as f32, (sphere_r.1 + 10) as f32);
+    let t1 = t0 + Duration::from_millis(60);
+    assert!(app.update_menu_hover_at(t1));
+    assert_eq!(app.view.fly_hover, Some(1));
+    assert!(
+        app.view.fly_tooltip.next_wake(t1).is_some(),
+        "fly_tooltip must schedule next_wake for 0% idle CPU wakeup"
+    );
+    assert!(app.view.fly_tooltip.tick_at(t1 + Duration::from_millis(450)));
+    assert!(app.view.fly_tooltip.tick_at(t1 + Duration::from_millis(570)));
+    assert_eq!(
+        app.view.fly_tooltip.render_state_at(t1 + Duration::from_secs(1)),
+        Some((1, 1.0))
+    );
+    // Render full scene overlay with Level 3 flyout + tooltip open without panic, and verify divider pixel.
+    let px_fly = render(&mut app, 900, 700);
+    assert_eq!(px_fly[(div_y * 900 + row3.0 + 10) as usize], 0xe2e8f0);
+
+    // Click Sphere -> updates style and closes both Level 3 and Level 2.
+    assert!(app.click_menu());
+    assert_eq!(app.view.style, Style::Sphere);
+    assert_eq!(app.view.open_flyout, None);
+    assert_eq!(app.view.open_submenu, None);
+
+    // Reopen View, hover Style -> Bonds -> non-flyout Reset View closes open_flyout.
+    app.input.mouse = ((view_btn.0 + 10) as f32, (view_btn.1 + 10) as f32);
+    assert!(app.click_menu());
+    app.input.mouse = ((style_row_r.0 + 10) as f32, (style_row_r.1 + 10) as f32);
+    app.update_menu_hover_at(t1 + Duration::from_secs(2));
+    assert_eq!(app.view.open_flyout, Some(OpenFlyout::Style));
+
+    let bonds_row_r = vlay.items[VIEW_BONDS_ROW];
+    app.input.mouse = ((bonds_row_r.0 + 10) as f32, (bonds_row_r.1 + 10) as f32);
+    app.update_menu_hover_at(t1 + Duration::from_secs(3));
+    assert_eq!(app.view.open_flyout, Some(OpenFlyout::Bonds));
+
+    let reset_row_r = vlay.items[7];
+    app.input.mouse = ((reset_row_r.0 + 10) as f32, (reset_row_r.1 + 10) as f32);
+    app.update_menu_hover_at(t1 + Duration::from_secs(4));
+    assert_eq!(app.view.open_flyout, None);
+    app.close_submenu();
+
+    // 3. Narrow-window left-flip: Level 3 flips left of View rather than overlapping View.
+    let vlay_narrow = app.submenu_layout_at(OpenSubmenu::View, 340, 460, 1.0);
+    let blay_narrow = app.flyout_layout_at(OpenFlyout::Bonds, 340, 460, 1.0);
+    assert!(
+        blay_narrow.panel_r.0 + blay_narrow.panel_r.2 <= vlay_narrow.panel_r.0,
+        "Level 3 flyout ({:?}) should flip left of View ({:?}) on 340 px window",
+        blay_narrow.panel_r,
+        vlay_narrow.panel_r
+    );
+
+    // 4. 3-level keyboard navigation (ArrowRight -> Level 2 -> ArrowRight -> Level 3 -> ArrowLeft -> Enter).
+    app.view.menu_focus = Some(VIEW_MENU_ROW);
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowRight)));
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
+    assert_eq!(app.view.sub_focus, Some(0));
+    for _ in 0..VIEW_BONDS_ROW {
+        assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowDown)));
+    }
+    assert_eq!(app.view.sub_focus, Some(VIEW_BONDS_ROW));
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowRight)));
+    assert_eq!(app.view.open_flyout, Some(OpenFlyout::Bonds));
+    assert_eq!(app.view.fly_focus, Some(0));
+
+    // ArrowLeft closes only Level 3 and restores sub_focus to Bonds row.
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowLeft)));
+    assert_eq!(app.view.open_flyout, None);
+    assert_eq!(app.view.open_submenu, Some(OpenSubmenu::View));
+    assert_eq!(app.view.sub_focus, Some(VIEW_BONDS_ROW));
+
+    // Reopen Bonds flyout with ArrowRight, wrap ArrowUp to Kekule Rings (4), Enter toggles kekule.
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowRight)));
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowUp)));
+    assert_eq!(app.view.fly_focus, Some(4));
+    assert!(!app.view.kekule);
+    assert!(app.handle_main_key(&Key::Named(NamedKey::Enter)));
+    assert!(app.view.kekule);
+    assert_eq!(app.view.open_flyout, None);
+    assert_eq!(app.view.open_submenu, None);
+
+    // 5. Menu entry-point wiring to unified 6-tab Settings window.
+    // View -> Appearance... (idx 8) opens last_visual_tab (Renderer).
+    app.input.mouse = ((view_btn.0 + 10) as f32, (view_btn.1 + 10) as f32);
+    assert!(app.click_menu());
+    let app_row_r = vlay.items[8];
+    app.input.mouse = ((app_row_r.0 + 10) as f32, (app_row_r.1 + 10) as f32);
+    assert!(app.click_menu());
+    assert!(app.render_win.want);
+    assert_eq!(app.render_win.tab, RenderTab::Renderer);
+
+    // Analyse -> Compute Settings... (idx 4) switches open Settings window directly to Compute.
+    let an_btn = app.menu_item_rect(ANALYSE_MENU_ROW);
+    app.input.mouse = ((an_btn.0 + 10) as f32, (an_btn.1 + 10) as f32);
+    assert!(app.click_menu());
+    let comp_row_r = alay.items[4];
+    app.input.mouse = ((comp_row_r.0 + 10) as f32, (comp_row_r.1 + 10) as f32);
+    assert!(app.click_menu());
+    assert!(app.render_win.want);
+    assert_eq!(app.render_win.tab, RenderTab::Compute);
+    assert_eq!(app.menu_items()[ANALYSE_MENU_ROW].active, Some(true));
+    assert_eq!(app.menu_items()[SETTINGS_MENU_ROW].active, Some(true));
+    assert_eq!(app.menu_items()[VIEW_MENU_ROW].active, Some(false));
+
+    // Top-level Settings... (SETTINGS_MENU_ROW) toggles Settings closed, then reopens on Compute.
+    let set_btn = app.menu_item_rect(SETTINGS_MENU_ROW);
+    app.input.mouse = ((set_btn.0 + 10) as f32, (set_btn.1 + 10) as f32);
+    assert!(app.click_menu());
+    assert!(!app.render_win.want);
+    assert!(app.click_menu());
+    assert!(app.render_win.want);
+    assert_eq!(app.render_win.tab, RenderTab::Compute);
+    let _ = FILE_MENU_ROW;
+}
+
+#[test]
+fn review_fixes_flipped_flyout_bleed_tooltip_bridge_focus_shortcuts_and_hybrid_arrow() {
+    use crate::app::menu::{
+        OpenFlyout, OpenSubmenu, SETTINGS_MENU_ROW, VIEW_MENU_ROW, VIEW_STYLE_ROW,
+    };
+    use crate::app::RenderTab;
+    use std::time::Instant;
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
+    let mut app = load_xyz(&c2h4);
+
+    // 1. Left-flipped Level 3 flyout over Level 1 on a narrow/short window (340x300) must not
+    // bleed hover or tooltip target onto covered Level 1 buttons underneath.
+    app.view.last_size = (340, 300);
+    app.toggle_submenu(OpenSubmenu::View);
+    app.open_flyout_panel(OpenFlyout::Bonds);
+    let blay = app.flyout_layout_at(OpenFlyout::Bonds, 340, 300, 1.0);
+    let set_r = app.menu_item_rect(SETTINGS_MENU_ROW);
+    let overlap_pt = blay
+        .items
+        .iter()
+        .find_map(|&fr| {
+            let x0 = fr.0.max(set_r.0);
+            let x1 = (fr.0 + fr.2).min(set_r.0 + set_r.2);
+            let y0 = fr.1.max(set_r.1);
+            let y1 = (fr.1 + fr.3).min(set_r.1 + set_r.3);
+            (x0 < x1 && y0 < y1).then_some(((x0 + x1) as f32 * 0.5, (y0 + y1) as f32 * 0.5))
+        })
+        .expect("flipped Bonds flyout on 340x300 should overlap Settings... row");
+    app.input.mouse = overlap_pt;
+    app.update_menu_hover_at(Instant::now());
+    assert!(app.view.fly_hover.is_some());
+    assert_eq!(
+        app.view.menu_hover, None,
+        "hovering flipped Level 3 flyout must not highlight covered Level 1 button"
+    );
+    assert_eq!(app.view.tooltip.active_row(), None);
+
+    // 2. Left-flipped Level 3 tooltip on 390x460 (where ~109 px exists to the right of View)
+    // must place below/above the Level 3 row rather than bridging across View ▸.
+    app.view.last_size = (390, 460);
+    app.open_flyout_panel(OpenFlyout::Bonds);
+    let vlay_390 = app.submenu_layout_at(OpenSubmenu::View, 390, 460, 1.0);
+    let blay_390 = app.flyout_layout_at(OpenFlyout::Bonds, 390, 460, 1.0);
+    assert!(blay_390.panel_r.0 < vlay_390.panel_r.0, "Bonds should flip left on 390 px width");
+    let (tip_r, _) = app.flyout_tooltip_layout_at(OpenFlyout::Bonds, 2, 390, 460, 1.0);
+    let anchor = blay_390.items[2];
+    assert!(
+        tip_r.1 >= anchor.1 + anchor.3 || tip_r.1 + tip_r.3 <= anchor.1,
+        "left-flipped flyout tooltip ({tip_r:?}) must sit below/above anchor ({anchor:?}), never bridging across View ({:?})",
+        vlay_390.panel_r
+    );
+
+    // 3. Hybrid mouse hover-open + ArrowRight enters the already-open Level 3 flyout.
+    app.close_submenu();
+    app.view.last_size = (900, 700);
+    let view_btn = app.menu_item_rect(VIEW_MENU_ROW);
+    app.input.mouse = ((view_btn.0 + 10) as f32, (view_btn.1 + 10) as f32);
+    assert!(app.click_menu());
+    let vlay_900 = app.submenu_layout_at(OpenSubmenu::View, 900, 700, 1.0);
+    let style_r = vlay_900.items[VIEW_STYLE_ROW];
+    app.input.mouse = ((style_r.0 + 10) as f32, (style_r.1 + 10) as f32);
+    app.update_menu_hover_at(Instant::now());
+    assert_eq!(app.view.open_flyout, Some(OpenFlyout::Style));
+    assert_eq!(app.view.fly_focus, None);
+    assert!(app.handle_main_key(&Key::Named(NamedKey::ArrowRight)));
+    assert_eq!(
+        app.view.fly_focus,
+        Some(0),
+        "ArrowRight after mouse-hovering Style ▸ should focus item 0 of Style flyout"
+    );
+    app.close_submenu();
+
+    // 4. Inside Settings window, G and Ctrl+, act immediately even when btn_focus is active,
+    // while Escape clears btn_focus first before closing on second press.
+    app.render_win.want = true;
+    app.render_win.tab = RenderTab::Compute;
+    app.render_win.last_visual_tab = RenderTab::Materials;
+    app.render_win.win.btn_focus = Some(0);
+    assert!(app.handle_render_key(&Key::Character("g".into())));
+    assert!(app.render_win.want);
+    assert_eq!(app.render_win.tab, RenderTab::Materials);
+
+    app.render_win.win.btn_focus = Some(0);
+    assert!(!app.handle_render_key(&Key::Named(NamedKey::Escape)));
+    assert_eq!(app.render_win.win.btn_focus, None);
+    assert!(app.render_win.want, "first Escape clears focus without closing");
+    assert!(app.handle_render_key(&Key::Named(NamedKey::Escape)));
+    assert!(!app.render_win.want, "second Escape closes Settings");
+
+    app.render_win.want = true;
+    app.render_win.win.btn_focus = Some(0);
+    app.input.mods = ModifiersState::CONTROL;
+    assert!(app.handle_render_key(&Key::Character(",".into())));
+    assert!(!app.render_win.want, "Ctrl+, closes Settings immediately even when focused");
 }

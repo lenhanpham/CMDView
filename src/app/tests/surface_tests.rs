@@ -259,10 +259,11 @@ fn grid_arithmetic_and_cube_export_round_trip() {
 #[test]
 fn esp_workflow_attach_rule_and_properties_menu() {
     let mut app = App::new();
-    // Before loading a cube, Surfaces in Analyse is disabled
+    // Before loading a cube, Surfaces & Orbitals... in Analyse is disabled while Compute Settings... stays enabled
     let pitems0 = app.analyse_menu_items();
-    assert_eq!(pitems0.len(), 4);
+    assert_eq!(pitems0.len(), 5);
     assert!(!pitems0[3].enabled);
+    assert!(pitems0[4].enabled);
 
     // Load SCF density cube — Surfaces subwindow stays closed until explicitly opened via Surfaces menu
     app.open(Path::new("tests/cube_fchk/Re2LClCO6-2minus-SCFDensity.cube"));

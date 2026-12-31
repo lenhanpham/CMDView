@@ -68,6 +68,7 @@ pub(crate) struct TrajBoxLayout {
 pub(crate) struct SubmenuLayout {
     pub(crate) panel_r: Rect,
     pub(crate) items: Vec<Rect>,
+    pub(crate) dividers: Vec<i32>,
 }
 
 pub(crate) struct UvVisLayout {

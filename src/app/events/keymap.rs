@@ -43,7 +43,12 @@ impl App {
             Key::Character("a" | "A") => self.view.axes = !self.view.axes,
             Key::Character("u" | "U") => self.view.show_cell = !self.view.show_cell,
             Key::Character("k" | "K") => self.view.kekule = !self.view.kekule,
-            Key::Character("g" | "G") => self.toggle_render_window(),
+            Key::Character(",")
+                if self.input.mods.control_key() && !self.input.mods.alt_key() =>
+            {
+                self.toggle_settings_window()
+            }
+            Key::Character("g" | "G") => self.open_appearance_settings(),
             Key::Character("q" | "Q") => self.cycle_quality_preset(),
             Key::Character("c" | "C") => self.toggle_projection(),
             Key::Character("x" | "X") => {
@@ -79,16 +84,59 @@ impl App {
             Key::Character("i" | "I") => self.view.show_info = !self.view.show_info,
             Key::Character("[") if self.traj.trajectory.is_some() => self.change_stride(-1),
             Key::Character("]") if self.traj.trajectory.is_some() => self.change_stride(1),
+            Key::Named(NamedKey::ArrowUp) if self.view.open_flyout.is_some() => {
+                return self.step_flyout_focus(-1);
+            }
+            Key::Named(NamedKey::ArrowDown) if self.view.open_flyout.is_some() => {
+                return self.step_flyout_focus(1);
+            }
             Key::Named(NamedKey::ArrowUp) if self.view.open_submenu.is_some() => {
                 return self.step_submenu_focus(-1);
             }
             Key::Named(NamedKey::ArrowDown) if self.view.open_submenu.is_some() => {
                 return self.step_submenu_focus(1);
             }
+            Key::Named(NamedKey::ArrowLeft) if self.view.open_flyout.is_some() => {
+                let parent_row = self
+                    .view
+                    .open_flyout
+                    .map(super::super::menu::OpenFlyout::view_row);
+                self.close_flyout();
+                self.view.sub_focus = parent_row;
+                self.view
+                    .sub_tooltip
+                    .set_target_at(parent_row, Instant::now(), true);
+            }
             Key::Named(NamedKey::ArrowLeft) if self.view.open_submenu.is_some() => {
-                let parent_row = self.view.open_submenu.map(super::super::menu::OpenSubmenu::menu_row);
+                let parent_row = self
+                    .view
+                    .open_submenu
+                    .map(super::super::menu::OpenSubmenu::menu_row);
                 self.close_submenu();
                 self.view.menu_focus = parent_row;
+            }
+            Key::Named(NamedKey::ArrowRight)
+                if self.view.open_submenu == Some(super::super::menu::OpenSubmenu::View)
+                    && ((self.view.open_flyout.is_some() && self.view.fly_focus.is_none())
+                        || self
+                            .view
+                            .sub_focus
+                            .or(self.view.sub_hover)
+                            .and_then(super::super::menu::OpenFlyout::from_view_row)
+                            .is_some()) =>
+            {
+                if let Some(fkind) = self
+                    .view
+                    .sub_focus
+                    .or(self.view.sub_hover)
+                    .and_then(super::super::menu::OpenFlyout::from_view_row)
+                    .or(self.view.open_flyout)
+                {
+                    self.open_flyout_panel(fkind);
+                    if self.view.fly_focus.is_none() {
+                        let _ = self.step_flyout_focus(1);
+                    }
+                }
             }
             Key::Named(NamedKey::ArrowRight)
                 if self.view.open_submenu.is_none()
@@ -107,6 +155,7 @@ impl App {
                     let _ = self.step_submenu_focus(1);
                 }
             }
+            Key::Named(NamedKey::ArrowRight) if self.view.open_submenu.is_some() => {}
             Key::Named(NamedKey::ArrowLeft) if self.traj.trajectory.is_some() => {
                 self.traj.playing = false;
                 self.step_by(-1);
@@ -136,9 +185,18 @@ impl App {
                 return self.step_menu_focus(delta);
             }
             Key::Named(NamedKey::Enter) => {
-                if self.view.open_submenu.is_some() {
+                if self.view.open_flyout.is_some() {
+                    if let Some(fly_idx) = self.view.fly_focus {
+                        let _ = self.trigger_flyout_item(fly_idx);
+                    } else {
+                        self.close_flyout();
+                    }
+                } else if self.view.open_submenu.is_some() {
                     if let Some(sub_idx) = self.view.sub_focus {
                         let _ = self.trigger_submenu_item(sub_idx);
+                        if self.view.open_flyout.is_some() {
+                            let _ = self.step_flyout_focus(1);
+                        }
                     } else {
                         self.close_submenu();
                     }

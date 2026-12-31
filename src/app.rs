@@ -110,6 +110,10 @@ struct ViewState {
     sub_hover: Option<usize>,
     sub_focus: Option<usize>,
     sub_tooltip: crate::ui::TooltipState,
+    open_flyout: Option<menu::OpenFlyout>,
+    fly_hover: Option<usize>,
+    fly_focus: Option<usize>,
+    fly_tooltip: crate::ui::TooltipState,
     analyse_avail: Option<(bool, bool, bool, bool)>,
     show_info: bool,
     projection: Projection,
@@ -330,6 +334,23 @@ pub(crate) enum RenderTab {
     Lighting,
     Effects,
     Camera,
+    Compute,
+}
+
+impl RenderTab {
+    #[cfg(test)]
+    pub(crate) const ALL: [RenderTab; 6] = [
+        RenderTab::Renderer,
+        RenderTab::Materials,
+        RenderTab::Lighting,
+        RenderTab::Effects,
+        RenderTab::Camera,
+        RenderTab::Compute,
+    ];
+
+    pub(crate) const fn is_visual(self) -> bool {
+        !matches!(self, RenderTab::Compute)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -355,6 +376,7 @@ struct RenderWin {
     win: SubWindow,
     want: bool,
     tab: RenderTab,
+    last_visual_tab: RenderTab,
     mat_scope: MaterialScope,
     save_slot_mode: bool,
     drag: Option<RenderDrag>,
@@ -595,6 +617,10 @@ impl App {
                 sub_hover: None,
                 sub_focus: None,
                 sub_tooltip: crate::ui::TooltipState::default(),
+                open_flyout: None,
+                fly_hover: None,
+                fly_focus: None,
+                fly_tooltip: crate::ui::TooltipState::default(),
                 analyse_avail: None,
                 show_info: false,
                 projection: Projection::Orthographic,
@@ -701,6 +727,7 @@ impl App {
                 win: SubWindow::new((520, 560)),
                 want: false,
                 tab: RenderTab::Renderer,
+                last_visual_tab: RenderTab::Renderer,
                 mat_scope: MaterialScope::All,
                 save_slot_mode: false,
                 drag: None,
