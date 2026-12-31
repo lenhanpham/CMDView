@@ -284,6 +284,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(t) = self.view.sub_tooltip.next_wake(now) {
             schedule(t);
         }
+        if let Some(t) = self.view.fly_tooltip.next_wake(now) {
+            schedule(t);
+        }
         if self.plot.win.tooltip.tick_at(now) {
             self.plot.win.request_redraw();
         }

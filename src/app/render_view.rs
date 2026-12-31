@@ -75,7 +75,6 @@ pub(crate) struct RenderLayout {
 }
 
 struct ComputeSectionGeometry {
-    div_y: i32,
     section_heading_y: i32,
     status_card_rect: Rect,
     device_heading_y: i32,
@@ -99,19 +98,18 @@ fn compute_section_geometry(
     let bw_step = px(44, scale);
     let bw_auto = px(76, scale);
     let readout_w = (avail_w - bw_step * 2 - bw_auto - gap * 3).max(px(80, scale));
-    let threads_row_y = content_y + px(366, scale);
+    let threads_row_y = content_y + px(144, scale);
     ComputeSectionGeometry {
-        div_y: content_y + px(224, scale),
-        section_heading_y: content_y + px(230, scale),
-        status_card_rect: (pad, content_y + px(248, scale), avail_w, px(44, scale)),
-        device_heading_y: content_y + px(300, scale),
-        device_btn_y: content_y + px(318, scale),
-        threads_heading_y: content_y + px(348, scale),
+        section_heading_y: content_y + px(4, scale),
+        status_card_rect: (pad, content_y + px(22, scale), avail_w, px(44, scale)),
+        device_heading_y: content_y + px(76, scale),
+        device_btn_y: content_y + px(94, scale),
+        threads_heading_y: content_y + px(126, scale),
         threads_row_y,
         readout_rect: (pad + bw_step + gap, threads_row_y, readout_w, bh),
-        screening_heading_y: content_y + px(396, scale),
-        screening_btn_y: content_y + px(414, scale),
-        reset_btn_y: content_y + px(448, scale),
+        screening_heading_y: content_y + px(176, scale),
+        screening_btn_y: content_y + px(194, scale),
+        reset_btn_y: content_y + px(228, scale),
     }
 }
 
@@ -132,8 +130,48 @@ const BG_PRESETS: [(&str, BackgroundStyle, &str); 6] = [
     ),
 ];
 
+// Leave room below the Lighting controls for the footer and its divider.
+pub(crate) const SETTINGS_MIN_HEIGHT: u32 = 450;
+
 impl App {
-    pub(crate) fn toggle_render_window(&mut self) {
+    pub(crate) fn set_render_tab(&mut self, tab: RenderTab) {
+        if tab.is_visual() {
+            self.render_win.last_visual_tab = tab;
+        }
+        if self.render_win.tab != tab {
+            self.render_win.tab = tab;
+            self.render_win.win.btn_hover = None;
+            self.render_win.win.btn_focus = None;
+            self.render_win.win.tooltip.clear();
+        }
+    }
+
+    pub(crate) fn open_appearance_settings(&mut self) {
+        let target = self.render_win.last_visual_tab;
+        if !self.render_win.want {
+            self.set_render_tab(target);
+            self.render_win.want = true;
+        } else if !self.render_win.tab.is_visual() {
+            self.set_render_tab(target);
+        } else {
+            self.render_win.want = false;
+        }
+        self.view.overlay_dirty = true;
+    }
+
+    pub(crate) fn open_compute_settings(&mut self) {
+        if !self.render_win.want {
+            self.set_render_tab(RenderTab::Compute);
+            self.render_win.want = true;
+        } else if self.render_win.tab != RenderTab::Compute {
+            self.set_render_tab(RenderTab::Compute);
+        } else {
+            self.render_win.want = false;
+        }
+        self.view.overlay_dirty = true;
+    }
+
+    pub(crate) fn toggle_settings_window(&mut self) {
         self.render_win.want = !self.render_win.want;
         self.view.overlay_dirty = true;
     }
@@ -147,7 +185,7 @@ impl App {
         self.view.overlay_dirty = true;
     }
 
-    pub(crate) fn render_layout(&self, w: i32, _h: i32, scale: f32) -> RenderLayout {
+    pub(crate) fn render_layout(&self, w: i32, h: i32, scale: f32) -> RenderLayout {
         let mut controls = Vec::with_capacity(32);
         let mut sliders = Vec::new();
         let pad = px(12, scale);
@@ -155,15 +193,16 @@ impl App {
         let bh = px(22, scale);
         let avail_w = (w - pad * 2).max(px(240, scale));
 
-        // 1. Top 5 tabs
-        let tabs: [(RenderTab, &str, &str, &str); 5] = [
-            (RenderTab::Renderer, "Renderer", "1", "Switch GPU/CPU backend, quality tier, and saved defaults."),
+        // 1. Top 6 tabs (all visible across Appearance, Compute, and unified Settings entry points)
+        let tabs: [(RenderTab, &str, &str, &str); 6] = [
+            (RenderTab::Renderer, "Renderer", "1", "Switch GPU/CPU rendering backend and real-time quality tier."),
             (RenderTab::Materials, "Materials", "2", "Choose physically based materials for atoms and bonds."),
             (RenderTab::Lighting, "Lighting", "3", "Select studio light rigs, direction, intensity, and exposure."),
             (RenderTab::Effects, "Effects", "4", "Configure soft shadows, SSAO, outlines, depth cue, and background."),
             (RenderTab::Camera, "Camera", "5", "Projection mode, axis views, crystal/bond alignment, and saved slots."),
+            (RenderTab::Compute, "Compute", "6", "Configure GPU/CPU volumetric compute device, CPU threads, and screening accuracy."),
         ];
-        let tab_w = (avail_w - gap * 4) / 5;
+        let tab_w = (avail_w - gap * 5) / 6;
         let tab_y = pad;
         for (i, &(tab, label, sc, desc)) in tabs.iter().enumerate() {
             let x = pad + i as i32 * (tab_w + gap);
@@ -247,34 +286,10 @@ impl App {
                     });
                 }
 
-                y += bh + px(34, scale);
-                let bw2 = (avail_w - gap) / 2;
-                controls.push(RenderControl {
-                    rect: (pad, y, bw2, bh),
-                    label: "Save as Defaults",
-                    active: false,
-                    enabled: true,
-                    tooltip: TooltipSpec {
-                        title: "Save settings",
-                        shortcut: "",
-                        desc: "Persist renderer, compute, quality, lighting, materials, and background to settings.ini.",
-                    },
-                    action: RenderAction::SaveDefaults,
-                });
-                controls.push(RenderControl {
-                    rect: (pad + bw2 + gap, y, bw2, bh),
-                    label: "Reset Defaults",
-                    active: false,
-                    enabled: true,
-                    tooltip: TooltipSpec {
-                        title: "Reset render settings",
-                        shortcut: "",
-                        desc: "Restore default Headlight lighting, Plastic material, and white background.",
-                    },
-                    action: RenderAction::ResetDefaults,
-                });
+            }
 
-                // Compute section
+            RenderTab::Compute => {
+                let bw3 = (avail_w - gap * 2) / 3;
                 let cs = compute_section_geometry(pad, avail_w, gap, bh, content_y, scale);
                 let compute_modes: [(ComputePreference, &str, bool); 3] = [
                     (ComputePreference::Auto, "Auto", true),
@@ -888,6 +903,34 @@ impl App {
             }
         }
 
+        // Persistent global footer bar across all 6 tabs
+        let footer_y = h - pad - bh;
+        let bw2 = (avail_w - gap) / 2;
+        controls.push(RenderControl {
+            rect: (pad, footer_y, bw2, bh),
+            label: "Save as Defaults",
+            active: false,
+            enabled: true,
+            tooltip: TooltipSpec {
+                title: "Save settings",
+                shortcut: "",
+                desc: "Persist renderer, compute, quality, lighting, materials, and background to settings.ini.",
+            },
+            action: RenderAction::SaveDefaults,
+        });
+        controls.push(RenderControl {
+            rect: (pad + bw2 + gap, footer_y, bw2, bh),
+            label: "Reset Defaults",
+            active: false,
+            enabled: true,
+            tooltip: TooltipSpec {
+                title: "Reset render settings",
+                shortcut: "",
+                desc: "Restore default Headlight lighting, Plastic material, and white background.",
+            },
+            action: RenderAction::ResetDefaults,
+        });
+
         RenderLayout { controls, sliders, content_y }
     }
 
@@ -912,12 +955,7 @@ impl App {
     pub(crate) fn trigger_render_action(&mut self, action: RenderAction) -> bool {
         match action {
             RenderAction::Tab(tab) => {
-                if self.render_win.tab != tab {
-                    self.render_win.tab = tab;
-                    self.render_win.win.btn_hover = None;
-                    self.render_win.win.btn_focus = None;
-                    self.render_win.win.tooltip.clear();
-                }
+                self.set_render_tab(tab);
             }
             RenderAction::SetRenderer(pref) => {
                 self.apply_renderer_preference(pref);
@@ -1273,15 +1311,12 @@ impl App {
 
                 heading(canvas, pad, layout.content_y + px(66, scale), "Renderer Backend");
                 heading(canvas, pad, layout.content_y + px(118, scale), "Real-Time Quality Tier (Shortcut: Q)");
-                heading(canvas, pad, layout.content_y + px(174, scale), "Preferences");
-
+            }
+            RenderTab::Compute => {
                 let gap = px(6, scale);
                 let bh = px(22, scale);
                 let cs = compute_section_geometry(pad, avail_w, gap, bh, layout.content_y, scale);
-                for x in pad..(w - pad) {
-                    canvas.set(x, cs.div_y, 0xe2e8f0);
-                }
-                heading(canvas, pad, cs.section_heading_y, "Compute");
+                heading(canvas, pad, cs.section_heading_y, "Volumetric Compute Engine");
 
                 let (sx, sy, sw, sh) = cs.status_card_rect;
                 canvas.rounded_rect(sx, sy, sw, sh, 6.0 * scale, 0xffffff, 0xcbd5e1, 1.0);
@@ -1343,9 +1378,10 @@ impl App {
                 heading(canvas, pad, layout.content_y + px(4, scale), "Apply Material To");
                 heading(canvas, pad, layout.content_y + px(54, scale), "Material Presets");
                 if !self.backend.is_gpu() {
+                    let footer_div_y = h - pad - px(22, scale) - px(10, scale);
                     canvas.text_ui(
                         pad,
-                        h - px(18, scale),
+                        footer_div_y - px(12, scale),
                         "Live PBR shading requires GPU; selected presets also apply to publication exports.",
                         0x64748b,
                         11.0 * scale,
@@ -1369,6 +1405,12 @@ impl App {
                 heading(canvas, pad, layout.content_y + px(142, scale), "Crystal & Molecular Alignment");
                 heading(canvas, pad, layout.content_y + px(220, scale), "Saved Camera Views (1-9)");
             }
+        }
+
+        // Global footer divider above Save as Defaults / Reset Defaults
+        let footer_div_y = h - pad - px(22, scale) - px(10, scale);
+        for x in pad..(w - pad) {
+            canvas.set(x, footer_div_y, 0xe2e8f0);
         }
 
         // Paint sliders

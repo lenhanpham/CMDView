@@ -1668,17 +1668,11 @@ fn phase4_hotkeys_render_window_tabs_and_auto_metal_work() {
     assert_eq!(app.scene_cache.atom_instances[0].material_id, MaterialPreset::Metal.index());
     assert_eq!(app.scene_cache.atom_instances[1].material_id, MaterialPreset::Wood.index());
 
-    // Paint all 5 Render subwindow tabs cleanly without panic
+    // Paint all 6 Settings subwindow tabs cleanly without panic
     let (w, h) = (520i32, 560i32);
     let mut px = vec![0xffffffu32; (w * h) as usize];
     let mut buf = Buffers::default();
-    for tab in [
-        RenderTab::Renderer,
-        RenderTab::Materials,
-        RenderTab::Lighting,
-        RenderTab::Effects,
-        RenderTab::Camera,
-    ] {
+    for tab in RenderTab::ALL {
         assert!(app.trigger_render_action(RenderAction::Tab(tab)));
         let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
         app.paint_render_window(&mut canvas, 1.0);

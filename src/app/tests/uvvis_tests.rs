@@ -217,15 +217,15 @@ fn properties_submenu_smart_positioning_availability_and_tooltips() {
     assert_eq!(sub_tall.panel_r.1, prop_r.1 - 8);
     assert!(sub_tall.panel_r.1 + sub_tall.panel_r.3 <= 700 - 4);
 
-    // Short window (900x160): downward would clip bottom -> automatically flips upward inside bounds
-    let sub_short = app.submenu_layout_at(OpenSubmenu::Analyse, 900, 160, 1.0);
+    // Short window (900x180): downward would clip bottom -> automatically flips upward inside bounds
+    let sub_short = app.submenu_layout_at(OpenSubmenu::Analyse, 900, 180, 1.0);
     assert!(sub_short.panel_r.1 < prop_r.1 - 8, "submenu should flip upward on short window");
     assert!(sub_short.panel_r.1 >= 4);
-    assert!(sub_short.panel_r.1 + sub_short.panel_r.3 <= 160 - 4);
+    assert!(sub_short.panel_r.1 + sub_short.panel_r.3 <= 180 - 4);
 
-    // Availability: Properties (0) enabled, Vibrations (1) disabled (#F8FAFC), UV-Vis / ECD (2) enabled (#F3F4F6)
+    // Availability: Properties... (0) enabled, Vibrations... (1) disabled (#F8FAFC), UV-Vis / ECD... (2) enabled (#F3F4F6)
     let pitems = app.analyse_menu_items();
-    assert_eq!(pitems[0].label, "Properties");
+    assert_eq!(pitems[0].label, "Properties...");
     assert!(pitems[0].enabled, "Properties should be enabled on Gaussian TD-DFT log");
     assert!(!pitems[1].enabled, "Vibrations should be disabled on TD-DFT-only file");
     assert!(pitems[2].enabled, "UV-Vis / ECD should be enabled on TD-DFT file");

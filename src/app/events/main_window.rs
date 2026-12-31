@@ -70,12 +70,18 @@ impl App {
                 if self.view.sub_hover.take().is_some() {
                     redraw = true;
                 }
+                if self.view.fly_hover.take().is_some() {
+                    redraw = true;
+                }
                 let now = std::time::Instant::now();
                 let target = self.view.menu_focus;
                 if self.view.tooltip.set_target_at(target, now, false) {
                     redraw = true;
                 }
                 if self.view.sub_tooltip.set_target_at(self.view.sub_focus, now, false) {
+                    redraw = true;
+                }
+                if self.view.fly_tooltip.set_target_at(self.view.fly_focus, now, false) {
                     redraw = true;
                 }
                 if redraw {
@@ -85,7 +91,7 @@ impl App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
-                    let focus_cleared = self.view.menu_focus.take().is_some();
+                    let focus_cleared = self.clear_menu_focus_at(std::time::Instant::now());
                     if button == MouseButton::Left && self.traj_mouse_down() {
                         self.request_main_redraw_immediate();
                         return;

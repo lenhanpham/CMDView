@@ -63,70 +63,95 @@ impl App {
                 if self.dismiss_error_on_key(&event.logical_key) {
                     return;
                 }
-                match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Tab) => {
-                        let (w, h) = self.render_win.win.size;
-                        let scale = self.render_win.win.scale();
-                        let layout = self.render_layout(w, h, scale);
-                        let mask: Vec<bool> = layout.controls.iter().map(|c| c.enabled).collect();
-                        let delta = if self.input.mods.shift_key() { -1 } else { 1 };
-                        self.render_win.win.step_toolbar_focus_enabled(&mask, delta);
-                        self.render_win.win.request_redraw();
-                        return;
-                    }
-                    Key::Named(NamedKey::Enter) => {
-                        let Some(idx) = self.render_win.win.btn_focus else {
-                            return;
-                        };
-                        let (w, h) = self.render_win.win.size;
-                        let scale = self.render_win.win.scale();
-                        let layout = self.render_layout(w, h, scale);
-                        let Some(ctrl) = layout.controls.get(idx) else {
-                            return;
-                        };
-                        if !ctrl.enabled || !self.trigger_render_action(ctrl.action) {
-                            return;
-                        }
-                        if matches!(
-                            ctrl.action,
-                            crate::app::render_view::RenderAction::ResetGpuCompute
-                        ) {
-                            self.render_win.win.btn_focus = None;
-                            self.render_win.win.tooltip.clear();
-                        }
-                    }
-                    Key::Character("1") => {
-                        self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Renderer));
-                    }
-                    Key::Character("2") => {
-                        self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Materials));
-                    }
-                    Key::Character("3") => {
-                        self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Lighting));
-                    }
-                    Key::Character("4") => {
-                        self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Effects));
-                    }
-                    Key::Character("5") => {
-                        self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Camera));
-                    }
-                    Key::Character("q" | "Q") => self.cycle_quality_preset(),
-                    Key::Character("c" | "C") => self.toggle_projection(),
-                    Key::Character("g" | "G") | Key::Named(NamedKey::Escape) => {
-                        if self.render_win.win.btn_focus.take().is_some() {
-                            self.render_win.win.tooltip.clear();
-                            self.render_win.win.request_redraw();
-                            return;
-                        } else {
-                            self.render_win.want = false;
-                        }
-                    }
-                    _ => return,
+                if !self.handle_render_key(&event.logical_key) {
+                    return;
                 }
             }
             _ => return,
         }
         self.sync_subwindows(el);
         self.request_redraw_all();
+    }
+
+    pub(in crate::app) fn handle_render_key(&mut self, key: &Key) -> bool {
+        match key.as_ref() {
+            Key::Named(NamedKey::Tab) => {
+                let (w, h) = self.render_win.win.size;
+                let scale = self.render_win.win.scale();
+                let layout = self.render_layout(w, h, scale);
+                let mask: Vec<bool> = layout.controls.iter().map(|c| c.enabled).collect();
+                let delta = if self.input.mods.shift_key() { -1 } else { 1 };
+                self.render_win.win.step_toolbar_focus_enabled(&mask, delta);
+                self.render_win.win.request_redraw();
+                return false;
+            }
+            Key::Named(NamedKey::Enter) => {
+                let Some(idx) = self.render_win.win.btn_focus else {
+                    return false;
+                };
+                let (w, h) = self.render_win.win.size;
+                let scale = self.render_win.win.scale();
+                let layout = self.render_layout(w, h, scale);
+                let Some(ctrl) = layout.controls.get(idx) else {
+                    return false;
+                };
+                if !ctrl.enabled || !self.trigger_render_action(ctrl.action) {
+                    return false;
+                }
+                if matches!(
+                    ctrl.action,
+                    crate::app::render_view::RenderAction::ResetGpuCompute
+                ) {
+                    self.render_win.win.btn_focus = None;
+                    self.render_win.win.tooltip.clear();
+                }
+            }
+            Key::Character("1") => {
+                self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Renderer));
+            }
+            Key::Character("2") => {
+                self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Materials));
+            }
+            Key::Character("3") => {
+                self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Lighting));
+            }
+            Key::Character("4") => {
+                self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Effects));
+            }
+            Key::Character("5") => {
+                self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Camera));
+            }
+            Key::Character("6") => {
+                self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Compute));
+            }
+            Key::Character("q" | "Q") => self.cycle_quality_preset(),
+            Key::Character("c" | "C") => self.toggle_projection(),
+            Key::Character(",")
+                if self.input.mods.control_key() && !self.input.mods.alt_key() =>
+            {
+                self.render_win.win.btn_focus = None;
+                self.render_win.win.tooltip.clear();
+                self.render_win.want = false;
+            }
+            Key::Character("g" | "G") => {
+                if !self.render_win.tab.is_visual() {
+                    self.set_render_tab(self.render_win.last_visual_tab);
+                } else {
+                    self.render_win.win.btn_focus = None;
+                    self.render_win.win.tooltip.clear();
+                    self.render_win.want = false;
+                }
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.render_win.win.btn_focus.take().is_some() {
+                    self.render_win.win.tooltip.clear();
+                    self.render_win.win.request_redraw();
+                    return false;
+                }
+                self.render_win.want = false;
+            }
+            _ => return false,
+        }
+        true
     }
 }
