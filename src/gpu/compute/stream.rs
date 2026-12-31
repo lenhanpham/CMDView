@@ -21,7 +21,7 @@ const MAX_POINT_CHUNK_COUNT: usize = 262_144;
 pub(crate) struct EspUniform {
     /// `[n_items, n_nuc, pair_begin, pair_end]`
     pub(crate) counts: [u32; 4],
-    /// `[flags, 0, 0, 0]`; bit 0 = include nuclear term, bit 1 = accumulate into `out_esp`.
+    /// `[flags, node_end, tier, 0]`; bit 0 = include nuclear term, bit 1 = accumulate into `out_esp`.
     pub(crate) flags: [u32; 4],
     /// Grid geometry used by `cs_esp_grid` (zeroed for `cs_esp_points`).
     pub(crate) origin_slab: [f32; 4],
@@ -155,14 +155,24 @@ pub(crate) fn copy_f32_le_with_stats(src: &[u8], dst: &mut [f32]) -> ReadbackSta
     stats
 }
 
-/// Decode little-endian `f32` bytes and accumulate them into `dst` in `f64`,
-/// computing finite min/max and non-finite count of the decoded batch values.
-pub(crate) fn copy_f32_le_add_f64_with_stats(src: &[u8], dst: &mut [f64]) -> ReadbackStats {
-    debug_assert_eq!(src.len(), dst.len() * 4);
+/// Decode little-endian double-float `(hi, lo)` `f32` pairs and accumulate `(hi as f64) + (lo as f64)`
+/// into `dst`. Non-finite `hi` or `lo` poisons the element to `f64::NAN` and increments `non_finite`.
+pub(crate) fn copy_df32_le_add_f64_with_stats(src: &[u8], dst: &mut [f64]) -> ReadbackStats {
+    debug_assert_eq!(src.len(), dst.len() * 8);
     let mut stats = ReadbackStats::default();
-    for (&[b0, b1, b2, b3], out) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
-        let v = f32::from_le_bytes([b0, b1, b2, b3]);
-        *out += v as f64;
+    for (&[h0, h1, h2, h3, l0, l1, l2, l3], out) in
+        src.as_chunks::<8>().0.iter().zip(dst.iter_mut())
+    {
+        let hi = f32::from_le_bytes([h0, h1, h2, h3]);
+        let lo = f32::from_le_bytes([l0, l1, l2, l3]);
+        if !hi.is_finite() || !lo.is_finite() {
+            *out = f64::NAN;
+            stats.non_finite += 1;
+            continue;
+        }
+        let sum = (hi as f64) + (lo as f64);
+        *out += sum;
+        let v = sum as f32;
         if v.is_finite() {
             if v < stats.min {
                 stats.min = v;
@@ -330,28 +340,35 @@ enum ProgressScale {
 
 enum ReadbackDst<'a> {
     ReplaceF32(&'a mut [f32]),
-    AddF64(&'a mut [f64]),
+    AddDf32ToF64(&'a mut [f64]),
 }
 
 impl ReadbackDst<'_> {
+    fn elem_bytes(&self) -> usize {
+        match self {
+            Self::ReplaceF32(_) => 4,
+            Self::AddDf32ToF64(_) => 8,
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::ReplaceF32(s) => s.len(),
-            Self::AddF64(s) => s.len(),
+            Self::AddDf32ToF64(s) => s.len(),
         }
     }
 
     fn copy_chunk(&mut self, mapped: &[u8], elem_range: Range<usize>) -> ReadbackStats {
         match self {
             Self::ReplaceF32(s) => copy_f32_le_with_stats(mapped, &mut s[elem_range]),
-            Self::AddF64(s) => copy_f32_le_add_f64_with_stats(mapped, &mut s[elem_range]),
+            Self::AddDf32ToF64(s) => copy_df32_le_add_f64_with_stats(mapped, &mut s[elem_range]),
         }
     }
 
     fn as_f32_slice(&self, elem_range: Range<usize>) -> Option<&[f32]> {
         match self {
             Self::ReplaceF32(s) => Some(&s[elem_range]),
-            Self::AddF64(_) => None,
+            Self::AddDf32ToF64(_) => None,
         }
     }
 }
@@ -371,7 +388,7 @@ fn drain_in_flight(
     staging: &wgpu::Buffer,
     in_flight: InFlight,
 ) -> Result<(), String> {
-    let byte_len = (in_flight.elem_range.len() * 4) as u64;
+    let byte_len = (in_flight.elem_range.len() * ctx.out.elem_bytes()) as u64;
     let poll_res = ctx.dev.device.poll(wgpu::PollType::Wait {
         submission_index: in_flight.submission,
         timeout: None,
@@ -475,8 +492,10 @@ pub(crate) fn run_grid_chunks_permille(
 }
 
 /// Execute a 3D grid compute kernel mapping slab completion monotonically into `progress_range` (permille)
-/// and accumulating batch readback directly into `out_f64` on the host without GPU `f32` accumulation or re-upload.
-pub(crate) fn run_grid_chunks_add_f64(
+/// and accumulating `vec2<f32>` double-float readbacks directly into `out_f64` on the host.
+/// For `UniformKind::Esp`, `job.meta[3]` maps to `flags[1]` (`node_end`) and `job.meta_flags >> 16`
+/// maps to `flags[2]` (`tier`).
+pub(crate) fn run_grid_chunks_add_df32_f64(
     job: &mut GridJob<'_, '_>,
     out_f64: &mut [f64],
     ctrl: Option<&EvalControl>,
@@ -488,7 +507,13 @@ pub(crate) fn run_grid_chunks_add_f64(
         end: progress_range.1,
         total: job.spec.dims[0] as u32,
     };
-    run_grid_chunks_scaled(job, ReadbackDst::AddF64(out_f64), ctrl, scale, timings)
+    run_grid_chunks_scaled(
+        job,
+        ReadbackDst::AddDf32ToF64(out_f64),
+        ctrl,
+        scale,
+        timings,
+    )
 }
 
 fn run_grid_chunks_scaled(
@@ -512,17 +537,18 @@ fn run_grid_chunks_scaled(
     }
 
     let budget = job.dev.storage_budget();
+    let elem_bytes = out_dst.elem_bytes();
     let min_slab_bytes = (slab_vox as u64)
-        .checked_mul(4)
+        .checked_mul(elem_bytes as u64)
         .ok_or("Grid slab byte size overflow")?;
     fits_storage(min_slab_bytes.max(16), budget)?;
-    let max_bind_vox = (budget.min(MAX_GRID_CHUNK_BYTES) / 4) as usize;
+    let max_bind_vox = (budget.min(MAX_GRID_CHUNK_BYTES) / elem_bytes as u64) as usize;
     let base_max_slab_nx = (max_bind_vox / slab_vox).clamp(1, nx);
     let max_slab_nx = match job.max_slab_nx {
         Some(cap) => cap.clamp(1, base_max_slab_nx),
         None => base_max_slab_nx,
     };
-    let slot_out_bytes = ((max_slab_nx * slab_vox * 4) as u64).max(16);
+    let slot_out_bytes = ((max_slab_nx * slab_vox * elem_bytes) as u64).max(16);
     let uniform_size = match job.kernel.uniform_kind {
         UniformKind::Grid => std::mem::size_of::<GridUniform>() as u64,
         UniformKind::Esp => std::mem::size_of::<EspUniform>() as u64,
@@ -576,7 +602,7 @@ fn run_grid_chunks_scaled(
             }
             let slab_nx = range.len();
             let elem_range = (range.start * slab_vox)..(range.end * slab_vox);
-            let byte_len = (elem_range.len() * 4) as u64;
+            let byte_len = (elem_range.len() * elem_bytes) as u64;
             let slot = &slots[slot_idx];
 
             let upload_start = Instant::now();
@@ -630,9 +656,9 @@ fn run_grid_chunks_scaled(
                             job.meta[2],
                         ],
                         flags: [
-                            (job.meta_flags & !2u32) | (u32::from(eff_accumulate) << 1),
-                            0,
-                            0,
+                            ((job.meta_flags & 0xFFFF) & !2u32) | (u32::from(eff_accumulate) << 1),
+                            job.meta[3],
+                            job.meta_flags >> 16,
                             0,
                         ],
                         origin_slab,
@@ -789,7 +815,8 @@ pub(crate) fn run_point_chunks(
         points_bohr,
         bindings,
         seed_cost_per_point,
-        meta,
+        [meta[0], meta[1], meta[2], 0],
+        [meta[3], 0],
         ReadbackDst::ReplaceF32(out),
         accumulate,
         ctrl,
@@ -802,15 +829,17 @@ pub(crate) fn run_point_chunks(
 }
 
 /// Execute a point-based compute kernel mapping chunk completion monotonically into `progress_range` (permille)
-/// and accumulating batch readback directly into `out_f64` on the host without GPU `f32` accumulation or re-upload.
+/// and accumulating `vec2<f32>` double-float readbacks directly into `out_f64` on the host.
+/// `counts_meta` maps `[counts[1], counts[2], counts[3], flags[1]]` and `flags_tier` maps `[flags[0], flags[2]]`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_point_chunks_add_f64(
+pub(crate) fn run_point_chunks_add_df32_f64(
     dev: &ComputeDevice,
     kernel: &Kernel,
     points_bohr: &[[f64; 3]],
     bindings: &[wgpu::BindGroupEntry<'_>],
     seed_cost_per_point: f64,
-    meta: [u32; 4],
+    counts_meta: [u32; 4],
+    flags_tier: [u32; 2],
     out_f64: &mut [f64],
     ctrl: Option<&EvalControl>,
     progress_range: (u32, u32),
@@ -827,8 +856,9 @@ pub(crate) fn run_point_chunks_add_f64(
         points_bohr,
         bindings,
         seed_cost_per_point,
-        meta,
-        ReadbackDst::AddF64(out_f64),
+        counts_meta,
+        flags_tier,
+        ReadbackDst::AddDf32ToF64(out_f64),
         false,
         ctrl,
         scale,
@@ -843,7 +873,8 @@ fn run_point_chunks_scaled(
     points_bohr: &[[f64; 3]],
     bindings: &[wgpu::BindGroupEntry<'_>],
     seed_cost_per_point: f64,
-    meta: [u32; 4],
+    counts_meta: [u32; 4],
+    flags_tier: [u32; 2],
     mut out: ReadbackDst<'_>,
     accumulate: bool,
     ctrl: Option<&EvalControl>,
@@ -863,10 +894,12 @@ fn run_point_chunks_scaled(
 
     let budget = dev.storage_budget();
     fits_storage(16, budget)?;
+    let elem_bytes = out.elem_bytes();
+    let eff_accumulate = accumulate && matches!(out, ReadbackDst::ReplaceF32(_));
     let max_pts_budget = (budget / 16) as usize;
     let max_chunk_pts = MAX_POINT_CHUNK_COUNT.min(max_pts_budget).min(n).max(1);
     let slot_pts_bytes = ((max_chunk_pts * 16) as u64).max(16);
-    let slot_out_bytes = ((max_chunk_pts * 4) as u64).max(16);
+    let slot_out_bytes = ((max_chunk_pts * elem_bytes) as u64).max(16);
     let points_binding = kernel.points_binding.unwrap_or(1);
 
     let val_scope = dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -914,7 +947,7 @@ fn run_point_chunks_scaled(
                 return Ok(None);
             }
             let count = range.len();
-            let byte_len = (count * 4) as u64;
+            let byte_len = (count * elem_bytes) as u64;
             let slot = &slots[slot_idx];
 
             let upload_start = Instant::now();
@@ -925,8 +958,13 @@ fn run_point_chunks_scaled(
             dev.queue
                 .write_buffer(&slot.points_buf, 0, slice_as_bytes(&scratch_pts));
             let u = EspUniform {
-                counts: [count as u32, meta[0], meta[1], meta[2]],
-                flags: [(meta[3] & !2u32) | (u32::from(accumulate) << 1), 0, 0, 0],
+                counts: [count as u32, counts_meta[0], counts_meta[1], counts_meta[2]],
+                flags: [
+                    (flags_tier[0] & !2u32) | (u32::from(eff_accumulate) << 1),
+                    counts_meta[3],
+                    flags_tier[1],
+                    0,
+                ],
                 origin_slab: [0.0; 4],
                 ax0: [0.0; 4],
                 ax1: [0.0; 4],
@@ -934,7 +972,7 @@ fn run_point_chunks_scaled(
                 dims: [0; 4],
             };
             dev.queue.write_buffer(&slot.uniform_buf, 0, as_bytes(&u));
-            if accumulate
+            if eff_accumulate
                 && let Some(prev_out) = out.as_f32_slice(range.clone())
             {
                 dev.queue
@@ -1109,18 +1147,13 @@ mod tests {
     }
 
     #[test]
-    fn copy_f32_le_add_f64_and_finalize_track_stats_without_f32_drift() {
-        let mut accum = vec![100.0_f64, 0.0];
-        let b0: Vec<u8> = [-100.0_f32, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let b1: Vec<u8> = [1e-6_f32, f32::NAN].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let s0 = copy_f32_le_add_f64_with_stats(&b0, &mut accum);
-        let s1 = copy_f32_le_add_f64_with_stats(&b1, &mut accum);
-        assert_eq!(s0.non_finite, 0);
-        assert_eq!(s1.non_finite, 1);
+    fn finalize_f64_to_f32_tracks_stats_and_non_finite() {
+        let accum = vec![1e-6_f64, f64::NAN, -2.5_f64];
         let (out, fin) = finalize_f64_to_f32(&accum);
         assert_eq!(out[0], 1e-6_f32);
         assert!(out[1].is_nan());
-        assert_eq!((fin.min, fin.max, fin.non_finite), (1e-6_f32, 1e-6_f32, 1));
+        assert_eq!(out[2], -2.5_f32);
+        assert_eq!((fin.min, fin.max, fin.non_finite), (-2.5_f32, 1e-6_f32, 1));
     }
 
     #[test]
@@ -1133,5 +1166,219 @@ mod tests {
     fn uniform_sizes_match_wgsl_layouts() {
         assert_eq!(std::mem::size_of::<GridUniform>(), 96);
         assert_eq!(std::mem::size_of::<EspUniform>(), 112);
+    }
+
+    #[test]
+    fn copy_df32_le_add_f64_preserves_sub_ulp_cancellation_and_flags_non_finite() {
+        let encode = |pairs: &[(f32, f32)]| -> Vec<u8> {
+            pairs
+                .iter()
+                .flat_map(|&(hi, lo)| hi.to_le_bytes().into_iter().chain(lo.to_le_bytes()))
+                .collect()
+        };
+        let mut accum = vec![0.0_f64; 4];
+        let b0 = encode(&[
+            (1500.0_f32, 1.25e-5_f32),
+            (2.0_f32, 0.25_f32),
+            (3.0_f32, 0.5_f32),
+            (4.0_f32, 0.0_f32),
+        ]);
+        let b1 = encode(&[
+            (-1500.0_f32, 2.50e-5_f32),
+            (f32::NAN, 0.0_f32),
+            (1.0_f32, f32::NAN),
+            (1.0_f32, f32::INFINITY),
+        ]);
+        let s0 = copy_df32_le_add_f64_with_stats(&b0, &mut accum);
+        assert_eq!(s0.non_finite, 0);
+        let s1 = copy_df32_le_add_f64_with_stats(&b1, &mut accum);
+        assert_eq!(s1.non_finite, 3);
+        assert!(
+            (accum[0] - 3.75e-5_f64).abs() <= 1e-11,
+            "unexpected df32 cancellation result: {:.17e}",
+            accum[0]
+        );
+        assert!(accum[1].is_nan());
+        assert!(accum[2].is_nan());
+        assert!(accum[3].is_nan());
+    }
+
+    #[test]
+    fn df32_point_and_grid_dispatch_pack_node_end_and_tier_uniforms() {
+        let allow_sw = std::env::var("CMDVIEW_ALLOW_SOFTWARE_GPU").is_ok_and(|v| v == "1");
+        let Ok(dev) = ComputeDevice::open_headless(allow_sw) else {
+            eprintln!("SKIP df32_point_and_grid_dispatch_pack_node_end_and_tier_uniforms: no GPU");
+            return;
+        };
+        let src = r#"
+struct EspUniform {
+    counts: vec4<u32>,
+    flags: vec4<u32>,
+    origin_slab: vec4<f32>,
+    ax0: vec4<f32>,
+    ax1: vec4<f32>,
+    ax2: vec4<f32>,
+    dims: vec4<u32>,
+};
+@group(0) @binding(0) var<uniform> u_esp: EspUniform;
+@group(0) @binding(1) var<storage, read> points: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> out_df: array<vec2<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_pts(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u_esp.counts.x) { return; }
+    let packed = f32(u_esp.flags.y * 10u + u_esp.flags.z) + f32(u_esp.counts.y + u_esp.counts.z + u_esp.counts.w);
+    out_df[i] = vec2<f32>(1500.0 + packed, 1.25e-5 + points[i].x * 1e-6);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u_esp.dims.x || gid.y >= u_esp.dims.y || gid.z >= u_esp.dims.z) { return; }
+    let idx = (gid.x * u_esp.dims.y + gid.y) * u_esp.dims.z + gid.z;
+    let packed = f32(u_esp.flags.y * 10u + u_esp.flags.z + (u_esp.flags.x & 1u));
+    out_df[idx] = vec2<f32>(-1500.0 + packed, 2.50e-5 + f32(gid.x) * 1e-6);
+}
+"#;
+        let module = dev
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("df32 test shader"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+        let make_kernel = |entry: &str, with_points: bool, out_binding: u32, wg_size: [u32; 3]| {
+            let mut entries = vec![wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }];
+            if with_points {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+            }
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: out_binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+            let bgl = dev
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("df32 test bgl"),
+                    entries: &entries,
+                });
+            let layout = dev
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("df32 test layout"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+            let pipeline = dev
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("df32 test pipeline"),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+            Kernel {
+                bgl,
+                pipeline,
+                wg_size,
+                uniform_kind: UniformKind::Esp,
+                out_binding,
+                points_binding: with_points.then_some(1),
+            }
+        };
+
+        let pts_kernel = make_kernel("cs_pts", true, 2, [64, 1, 1]);
+        let pts: Vec<[f64; 3]> = (0..70).map(|i| [i as f64, 0.0, 0.0]).collect();
+        let mut pts_acc = vec![-1500.0_f64; pts.len()];
+        let mut timings = ComputeTimings::default();
+        // counts_meta = [n_nuc=1, pair_begin=2, pair_end=3, node_end=7], flags_tier = [flags=1, tier=2]
+        let st_pts = run_point_chunks_add_df32_f64(
+            &dev,
+            &pts_kernel,
+            &pts,
+            &[],
+            1.0,
+            [1, 2, 3, 7],
+            [1, 2],
+            &mut pts_acc,
+            None,
+            (0, 500),
+            &mut timings,
+        )
+        .expect("point df32 ok")
+        .expect("not cancelled");
+        assert_eq!(st_pts.non_finite, 0);
+        // 7*10 + 2 + (1+2+3) = 78.0
+        for (i, &v) in pts_acc.iter().enumerate() {
+            let exp = 78.0 + 1.25e-5 + (i as f64) * 1e-6;
+            assert!(
+                (v - exp).abs() <= 1e-9,
+                "pts[{i}] got={v:.12e} exp={exp:.12e}"
+            );
+        }
+
+        let grid_kernel = make_kernel("cs_grid", false, 2, [1, 1, 1]);
+        let spec = GridSpec {
+            origin: [0.0; 3],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            dims: [4, 2, 2],
+        };
+        let mut grid_acc = vec![1500.0_f64; 16];
+        // meta[3]=5 -> flags[1], meta_flags=(3<<16)|1 -> flags[2]=3, flags[0]&1=1
+        let mut job = GridJob {
+            dev: &dev,
+            kernel: &grid_kernel,
+            spec,
+            bindings: &[],
+            seed_cost_per_voxel: 1.0,
+            meta: [0, 0, 0, 5],
+            meta_flags: (3u32 << 16) | 1u32,
+            max_slab_nx: None,
+            accumulate: true, // must be forced off for AddDf32ToF64
+            per_chunk: None,
+        };
+        let st_grid = run_grid_chunks_add_df32_f64(&mut job, &mut grid_acc, None, (500, 1000), &mut timings)
+            .expect("grid df32 ok")
+            .expect("not cancelled");
+        assert_eq!(st_grid.non_finite, 0);
+        // 5*10 + 3 + 1 = 54.0
+        for ix in 0..4 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    let idx = (ix * 2 + iy) * 2 + iz;
+                    let exp = 54.0 + 2.50e-5 + (ix as f64) * 1e-6;
+                    assert!(
+                        (grid_acc[idx] - exp).abs() <= 1e-9,
+                        "grid[{idx}] got={:.12e} exp={exp:.12e}",
+                        grid_acc[idx]
+                    );
+                }
+            }
+        }
     }
 }

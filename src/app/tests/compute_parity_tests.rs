@@ -4,7 +4,7 @@ use crate::chem::basis::{
     compute_overlap_matrix, DensityMatrix, Orbital, OrbitalOccupationKind, Shell, ShellConvention,
     Spin, Wavefunction,
 };
-use crate::chem::esp::EspEvaluator;
+use crate::chem::esp::{EspEvaluator, NUM_ESP_TIERS, angular_tier};
 use crate::chem::grid::{FieldKind, BOHR_TO_ANG};
 use crate::chem::orbital_eval::{
     auto_grid_spec, eval_density_from_orbitals_on_grid, eval_density_matrix_on_grid,
@@ -15,7 +15,11 @@ use crate::chem::screening::ScreeningAccuracy;
 use crate::chem::Atom;
 use crate::gpu::compute::density::{eval_density_from_orbitals_gpu, eval_density_matrix_gpu};
 use crate::gpu::compute::device::ComputeDevice;
-use crate::gpu::compute::esp::{eval_esp_grid_gpu, eval_esp_pair_range_gpu, eval_esp_points_gpu};
+use crate::gpu::compute::esp::{
+    eval_esp_grid_gpu, eval_esp_pair_range_gpu, eval_esp_points_gpu,
+    eval_esp_points_gpu_force_direct,
+};
+use crate::gpu::compute::esp_buffers::{EspGpuPlan, MAX_ESP_BATCH_BYTES};
 use crate::gpu::compute::orbitals::{eval_orbital_on_grid_gpu, eval_orbital_on_grid_gpu_unscreened};
 use std::sync::Arc;
 
@@ -2964,22 +2968,22 @@ fn esp_buffers_cached_per_evaluator() {
     let (wf, _) = fx_esp_cancellation();
     let dm = wf.total_density_lower_tri().unwrap();
     let eval1 = Arc::new(EspEvaluator::new(&wf, &dm));
-    let b1 = dev.esp_buffers(&eval1).expect("first esp_buffers build");
-    let b2 = dev.esp_buffers(&eval1).expect("cached esp_buffers lookup");
+    let b1 = dev.esp_plan(&eval1).expect("first esp_plan build");
+    let b2 = dev.esp_plan(&eval1).expect("cached esp_plan lookup");
     assert!(Arc::ptr_eq(&b1, &b2), "same Arc<EspEvaluator> must hit cache");
     assert_eq!(dev.has_esp_cache(), 1);
 
     let eval2 = Arc::new(EspEvaluator::new(&wf, &dm));
-    let b3 = dev.esp_buffers(&eval2).expect("new evaluator esp_buffers build");
+    let b3 = dev.esp_plan(&eval2).expect("new evaluator esp_plan build");
     assert!(
         !Arc::ptr_eq(&b1, &b3),
-        "new Arc<EspEvaluator> must rebuild buffers"
+        "new Arc<EspEvaluator> must rebuild plan"
     );
     assert_eq!(dev.has_esp_cache(), 1);
 
     drop(eval1);
     let b4 = dev
-        .esp_buffers(&eval2)
+        .esp_plan(&eval2)
         .expect("cached eval2 lookup after dropping eval1");
     assert!(Arc::ptr_eq(&b3, &b4));
 }
@@ -2992,28 +2996,105 @@ fn esp_pair_batching_matches_single_batch() {
         return;
     };
 
-    let assert_batches_partition = |eval: &EspEvaluator, bufs: &crate::gpu::compute::esp_buffers::EspGpuBuffers| {
-        let mut cursor = 0usize;
-        for b in &bufs.batches {
-            assert_eq!(b.range.start, cursor, "ESP batches must partition pairs contiguously");
-            for pr in &eval.pairs[b.range.clone()] {
-                assert_eq!(
-                    pr.l_sum > 8,
-                    b.hi,
-                    "ESP batch must never mix lo (l_sum <= 8) and hi (l_sum > 8) pairs"
-                );
-            }
-            cursor = b.range.end;
-        }
-        assert_eq!(cursor, eval.pairs.len());
+    let static_mp_bytes = |eval: &EspEvaluator| -> (u64, u64, u64) {
+        let n_nodes = eval.multipole.nodes.len();
+        let nodes_bytes = (n_nodes.max(1) as u64 * 32).max(16);
+        let moments_bytes = if n_nodes == 0 {
+            16
+        } else {
+            (n_nodes as u64 * 84 * 4).max(16)
+        };
+        let ranges_bytes = (n_nodes.max(1) as u64 * 4 * 8).max(16);
+        (nodes_bytes, moments_bytes, ranges_bytes)
     };
 
-    // Case 1: lo-only multi-center fixture — single batch vs >= 4 batches
-    let (wf_lo, pts_lo) = fx_esp_multi_center_lo();
+    let assert_plan_partitions = |eval: &EspEvaluator, plan: &EspGpuPlan| {
+        for tier in 0..NUM_ESP_TIERS {
+            let expected = eval.tier_offsets[tier]..eval.tier_offsets[tier + 1];
+            let mut cursor = expected.start;
+            let mut saw_any = false;
+            for p in plan.partitions.iter().filter(|p| p.tier == tier) {
+                saw_any = true;
+                assert!(p.tier < NUM_ESP_TIERS);
+                assert!(!p.pair_range.is_empty());
+                assert!(p.pair_bytes <= MAX_ESP_BATCH_BYTES);
+                assert!(p.term_bytes <= MAX_ESP_BATCH_BYTES);
+                assert_eq!(
+                    p.pair_range.start, cursor,
+                    "ESP tier {tier} partitions must cover pairs contiguously"
+                );
+                for pr in &eval.pairs[p.pair_range.clone()] {
+                    assert_eq!(
+                        angular_tier(pr.l_sum),
+                        p.tier,
+                        "ESP partition tier {} must match pair angular tier",
+                        p.tier
+                    );
+                }
+                cursor = p.pair_range.end;
+            }
+            if expected.is_empty() {
+                assert!(!saw_any, "empty tier {tier} must produce zero partitions");
+            } else {
+                assert_eq!(cursor, expected.end, "tier {tier} must end at offset {}", expected.end);
+            }
+        }
+        assert!(plan.partitions.iter().all(|p| p.tier < NUM_ESP_TIERS));
+    };
+
+    // Case 1: lo-only multi-center fixture — one partition per non-empty tier vs >= 4 partitions.
+    // Augment with extra Band-1 d shells so total_term_bytes comfortably exceeds 5 * static multipole bytes.
+    let (mut wf_lo, pts_lo) = fx_esp_multi_center_lo();
+    for (ci, &c) in wf_lo.coords_bohr.clone().iter().enumerate() {
+        let shift = 0.08 * ci as f64;
+        wf_lo.shells.push(Shell::new(
+            c,
+            2,
+            true,
+            ShellConvention::Fchk,
+            vec![1.7 + shift],
+            &[1.0],
+            true,
+            true,
+        ));
+        wf_lo.shells.push(Shell::new(
+            c,
+            2,
+            true,
+            ShellConvention::Fchk,
+            vec![2.1 + shift],
+            &[1.0],
+            true,
+            true,
+        ));
+    }
+    wf_lo.nbf = wf_lo.shells.iter().map(Shell::nbf).sum();
+    let mut tri_lo = vec![0.0_f64; wf_lo.nbf * (wf_lo.nbf + 1) / 2];
+    for i in 0..wf_lo.nbf {
+        let row = i * (i + 1) / 2;
+        tri_lo[row + i] = 0.35 + 0.05 * (i % 4) as f64;
+        for j in 0..i {
+            tri_lo[row + j] = 0.04 * ((i * 5 + j * 11) as f64).sin();
+        }
+    }
+    wf_lo.densities = vec![DensityMatrix {
+        label: "Total SCF Density".into(),
+        is_spin: false,
+        lower_tri: tri_lo,
+    }];
     let dm_lo = wf_lo.total_density_lower_tri().unwrap();
     let eval_lo = Arc::new(EspEvaluator::new(&wf_lo, &dm_lo));
-    let full_bufs_lo = full_dev.esp_buffers(&eval_lo).expect("full lo buffers");
-    assert_eq!(full_bufs_lo.batches.len(), 1, "lo fixture must fit in one full batch");
+    let full_plan_lo = full_dev.esp_plan(&eval_lo).expect("full lo plan");
+    let non_empty_tiers_lo = (0..NUM_ESP_TIERS)
+        .filter(|&t| eval_lo.tier_offsets[t] < eval_lo.tier_offsets[t + 1])
+        .count();
+    assert_eq!(
+        full_plan_lo.partitions.len(),
+        non_empty_tiers_lo,
+        "lo fixture must use one partition per non-empty tier on full device"
+    );
+    assert!(full_plan_lo.partitions.iter().all(|p| p.tier < 3));
+    assert_plan_partitions(&eval_lo, &full_plan_lo);
 
     let max_pair_bytes = eval_lo
         .pairs
@@ -3021,19 +3102,23 @@ fn esp_pair_batching_matches_single_batch() {
         .map(|p| (p.term_count as u64 * 8).max(32))
         .max()
         .unwrap_or(32);
-    let nuc_bytes = (eval_lo.nuc_coords.len() as u64 * 16).max(16);
+    let (nodes_lo, moments_lo, ranges_lo) = static_mp_bytes(&eval_lo);
     let total_term_bytes: u64 = eval_lo.pairs.iter().map(|p| p.term_count as u64 * 8).sum();
-    let budget_lo = (total_term_bytes / 5).max(max_pair_bytes).max(nuc_bytes);
+    let budget_lo = (total_term_bytes / 5)
+        .max(max_pair_bytes)
+        .max(nodes_lo)
+        .max(moments_lo)
+        .max(ranges_lo);
     let batched_dev_lo = ComputeDevice::open_headless(allow_sw)
         .expect("batched lo device")
         .with_budget_override(budget_lo);
-    let batched_bufs_lo = batched_dev_lo.esp_buffers(&eval_lo).expect("batched lo buffers");
+    let batched_plan_lo = batched_dev_lo.esp_plan(&eval_lo).expect("batched lo plan");
     assert!(
-        batched_bufs_lo.batches.len() >= 4,
-        "expected >= 4 lo batches, got {} (budget={budget_lo}, total_term_bytes={total_term_bytes})",
-        batched_bufs_lo.batches.len()
+        batched_plan_lo.partitions.len() >= 4,
+        "expected >= 4 lo partitions, got {} (budget={budget_lo}, total_term_bytes={total_term_bytes}, moments={moments_lo})",
+        batched_plan_lo.partitions.len()
     );
-    assert_batches_partition(&eval_lo, &batched_bufs_lo);
+    assert_plan_partitions(&eval_lo, &batched_plan_lo);
 
     let g_single = eval_esp_points_gpu(&full_dev, &eval_lo, &pts_lo, None, (0, 1000))
         .expect("single-batch ESP failed")
@@ -3066,20 +3151,21 @@ fn esp_pair_batching_matches_single_batch() {
         }
     }
     println!(
-        "esp_pair_batching_matches_single_batch (lo): batches={} max|d|={max_lo_d:.3e} cancel_pts={n_cancel}/{}",
-        batched_bufs_lo.batches.len(),
+        "esp_pair_batching_matches_single_batch (lo): partitions={} max|d|={max_lo_d:.3e} cancel_pts={n_cancel}/{}",
+        batched_plan_lo.partitions.len(),
         pts_lo.len()
     );
     let skip_lo = near_nucleus_point_mask(&pts_lo, &eval_lo.nuc_coords);
     assert_within(ProbeKind::Esp, &g_batched, &cpu_lo, &skip_lo, "esp_batch_lo_vs_cpu");
 
-    // Case 2: mixed lo + hi fixture — verify separate lo/hi batches (>= 4 total) match full + CPU
+    // Case 2: mixed lo + hi fixture — verify separate tiered partitions (>= 4 total) match full + CPU
     let (wf_mix, pts_mix) = fx_esp_mixed_lo_hi();
     let dm_mix = wf_mix.total_density_lower_tri().unwrap();
     let eval_mix = Arc::new(EspEvaluator::new(&wf_mix, &dm_mix));
-    let full_bufs_mix = full_dev.esp_buffers(&eval_mix).expect("full mixed buffers");
-    assert!(full_bufs_mix.batches.iter().any(|b| !b.hi));
-    assert!(full_bufs_mix.batches.iter().any(|b| b.hi));
+    let full_plan_mix = full_dev.esp_plan(&eval_mix).expect("full mixed plan");
+    assert!(full_plan_mix.partitions.iter().any(|p| p.tier < 3));
+    assert!(full_plan_mix.partitions.iter().any(|p| p.tier == 3));
+    assert_plan_partitions(&eval_mix, &full_plan_mix);
 
     let max_mix_pair_bytes = eval_mix
         .pairs
@@ -3087,32 +3173,34 @@ fn esp_pair_batching_matches_single_batch() {
         .map(|p| (p.term_count as u64 * 8).max(32))
         .max()
         .unwrap_or(32);
-    let nuc_mix_bytes = (eval_mix.nuc_coords.len() as u64 * 16).max(16);
-    let lo_term_bytes: u64 = eval_mix.pairs[..eval_mix.n_lo]
+    let (nodes_mix, moments_mix, ranges_mix) = static_mp_bytes(&eval_mix);
+    let lo_term_bytes: u64 = eval_mix.pairs[..eval_mix.tier_offsets[3]]
         .iter()
         .map(|p| p.term_count as u64 * 8)
         .sum();
-    let hi_term_bytes: u64 = eval_mix.pairs[eval_mix.n_lo..]
+    let hi_term_bytes: u64 = eval_mix.pairs[eval_mix.tier_offsets[3]..]
         .iter()
         .map(|p| p.term_count as u64 * 8)
         .sum();
     let budget_mix = (lo_term_bytes.min(hi_term_bytes) / 2)
         .max(max_mix_pair_bytes)
-        .max(nuc_mix_bytes);
+        .max(nodes_mix)
+        .max(moments_mix)
+        .max(ranges_mix);
     let batched_dev_mix = ComputeDevice::open_headless(allow_sw)
         .expect("batched mixed device")
         .with_budget_override(budget_mix);
-    let batched_bufs_mix = batched_dev_mix
-        .esp_buffers(&eval_mix)
-        .expect("batched mixed buffers");
+    let batched_plan_mix = batched_dev_mix
+        .esp_plan(&eval_mix)
+        .expect("batched mixed plan");
     assert!(
-        batched_bufs_mix.batches.len() >= 4,
-        "expected >= 4 mixed batches, got {} (budget={budget_mix}, lo_bytes={lo_term_bytes}, hi_bytes={hi_term_bytes})",
-        batched_bufs_mix.batches.len()
+        batched_plan_mix.partitions.len() >= 4,
+        "expected >= 4 mixed partitions, got {} (budget={budget_mix}, lo_bytes={lo_term_bytes}, hi_bytes={hi_term_bytes}, moments={moments_mix})",
+        batched_plan_mix.partitions.len()
     );
-    assert!(batched_bufs_mix.batches.iter().any(|b| !b.hi));
-    assert!(batched_bufs_mix.batches.iter().any(|b| b.hi));
-    assert_batches_partition(&eval_mix, &batched_bufs_mix);
+    assert!(batched_plan_mix.partitions.iter().any(|p| p.tier < 3));
+    assert!(batched_plan_mix.partitions.iter().any(|p| p.tier == 3));
+    assert_plan_partitions(&eval_mix, &batched_plan_mix);
 
     let g_mix_full = eval_esp_points_gpu(&full_dev, &eval_mix, &pts_mix, None, (0, 1000))
         .expect("full mixed ESP failed")
@@ -3131,8 +3219,8 @@ fn esp_pair_batching_matches_single_batch() {
         );
     }
     println!(
-        "esp_pair_batching_matches_single_batch (mix): batches={} max|d|={max_mix_d:.3e}",
-        batched_bufs_mix.batches.len()
+        "esp_pair_batching_matches_single_batch (mix): partitions={} max|d|={max_mix_d:.3e}",
+        batched_plan_mix.partitions.len()
     );
     let cpu_mix = eval_mix.eval_points(&pts_mix, None).expect("CPU mixed ESP failed");
     let skip_mix = near_nucleus_point_mask(&pts_mix, &eval_mix.nuc_coords);
@@ -3144,35 +3232,50 @@ fn esp_pair_batching_matches_single_batch() {
         "esp_batch_mixed_vs_cpu",
     );
 
-    // Case 3: non-canceling lo-only single-term s-s pairs forcing next_pairs_bytes > budget
+    // Case 3: non-canceling Tier-0 single-term s-s pairs forcing next_pair_bytes > budget
     let ca = [-0.7_f64, 0.0, 0.1];
     let cb = [0.7, 0.0, -0.1];
-    let sh_a = Shell::new(
-        ca,
-        0,
-        true,
-        ShellConvention::Fchk,
-        vec![0.45, 1.3, 3.8],
-        &[0.45, 0.35, 0.2],
-        true,
-        true,
-    );
-    let sh_b = Shell::new(
-        cb,
-        0,
-        true,
-        ShellConvention::Fchk,
-        vec![0.5, 1.5, 4.2],
-        &[0.45, 0.35, 0.2],
-        true,
-        true,
-    );
+    let mut shells_s = Vec::with_capacity(24);
+    for k in 0..12usize {
+        let a = 4.2 + 0.5 * k as f64;
+        shells_s.push(Shell::new(
+            ca,
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![a],
+            &[1.0],
+            true,
+            true,
+        ));
+    }
+    for k in 0..12usize {
+        let a = 4.5 + 0.5 * k as f64;
+        shells_s.push(Shell::new(
+            cb,
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![a],
+            &[1.0],
+            true,
+            true,
+        ));
+    }
+    let nbf_s = shells_s.len();
+    let mut tri_s = vec![0.0_f64; nbf_s * (nbf_s + 1) / 2];
+    for i in 0..nbf_s {
+        tri_s[i * (i + 1) / 2 + i] = 0.05;
+        for j in 0..i {
+            tri_s[i * (i + 1) / 2 + j] = 0.008;
+        }
+    }
     let wf_s = Wavefunction {
         atoms: vec![make_atom("Be", ca), make_atom("Be", cb)],
         coords_bohr: vec![ca, cb],
         nuclear_charges: vec![4.0, 4.0],
-        shells: vec![sh_a, sh_b],
-        nbf: 2,
+        shells: shells_s,
+        nbf: nbf_s,
         n_alpha: 1,
         n_beta: 1,
         unrestricted: false,
@@ -3181,31 +3284,35 @@ fn esp_pair_batching_matches_single_batch() {
         densities: vec![DensityMatrix {
             label: "Total SCF Density".into(),
             is_spin: false,
-            lower_tri: vec![0.4, 0.1, 0.4],
+            lower_tri: tri_s,
         }],
     };
     let eval_s = Arc::new(EspEvaluator::new(&wf_s, &wf_s.densities[0].lower_tri));
+    let (nodes_s, moments_s, ranges_s) = static_mp_bytes(&eval_s);
+    let total_pair_bytes_s = eval_s.pairs.len() as u64 * 32;
+    let budget_s = nodes_s.max(moments_s).max(ranges_s).max(32);
     assert!(
-        eval_s.pairs.len() >= 6 && eval_s.n_lo == eval_s.pairs.len(),
-        "Case 3 requires >= 6 lo-only pairs, got {} (n_lo={})",
-        eval_s.pairs.len(),
-        eval_s.n_lo
+        eval_s.tier_offsets[1] == eval_s.pairs.len() && total_pair_bytes_s > 4 * budget_s,
+        "Case 3 requires Tier-0-only pairs with total_pair_bytes ({total_pair_bytes_s}) > 4 * budget ({budget_s})"
     );
-    let full_bufs_s = full_dev.esp_buffers(&eval_s).expect("full Case 3 buffers");
-    assert_eq!(full_bufs_s.batches.len(), 1);
+    let full_plan_s = full_dev.esp_plan(&eval_s).expect("full Case 3 plan");
+    assert_eq!(full_plan_s.partitions.len(), 1);
     let batched_dev_s = ComputeDevice::open_headless(allow_sw)
         .expect("batched Case 3 device")
-        .with_budget_override(32);
-    let batched_bufs_s = batched_dev_s
-        .esp_buffers(&eval_s)
-        .expect("batched Case 3 buffers");
+        .with_budget_override(budget_s);
+    let batched_plan_s = batched_dev_s
+        .esp_plan(&eval_s)
+        .expect("batched Case 3 plan");
     assert!(
-        batched_bufs_s.batches.len() >= 6
-            && batched_bufs_s.batches.iter().all(|b| !b.hi && b.range.len() == 1),
-        "expected >= 6 single-pair lo batches from next_pairs_bytes > 32, got {}",
-        batched_bufs_s.batches.len()
+        batched_plan_s.partitions.len() >= 4
+            && batched_plan_s
+                .partitions
+                .iter()
+                .all(|p| p.tier == 0 && p.pair_bytes <= budget_s),
+        "expected >= 4 pair-byte-limited Tier-0 partitions (budget={budget_s}, total_pair_bytes={total_pair_bytes_s}), got {}",
+        batched_plan_s.partitions.len()
     );
-    assert_batches_partition(&eval_s, &batched_bufs_s);
+    assert_plan_partitions(&eval_s, &batched_plan_s);
 
     let pts_s = sample_points_04_to_6(128);
     let g_s_single = eval_esp_points_gpu(&full_dev, &eval_s, &pts_s, None, (0, 1000))
@@ -3221,12 +3328,12 @@ fn esp_pair_batching_matches_single_batch() {
         let tol = 1e-6 * (gs as f64).abs() + 1e-7;
         assert!(
             d <= tol,
-            "lo-pairs batching mismatch at pt {i}: single={gs:.8e} batched={gb:.8e} |d|={d:.3e} tol={tol:.3e}"
+            "Tier-0 pair-bytes batching mismatch at pt {i}: single={gs:.8e} batched={gb:.8e} |d|={d:.3e} tol={tol:.3e}"
         );
     }
     println!(
-        "esp_pair_batching_matches_single_batch (lo-pairs): batches={} max|d|={max_s_d:.3e}",
-        batched_bufs_s.batches.len()
+        "esp_pair_batching_matches_single_batch (tier0-pairs): partitions={} budget={budget_s} max|d|={max_s_d:.3e}",
+        batched_plan_s.partitions.len()
     );
     let cpu_s = eval_s.eval_points(&pts_s, None).expect("CPU Case 3 ESP failed");
     let skip_s = near_nucleus_point_mask(&pts_s, &eval_s.nuc_coords);
@@ -3235,7 +3342,682 @@ fn esp_pair_batching_matches_single_batch() {
         &g_s_batched,
         &cpu_s,
         &skip_s,
-        "esp_batch_lo_pairs_vs_cpu",
+        "esp_batch_tier0_pairs_vs_cpu",
+    );
+}
+
+#[test]
+fn esp_large_heavy_atom_cancellation_stays_on_gpu_across_all_screenings() {
+    let Some(dev) = test_device() else {
+        eprintln!("SKIP esp_large_heavy_atom_cancellation_stays_on_gpu_across_all_screenings: no GPU");
+        return;
+    };
+
+    // Build a 300-atom neutral complex spanning [-32, +32] bohr:
+    // - 2 heavy centers (Z = 75.0) at [-30, 0, 0] and [+30, 0, 0]
+    // - 298 heavy centers (Z = 75.0) packed in a globular core spanning ~[-11, +11] bohr
+    //   so sum Z_A = 22,500 e and raw V_nuc > 1,500 Ha at outer surface points where
+    //   net ESP |V_net| cancels down to < 0.1 Ha (~0.005..0.05 Ha).
+    let n_atoms = 300usize;
+    let z_heavy = 75.0_f64;
+    let mut atoms = Vec::with_capacity(n_atoms);
+    let mut coords = Vec::with_capacity(n_atoms);
+    let mut charges = Vec::with_capacity(n_atoms);
+    let mut shells = Vec::with_capacity(n_atoms * 4);
+
+    let mut positions = Vec::with_capacity(n_atoms);
+    positions.push([-30.0_f64, 0.0, 0.0]);
+    positions.push([30.0_f64, 0.0, 0.0]);
+    // Fill 298 core sites on a deterministic 7x7x7 lattice excluding outer corners, spacing 3.2 bohr.
+    let mut core = Vec::with_capacity(343);
+    for ix in 0..7i32 {
+        for iy in 0..7i32 {
+            for iz in 0..7i32 {
+                let p = [
+                    (ix - 3) as f64 * 3.2,
+                    (iy - 3) as f64 * 3.2,
+                    (iz - 3) as f64 * 3.2,
+                ];
+                let r2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+                core.push((r2, p));
+            }
+        }
+    }
+    core.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for &(_, p) in core.iter().take(n_atoms - 2) {
+        positions.push(p);
+    }
+
+    // Per-atom diagonal shell occupations sum exactly to Z = 75.0 (orthogonal shells => Q_elec = sum Z).
+    // Tight core s (alpha = 4000): 18 e, inner s (alpha = 180): 17 e,
+    // inner p (alpha = 36): 18 e (6/comp), valence d (alpha = 1.6): 22 e (4.4/comp).
+    let mut diag = Vec::with_capacity(n_atoms * 10);
+    for (ai, &p) in positions.iter().enumerate() {
+        atoms.push(make_atom("Re", p));
+        coords.push(p);
+        charges.push(z_heavy);
+        shells.push(Shell::new(
+            p,
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![4000.0],
+            &[1.0],
+            true,
+            true,
+        ));
+        diag.push(18.0);
+        shells.push(Shell::new(
+            p,
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![180.0],
+            &[1.0],
+            true,
+            true,
+        ));
+        diag.push(17.0);
+        shells.push(Shell::new(
+            p,
+            1,
+            true,
+            ShellConvention::Fchk,
+            vec![36.0],
+            &[1.0],
+            true,
+            true,
+        ));
+        diag.extend([6.0; 3]);
+        // Keep d shell compact enough that outer surface tails cancel to ~0.01 Ha.
+        let alpha_d = 1.6 + 0.02 * (ai % 5) as f64;
+        shells.push(Shell::new(
+            p,
+            2,
+            true,
+            ShellConvention::Fchk,
+            vec![alpha_d],
+            &[1.0],
+            true,
+            true,
+        ));
+        diag.extend([4.4; 5]);
+    }
+
+    let nbf: usize = shells.iter().map(Shell::nbf).sum();
+    assert_eq!(nbf, diag.len());
+    let mut tri = vec![0.0_f64; nbf * (nbf + 1) / 2];
+    for (i, &d) in diag.iter().enumerate() {
+        tri[i * (i + 1) / 2 + i] = d;
+    }
+    let wf = Wavefunction {
+        atoms,
+        coords_bohr: coords.clone(),
+        nuclear_charges: charges,
+        shells,
+        nbf,
+        n_alpha: 0,
+        n_beta: 0,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: Vec::new(),
+        densities: vec![DensityMatrix {
+            label: "Total SCF Density".into(),
+            is_spin: false,
+            lower_tri: tri,
+        }],
+    };
+    let eval = Arc::new(EspEvaluator::new(&wf, &wf.densities[0].lower_tri));
+    let total_z: f64 = eval.nuc_charges.iter().sum();
+    assert!(total_z > 2_000.0, "expected sum Z > 2000 e, got {total_z}");
+
+    // Construct 1,024 points all >= 0.4 bohr from every nucleus:
+    // - 320 outer surface points around the globular core (radius ~13.5..15.5 bohr)
+    // - 64 points near the +-30 bohr heavy centers (0.45..2.5 bohr away)
+    // - 640 points on a surrounding shell spanning [-32, +32] bohr
+    let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+    let min_nuc_dist = |pt: [f64; 3]| -> f64 {
+        coords
+            .iter()
+            .map(|c| {
+                let dx = pt[0] - c[0];
+                let dy = pt[1] - c[1];
+                let dz = pt[2] - c[2];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut pts = Vec::with_capacity(1_024);
+    let mut probe_idx = 0usize;
+    while pts.len() < 320 {
+        let z = 1.0 - 2.0 * ((probe_idx as f64 + 0.5) / 512.0);
+        let rxy = (1.0 - z * z).max(0.0).sqrt();
+        let phi = golden * probe_idx as f64;
+        let r = 13.8 + 0.5 * (probe_idx % 4) as f64;
+        let pt = [r * rxy * phi.cos(), r * rxy * phi.sin(), r * z];
+        if min_nuc_dist(pt) >= 2.2 {
+            pts.push(pt);
+        }
+        probe_idx += 1;
+    }
+    for side in [-30.0_f64, 30.0] {
+        for k in 0..32usize {
+            let z = 1.0 - 2.0 * ((k as f64 + 0.5) / 32.0);
+            let rxy = (1.0 - z * z).max(0.0).sqrt();
+            let phi = golden * k as f64;
+            let r = 0.55 + 0.06 * k as f64;
+            let pt = [side + r * rxy * phi.cos(), r * rxy * phi.sin(), r * z];
+            assert!(min_nuc_dist(pt) >= 0.4);
+            pts.push(pt);
+        }
+    }
+    let mut k = 0usize;
+    while pts.len() < 1_024 {
+        let z = 1.0 - 2.0 * ((k as f64 + 0.5) / 768.0);
+        let rxy = (1.0 - z * z).max(0.0).sqrt();
+        let phi = golden * (k + 17) as f64;
+        let rx = 31.8;
+        let ry = 14.5 + 1.5 * ((k % 3) as f64);
+        let rz = 14.5 + 1.5 * (((k + 1) % 3) as f64);
+        let pt = [rx * rxy * phi.cos(), ry * rxy * phi.sin(), rz * z];
+        if min_nuc_dist(pt) >= 0.4 {
+            pts.push(pt);
+        }
+        k += 1;
+    }
+    assert_eq!(pts.len(), 1_024);
+
+    let cpu_pts_f64 = eval
+        .eval_probes_exact(&pts, None)
+        .expect("exact CPU point eval");
+    let cpu_pts: Vec<f32> = cpu_pts_f64.iter().map(|&v| v as f32).collect();
+    let skip_pts = near_nucleus_point_mask(&pts, &eval.nuc_coords);
+    assert!(skip_pts.iter().all(|&s| !s), "all 1024 points must be >= 0.4 bohr from nuclei");
+
+    let mut cancel_witnesses = 0usize;
+    let mut max_vnuc = 0.0_f64;
+    for (i, &p) in pts.iter().enumerate() {
+        let v_nuc = eval.eval_nuclear_at(p);
+        let v_net = cpu_pts_f64[i].abs();
+        max_vnuc = max_vnuc.max(v_nuc);
+        if v_nuc > 1_500.0 && v_net < 0.1 {
+            cancel_witnesses += 1;
+        }
+    }
+    println!(
+        "esp_large_heavy_atom_cancellation: total_Z={total_z:.0} max_Vnuc={max_vnuc:.1}Ha cancel_witnesses={cancel_witnesses}/{}",
+        pts.len()
+    );
+    assert!(
+        cancel_witnesses >= 32,
+        "expected >= 32 vertices with V_nuc > 1500 Ha and |V_net| < 0.1 Ha, got {cancel_witnesses} (max_Vnuc={max_vnuc:.1})"
+    );
+
+    // 20x16x16 grid covering the full [-32, +32] x [-14, +14] x [-14, +14] complex.
+    let spec = GridSpec {
+        origin: [-32.0, -14.0, -14.0],
+        axes: [[64.0 / 19.0, 0.0, 0.0], [0.0, 28.0 / 15.0, 0.0], [0.0, 0.0, 28.0 / 15.0]],
+        dims: [20, 16, 16],
+    };
+    let [nx, ny, nz] = spec.dims;
+    let mut grid_coords = Vec::with_capacity(nx * ny * nz);
+    for i in 0..nx {
+        for j in 0..ny {
+            for k in 0..nz {
+                grid_coords.push(voxel_bohr(&spec, i, j, k));
+            }
+        }
+    }
+    let cpu_grid: Vec<f32> = eval
+        .eval_probes_exact(&grid_coords, None)
+        .expect("exact CPU grid eval")
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    let skip_grid = near_nucleus_mask(&spec, &eval.nuc_coords);
+
+    for acc in [
+        ScreeningAccuracy::Exact,
+        ScreeningAccuracy::Standard,
+        ScreeningAccuracy::Fast,
+    ] {
+        let ctrl = EvalControl {
+            screening: acc,
+            ..EvalControl::default()
+        };
+        let gpu_pts = eval_esp_points_gpu(&dev, &eval, &pts, Some(&ctrl), (0, 1000))
+            .unwrap_or_else(|e| panic!("300-atom heavy ESP points fell back under {acc:?}: {e}"))
+            .expect("not cancelled");
+        assert_within(
+            ProbeKind::Esp,
+            &gpu_pts,
+            &cpu_pts,
+            &skip_pts,
+            &format!("heavy300_pts/{acc:?}"),
+        );
+
+        let gpu_grid = eval_esp_grid_gpu(&dev, &eval, spec, "heavy300".into(), Some(&ctrl), (0, 1000))
+            .unwrap_or_else(|e| panic!("300-atom heavy ESP grid fell back under {acc:?}: {e}"))
+            .expect("not cancelled");
+        assert_within(
+            ProbeKind::Esp,
+            &gpu_grid.data,
+            &cpu_grid,
+            &skip_grid,
+            &format!("heavy300_grid/{acc:?}"),
+        );
+    }
+
+    let gpu_direct = eval_esp_points_gpu_force_direct(&dev, &eval, &pts, None, (0, 1000))
+        .unwrap_or_else(|e| panic!("300-atom heavy force_direct points fell back: {e}"))
+        .expect("not cancelled");
+    assert_within(
+        ProbeKind::Esp,
+        &gpu_direct,
+        &cpu_pts,
+        &skip_pts,
+        "heavy300_pts/force_direct",
+    );
+    assert!(!dev.has_failed());
+}
+
+#[test]
+fn esp_diffuse_triple_zeta_and_tight_core_multipole_parity() {
+    let Some(dev) = test_device() else {
+        eprintln!("SKIP esp_diffuse_triple_zeta_and_tight_core_multipole_parity: no GPU");
+        return;
+    };
+
+    let centers = [
+        [-2.2_f64, 0.1, -0.2],
+        [0.0, -0.3, 0.4],
+        [2.4, 0.25, -0.15],
+    ];
+    let mut atoms = Vec::with_capacity(centers.len());
+    let mut coords = Vec::with_capacity(centers.len());
+    let mut charges = Vec::with_capacity(centers.len());
+    let mut shells = Vec::new();
+    for (ci, &c) in centers.iter().enumerate() {
+        atoms.push(make_atom("Si", c));
+        coords.push(c);
+        charges.push(14.0 + ci as f64);
+        // Tight core (alpha = 1e4 -> gamma = 2e4, Band 0)
+        shells.push(Shell::new(c, 0, true, ShellConvention::Fchk, vec![1.0e4], &[1.0], true, true));
+        // Inner valence (alpha = 2.0 -> gamma = 4.0, Band 1)
+        shells.push(Shell::new(c, 1, true, ShellConvention::Fchk, vec![2.0], &[1.0], true, true));
+        // Triple-zeta outer valence (alpha = 0.11 -> gamma = 0.22, Band 2)
+        shells.push(Shell::new(c, 0, true, ShellConvention::Fchk, vec![0.11], &[1.0], true, true));
+        // Diffuse augmentation (alpha = 0.03 -> gamma = 0.06 < 0.15, direct-diffuse)
+        shells.push(Shell::new(c, 0, true, ShellConvention::Fchk, vec![0.03], &[1.0], true, true));
+    }
+    let nbf: usize = shells.iter().map(Shell::nbf).sum();
+    let mut tri = vec![0.0_f64; nbf * (nbf + 1) / 2];
+    for i in 0..nbf {
+        tri[i * (i + 1) / 2 + i] = match i % 6 {
+            0 => 2.0,
+            1..=3 => 2.0,
+            4 => 1.5,
+            _ => 0.4,
+        };
+        for j in 0..i {
+            // Add modest off-diagonal couplings between outer valence and diffuse shells across centers.
+            if (i % 6 >= 4) && (j % 6 >= 4) {
+                tri[i * (i + 1) / 2 + j] = 0.05 * ((i * 5 + j * 7) as f64).cos();
+            }
+        }
+    }
+    let wf = Wavefunction {
+        atoms,
+        coords_bohr: coords,
+        nuclear_charges: charges,
+        shells,
+        nbf,
+        n_alpha: 0,
+        n_beta: 0,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: Vec::new(),
+        densities: vec![DensityMatrix {
+            label: "Total SCF Density".into(),
+            is_spin: false,
+            lower_tri: tri,
+        }],
+    };
+    let eval = Arc::new(EspEvaluator::new(&wf, &wf.densities[0].lower_tri));
+    let n_active = eval.multipole.n_active_approx;
+
+    let mut saw_band0 = false;
+    let mut saw_band2 = false;
+    let mut saw_direct_diffuse = false;
+    for node in &eval.multipole.nodes {
+        if node.gamma_min >= 8.0 {
+            saw_band0 = true;
+            for acc in [ScreeningAccuracy::Exact, ScreeningAccuracy::Standard, ScreeningAccuracy::Fast] {
+                let r = node.r_far(acc, n_active, false);
+                assert!(
+                    r <= 2.35,
+                    "Band 0 core node (gamma_min={}) must have r_far <= 2.35 under {acc:?}, got {r}",
+                    node.gamma_min
+                );
+            }
+        } else if node.gamma_min >= 0.15 && node.gamma_min < 1.5 {
+            saw_band2 = true;
+            assert!(
+                node.r_far(ScreeningAccuracy::Standard, n_active, false).is_finite(),
+                "Band 2 node (gamma_min={}) must have finite r_far under Standard",
+                node.gamma_min
+            );
+            assert!(
+                node.r_far(ScreeningAccuracy::Fast, n_active, false).is_finite(),
+                "Band 2 node (gamma_min={}) must have finite r_far under Fast",
+                node.gamma_min
+            );
+        } else if node.gamma_min < 0.15 {
+            saw_direct_diffuse = true;
+            for acc in [ScreeningAccuracy::Exact, ScreeningAccuracy::Standard, ScreeningAccuracy::Fast] {
+                assert_eq!(
+                    node.r_far(acc, n_active, false),
+                    f32::INFINITY,
+                    "direct-diffuse node (gamma_min={}) must keep r_far == +inf under {acc:?}",
+                    node.gamma_min
+                );
+            }
+        }
+    }
+    assert!(saw_band0 && saw_band2 && saw_direct_diffuse,
+        "fixture must contain band0={saw_band0}, band2={saw_band2}, direct_diffuse={saw_direct_diffuse}");
+
+    // Sample near-core through far-field points (including a compact r=16..24 bohr brick so Band 2
+    // concentric nodes satisfy d >= r_far and exercise far-field multipole collapse).
+    let mut pts = sample_points_04_to_6(192);
+    pts.extend(sample_surface_shell_points(&eval.nuc_coords, 128));
+    for i in 0..64usize {
+        let r = 16.0 + (i as f64) * (8.0 / 63.0);
+        let y = 0.05 * ((i % 8) as f64 - 3.5);
+        let z = 0.05 * ((i / 8) as f64 - 3.5);
+        pts.push([r, y, z]);
+    }
+    let (sorted_check, _) = crate::chem::esp_multipole::morton_sort_points(&pts);
+    for acc in [ScreeningAccuracy::Standard, ScreeningAccuracy::Fast] {
+        let band2_collapsed = sorted_check.chunks(64).any(|chunk| {
+            let mut blo = [f64::INFINITY; 3];
+            let mut bhi = [f64::NEG_INFINITY; 3];
+            for &p in chunk {
+                for a in 0..3 {
+                    blo[a] = blo[a].min(p[a]);
+                    bhi[a] = bhi[a].max(p[a]);
+                }
+            }
+            for a in 0..3 {
+                blo[a] -= 1e-5;
+                bhi[a] += 1e-5;
+            }
+            eval.multipole
+                .nodes
+                .iter()
+                .filter(|n| n.gamma_min >= 0.15 && n.gamma_min < 1.5)
+                .any(|n| {
+                    let rf = n.r_far(acc, n_active, false) as f64;
+                    if !rf.is_finite() {
+                        return false;
+                    }
+                    let mut d2 = 0.0;
+                    for a in 0..3 {
+                        let da = (blo[a] - n.center[a]).max(n.center[a] - bhi[a]).max(0.0);
+                        d2 += da * da;
+                    }
+                    d2.sqrt() >= rf
+                })
+        });
+        assert!(
+            band2_collapsed,
+            "expected at least one Band 2 node to satisfy d_brick >= r_far under {acc:?}"
+        );
+    }
+    let cpu_pts: Vec<f32> = eval
+        .eval_probes_exact(&pts, None)
+        .expect("CPU exact points")
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    let skip_pts = near_nucleus_point_mask(&pts, &eval.nuc_coords);
+
+    let spec = GridSpec {
+        origin: [-8.0, -6.0, -6.0],
+        axes: [[1.6, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 0.0, 1.5]],
+        dims: [11, 9, 9],
+    };
+    let mut grid_coords = Vec::with_capacity(11 * 9 * 9);
+    for i in 0..spec.dims[0] {
+        for j in 0..spec.dims[1] {
+            for k in 0..spec.dims[2] {
+                grid_coords.push(voxel_bohr(&spec, i, j, k));
+            }
+        }
+    }
+    let cpu_grid: Vec<f32> = eval
+        .eval_probes_exact(&grid_coords, None)
+        .expect("CPU exact grid")
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    let skip_grid = near_nucleus_mask(&spec, &eval.nuc_coords);
+
+    for acc in [
+        ScreeningAccuracy::Exact,
+        ScreeningAccuracy::Standard,
+        ScreeningAccuracy::Fast,
+    ] {
+        let ctrl = EvalControl {
+            screening: acc,
+            ..EvalControl::default()
+        };
+        let gpu_pts = eval_esp_points_gpu(&dev, &eval, &pts, Some(&ctrl), (0, 1000))
+            .expect("diffuse/core GPU points failed")
+            .expect("not cancelled");
+        assert_within(
+            ProbeKind::Esp,
+            &gpu_pts,
+            &cpu_pts,
+            &skip_pts,
+            &format!("diffuse_tz_core_pts/{acc:?}"),
+        );
+        let gpu_grid = eval_esp_grid_gpu(&dev, &eval, spec, "diff_tz".into(), Some(&ctrl), (0, 1000))
+            .expect("diffuse/core GPU grid failed")
+            .expect("not cancelled");
+        assert_within(
+            ProbeKind::Esp,
+            &gpu_grid.data,
+            &cpu_grid,
+            &skip_grid,
+            &format!("diffuse_tz_core_grid/{acc:?}"),
+        );
+    }
+}
+
+#[test]
+fn esp_streamed_multi_partition_matches_single_partition_without_double_counting() {
+    let allow_sw = crate::app::settings::env_allow_software_gpu();
+    let Ok(cached_dev) = ComputeDevice::open_headless(allow_sw) else {
+        eprintln!("SKIP esp_streamed_multi_partition_matches_single_partition_without_double_counting: no GPU");
+        return;
+    };
+
+    // Multi-center fixture with heavy nuclei, tiers 0..=3 (s, p, d, g, h), and gamma < 0.15 direct-diffuse pairs.
+    let c0 = [-2.0_f64, 0.1, -0.15];
+    let c1 = [2.1, -0.2, 0.2];
+    let c2 = [0.1, 1.8, -0.3];
+    let shells = vec![
+        // Heavy core/valence + direct-diffuse s on c0
+        Shell::new(c0, 0, true, ShellConvention::Fchk, vec![120.0], &[1.0], true, true),
+        Shell::new(c0, 0, true, ShellConvention::Fchk, vec![0.03], &[1.0], true, true),
+        Shell::new(c0, 2, true, ShellConvention::Fchk, vec![1.2, 0.45], &[0.6, 0.4], true, true),
+        Shell::new(c0, 4, true, ShellConvention::Fchk, vec![0.95], &[1.0], true, true),
+        // Heavy center c1 reaching Tier 3 (g-h, h-h)
+        Shell::new(c1, 0, true, ShellConvention::Fchk, vec![95.0], &[1.0], true, true),
+        Shell::new(c1, 1, true, ShellConvention::Fchk, vec![1.6], &[1.0], true, true),
+        Shell::new(c1, 2, true, ShellConvention::Fchk, vec![0.85], &[1.0], true, true),
+        Shell::new(c1, 5, true, ShellConvention::Fchk, vec![1.05], &[1.0], true, true),
+        // Third center c2 contributing bond cells and direct-diffuse coupling
+        Shell::new(c2, 0, true, ShellConvention::Fchk, vec![0.035], &[1.0], true, true),
+        Shell::new(c2, 1, true, ShellConvention::Fchk, vec![0.75], &[1.0], true, true),
+    ];
+    let nbf: usize = shells.iter().map(Shell::nbf).sum();
+    let mut tri = vec![0.0_f64; nbf * (nbf + 1) / 2];
+    for i in 0..nbf {
+        tri[i * (i + 1) / 2 + i] = 0.35 + 0.05 * (i % 5) as f64;
+        for j in 0..i {
+            tri[i * (i + 1) / 2 + j] = 0.025 * ((i * 7 + j * 13) as f64).sin();
+        }
+    }
+    let wf = Wavefunction {
+        atoms: vec![make_atom("Fe", c0), make_atom("Cu", c1), make_atom("O", c2)],
+        coords_bohr: vec![c0, c1, c2],
+        nuclear_charges: vec![26.0, 29.0, 8.0],
+        shells,
+        nbf,
+        n_alpha: 0,
+        n_beta: 0,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: Vec::new(),
+        densities: vec![DensityMatrix {
+            label: "Total SCF Density".into(),
+            is_spin: false,
+            lower_tri: tri,
+        }],
+    };
+    let eval = Arc::new(EspEvaluator::new(&wf, &wf.densities[0].lower_tri));
+    assert!(
+        eval.multipole.nodes.iter().any(|n| n.gamma_min < 0.15),
+        "fixture must include direct-diffuse gamma < 0.15 node"
+    );
+    for t in 0..NUM_ESP_TIERS {
+        assert!(
+            eval.tier_offsets[t] < eval.tier_offsets[t + 1],
+            "fixture must populate near-field tier {t}"
+        );
+    }
+
+    let cached_plan = cached_dev.esp_plan(&eval).expect("cached plan");
+    assert!(!cached_plan.is_streamed());
+
+    // Compute a tight storage budget covering static multipole buffers + one grid slab while splitting tiers.
+    let n_nodes = eval.multipole.nodes.len();
+    let nodes_bytes = (n_nodes.max(1) as u64 * 32).max(16);
+    let moments_bytes = (n_nodes as u64 * 84 * 4).max(16);
+    let ranges_bytes = (n_nodes.max(1) as u64 * 4 * 8).max(16);
+    let max_single_term_bytes = eval
+        .pairs
+        .iter()
+        .map(|p| (p.term_count as u64 * 8).max(32))
+        .max()
+        .unwrap_or(32);
+    let spec = GridSpec {
+        origin: [-14.0, -12.0, -12.0],
+        axes: [[3.5, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0]],
+        dims: [9, 9, 9],
+    };
+    let min_slab_bytes = (spec.dims[1] * spec.dims[2] * 8) as u64;
+    let small_budget = nodes_bytes
+        .max(moments_bytes)
+        .max(ranges_bytes)
+        .max(max_single_term_bytes)
+        .max(min_slab_bytes);
+    let streamed_dev = ComputeDevice::open_headless(allow_sw)
+        .expect("streamed device")
+        .with_esp_cache_ceiling(256)
+        .with_budget_override(small_budget);
+    let streamed_plan = streamed_dev.esp_plan(&eval).expect("streamed plan");
+    assert!(streamed_plan.is_streamed(), "plan must run in streamed mode under 256 B ceiling");
+    assert!(
+        streamed_plan.partitions.len() >= 4,
+        "expected >= 4 streamed partitions, got {}",
+        streamed_plan.partitions.len()
+    );
+
+    // Combine near-field and far-field points (up to ~24 bohr) so collapsed multipoles are exercised.
+    let mut pts = sample_points_04_to_6(128);
+    pts.extend((0..128usize).map(|k| {
+        let z = 1.0 - 2.0 * ((k as f64 + 0.5) / 128.0);
+        let rxy = (1.0 - z * z).max(0.0).sqrt();
+        let phi = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt()) * k as f64;
+        let r = 10.0 + 14.0 * (k % 3) as f64 / 2.0;
+        [r * rxy * phi.cos(), r * rxy * phi.sin(), r * z]
+    }));
+    let ctrl = EvalControl {
+        screening: ScreeningAccuracy::Standard,
+        ..EvalControl::default()
+    };
+
+    let c_pts = eval_esp_points_gpu(&cached_dev, &eval, &pts, Some(&ctrl), (0, 1000))
+        .expect("cached points failed")
+        .expect("not cancelled");
+    let s_pts = eval_esp_points_gpu(&streamed_dev, &eval, &pts, Some(&ctrl), (0, 1000))
+        .expect("streamed points failed")
+        .expect("not cancelled");
+    let mut max_pt_d = 0.0_f64;
+    for (i, (&gc, &gs)) in c_pts.iter().zip(&s_pts).enumerate() {
+        let d = (gs as f64 - gc as f64).abs();
+        max_pt_d = max_pt_d.max(d);
+        let tol = 1e-6 * (gc as f64).abs() + 1e-6;
+        assert!(
+            d <= tol,
+            "streamed vs cached point mismatch at {i}: cached={gc:.8e} streamed={gs:.8e} |d|={d:.3e} tol={tol:.3e}"
+        );
+    }
+
+    let c_grid = eval_esp_grid_gpu(&cached_dev, &eval, spec, "cached".into(), Some(&ctrl), (0, 1000))
+        .expect("cached grid failed")
+        .expect("not cancelled");
+    let s_grid = eval_esp_grid_gpu(&streamed_dev, &eval, spec, "streamed".into(), Some(&ctrl), (0, 1000))
+        .expect("streamed grid failed")
+        .expect("not cancelled");
+    let mut max_grid_d = 0.0_f64;
+    for (i, (&gc, &gs)) in c_grid.data.iter().zip(&s_grid.data).enumerate() {
+        let d = (gs as f64 - gc as f64).abs();
+        max_grid_d = max_grid_d.max(d);
+        let tol = 1e-6 * (gc as f64).abs() + 1e-6;
+        assert!(
+            d <= tol,
+            "streamed vs cached grid mismatch at {i}: cached={gc:.8e} streamed={gs:.8e} |d|={d:.3e} tol={tol:.3e}"
+        );
+    }
+    println!(
+        "esp_streamed_multi_partition: partitions={} budget={small_budget} max_pt_d={max_pt_d:.3e} max_grid_d={max_grid_d:.3e}",
+        streamed_plan.partitions.len()
+    );
+
+    let cpu_pts: Vec<f32> = eval
+        .eval_probes_exact(&pts, None)
+        .expect("CPU exact points")
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    let skip_pts = near_nucleus_point_mask(&pts, &eval.nuc_coords);
+    assert_within(ProbeKind::Esp, &s_pts, &cpu_pts, &skip_pts, "esp_streamed_pts_vs_cpu");
+
+    let mut grid_coords = Vec::with_capacity(9 * 9 * 9);
+    for i in 0..spec.dims[0] {
+        for j in 0..spec.dims[1] {
+            for k in 0..spec.dims[2] {
+                grid_coords.push(voxel_bohr(&spec, i, j, k));
+            }
+        }
+    }
+    let cpu_grid: Vec<f32> = eval
+        .eval_probes_exact(&grid_coords, None)
+        .expect("CPU exact grid")
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    let skip_grid = near_nucleus_mask(&spec, &eval.nuc_coords);
+    assert_within(
+        ProbeKind::Esp,
+        &s_grid.data,
+        &cpu_grid,
+        &skip_grid,
+        "esp_streamed_grid_vs_cpu",
     );
 }
 
@@ -3369,9 +4151,12 @@ fn parity_esp_grid_matches_cpu_grid() {
     let dm_lo = wf_lo.total_density_lower_tri().unwrap();
     let eval_lo = Arc::new(EspEvaluator::new(&wf_lo, &dm_lo));
     let spec_lo = auto_grid_spec(&wf_lo.coords_bohr, GridQuality::Coarse);
-    let bufs_lo = dev.esp_buffers(&eval_lo).expect("lo esp_buffers");
-    assert_eq!(bufs_lo.batches.len(), 1);
-    assert!(bufs_lo.batches.iter().all(|b| !b.hi));
+    let plan_lo = dev.esp_plan(&eval_lo).expect("lo esp_plan");
+    let non_empty_lo = (0..NUM_ESP_TIERS)
+        .filter(|&t| eval_lo.tier_offsets[t] < eval_lo.tier_offsets[t + 1])
+        .count();
+    assert_eq!(plan_lo.partitions.len(), non_empty_lo);
+    assert!(plan_lo.partitions.iter().all(|p| p.tier < 3));
 
     let ctrl_prog = EvalControl::default();
     ctrl_prog.progress.store(500, Ordering::Relaxed);
@@ -3452,9 +4237,9 @@ fn parity_esp_grid_matches_cpu_grid() {
         axes: [[0.75, 0.0, 0.0], [0.0, 0.75, 0.0], [0.0, 0.0, 0.55]],
         dims: [7, 6, 9],
     };
-    let full_bufs_mix = dev.esp_buffers(&eval_mix).expect("full mixed buffers");
-    assert!(full_bufs_mix.batches.iter().any(|b| !b.hi));
-    assert!(full_bufs_mix.batches.iter().any(|b| b.hi));
+    let full_plan_mix = dev.esp_plan(&eval_mix).expect("full mixed plan");
+    assert!(full_plan_mix.partitions.iter().any(|p| p.tier < 3));
+    assert!(full_plan_mix.partitions.iter().any(|p| p.tier == 3));
 
     let max_pair_bytes = eval_mix
         .pairs
@@ -3462,30 +4247,39 @@ fn parity_esp_grid_matches_cpu_grid() {
         .map(|p| (p.term_count as u64 * 8).max(32))
         .max()
         .unwrap_or(32);
-    let nuc_bytes = (eval_mix.nuc_coords.len() as u64 * 16).max(16);
-    let lo_term_bytes: u64 = eval_mix.pairs[..eval_mix.n_lo]
+    let n_nodes_mix = eval_mix.multipole.nodes.len();
+    let nodes_bytes_mix = (n_nodes_mix.max(1) as u64 * 32).max(16);
+    let moments_bytes_mix = if n_nodes_mix == 0 {
+        16
+    } else {
+        (n_nodes_mix as u64 * 84 * 4).max(16)
+    };
+    let ranges_bytes_mix = (n_nodes_mix.max(1) as u64 * 4 * 8).max(16);
+    let lo_term_bytes: u64 = eval_mix.pairs[..eval_mix.tier_offsets[3]]
         .iter()
         .map(|p| p.term_count as u64 * 8)
         .sum();
-    let hi_term_bytes: u64 = eval_mix.pairs[eval_mix.n_lo..]
+    let hi_term_bytes: u64 = eval_mix.pairs[eval_mix.tier_offsets[3]..]
         .iter()
         .map(|p| p.term_count as u64 * 8)
         .sum();
-    let min_slab_bytes = (spec_mix.dims[1] * spec_mix.dims[2] * 4) as u64;
+    let min_slab_bytes = (spec_mix.dims[1] * spec_mix.dims[2] * 8) as u64;
     let budget_mix = (lo_term_bytes.min(hi_term_bytes) / 2)
         .max(max_pair_bytes)
-        .max(nuc_bytes)
+        .max(nodes_bytes_mix)
+        .max(moments_bytes_mix)
+        .max(ranges_bytes_mix)
         .max(min_slab_bytes);
     let batched_dev = ComputeDevice::open_headless(allow_sw)
         .expect("batched mixed device")
         .with_budget_override(budget_mix);
-    let batched_bufs = batched_dev
-        .esp_buffers(&eval_mix)
-        .expect("batched mixed buffers");
+    let batched_plan = batched_dev
+        .esp_plan(&eval_mix)
+        .expect("batched mixed plan");
     assert!(
-        batched_bufs.batches.len() >= 4,
-        "expected >= 4 mixed grid batches, got {}",
-        batched_bufs.batches.len()
+        batched_plan.partitions.len() >= 4,
+        "expected >= 4 mixed grid partitions, got {} (budget={budget_mix}, lo={lo_term_bytes}, hi={hi_term_bytes}, moments={moments_bytes_mix})",
+        batched_plan.partitions.len()
     );
 
     let g_mix_full = eval_esp_grid_gpu(&dev, &eval_mix, spec_mix, "mix".into(), None, (0, 1000))
@@ -3676,11 +4470,23 @@ fn gpu_memory_exhaustion_falls_back_cleanly() {
     assert_within(ProbeKind::Esp, &esp_pts_64k, &cpu_esp_pts, &skip_pts, "oom_64k/esp_pts");
     assert!(!dev_64k.has_failed(), "64 KiB budget must not mark device failed after ESP points");
 
-    let esp_grid_64k = eval_esp_grid_gpu(&dev_64k, &eval, spec, "esp_64k".into(), None, (0, 1000))
-        .expect("esp_grid_64k must execute partitioned on GPU under 64 KiB")
-        .expect("unexpected cancel for esp_grid_64k");
-    assert_within(ProbeKind::Esp, &esp_grid_64k.data, &cpu_esp_grid, &skip_grid, "oom_64k/esp_grid");
-    assert!(!dev_64k.has_failed(), "64 KiB budget must not mark device failed after ESP grid");
+    // ESP grid outputs vec2<f32> (8 B/voxel), so a single slab of fx_large_grid is 83,232 B > 64 KiB:
+    // verify 64 KiB rejects cleanly without poisoning dev_64k, and exact 1-slab budget executes on GPU.
+    let esp_grid_min_slab = (spec.dims[1] * spec.dims[2] * 8) as u64;
+    assert!(esp_grid_min_slab > 64 * 1024);
+    assert!(
+        eval_esp_grid_gpu(&dev_64k, &eval, spec, "esp_64k".into(), None, (0, 1000)).is_err(),
+        "64 KiB budget must cleanly reject an {esp_grid_min_slab}-byte vec2<f32> ESP slab"
+    );
+    assert!(!dev_64k.has_failed(), "budget rejection must not mark device failed after ESP grid");
+    let dev_esp_slab = ComputeDevice::open_headless(allow_sw)
+        .expect("open headless 1-slab ESP device")
+        .with_budget_override(esp_grid_min_slab);
+    let esp_grid_slab = eval_esp_grid_gpu(&dev_esp_slab, &eval, spec, "esp_slab".into(), None, (0, 1000))
+        .expect("esp_grid_slab must execute partitioned on GPU at 1-slab vec2<f32> budget")
+        .expect("unexpected cancel for esp_grid_slab");
+    assert_within(ProbeKind::Esp, &esp_grid_slab.data, &cpu_esp_grid, &skip_grid, "oom_slab/esp_grid");
+    assert!(!dev_esp_slab.has_failed(), "1-slab budget must not mark device failed after ESP grid");
 
     // 1b. Molecular data strictly larger than 64 KiB (density matrix & ESP pairs/terms) must
     // still run via the partitioned GPU paths (local-matrix streaming and multi-batch ESP).
@@ -3781,32 +4587,47 @@ fn gpu_memory_exhaustion_falls_back_cleanly() {
         esp_pairs_bytes > 64 * 1024 || esp_terms_bytes > 64 * 1024,
         "expected ESP molecular buffers > 64 KiB, got pairs={esp_pairs_bytes} B terms={esp_terms_bytes} B"
     );
-    let bufs_big = dev_64k
-        .esp_buffers(&eval_big)
-        .expect("batched >64 KiB ESP buffers must build under 64 KiB");
+    let n_nodes_big = eval_big.multipole.nodes.len();
+    let moments_bytes_big = (n_nodes_big as u64 * 84 * 4).max(16);
+    let nodes_bytes_big = (n_nodes_big.max(1) as u64 * 32).max(16);
+    let ranges_bytes_big = (n_nodes_big.max(1) as u64 * 4 * 8).max(16);
+    let static_big = moments_bytes_big.max(nodes_bytes_big).max(ranges_bytes_big);
+    assert!(static_big > 64 * 1024);
     assert!(
-        bufs_big.batches.len() > 1,
-        "expected multi-batch ESP under 64 KiB, got {}",
-        bufs_big.batches.len()
+        dev_64k.esp_plan(&eval_big).is_err(),
+        "64 KiB budget must cleanly reject {static_big}-byte static multipole buffers"
+    );
+    assert!(!dev_64k.has_failed(), "budget rejection must not mark device failed");
+
+    let dev_esp_big = ComputeDevice::open_headless(allow_sw)
+        .expect("open headless ESP big device")
+        .with_budget_override(static_big);
+    let plan_big = dev_esp_big
+        .esp_plan(&eval_big)
+        .expect("partitioned >static ESP plan must build under static_big budget");
+    assert!(
+        plan_big.partitions.len() > 1,
+        "expected multi-partition ESP under {static_big} B, got {}",
+        plan_big.partitions.len()
     );
     println!(
-        "oom_64k_partitioned stats: full_tri={full_tri_bytes}B esp_pairs={esp_pairs_bytes}B esp_terms={esp_terms_bytes}B esp_batches={}",
-        bufs_big.batches.len()
+        "oom_64k_partitioned stats: full_tri={full_tri_bytes}B static_mp={static_big}B esp_pairs={esp_pairs_bytes}B esp_terms={esp_terms_bytes}B esp_partitions={}",
+        plan_big.partitions.len()
     );
     let pts_big = grid_sample_points(&spec_big, 64);
     let cpu_esp_big = eval_big.eval_points(&pts_big, None).expect("CPU big ESP points failed");
     let skip_pts_big = near_nucleus_point_mask(&pts_big, &eval_big.nuc_coords);
-    let gpu_esp_big = eval_esp_points_gpu(&dev_64k, &eval_big, &pts_big, None, (0, 1000))
-        .expect("esp_big_64k must succeed via multi-batch ESP under 64 KiB")
-        .expect("unexpected cancel for esp_big_64k");
+    let gpu_esp_big = eval_esp_points_gpu(&dev_esp_big, &eval_big, &pts_big, None, (0, 1000))
+        .expect("esp_big must succeed via multi-partition ESP under static_big budget")
+        .expect("unexpected cancel for esp_big");
     assert_within(
         ProbeKind::Esp,
         &gpu_esp_big,
         &cpu_esp_big,
         &skip_pts_big,
-        "oom_64k_partitioned/esp_pts_batched",
+        "oom_partitioned/esp_pts_batched",
     );
-    assert!(!dev_64k.has_failed(), "partitioned >64 KiB paths must not mark device failed");
+    assert!(!dev_esp_big.has_failed(), "partitioned ESP paths must not mark device failed");
 
     // 2. Tiny 1 KiB budget: smallest slab/partition cannot fit, so every path returns Err cleanly.
     let dev_1k = ComputeDevice::open_headless(allow_sw)
@@ -4108,14 +4929,14 @@ fn repeated_gpu_calculations_do_not_grow_caches() {
         assert_eq!(eg.dims, spec.dims);
 
         assert!(
-            dev.kernels.len() <= 7,
-            "kernel cache grew past 7 entries on iter {iter}: {}",
+            dev.kernels.len() <= 13,
+            "kernel cache grew past 13 entries on iter {iter}: {}",
             dev.kernels.len()
         );
         assert!(
-            dev.esp_cache_len() <= 1,
+            dev.has_esp_cache() <= 1,
             "ESP cache grew past 1 entry on iter {iter}: {}",
-            dev.esp_cache_len()
+            dev.has_esp_cache()
         );
 
         #[cfg(target_os = "linux")]
@@ -4133,7 +4954,7 @@ fn repeated_gpu_calculations_do_not_grow_caches() {
         println!(
             "repeated_gpu_calculations_do_not_grow_caches: kernels={} esp_cache={} rss10={:.2}MB rss50={:.2}MB delta={:.2}MB",
             dev.kernels.len(),
-            dev.esp_cache_len(),
+            dev.has_esp_cache(),
             r10 as f64 / (1024.0 * 1024.0),
             r50 as f64 / (1024.0 * 1024.0),
             delta as f64 / (1024.0 * 1024.0),
@@ -5055,7 +5876,10 @@ fn bench_compute_phases() {
 #[test]
 #[ignore]
 fn bench_esp_lo_vs_hi() {
-    use crate::gpu::compute::esp::{bench_esp_variant_grid, bench_esp_variant_points};
+    use crate::gpu::compute::esp::{
+        bench_esp_multipole_grid, bench_esp_multipole_points, bench_esp_tier_grid,
+        bench_esp_tier_points,
+    };
 
     let Some(dev) = test_device() else {
         eprintln!("SKIP bench_esp_lo_vs_hi: no compatible compute adapter");
@@ -5064,9 +5888,21 @@ fn bench_esp_lo_vs_hi() {
     let (wf, _) = fx_esp_mixed_lo_hi();
     let dm = wf.total_density_lower_tri().unwrap();
     let eval = Arc::new(EspEvaluator::new(&wf, &dm));
+    let (wf_lo, _) = fx_esp_multi_center_lo();
+    let eval_lo = Arc::new(EspEvaluator::new(&wf_lo, &wf_lo.densities[0].lower_tri));
+    assert!(
+        eval_lo.tier_offsets[1] - eval_lo.tier_offsets[0] >= 16,
+        "Tier 0 benchmark fixture must contain >= 16 Tier-0 pairs"
+    );
 
+    let pts_mp = sample_surface_shell_points(&wf.coords_bohr, 16_384);
     let pts_lo = sample_surface_shell_points(&wf.coords_bohr, 4_096);
     let pts_hi = sample_surface_shell_points(&wf.coords_bohr, 512);
+    let spec_mp = GridSpec {
+        origin: [-4.0, -4.0, -4.0],
+        axes: [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]],
+        dims: [16, 16, 16],
+    };
     let spec_lo = GridSpec {
         origin: [-3.0, -3.0, -3.0],
         axes: [[0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.4]],
@@ -5078,30 +5914,76 @@ fn bench_esp_lo_vs_hi() {
         dims: [8, 8, 8],
     };
 
-    // Warm up all four kernel variants and ESP buffer cache.
-    let _ = bench_esp_variant_points(&dev, &eval, &pts_hi[..64], false).expect("warmup lo pts");
-    let _ = bench_esp_variant_points(&dev, &eval, &pts_hi[..64], true).expect("warmup hi pts");
+    // Warm up Multipole and Tier 0..=3 pipelines plus the ESP buffer plan cache.
     let warm_spec = GridSpec { dims: [4, 4, 4], ..spec_hi };
-    let _ = bench_esp_variant_grid(&dev, &eval, warm_spec, false).expect("warmup lo grid");
-    let _ = bench_esp_variant_grid(&dev, &eval, warm_spec, true).expect("warmup hi grid");
+    let _ = bench_esp_multipole_points(&dev, &eval, &pts_hi[..64], ScreeningAccuracy::Standard)
+        .expect("warmup mp pts");
+    let _ = bench_esp_multipole_grid(&dev, &eval, warm_spec, ScreeningAccuracy::Standard)
+        .expect("warmup mp grid");
+    for tier in 0..NUM_ESP_TIERS {
+        let ev = if tier == 0 { &eval_lo } else { &eval };
+        let _ = bench_esp_tier_points(&dev, ev, &pts_hi[..64], tier).expect("warmup tier pts");
+        let _ = bench_esp_tier_grid(&dev, ev, warm_spec, tier).expect("warmup tier grid");
+    }
 
     println!(
-        "\n=== bench_esp_lo_vs_hi (adapter={}) ===",
+        "\n=== bench_esp_lo_vs_hi (Multipole + Tier 0..=3, adapter={}) ===",
         dev.adapter_name
     );
     println!(
-        "{:<14} {:<7} {:>8} {:>9} {:>8} {:>13} {:>10} {:>12} {:>12}",
-        "variant", "mode", "n_pairs", "n_terms", "n_items", "pair_points", "disp_ms", "ns/pair-pt", "ns/term-pt"
+        "{:<16} {:<7} {:>8} {:>9} {:>8} {:>13} {:>10} {:>12} {:>12}",
+        "variant", "mode", "n_items", "n_terms", "pts/vox", "work_items", "disp_ms", "ns/work", "ns/term-pt"
     );
 
-    let mut lo_pt_ns = 0.0_f64;
-    let mut hi_pt_ns = 0.0_f64;
-    let mut lo_grid_ns = 0.0_f64;
-    let mut hi_grid_ns = 0.0_f64;
+    let s0 = std::time::Instant::now();
+    let (nn, t_mp_p) =
+        bench_esp_multipole_points(&dev, &eval, &pts_mp, ScreeningAccuracy::Standard)
+            .expect("bench mp pts");
+    let wall_mp_p = s0
+        .elapsed()
+        .saturating_sub(t_mp_p.kernel_compile + t_mp_p.upload + t_mp_p.cpu_validation);
+    let work_mp_p = nn as f64 * pts_mp.len() as f64;
+    println!(
+        "{:<16} {:<7} {nn:>8} {:>9} {:>8} {work_mp_p:>13.0} {:>10.2} {:>12.2} {:>12}",
+        "Multipole(nd)",
+        "points",
+        "-",
+        pts_mp.len(),
+        wall_mp_p.as_secs_f64() * 1e3,
+        wall_mp_p.as_nanos() as f64 / work_mp_p.max(1.0),
+        "-"
+    );
 
-    for (label, hi, pts) in [("lo (l<=8)", false, &pts_lo), ("hi (9..12)", true, &pts_hi)] {
+    let s0 = std::time::Instant::now();
+    let (nn, t_mp_g) =
+        bench_esp_multipole_grid(&dev, &eval, spec_mp, ScreeningAccuracy::Standard)
+            .expect("bench mp grid");
+    let wall_mp_g = s0
+        .elapsed()
+        .saturating_sub(t_mp_g.kernel_compile + t_mp_g.upload + t_mp_g.cpu_validation);
+    let vox_mp = spec_mp.dims[0] * spec_mp.dims[1] * spec_mp.dims[2];
+    let work_mp_g = nn as f64 * vox_mp as f64;
+    println!(
+        "{:<16} {:<7} {nn:>8} {:>9} {vox_mp:>8} {work_mp_g:>13.0} {:>10.2} {:>12.2} {:>12}",
+        "Multipole(nd)",
+        "grid",
+        "-",
+        wall_mp_g.as_secs_f64() * 1e3,
+        wall_mp_g.as_nanos() as f64 / work_mp_g.max(1.0),
+        "-"
+    );
+
+    let tier_labels = ["Tier0 (l<=2)", "Tier1 (3..4)", "Tier2 (5..8)", "Tier3 (9..12)"];
+    let mut t0_pt_ns = 0.0_f64;
+    let mut t3_pt_ns = 0.0_f64;
+    let mut t0_grid_ns = 0.0_f64;
+    let mut t3_grid_ns = 0.0_f64;
+
+    for (tier, &label) in tier_labels.iter().enumerate() {
+        let ev = if tier == 0 { &eval_lo } else { &eval };
+        let pts = if tier == 3 { &pts_hi } else { &pts_lo };
         let s0 = std::time::Instant::now();
-        let (np, nt, t) = bench_esp_variant_points(&dev, &eval, pts, hi).expect("bench esp pts");
+        let (np, nt, t) = bench_esp_tier_points(&dev, ev, pts, tier).expect("bench tier pts");
         let wall = s0.elapsed().saturating_sub(t.kernel_compile + t.upload + t.cpu_validation);
         let pp = np as f64 * pts.len() as f64;
         let tp = nt as f64 * pts.len() as f64;
@@ -5109,21 +5991,23 @@ fn bench_esp_lo_vs_hi() {
         let ns_pp = disp_ns / pp.max(1.0);
         let ns_tp = disp_ns / tp.max(1.0);
         println!(
-            "{label:<14} {:<7} {np:>8} {nt:>9} {:>8} {pp:>13.0} {:>10.2} {ns_pp:>12.2} {ns_tp:>12.3}",
+            "{label:<16} {:<7} {np:>8} {nt:>9} {:>8} {pp:>13.0} {:>10.2} {ns_pp:>12.2} {ns_tp:>12.3}",
             "points",
             pts.len(),
             wall.as_secs_f64() * 1e3,
         );
-        if hi {
-            hi_pt_ns = ns_pp;
-        } else {
-            lo_pt_ns = ns_pp;
+        if tier == 0 {
+            t0_pt_ns = ns_pp;
+        } else if tier == 3 {
+            t3_pt_ns = ns_pp;
         }
     }
 
-    for (label, hi, spec) in [("lo (l<=8)", false, spec_lo), ("hi (9..12)", true, spec_hi)] {
+    for (tier, &label) in tier_labels.iter().enumerate() {
+        let ev = if tier == 0 { &eval_lo } else { &eval };
+        let spec = if tier == 3 { spec_hi } else { spec_lo };
         let s0 = std::time::Instant::now();
-        let (np, nt, t) = bench_esp_variant_grid(&dev, &eval, spec, hi).expect("bench esp grid");
+        let (np, nt, t) = bench_esp_tier_grid(&dev, ev, spec, tier).expect("bench tier grid");
         let wall = s0.elapsed().saturating_sub(t.kernel_compile + t.upload + t.cpu_validation);
         let vox = spec.dims[0] * spec.dims[1] * spec.dims[2];
         let pp = np as f64 * vox as f64;
@@ -5132,22 +6016,22 @@ fn bench_esp_lo_vs_hi() {
         let ns_pp = disp_ns / pp.max(1.0);
         let ns_tp = disp_ns / tp.max(1.0);
         println!(
-            "{label:<14} {:<7} {np:>8} {nt:>9} {vox:>8} {pp:>13.0} {:>10.2} {ns_pp:>12.2} {ns_tp:>12.3}",
+            "{label:<16} {:<7} {np:>8} {nt:>9} {vox:>8} {pp:>13.0} {:>10.2} {ns_pp:>12.2} {ns_tp:>12.3}",
             "grid",
             wall.as_secs_f64() * 1e3,
         );
-        if hi {
-            hi_grid_ns = ns_pp;
-        } else {
-            lo_grid_ns = ns_pp;
+        if tier == 0 {
+            t0_grid_ns = ns_pp;
+        } else if tier == 3 {
+            t3_grid_ns = ns_pp;
         }
     }
 
-    if lo_pt_ns > 0.0 && lo_grid_ns > 0.0 {
+    if t0_pt_ns > 0.0 && t0_grid_ns > 0.0 {
         println!(
-            "hi/lo ratio: points={:.2}x, grid={:.2}x",
-            hi_pt_ns / lo_pt_ns,
-            hi_grid_ns / lo_grid_ns
+            "Tier3/Tier0 ratio: points={:.2}x, grid={:.2}x",
+            t3_pt_ns / t0_pt_ns,
+            t3_grid_ns / t0_grid_ns
         );
     }
 }
@@ -5303,6 +6187,79 @@ fn bench_scaling() {
         let _ = eval_dense.eval_points(&pts, Some(&cpu_ctrl));
         let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
         report("ESP_pts_dense", gpu_ms, cpu_ms);
+
+        // 50,000-vertex surface ESP (sparse P) with far-field multipole collapse stats
+        if crate::gpu::probe::is_software_adapter_name(&dev.adapter_name, "") && n_atoms > 100 {
+            println!(
+                "{n_atoms:>6} {n_shells:>8} {nbf:>6} {:>7} {:<16} skipped (software adapter >100 atoms)",
+                50_000,
+                "ESP_50k_surf"
+            );
+            continue;
+        }
+        let surf_pts = sample_surface_shell_points(&wf_sparse.coords_bohr, 50_000);
+        let (sorted_surf, _) = crate::chem::esp_multipole::morton_sort_points(&surf_pts);
+        let n_active = eval_sparse.multipole.n_active_approx;
+        let mut far_node_bricks = 0u64;
+        let mut total_node_bricks = 0u64;
+        let mut far_pair_bricks = 0u64;
+        let mut total_pair_bricks = 0u64;
+        for chunk in sorted_surf.chunks(64) {
+            let mut blo = [f64::INFINITY; 3];
+            let mut bhi = [f64::NEG_INFINITY; 3];
+            for &p in chunk {
+                for a in 0..3 {
+                    blo[a] = blo[a].min(p[a]);
+                    bhi[a] = bhi[a].max(p[a]);
+                }
+            }
+            for a in 0..3 {
+                blo[a] -= 1e-5;
+                bhi[a] += 1e-5;
+            }
+            for nd in &eval_sparse.multipole.nodes {
+                let rf = nd.r_far(ScreeningAccuracy::Standard, n_active, false) as f64;
+                let np: u64 = nd
+                    .tier_ranges
+                    .iter()
+                    .map(|&(s, e)| (e - s) as u64)
+                    .sum();
+                total_node_bricks += 1;
+                total_pair_bricks += np;
+                if rf.is_finite() {
+                    let mut d2 = 0.0;
+                    for a in 0..3 {
+                        let da = (blo[a] - nd.center[a]).max(nd.center[a] - bhi[a]).max(0.0);
+                        d2 += da * da;
+                    }
+                    if d2.sqrt() >= rf {
+                        far_node_bricks += 1;
+                        far_pair_bricks += np;
+                    }
+                }
+            }
+        }
+        let mp_node_pct = 100.0 * far_node_bricks as f64 / total_node_bricks.max(1) as f64;
+        let mp_pair_pct = 100.0 * far_pair_bricks as f64 / total_pair_bricks.max(1) as f64;
+        let t_build = Instant::now();
+        let eval_fresh = Arc::new(
+            EspEvaluator::new_with_ctrl(&wf_sparse, sparse_dm, Some(&cpu_ctrl), (0, 150))
+                .expect("eval build"),
+        );
+        let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
+        let _ = eval_esp_points_gpu(&dev, &eval_fresh, &surf_pts, Some(&cpu_ctrl), (150, 1000))
+            .expect("GPU ESP 50k surf failed");
+        let gpu_50k_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
+        let _ = eval_fresh.eval_points(&surf_pts, Some(&cpu_ctrl));
+        let cpu_50k_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let ratio = if gpu_50k_ms > 0.0 { cpu_50k_ms / gpu_50k_ms } else { 0.0 };
+        println!(
+            "{n_atoms:>6} {n_shells:>8} {nbf:>6} {:>7} {:<16} {gpu_50k_ms:>10.2} {cpu_50k_ms:>10.2} {ratio:>8.2}x  [build={build_ms:.1}ms mp_node={mp_node_pct:.1}% mp_pair={mp_pair_pct:.1}%]",
+            surf_pts.len(),
+            "ESP_50k_surf"
+        );
     }
 }
 

@@ -399,25 +399,53 @@ mod gpu_unit_tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name} failed naga validation: {e:?}"));
         }
-        for id in crate::gpu::compute::kernels::KernelId::ALL {
+        let ids = crate::gpu::compute::kernels::KernelId::ALL;
+        assert_eq!(ids.len(), 13, "expected 13 KernelId::ALL variants");
+        for id in ids {
             let src = crate::gpu::compute::kernels::kernel_source(id);
             match id {
-                crate::gpu::compute::kernels::KernelId::EspPoints => {
+                crate::gpu::compute::kernels::KernelId::EspMultipolePoints => {
+                    assert!(src.contains("fn cs_esp_multipole_points"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspMultipoleGrid => {
+                    assert!(src.contains("fn cs_esp_multipole_grid"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Points => {
+                    assert!(src.contains("fn cs_esp_tier0_points"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Grid => {
+                    assert!(src.contains("fn cs_esp_tier0_grid"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Points => {
+                    assert!(src.contains("const MAX_L: u32 = 4u;"));
+                    assert!(src.contains("const MAX_R: u32 = 35u;"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Grid => {
+                    assert!(src.contains("const MAX_L: u32 = 4u;"));
+                    assert!(src.contains("const MAX_R: u32 = 35u;"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier2Points => {
                     assert!(src.contains("const MAX_L: u32 = 8u;"));
                     assert!(src.contains("const MAX_R: u32 = 165u;"));
                     assert!(src.contains("const WG_POINTS: u32 = 64u;"));
                 }
-                crate::gpu::compute::kernels::KernelId::EspPointsHi => {
-                    assert!(src.contains("const MAX_L: u32 = 12u;"));
-                    assert!(src.contains("const MAX_R: u32 = 455u;"));
-                    assert!(src.contains("const WG_POINTS: u32 = 32u;"));
-                }
-                crate::gpu::compute::kernels::KernelId::EspGrid => {
+                crate::gpu::compute::kernels::KernelId::EspTier2Grid => {
                     assert!(src.contains("const MAX_L: u32 = 8u;"));
                     assert!(src.contains("const MAX_R: u32 = 165u;"));
                     assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
                 }
-                crate::gpu::compute::kernels::KernelId::EspGridHi => {
+                crate::gpu::compute::kernels::KernelId::EspTier3Points => {
+                    assert!(src.contains("const MAX_L: u32 = 12u;"));
+                    assert!(src.contains("const MAX_R: u32 = 455u;"));
+                    assert!(src.contains("const WG_POINTS: u32 = 32u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier3Grid => {
                     assert!(src.contains("const MAX_L: u32 = 12u;"));
                     assert!(src.contains("const MAX_R: u32 = 455u;"));
                     assert!(src.contains("const WG_GRID_Z: u32 = 2u;"));

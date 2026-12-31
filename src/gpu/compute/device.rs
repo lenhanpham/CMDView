@@ -1,6 +1,6 @@
 //! Headless/shared `wgpu` compute device, adapter policy, storage budget, and error tracking.
 
-use super::esp_buffers::EspGpuBuffers;
+use super::esp_buffers::{EspGpuPlan, MAX_ESP_CACHE_BYTES};
 use super::kernels::KernelCache;
 use crate::chem::esp::EspEvaluator;
 use crate::gpu::block_on::block_on;
@@ -22,11 +22,12 @@ pub(crate) struct ComputeDevice {
     pub(crate) adapter_name: String,
     pub(crate) shared_with_renderer: bool,
     pub(crate) kernels: KernelCache,
-    esp_cache: Mutex<Option<(Weak<EspEvaluator>, Arc<EspGpuBuffers>)>>,
+    esp_plan_cache: Mutex<Option<(Weak<EspEvaluator>, Arc<EspGpuPlan>)>>,
     pub(crate) last_error: Arc<Mutex<Option<String>>>,
     uncaptured_error: Arc<AtomicBool>,
     device_lost: Arc<AtomicBool>,
     budget_override: Option<u64>,
+    esp_cache_ceiling_override: Option<u64>,
     #[cfg(test)]
     after_chunk_hook: Mutex<Option<(usize, AfterChunkHook)>>,
 }
@@ -140,11 +141,12 @@ impl ComputeDevice {
             shared_with_renderer: true,
             #[allow(clippy::default_constructed_unit_structs)]
             kernels: KernelCache::default(),
-            esp_cache: Mutex::new(None),
+            esp_plan_cache: Mutex::new(None),
             last_error,
             uncaptured_error,
             device_lost,
             budget_override: None,
+            esp_cache_ceiling_override: None,
             #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
         })
@@ -163,11 +165,12 @@ impl ComputeDevice {
             shared_with_renderer: true,
             #[allow(clippy::default_constructed_unit_structs)]
             kernels: KernelCache::default(),
-            esp_cache: Mutex::new(None),
+            esp_plan_cache: Mutex::new(None),
             last_error,
             uncaptured_error,
             device_lost,
             budget_override: None,
+            esp_cache_ceiling_override: None,
             #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
         })
@@ -233,53 +236,47 @@ impl ComputeDevice {
             shared_with_renderer: false,
             #[allow(clippy::default_constructed_unit_structs)]
             kernels: KernelCache::default(),
-            esp_cache: Mutex::new(None),
+            esp_plan_cache: Mutex::new(None),
             last_error,
             uncaptured_error,
             device_lost,
             budget_override: None,
+            esp_cache_ceiling_override: None,
             #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
         }))
     }
 
-    /// Return cached GPU buffers for `eval` keyed by `Arc` identity via `Weak`, building on a miss.
-    pub(crate) fn esp_buffers(
-        &self,
-        eval: &Arc<EspEvaluator>,
-    ) -> Result<Arc<EspGpuBuffers>, String> {
+    /// Return cached multipole/tiered GPU plan for `eval` keyed by `Arc` identity via `Weak`,
+    /// building on a miss.
+    pub(crate) fn esp_plan(&self, eval: &Arc<EspEvaluator>) -> Result<Arc<EspGpuPlan>, String> {
         let weak = Arc::downgrade(eval);
         {
             let guard = self
-                .esp_cache
+                .esp_plan_cache
                 .lock()
-                .map_err(|_| "ESP buffer cache mutex poisoned".to_string())?;
-            if let Some((cached_weak, cached_bufs)) = guard.as_ref()
+                .map_err(|_| "ESP plan cache mutex poisoned".to_string())?;
+            if let Some((cached_weak, cached_plan)) = guard.as_ref()
                 && Weak::ptr_eq(cached_weak, &weak)
             {
-                return Ok(Arc::clone(cached_bufs));
+                return Ok(Arc::clone(cached_plan));
             }
         }
-        let built = Arc::new(EspGpuBuffers::build(self, eval)?);
+        let built = Arc::new(EspGpuPlan::build(self, eval)?);
         let mut guard = self
-            .esp_cache
+            .esp_plan_cache
             .lock()
-            .map_err(|_| "ESP buffer cache mutex poisoned".to_string())?;
+            .map_err(|_| "ESP plan cache mutex poisoned".to_string())?;
         *guard = Some((weak, Arc::clone(&built)));
         Ok(built)
     }
 
     #[cfg(test)]
-    pub(crate) fn esp_cache_len(&self) -> usize {
-        self.esp_cache
+    pub(crate) fn has_esp_cache(&self) -> usize {
+        self.esp_plan_cache
             .lock()
             .ok()
             .is_some_and(|g| g.is_some()) as usize
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_esp_cache(&self) -> usize {
-        self.esp_cache_len()
     }
 
     /// Register a one-shot callback invoked in `run_grid_chunks` after 1-based chunk `after_chunk`
@@ -318,12 +315,27 @@ impl ComputeDevice {
         })
     }
 
+    /// Maximum total GPU byte footprint for caching all ESP tier partitions resident in VRAM.
+    pub(crate) fn esp_cache_ceiling(&self) -> u64 {
+        self.esp_cache_ceiling_override
+            .unwrap_or(MAX_ESP_CACHE_BYTES)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_budget_override(self: Arc<Self>, bytes: u64) -> Arc<Self> {
         let mut dev = Arc::try_unwrap(self).unwrap_or_else(|_| {
             panic!("with_budget_override requires an unshared ComputeDevice Arc")
         });
         dev.budget_override = Some(bytes);
+        Arc::new(dev)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_esp_cache_ceiling(self: Arc<Self>, bytes: u64) -> Arc<Self> {
+        let mut dev = Arc::try_unwrap(self).unwrap_or_else(|_| {
+            panic!("with_esp_cache_ceiling requires an unshared ComputeDevice Arc")
+        });
+        dev.esp_cache_ceiling_override = Some(bytes);
         Arc::new(dev)
     }
 

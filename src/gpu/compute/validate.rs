@@ -5,9 +5,12 @@ use crate::chem::orbital_eval::{eval_orbital_at_point, GridSpec};
 use crate::chem::probes::{within_tolerance, ProbeKind};
 use crate::chem::Atom;
 use crate::gpu::compute::device::ComputeDevice;
-use crate::gpu::compute::kernels::Kernel;
+use crate::gpu::compute::kernels::{Kernel, UniformKind};
 use crate::gpu::compute::orbitals::eval_orbital_on_grid_gpu;
-use crate::gpu::compute::stream::{run_grid_chunks, run_point_chunks, ComputeTimings, GridJob};
+use crate::gpu::compute::stream::{
+    finalize_f64_to_f32, run_grid_chunks, run_point_chunks, run_point_chunks_add_df32_f64,
+    ComputeTimings, GridJob,
+};
 use crate::gpu::compute::voxel_bohr;
 use std::ops::Range;
 
@@ -107,25 +110,48 @@ pub(crate) fn preflight_points(
         probe_pts.push(p);
     }
 
-    let mut probe_out = vec![0.0f32; probe_pts.len()];
     let mut dummy_timings = ComputeTimings::default();
-    if run_point_chunks(
-        dev,
-        kernel,
-        &probe_pts,
-        bindings,
-        1.0,
-        meta,
-        &mut probe_out,
-        false,
-        None,
-        (0, probe_pts.len() as u32),
-        &mut dummy_timings,
-    )?
-    .is_none()
-    {
-        return Err(format!("GPU {kind_name} pre-flight unexpectedly cancelled"));
-    }
+    let probe_out = if kernel.uniform_kind == UniformKind::Esp {
+        let mut accum = vec![0.0_f64; probe_pts.len()];
+        if run_point_chunks_add_df32_f64(
+            dev,
+            kernel,
+            &probe_pts,
+            bindings,
+            1.0,
+            [0, 0, 0, meta[3]],
+            [meta[0], meta[1]],
+            &mut accum,
+            None,
+            (0, 1000),
+            &mut dummy_timings,
+        )?
+        .is_none()
+        {
+            return Err(format!("GPU {kind_name} pre-flight unexpectedly cancelled"));
+        }
+        finalize_f64_to_f32(&accum).0
+    } else {
+        let mut out = vec![0.0f32; probe_pts.len()];
+        if run_point_chunks(
+            dev,
+            kernel,
+            &probe_pts,
+            bindings,
+            1.0,
+            meta,
+            &mut out,
+            false,
+            None,
+            (0, probe_pts.len() as u32),
+            &mut dummy_timings,
+        )?
+        .is_none()
+        {
+            return Err(format!("GPU {kind_name} pre-flight unexpectedly cancelled"));
+        }
+        out
+    };
 
     for (k, &idx) in probe_indices.iter().enumerate() {
         let gpu_v = probe_out[k] as f64;
@@ -222,35 +248,14 @@ mod tests {
     use super::*;
     use crate::chem::esp::EspEvaluator;
     use crate::chem::probes::{select_grid_probes, select_point_probes};
-    use crate::gpu::bytes::{slice_as_bytes, PodBytes};
+    use crate::chem::screening::ScreeningAccuracy;
+    use crate::gpu::bytes::slice_as_bytes;
     use crate::gpu::compute::kernels::KernelId;
     use crate::gpu::compute::pack_wavefunction_shells;
     use crate::gpu::compute::stream::{upload_storage, GridJob};
     use std::cell::RefCell;
     use std::ops::Range;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TestNucleus {
-        pos_q: [f32; 4],
-    }
-    unsafe impl PodBytes for TestNucleus {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TestPair {
-        p_gamma: [f32; 4],
-        meta: [u32; 4],
-    }
-    unsafe impl PodBytes for TestPair {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TestTerm {
-        index: u32,
-        weight: f32,
-    }
-    unsafe impl PodBytes for TestTerm {}
+    use std::sync::Arc;
 
     fn single_h_wavefunction() -> Wavefunction {
         let shell = Shell::new(
@@ -369,68 +374,39 @@ mod tests {
             "probe mismatch must not mark device failed"
         );
 
-        // Points preflight (ESP)
+        // Points preflight (ESP multipole, vec2<f32> output)
         let dm = wf.density_from_orbitals(false);
-        let esp_eval = EspEvaluator::new(&wf, &dm);
-        let esp_kernel = dev.kernels.get_checked(&dev, KernelId::EspPoints).unwrap();
-        let nuc_data = [TestNucleus {
-            pos_q: [0.0, 0.0, 0.0, 1.0],
-        }];
-        let mut pair_data = Vec::new();
-        let mut term_data = Vec::new();
-        for pr in &esp_eval.pairs {
-            let sqrt_2g = (2.0 * pr.gamma).sqrt();
-            let t_start = term_data.len() as u32;
-            let s = pr.term_start as usize;
-            let e = s + pr.term_count as usize;
-            for (&idx, &w) in esp_eval.term_index[s..e]
-                .iter()
-                .zip(&esp_eval.term_weight[s..e])
-            {
-                let ord = crate::gpu::compute::esp::hermite_ord(idx);
-                term_data.push(TestTerm {
-                    index: idx as u32,
-                    weight: (w * sqrt_2g.powi(ord as i32)) as f32,
-                });
-            }
-            pair_data.push(TestPair {
-                p_gamma: [
-                    pr.p[0] as f32,
-                    pr.p[1] as f32,
-                    pr.p[2] as f32,
-                    pr.gamma as f32,
-                ],
-                meta: [t_start, pr.term_count, pr.l_sum as u32, 0],
-            });
-        }
-        let nuc_buf = upload_storage(&dev, slice_as_bytes(&nuc_data), "Test ESP Nuc").unwrap();
-        let pair_buf = upload_storage(&dev, slice_as_bytes(&pair_data), "Test ESP Pairs").unwrap();
-        let term_buf = upload_storage(&dev, slice_as_bytes(&term_data), "Test ESP Terms").unwrap();
+        let esp_eval = Arc::new(EspEvaluator::new(&wf, &dm));
+        let esp_plan = dev.esp_plan(&esp_eval).expect("esp_plan for validate test");
+        let esp_nodes = esp_plan
+            .nodes_buffer(&dev, &esp_eval, ScreeningAccuracy::Standard, false)
+            .expect("esp nodes buffer");
+        let esp_kernel = dev
+            .kernels
+            .get_checked(&dev, KernelId::EspMultipolePoints)
+            .unwrap();
         let esp_bindings = [
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: nuc_buf.as_entire_binding(),
+                resource: esp_nodes.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: pair_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: term_buf.as_entire_binding(),
+                resource: esp_plan.node_bufs.moments.as_entire_binding(),
             },
         ];
-        let pts = vec![[0.05, 0.0, 0.0], [1.0, 0.5, 0.0], [-1.2, 0.4, 0.8]];
+        // Both points lie strictly beyond r_far (~5.13 bohr) so EspMultipolePoints evaluates full net ESP.
+        let pts = vec![[6.0, 0.5, 0.0], [7.2, 0.4, 0.8]];
         let pt_probes = select_point_probes(&pts, &esp_eval.nuc_coords);
-        assert_eq!(pt_probes, vec![1, 2]);
-        let esp_cpu = |p: [f64; 3]| esp_eval.eval_point(p);
+        assert_eq!(pt_probes, vec![0, 1]);
+        let esp_cpu = |p: [f64; 3]| esp_eval.eval_point_exact(p);
         preflight_points(
             &dev,
             &esp_kernel,
             &pts,
             &pt_probes,
             &esp_bindings,
-            [1, 0, pair_data.len() as u32, 1],
+            [0, 0, 0, esp_plan.node_bufs.n_nodes],
             &esp_cpu,
             ProbeKind::Esp,
         )
@@ -443,13 +419,13 @@ mod tests {
             &pts,
             &pt_probes,
             &esp_bindings,
-            [1, 0, pair_data.len() as u32, 1],
+            [0, 0, 0, esp_plan.node_bufs.n_nodes],
             &bad_cpu,
             ProbeKind::Esp,
         )
         .expect_err("mismatched ESP preflight must fail");
         assert!(
-            esp_err.contains("1"),
+            esp_err.contains("0"),
             "error must name failing probe index: {esp_err}"
         );
         assert!(

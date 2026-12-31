@@ -1292,7 +1292,12 @@ impl FieldState {
                                 ESP_EVAL_BUILDS.fetch_add(1, Ordering::Relaxed);
                                 eval_builds.fetch_add(1, Ordering::Relaxed);
                             }
-                            let ev = Arc::new(EspEvaluator::new(&wf, &dm));
+                            let Some(ev) =
+                                EspEvaluator::new_with_ctrl(&wf, &dm, Some(&ctrl_bg), (0, 150))
+                            else {
+                                return JobResult::Cancelled;
+                            };
+                            let ev = Arc::new(ev);
                             (Arc::clone(&ev), Some((density_key, ev)))
                         }
                     };
@@ -1318,6 +1323,12 @@ impl FieldState {
                                 }
                                 Err(err) => {
                                     record_if_device_failed(dev, &failure_slot, Some(&err));
+                                    if std::env::var("CMDVIEW_COMPUTE_TRACE")
+                                        .ok()
+                                        .is_some_and(|v| v == "1")
+                                    {
+                                        eprintln!("[compute trace] ESP GPU->CPU fallback: {err}");
+                                    }
                                     crate::platform::log_error(&format!(
                                         "GPU ESP compute fallback to CPU: {err}"
                                     ));
@@ -1370,6 +1381,14 @@ impl FieldState {
                                     }
                                     Err(err) => {
                                         record_if_device_failed(dev, &failure_slot, Some(&err));
+                                        if std::env::var("CMDVIEW_COMPUTE_TRACE")
+                                            .ok()
+                                            .is_some_and(|v| v == "1")
+                                        {
+                                            eprintln!(
+                                                "[compute trace] ESP GPU->CPU fallback: {err}"
+                                            );
+                                        }
                                         crate::platform::log_error(&format!(
                                             "GPU ESP grid compute fallback to CPU: {err}"
                                         ));

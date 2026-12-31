@@ -6,28 +6,39 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Identifier for each GPU volumetric compute kernel variant.
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum KernelId {
     OrbitalGrid,
     DensityOrbitalsGrid,
     DensityMatrixGrid,
-    EspPoints,
-    EspPointsHi,
-    EspGrid,
-    EspGridHi,
+    EspMultipolePoints,
+    EspMultipoleGrid,
+    EspTier0Points,
+    EspTier1Points,
+    EspTier2Points,
+    EspTier3Points,
+    EspTier0Grid,
+    EspTier1Grid,
+    EspTier2Grid,
+    EspTier3Grid,
 }
 
 impl KernelId {
     #[cfg(test)]
-    pub(crate) const ALL: [KernelId; 7] = [
+    pub(crate) const ALL: [KernelId; 13] = [
         KernelId::OrbitalGrid,
         KernelId::DensityOrbitalsGrid,
         KernelId::DensityMatrixGrid,
-        KernelId::EspPoints,
-        KernelId::EspPointsHi,
-        KernelId::EspGrid,
-        KernelId::EspGridHi,
+        KernelId::EspMultipolePoints,
+        KernelId::EspMultipoleGrid,
+        KernelId::EspTier0Points,
+        KernelId::EspTier1Points,
+        KernelId::EspTier2Points,
+        KernelId::EspTier3Points,
+        KernelId::EspTier0Grid,
+        KernelId::EspTier1Grid,
+        KernelId::EspTier2Grid,
+        KernelId::EspTier3Grid,
     ];
 }
 
@@ -54,19 +65,35 @@ pub(crate) struct KernelCache {
     entries: Mutex<HashMap<KernelId, Arc<Kernel>>>,
 }
 
-/// Return the WGSL source string for `id`, applying higher angular-momentum constants for `*Hi` variants.
+/// Return the WGSL source string for `id`, applying binding remaps and tier angular constants.
 pub(crate) fn kernel_source(id: KernelId) -> String {
+    let esp_tier_src = || super::esp::ESP_WGSL.to_string();
     match id {
         KernelId::OrbitalGrid => super::orbitals::ORBITAL_WGSL.to_string(),
         KernelId::DensityOrbitalsGrid | KernelId::DensityMatrixGrid => {
             super::density::DENSITY_WGSL.to_string()
         }
-        KernelId::EspPoints | KernelId::EspGrid => super::esp::ESP_WGSL.to_string(),
-        KernelId::EspPointsHi => super::esp::ESP_WGSL
+        KernelId::EspMultipolePoints | KernelId::EspMultipoleGrid => super::esp::ESP_WGSL
+            .replace(
+                "@group(0) @binding(3) var<storage, read> node_tier_ranges: array<vec2<u32>>;",
+                "@group(0) @binding(7) var<storage, read> node_tier_ranges: array<vec2<u32>>;",
+            )
+            .replace(
+                "@group(0) @binding(7) var<storage, read> moments: array<f32>;",
+                "@group(0) @binding(3) var<storage, read> moments: array<f32>;",
+            ),
+        KernelId::EspTier0Points
+        | KernelId::EspTier0Grid
+        | KernelId::EspTier2Points
+        | KernelId::EspTier2Grid => esp_tier_src(),
+        KernelId::EspTier1Points | KernelId::EspTier1Grid => esp_tier_src()
+            .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 4u;")
+            .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 35u;"),
+        KernelId::EspTier3Points => esp_tier_src()
             .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 12u;")
             .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 455u;")
             .replace("const WG_POINTS: u32 = 64u;", "const WG_POINTS: u32 = 32u;"),
-        KernelId::EspGridHi => super::esp::ESP_WGSL
+        KernelId::EspTier3Grid => esp_tier_src()
             .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 12u;")
             .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 455u;")
             .replace("const WG_GRID_Z: u32 = 4u;", "const WG_GRID_Z: u32 = 2u;"),
@@ -147,15 +174,14 @@ fn compile_kernel(device: &wgpu::Device, id: KernelId) -> Result<Kernel, (String
             [4, 4, 4],
             UniformKind::Grid,
         ),
-        KernelId::EspPoints => (
-            "CMDView ESP Points Compute",
-            "cs_esp_points",
+        KernelId::EspMultipolePoints => (
+            "CMDView ESP Multipole Points Compute",
+            "cs_esp_multipole_points",
             vec![
                 uniform_entry(0),
                 storage_entry(1, true),
                 storage_entry(2, true),
                 storage_entry(3, true),
-                storage_entry(4, true),
                 storage_entry(5, false),
             ],
             5,
@@ -163,30 +189,13 @@ fn compile_kernel(device: &wgpu::Device, id: KernelId) -> Result<Kernel, (String
             [64, 1, 1],
             UniformKind::Esp,
         ),
-        KernelId::EspPointsHi => (
-            "CMDView ESP Points Hi Compute",
-            "cs_esp_points",
-            vec![
-                uniform_entry(0),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, true),
-                storage_entry(5, false),
-            ],
-            5,
-            Some(1),
-            [32, 1, 1],
-            UniformKind::Esp,
-        ),
-        KernelId::EspGrid => (
-            "CMDView ESP Grid Compute",
-            "cs_esp_grid",
+        KernelId::EspMultipoleGrid => (
+            "CMDView ESP Multipole Grid Compute",
+            "cs_esp_multipole_grid",
             vec![
                 uniform_entry(0),
                 storage_entry(2, true),
                 storage_entry(3, true),
-                storage_entry(4, true),
                 storage_entry(5, false),
             ],
             5,
@@ -194,15 +203,132 @@ fn compile_kernel(device: &wgpu::Device, id: KernelId) -> Result<Kernel, (String
             [4, 4, 4],
             UniformKind::Esp,
         ),
-        KernelId::EspGridHi => (
-            "CMDView ESP Grid Hi Compute",
-            "cs_esp_grid",
+        KernelId::EspTier0Points => (
+            "CMDView ESP Tier0 Points Compute",
+            "cs_esp_tier0_points",
+            vec![
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, true),
+            ],
+            5,
+            Some(1),
+            [64, 1, 1],
+            UniformKind::Esp,
+        ),
+        KernelId::EspTier1Points => (
+            "CMDView ESP Tier1 Points Compute",
+            "cs_esp_tier_points",
+            vec![
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, true),
+            ],
+            5,
+            Some(1),
+            [64, 1, 1],
+            UniformKind::Esp,
+        ),
+        KernelId::EspTier2Points => (
+            "CMDView ESP Tier2 Points Compute",
+            "cs_esp_tier_points",
+            vec![
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, true),
+            ],
+            5,
+            Some(1),
+            [64, 1, 1],
+            UniformKind::Esp,
+        ),
+        KernelId::EspTier3Points => (
+            "CMDView ESP Tier3 Points Compute",
+            "cs_esp_tier_points",
+            vec![
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, true),
+            ],
+            5,
+            Some(1),
+            [32, 1, 1],
+            UniformKind::Esp,
+        ),
+        KernelId::EspTier0Grid => (
+            "CMDView ESP Tier0 Grid Compute",
+            "cs_esp_tier0_grid",
             vec![
                 uniform_entry(0),
                 storage_entry(2, true),
                 storage_entry(3, true),
                 storage_entry(4, true),
                 storage_entry(5, false),
+                storage_entry(6, true),
+            ],
+            5,
+            None,
+            [4, 4, 4],
+            UniformKind::Esp,
+        ),
+        KernelId::EspTier1Grid => (
+            "CMDView ESP Tier1 Grid Compute",
+            "cs_esp_tier_grid",
+            vec![
+                uniform_entry(0),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, true),
+            ],
+            5,
+            None,
+            [4, 4, 4],
+            UniformKind::Esp,
+        ),
+        KernelId::EspTier2Grid => (
+            "CMDView ESP Tier2 Grid Compute",
+            "cs_esp_tier_grid",
+            vec![
+                uniform_entry(0),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, true),
+            ],
+            5,
+            None,
+            [4, 4, 4],
+            UniformKind::Esp,
+        ),
+        KernelId::EspTier3Grid => (
+            "CMDView ESP Tier3 Grid Compute",
+            "cs_esp_tier_grid",
+            vec![
+                uniform_entry(0),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, true),
             ],
             5,
             None,

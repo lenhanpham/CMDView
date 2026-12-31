@@ -4,6 +4,7 @@ pub(crate) mod basis;
 pub(crate) mod bonds;
 pub(crate) mod elements;
 pub(crate) mod esp;
+pub(crate) mod esp_multipole;
 pub(crate) mod grid;
 pub(crate) mod math;
 pub(crate) mod neighbors;
