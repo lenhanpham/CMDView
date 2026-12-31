@@ -4610,3 +4610,204 @@ fn review_fixes_flipped_flyout_bleed_tooltip_bridge_focus_shortcuts_and_hybrid_a
     assert!(app.handle_render_key(&Key::Character(",".into())));
     assert!(!app.render_win.want, "Ctrl+, closes Settings immediately even when focused");
 }
+
+#[test]
+fn external_review_tooltip_retarget_flyout_precedence_header_z_order_and_settings_footer_scroll() {
+    use crate::app::menu::{OpenFlyout, OpenSubmenu};
+    use crate::app::render_view::RenderAction;
+    use crate::app::RenderTab;
+    use crate::render::material::LightPreset;
+    use crate::render::{Buffers, Canvas};
+    use crate::ui::rect;
+    use std::time::{Duration, Instant};
+
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
+
+    // 1. Clearing keyboard focus on mouse press retargets tooltip / sub_tooltip / fly_tooltip to
+    // remaining hover targets (dismissing unhovered tooltips while preserving hovered ones).
+    {
+        let mut app = load_xyz(&c2h4);
+        app.view.last_size = (900, 700);
+        app.toggle_submenu(OpenSubmenu::View);
+        app.input.mouse = (500.0, 400.0); // Not hovering any menu item
+        assert!(app.step_submenu_focus(1));
+        assert_eq!(app.view.sub_focus, Some(0));
+        let t0 = Instant::now() + Duration::from_millis(130);
+        let _ = app.view.sub_tooltip.tick_at(t0);
+        assert_eq!(app.view.sub_tooltip.render_state_at(t0), Some((0, 1.0)));
+
+        assert!(app.clear_menu_focus_at(t0));
+        assert_eq!(app.view.sub_focus, None);
+        // After 150 ms hide delay + 100 ms fade-out, unhovered submenu tooltip is dismissed.
+        let _ = app.view.sub_tooltip.tick_at(t0 + Duration::from_millis(150));
+        let _ = app.view.sub_tooltip.tick_at(t0 + Duration::from_millis(260));
+        assert_eq!(
+            app.view.sub_tooltip.render_state_at(t0 + Duration::from_millis(260)),
+            None,
+            "unhovered sub_tooltip must dismiss after focus is cleared"
+        );
+
+        // When pointer still hovers the focused submenu item, clearing focus preserves its tooltip.
+        let vlay = app.submenu_layout_at(OpenSubmenu::View, 900, 700, 1.0);
+        let elem_r = vlay.items[1];
+        app.input.mouse = ((elem_r.0 + 10) as f32, (elem_r.1 + 10) as f32);
+        let t1 = t0 + Duration::from_secs(1);
+        app.update_menu_hover_at(t1);
+        assert_eq!(app.view.sub_hover, Some(1));
+        app.view.sub_focus = Some(1);
+        app.view.sub_tooltip.set_target_at(Some(1), t1, true);
+        let t1_vis = t1 + Duration::from_millis(130);
+        let _ = app.view.sub_tooltip.tick_at(t1_vis);
+        assert!(app.clear_menu_focus_at(t1_vis));
+        assert_eq!(app.view.sub_focus, None);
+        assert_eq!(
+            app.view.sub_tooltip.render_state_at(t1 + Duration::from_secs(1)),
+            Some((1, 1.0)),
+            "hovered sub_tooltip must remain visible when keyboard focus is cleared"
+        );
+
+        // Same retargeting for Level 3 fly_tooltip (dismisses when unhovered, preserves when hovered).
+        app.open_flyout_panel(OpenFlyout::Style);
+        app.input.mouse = (500.0, 400.0);
+        assert!(app.step_flyout_focus(1));
+        let t2 = Instant::now() + Duration::from_secs(3);
+        let _ = app.view.fly_tooltip.tick_at(t2);
+        assert_eq!(app.view.fly_tooltip.render_state_at(t2), Some((0, 1.0)));
+        assert!(app.clear_menu_focus_at(t2));
+        let _ = app.view.fly_tooltip.tick_at(t2 + Duration::from_millis(150));
+        let _ = app.view.fly_tooltip.tick_at(t2 + Duration::from_millis(260));
+        assert_eq!(
+            app.view.fly_tooltip.render_state_at(t2 + Duration::from_millis(260)),
+            None,
+            "unhovered fly_tooltip must dismiss after focus is cleared"
+        );
+    }
+
+    // 2. Open Level 3 flyout takes hover precedence over covered View rows at 200x700 (1x scale).
+    {
+        let mut app = load_xyz(&c2h4);
+        app.view.last_size = (200, 700);
+        app.toggle_submenu(OpenSubmenu::View);
+        app.open_flyout_panel(OpenFlyout::Style);
+        let vlay = app.submenu_layout_at(OpenSubmenu::View, 200, 700, 1.0);
+        let slay = app.flyout_layout_at(OpenFlyout::Style, 200, 700, 1.0);
+        assert!(rect::contains(slay.items[1], (100.0, 247.0)), "Sphere must cover (100, 247)");
+        assert!(rect::contains(vlay.items[6], (100.0, 247.0)), "Bonds row sits beneath (100, 247)");
+
+        app.input.mouse = (100.0, 247.0);
+        app.update_menu_hover_at(Instant::now());
+        assert_eq!(
+            app.view.open_flyout,
+            Some(OpenFlyout::Style),
+            "covered View -> Bonds row must not replace open Style flyout"
+        );
+        assert_eq!(app.view.fly_hover, Some(1));
+        assert!(app.click_menu());
+        assert_eq!(app.view.style, Style::Sphere);
+    }
+
+    // 3. Left-flipped Level 3 flyout click takes precedence over covered menu header at 340x160.
+    {
+        let mut app = load_xyz(&c2h4);
+        app.view.last_size = (340, 160);
+        app.mol.method = Method::Length;
+        app.perceive();
+        app.toggle_submenu(OpenSubmenu::View);
+        app.open_flyout_panel(OpenFlyout::Bonds);
+        let hdr = app.menu_toggle_rect_at(1.0);
+        let blay = app.flyout_layout_at(OpenFlyout::Bonds, 340, 160, 1.0);
+        assert!(rect::contains(hdr, (20.0, 20.0)), "menu header covers (20, 20)");
+        assert!(rect::contains(blay.items[0], (20.0, 20.0)), "Valence covers (20, 20)");
+
+        app.input.mouse = (20.0, 20.0);
+        app.update_menu_hover_at(Instant::now());
+        assert!(app.click_menu());
+        assert!(app.view.show_menu, "clicking Valence over header must not hide menu");
+        assert!(app.mol.method == Method::Valence, "clicking Valence must select Valence");
+        assert_eq!(app.view.open_submenu, None);
+    }
+
+    // 4. Settings at 520x406 (1x scale) on Lighting keeps content outside the footer without
+    // overlap, routes Save as Defaults clicks to saving, and scrolls to reveal lower controls.
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "cmdview-settings-scroll-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings_path = tmp.join("settings.ini");
+
+        let mut app = App::new();
+        app.test_settings_path = Some(settings_path.clone());
+        app.render_win.want = true;
+        app.render_win.tab = RenderTab::Lighting;
+        app.render_win.win.size = (520, 406);
+        app.render_settings.light_preset = LightPreset::StudioThreePoint;
+        let orig_az = app.render_settings.key_azimuth_deg;
+
+        let lay0 = app.render_layout(520, 406, 1.0);
+        for (i, a) in lay0.controls.iter().enumerate() {
+            for b in &lay0.controls[i + 1..] {
+                let ox = a.rect.0 < b.rect.0 + b.rect.2 && b.rect.0 < a.rect.0 + a.rect.2;
+                let oy = a.rect.1 < b.rect.1 + b.rect.3 && b.rect.1 < a.rect.1 + a.rect.3;
+                assert!(
+                    !(ox && oy),
+                    "520x406 controls overlap at scroll=0: {:?} ({:?}) vs {:?} ({:?})",
+                    a.label,
+                    a.rect,
+                    b.label,
+                    b.rect
+                );
+            }
+            for sl in &lay0.sliders {
+                let ox = a.rect.0 < sl.track.0 + sl.track.2 && sl.track.0 < a.rect.0 + a.rect.2;
+                let oy = a.rect.1 < sl.track.1 + sl.track.3 && sl.track.1 < a.rect.1 + a.rect.3;
+                assert!(!(ox && oy), "520x406 control/slider overlap: {:?}", a.label);
+            }
+        }
+
+        let save_btn = lay0
+            .controls
+            .iter()
+            .find(|c| c.action == RenderAction::SaveDefaults)
+            .expect("Save as Defaults must be present in footer at 520x406");
+        app.render_win.win.mouse = (
+            (save_btn.rect.0 + save_btn.rect.2 / 2) as f32,
+            (save_btn.rect.1 + save_btn.rect.3 / 2) as f32,
+        );
+        assert!(app.render_mouse_down());
+        assert!(settings_path.exists(), "clicking Save as Defaults at 520x406 must save settings.ini");
+        assert_eq!(
+            app.render_settings.key_azimuth_deg, orig_az,
+            "clicking Save as Defaults must not trigger Best Suggestion underneath"
+        );
+
+        // Scrolling down reveals Best Suggestion cleanly above the footer without overlap.
+        assert!(app.render_mouse_wheel(-3.0));
+        let lay1 = app.render_layout(520, 406, 1.0);
+        let save1 = lay1
+            .controls
+            .iter()
+            .find(|c| c.action == RenderAction::SaveDefaults)
+            .unwrap();
+        let best1 = lay1
+            .controls
+            .iter()
+            .find(|c| c.action == RenderAction::ApplySuggestedLighting)
+            .expect("scrolling down at 520x406 must reveal Best Suggestion");
+        assert!(
+            best1.rect.1 + best1.rect.3 < save1.rect.1,
+            "scrolled Best Suggestion ({:?}) must sit above Save as Defaults ({:?})",
+            best1.rect,
+            save1.rect
+        );
+
+        let mut px_buf = vec![0xffffffu32; 520 * 406];
+        let mut buf = Buffers::default();
+        let mut canvas = Canvas { px: &mut px_buf, buf: &mut buf, w: 520, h: 406 };
+        app.paint_render_window(&mut canvas, 1.0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

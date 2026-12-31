@@ -59,6 +59,16 @@ impl App {
                     return;
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                if self.render_mouse_wheel(steps) {
+                    self.render_win.win.request_redraw();
+                }
+                return;
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.dismiss_error_on_key(&event.logical_key) {
                     return;

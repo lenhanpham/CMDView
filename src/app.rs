@@ -380,6 +380,8 @@ struct RenderWin {
     mat_scope: MaterialScope,
     save_slot_mode: bool,
     drag: Option<RenderDrag>,
+    scroll_y: usize,
+    scrollbar: crate::ui::ScrollbarState,
 }
 
 struct ExportWin {
@@ -731,6 +733,8 @@ impl App {
                 mat_scope: MaterialScope::All,
                 save_slot_mode: false,
                 drag: None,
+                scroll_y: 0,
+                scrollbar: crate::ui::ScrollbarState::default(),
             },
             export_win: ExportWin {
                 win: SubWindow::new((460, 276)),
