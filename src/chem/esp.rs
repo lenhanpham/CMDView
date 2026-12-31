@@ -102,7 +102,7 @@ pub(crate) struct EspEvaluator {
     /// `pairs[..n_lo]` have `l_sum <= 8` and `pairs[n_lo..]` have `9 <= l_sum <= 12`.
     pub(crate) pairs: Vec<HermitePair>,
     /// Number of leading pairs with `l_sum <= 8` (`tier_offsets[3]`).
-    #[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) n_lo: usize,
     /// Flattened dense Hermite indices (`< MAX_HERMITE_LEN`), contiguous per pair.
     pub(crate) term_index: Vec<u16>,
@@ -564,7 +564,7 @@ impl EspEvaluator {
     }
 
     /// Evaluate ESP (in atomic units / Hartree per e) at a single Bohr coordinate `c`.
-    #[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn eval_point(&self, c: [f64; 3]) -> f64 {
         self.eval_point_exact(c)
     }
