@@ -86,7 +86,7 @@ fn cylinder_aligned_with_z_axis_hidden_behind_front_sphere() {
 
 #[test]
 fn multi_bonds_and_space_fill_render_cleanly() {
-    for path in ["tests/C2H2.xyz", "tests/C2H4.xyz"] {
+    for path in ["tests/xyz/C2H2.xyz", "tests/xyz/C2H4.xyz"] {
         let text = std::fs::read_to_string(path).unwrap();
         let mut app = load_xyz(&text);
         app.view.axes = true;
@@ -261,7 +261,7 @@ fn spatial_grid_rebuild_pairs_matches_bruteforce() {
     }
 
     let mut app = App::new();
-    for path in ["tests/Uracil.cif", "tests/cp2k-traj.pdb", "tests/Uracil.cif"] {
+    for path in ["tests/CP2K/Uracil.cif", "tests/CP2K/cp2k-traj.pdb", "tests/CP2K/Uracil.cif"] {
         app.open(Path::new(path));
         let expected = brute_pairs(&app.mol.atoms);
         assert_eq!(app.mol.pairs, expected, "grid pairs mismatch after switching to {path}");

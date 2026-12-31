@@ -103,18 +103,20 @@ impl GpuPathTraceJob {
             immediate_size: 0,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("CMDView PathTrace Shader"),
-            source: wgpu::ShaderSource::Wgsl(TRACE_WGSL.into()),
-        });
+        let pipeline = crate::gpu::with_shader_compile_lock(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("CMDView PathTrace Shader"),
+                source: wgpu::ShaderSource::Wgsl(TRACE_WGSL.into()),
+            });
 
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("CMDView PathTrace Pipeline"),
-            layout: Some(&layout),
-            module: &shader,
-            entry_point: Some("cs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("CMDView PathTrace Pipeline"),
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some("cs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
         });
 
         // Ensure every storage buffer is non-empty (WGSL requires >= 1 element binding)

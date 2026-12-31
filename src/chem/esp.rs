@@ -6,14 +6,25 @@
 #[cfg(test)]
 use crate::chem::basis::Shell;
 use crate::chem::basis::{Wavefunction, prim_norm_axial};
+use crate::chem::esp_multipole::{
+    EspMultipoleHierarchy, build_multipole_hierarchy, eval_multipole_node_at, morton_sort_points,
+};
 use crate::chem::grid::{FieldKind, ScalarGrid};
-use crate::chem::orbital_eval::{EvalControl, GridSpec};
+use crate::chem::orbital_eval::{parallel_units, EvalControl, GridSpec, voxel_bohr};
+use crate::chem::screening::{ScreeningAccuracy, aabb_min_distance};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+const POINT_UNIT: usize = 256;
+const ESP_BRICK_ITEMS: usize = 64;
+const PROBE_PAIR_CHUNK: usize = 2048;
 
 const MAX_L_SUM: usize = 12; // Supports up to i-i shell pairs (6 + 6)
-const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 455
-const FACTORIAL: [f64; MAX_L_SUM + 1] = [
+pub(crate) const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 455
+pub(crate) const NUM_ESP_TIERS: usize = 4;
+type CartPairKey = (u8, u8, u8, u8, u8, u8);
+pub(crate) const FACTORIAL: [f64; MAX_L_SUM + 1] = [
     1.0,
     1.0,
     2.0,
@@ -29,28 +40,131 @@ const FACTORIAL: [f64; MAX_L_SUM + 1] = [
     479_001_600.0,
 ];
 
+/// Map a pair's effective angular momentum sum `l_sum` to its GPU kernel tier (`0..4`).
+#[inline]
+pub(crate) fn angular_tier(l_sum: usize) -> usize {
+    match l_sum {
+        0..=2 => 0,
+        3..=4 => 1,
+        5..=8 => 2,
+        _ => 3,
+    }
+}
+
+/// Return the total angular order `t + u + v` for dense Hermite index `hi`.
+#[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn hermite_ord_u16(hi: u16) -> u8 {
+    debug_assert!((hi as usize) < MAX_HERMITE_LEN);
+    let idx = hi as usize;
+    let mut ord = 0usize;
+    while ord < MAX_L_SUM && idx >= (ord + 1) * (ord + 2) * (ord + 3) / 6 {
+        ord += 1;
+    }
+    ord as u8
+}
+
+/// Pack dense Hermite index `hi` (low 16 bits) and total order `ord` (high bits) into `u32`.
+#[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn pack_term_index_ord(hi: u16, ord: u8) -> u32 {
+    ((ord as u32) << 16) | (hi as u32)
+}
+
 /// One pre-contracted Gaussian primitive pair with Hermite Coulomb weights `D_{t,u,v}`.
 pub(crate) struct HermitePair {
     pub(crate) p: [f64; 3],
     pub(crate) gamma: f64,
     pub(crate) l_sum: usize,
-    /// Non-zero `(t, u, v, weight)` entries (sparse for fast evaluation).
-    pub(crate) terms: Vec<(u8, u8, u8, f64)>,
+    /// Start offset into `EspEvaluator::{term_index, term_weight}`.
+    pub(crate) term_start: u32,
+    /// Number of non-zero Hermite terms for this pair.
+    pub(crate) term_count: u32,
+    /// Owning atom index when both shells share the same nuclear center, else `None`.
+    pub(crate) atom_idx: Option<u32>,
+}
+
+#[derive(Default)]
+struct RowOut {
+    lo_pairs: Vec<HermitePair>,
+    lo_index: Vec<u16>,
+    lo_weight: Vec<f64>,
+    hi_pairs: Vec<HermitePair>,
+    hi_index: Vec<u16>,
+    hi_weight: Vec<f64>,
 }
 
 /// Pre-contracted wavefunction density ready for fast ESP evaluation at arbitrary points.
 pub(crate) struct EspEvaluator {
     pub(crate) nuc_coords: Vec<[f64; 3]>,
     pub(crate) nuc_charges: Vec<f64>,
+    /// Partitioned by `(angular_tier in 0..4, node_id in 0..multipole.nodes.len())`.
+    /// `pairs[..n_lo]` have `l_sum <= 8` and `pairs[n_lo..]` have `9 <= l_sum <= 12`.
     pub(crate) pairs: Vec<HermitePair>,
+    /// Number of leading pairs with `l_sum <= 8` (`tier_offsets[3]`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) n_lo: usize,
+    /// Flattened dense Hermite indices (`< MAX_HERMITE_LEN`), contiguous per pair.
+    pub(crate) term_index: Vec<u16>,
+    /// Flattened Hermite weights parallel to `term_index`.
+    pub(crate) term_weight: Vec<f64>,
+    /// Screening-independent two-tier multipole hierarchy over `pairs`.
+    pub(crate) multipole: EspMultipoleHierarchy,
+    /// Tier slice boundaries inside `pairs` (`n_lo == tier_offsets[3]`).
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) tier_offsets: [usize; NUM_ESP_TIERS + 1],
 }
 
 impl EspEvaluator {
     /// Pre-contract the density matrix `lower_tri` with all significant primitive pairs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(wf: &Wavefunction, lower_tri: &[f64]) -> Self {
-        let mut offsets = Vec::with_capacity(wf.shells.len());
-        let mut cart_all = Vec::with_capacity(wf.shells.len());
-        let mut prim_weights_all = Vec::with_capacity(wf.shells.len());
+        Self::new_with_ctrl(wf, lower_tri, None, (0, 150))
+            .expect("uncancelled EspEvaluator::new")
+    }
+
+    /// Pre-contract the density matrix `lower_tri` in parallel across shell rows without per-pair
+    /// heap allocations, advancing `ctrl` progress monotonically inside `progress_range`.
+    /// Returns `None` if cancelled via `ctrl`.
+    pub(crate) fn new_with_ctrl(
+        wf: &Wavefunction,
+        lower_tri: &[f64],
+        ctrl: Option<&EvalControl>,
+        progress_range: (u32, u32),
+    ) -> Option<Self> {
+        if ctrl.is_some_and(EvalControl::is_cancelled) {
+            return None;
+        }
+        let n_shells = wf.shells.len();
+        if n_shells == 0 {
+            let (multipole, pairs, term_index, term_weight) = build_multipole_hierarchy(
+                &wf.coords_bohr,
+                &wf.nuclear_charges,
+                Vec::new(),
+                &[],
+                &[],
+            );
+            let tier_offsets = multipole.tier_offsets;
+            let n_lo = tier_offsets[3];
+            if let Some(c) = ctrl {
+                c.advance_progress(progress_range.1.max(progress_range.0));
+            }
+            return Some(Self {
+                nuc_coords: wf.coords_bohr.clone(),
+                nuc_charges: wf.nuclear_charges.clone(),
+                pairs,
+                n_lo,
+                term_index,
+                term_weight,
+                multipole,
+                tier_offsets,
+            });
+        }
+
+        let mut offsets = Vec::with_capacity(n_shells);
+        let mut cart_all = Vec::with_capacity(n_shells);
+        let mut prim_weights_all = Vec::with_capacity(n_shells);
+        let mut shell_atom = Vec::with_capacity(n_shells);
         let mut acc = 0usize;
         for sh in &wf.shells {
             offsets.push(acc);
@@ -66,17 +180,40 @@ impl EspEvaluator {
                     })
                     .collect::<Vec<f64>>(),
             );
+            let atom_match = wf
+                .coords_bohr
+                .iter()
+                .position(|&c| {
+                    let dx = sh.center[0] - c[0];
+                    let dy = sh.center[1] - c[1];
+                    let dz = sh.center[2] - c[2];
+                    dx * dx + dy * dy + dz * dz <= 1e-18
+                })
+                .and_then(|idx| u32::try_from(idx).ok());
+            shell_atom.push(atom_match);
         }
 
-        let mut pairs = Vec::new();
-        for sa in 0..wf.shells.len() {
+        let row_outputs: Vec<Mutex<RowOut>> = (0..n_shells)
+            .map(|_| Mutex::new(RowOut::default()))
+            .collect();
+        let done_rows = AtomicUsize::new(0);
+
+        let completed = parallel_units(n_shells, 0, ctrl, |sa| {
             let sha = &wf.shells[sa];
             let off_a = offsets[sa];
             let ta = &cart_all[sa];
             let pwa = &prim_weights_all[sa];
             let la = sha.l as usize;
 
-            for sb in sa..wf.shells.len() {
+            let mut row = RowOut::default();
+            let mut p_block: Vec<f64> = Vec::new();
+            let mut cart_pairs: Vec<(CartPairKey, f64)> = Vec::new();
+            let mut terms: Vec<(u16, f64)> = Vec::new();
+
+            for sb in sa..n_shells {
+                if ctrl.is_some_and(EvalControl::is_cancelled) {
+                    return;
+                }
                 let shb = &wf.shells[sb];
                 let off_b = offsets[sb];
                 let tb = &cart_all[sb];
@@ -89,7 +226,8 @@ impl EspEvaluator {
 
                 // Extract shell-pair density block (doubled for off-diagonal shell pairs sa < sb)
                 let sym_fac = if sa == sb { 1.0 } else { 2.0 };
-                let mut p_block = vec![0.0f64; ta.len() * tb.len()];
+                p_block.clear();
+                p_block.resize(ta.len() * tb.len(), 0.0);
                 let mut p_max = 0.0f64;
                 for ia in 0..ta.len() {
                     let mu = off_a + ia;
@@ -112,8 +250,9 @@ impl EspEvaluator {
                 ];
                 let rab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
 
-                // Pre-contract Cartesian monomial weights `W[(lx1,ly1,lz1),(lx2,ly2,lz2)]` once per shell pair
-                let mut cart_pairs: Vec<([u8; 3], [u8; 3], f64)> = Vec::new();
+                // Pre-contract Cartesian monomial weights `W[(lx1,ly1,lz1),(lx2,ly2,lz2)]`
+                // using reusable scratch sorted and merged in place (no HashMap).
+                cart_pairs.clear();
                 for (ia, list_a) in ta.iter().enumerate() {
                     for (ib, list_b) in tb.iter().enumerate() {
                         let p_val = p_block[ia * tb.len() + ib];
@@ -126,23 +265,40 @@ impl EspEvaluator {
                                 if w.abs() < 1e-13 {
                                     continue;
                                 }
-                                let ka = [ca.lx, ca.ly, ca.lz];
-                                let kb = [cb.lx, cb.ly, cb.lz];
-                                if let Some(entry) =
-                                    cart_pairs.iter_mut().find(|e| e.0 == ka && e.1 == kb)
-                                {
-                                    entry.2 += w;
-                                } else {
-                                    cart_pairs.push((ka, kb, w));
-                                }
+                                let key = (ca.lx, ca.ly, ca.lz, cb.lx, cb.ly, cb.lz);
+                                cart_pairs.push((key, w));
                             }
                         }
                     }
                 }
-                cart_pairs.retain(|e| e.2.abs() > 1e-13);
                 if cart_pairs.is_empty() {
                     continue;
                 }
+                cart_pairs.sort_unstable_by_key(|&(k, _)| k);
+                let mut write = 0usize;
+                let mut i = 0usize;
+                while i < cart_pairs.len() {
+                    let key = cart_pairs[i].0;
+                    let mut sum = cart_pairs[i].1;
+                    i += 1;
+                    while i < cart_pairs.len() && cart_pairs[i].0 == key {
+                        sum += cart_pairs[i].1;
+                        i += 1;
+                    }
+                    if sum.abs() > 1e-13 {
+                        cart_pairs[write] = (key, sum);
+                        write += 1;
+                    }
+                }
+                cart_pairs.truncate(write);
+                if cart_pairs.is_empty() {
+                    continue;
+                }
+
+                let atom_idx = match (shell_atom[sa], shell_atom[sb]) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => None,
+                };
 
                 for ((&ea, &ca), &wa) in sha.exps.iter().zip(&sha.norm_coefs).zip(pwa) {
                     for ((&eb, &cb), &wb) in shb.exps.iter().zip(&shb.norm_coefs).zip(pwb) {
@@ -173,25 +329,24 @@ impl EspEvaluator {
                         let ey = hermite_e(la, lb, p[1] - sha.center[1], p[1] - shb.center[1], gamma);
                         let ez = hermite_e(la, lb, p[2] - sha.center[2], p[2] - shb.center[2], gamma);
 
-                        let n_herm = hermite_len(l_sum);
                         let mut d_herm = [0.0f64; MAX_HERMITE_LEN];
-                        for &(ka, kb, w) in &cart_pairs {
+                        for &((kax, kay, kaz, kbx, kby, kbz), w) in &cart_pairs {
                             let pw = pref * w;
-                            let t_max = (ka[0] + kb[0]) as usize;
-                            let u_max = (ka[1] + kb[1]) as usize;
-                            let v_max = (ka[2] + kb[2]) as usize;
+                            let t_max = (kax + kbx) as usize;
+                            let u_max = (kay + kby) as usize;
+                            let v_max = (kaz + kbz) as usize;
                             for t in 0..=t_max {
-                                let wt = pw * ex[ka[0] as usize][kb[0] as usize][t];
+                                let wt = pw * ex[kax as usize][kbx as usize][t];
                                 if wt == 0.0 {
                                     continue;
                                 }
                                 for u in 0..=u_max {
-                                    let wtu = wt * ey[ka[1] as usize][kb[1] as usize][u];
+                                    let wtu = wt * ey[kay as usize][kby as usize][u];
                                     if wtu == 0.0 {
                                         continue;
                                     }
                                     for v in 0..=v_max {
-                                        let w_all = wtu * ez[ka[2] as usize][kb[2] as usize][v];
+                                        let w_all = wtu * ez[kaz as usize][kbz as usize][v];
                                         if w_all != 0.0 {
                                             d_herm[hermite_idx(t, u, v)] += w_all;
                                         }
@@ -208,45 +363,132 @@ impl EspEvaluator {
                             two_g_half_pow[ord] = two_g_half_pow[ord - 1] * sqrt_2g;
                         }
 
-                        let mut terms = Vec::new();
+                        terms.clear();
                         let mut eff_l = 0usize;
                         for ord in 0..=l_sum {
                             let ord_scale = two_g_half_pow[ord] / (ord + 1) as f64;
                             for t in (0..=ord).rev() {
                                 for u in (0..=(ord - t)).rev() {
                                     let v = ord - t - u;
-                                    let val = d_herm[hermite_idx(t, u, v)];
+                                    let hi = hermite_idx(t, u, v);
+                                    let val = d_herm[hi];
                                     let r_bound = ord_scale
                                         * (FACTORIAL[t] * FACTORIAL[u] * FACTORIAL[v]).sqrt();
                                     if val.abs() * r_bound > 1e-14 {
-                                        terms.push((t as u8, u as u8, v as u8, val));
+                                        terms.push((hi as u16, val));
                                         eff_l = eff_l.max(ord);
                                     }
                                 }
                             }
                         }
-                        if !terms.is_empty() && n_herm <= MAX_HERMITE_LEN {
-                            pairs.push(HermitePair {
+                        if !terms.is_empty() {
+                            let (dst_pairs, dst_idx, dst_wt) = if eff_l <= 8 {
+                                (&mut row.lo_pairs, &mut row.lo_index, &mut row.lo_weight)
+                            } else {
+                                (&mut row.hi_pairs, &mut row.hi_index, &mut row.hi_weight)
+                            };
+                            let term_start = u32::try_from(dst_idx.len())
+                                .expect("ESP Hermite term count exceeds u32::MAX");
+                            let term_count = u32::try_from(terms.len())
+                                .expect("ESP Hermite term count exceeds u32::MAX");
+                            for &(hi, val) in &terms {
+                                dst_idx.push(hi);
+                                dst_wt.push(val);
+                            }
+                            dst_pairs.push(HermitePair {
                                 p,
                                 gamma,
                                 l_sum: eff_l,
-                                terms,
+                                term_start,
+                                term_count,
+                                atom_idx,
                             });
                         }
                     }
                 }
             }
+
+            if ctrl.is_some_and(EvalControl::is_cancelled) {
+                return;
+            }
+            *row_outputs[sa].lock().unwrap_or_else(|e| e.into_inner()) = row;
+            let finished = done_rows.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(c) = ctrl {
+                update_progress_range(c, finished, n_shells, progress_range);
+            }
+        });
+
+        if !completed {
+            return None;
         }
 
-        Self {
+        let mut rows: Vec<RowOut> = row_outputs
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let total_lo_pairs: usize = rows.iter().map(|r| r.lo_pairs.len()).sum();
+        let total_hi_pairs: usize = rows.iter().map(|r| r.hi_pairs.len()).sum();
+        let total_lo_terms: usize = rows.iter().map(|r| r.lo_index.len()).sum();
+        let total_hi_terms: usize = rows.iter().map(|r| r.hi_index.len()).sum();
+
+        let mut pairs = Vec::with_capacity(total_lo_pairs + total_hi_pairs);
+        let mut term_index = Vec::with_capacity(total_lo_terms + total_hi_terms);
+        let mut term_weight = Vec::with_capacity(total_lo_terms + total_hi_terms);
+
+        for row in &mut rows {
+            let base =
+                u32::try_from(term_index.len()).expect("ESP Hermite term count exceeds u32::MAX");
+            for mut pr in std::mem::take(&mut row.lo_pairs) {
+                pr.term_start = pr
+                    .term_start
+                    .checked_add(base)
+                    .expect("ESP Hermite term count exceeds u32::MAX");
+                pairs.push(pr);
+            }
+            term_index.extend(std::mem::take(&mut row.lo_index));
+            term_weight.extend(std::mem::take(&mut row.lo_weight));
+        }
+        for row in rows {
+            let base =
+                u32::try_from(term_index.len()).expect("ESP Hermite term count exceeds u32::MAX");
+            for mut pr in row.hi_pairs {
+                pr.term_start = pr
+                    .term_start
+                    .checked_add(base)
+                    .expect("ESP Hermite term count exceeds u32::MAX");
+                pairs.push(pr);
+            }
+            term_index.extend(row.hi_index);
+            term_weight.extend(row.hi_weight);
+        }
+
+        let (multipole, pairs, term_index, term_weight) = build_multipole_hierarchy(
+            &wf.coords_bohr,
+            &wf.nuclear_charges,
+            pairs,
+            &term_index,
+            &term_weight,
+        );
+        let tier_offsets = multipole.tier_offsets;
+        let n_lo = tier_offsets[3];
+
+        if let Some(c) = ctrl {
+            c.advance_progress(progress_range.1.max(progress_range.0));
+        }
+        Some(Self {
             nuc_coords: wf.coords_bohr.clone(),
             nuc_charges: wf.nuclear_charges.clone(),
             pairs,
-        }
+            n_lo,
+            term_index,
+            term_weight,
+            multipole,
+            tier_offsets,
+        })
     }
 
-    /// Evaluate ESP (in atomic units / Hartree per e) at a single Bohr coordinate `c`.
-    pub(crate) fn eval_point(&self, c: [f64; 3]) -> f64 {
+    /// Evaluate the nuclear potential contribution `sum_A Z_A / |c - R_A|` (Hartree per e).
+    pub(crate) fn eval_nuclear_at(&self, c: [f64; 3]) -> f64 {
         let mut v_nuc = 0.0;
         for (r, &q) in self.nuc_coords.iter().zip(&self.nuc_charges) {
             if q == 0.0 {
@@ -260,6 +502,54 @@ impl EspEvaluator {
                 v_nuc += q / d;
             }
         }
+        v_nuc
+    }
+
+    /// Evaluate the electronic contribution of pre-contracted Hermite pair `k` at Bohr coordinate `c`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn eval_pair_at(&self, k: usize, c: [f64; 3]) -> f64 {
+        let mut f_buf = [0.0f64; MAX_L_SUM + 1];
+        let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
+        let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
+        self.eval_pair_with_bufs(&self.pairs[k], c, &mut f_buf, &mut r_buf, &mut tmp_buf)
+    }
+
+    #[inline]
+    fn eval_pair_with_bufs(
+        &self,
+        pair: &HermitePair,
+        c: [f64; 3],
+        f_buf: &mut [f64; MAX_L_SUM + 1],
+        r_buf: &mut [f64; MAX_HERMITE_LEN],
+        tmp_buf: &mut [f64; MAX_HERMITE_LEN],
+    ) -> f64 {
+        let dx = pair.p[0] - c[0];
+        let dy = pair.p[1] - c[1];
+        let dz = pair.p[2] - c[2];
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let t_arg = pair.gamma * r2;
+        let l = pair.l_sum;
+        let start = pair.term_start as usize;
+        let end = start + pair.term_count as usize;
+        if l == 0 {
+            self.term_weight[start] * boys_f0(t_arg)
+        } else {
+            boys_vec(l, t_arg, &mut f_buf[..=l]);
+            hermite_coulomb_r(l, pair.gamma, dx, dy, dz, &f_buf[..=l], r_buf, tmp_buf);
+            let mut acc = 0.0;
+            for (&hi, &w) in self.term_index[start..end]
+                .iter()
+                .zip(&self.term_weight[start..end])
+            {
+                acc += w * r_buf[hi as usize];
+            }
+            acc
+        }
+    }
+
+    /// Evaluate exact all-pairs ESP (in atomic units / Hartree per e) at Bohr coordinate `c`.
+    pub(crate) fn eval_point_exact(&self, c: [f64; 3]) -> f64 {
+        let v_nuc = self.eval_nuclear_at(c);
 
         let mut v_elec = 0.0;
         let mut f_buf = [0.0f64; MAX_L_SUM + 1];
@@ -267,118 +557,488 @@ impl EspEvaluator {
         let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
 
         for pair in &self.pairs {
-            let dx = pair.p[0] - c[0];
-            let dy = pair.p[1] - c[1];
-            let dz = pair.p[2] - c[2];
-            let r2 = dx * dx + dy * dy + dz * dz;
-            let t_arg = pair.gamma * r2;
-            let l = pair.l_sum;
-            if l == 0 {
-                let f0 = boys_f0(t_arg);
-                v_elec += pair.terms[0].3 * f0;
-            } else {
-                boys_vec(l, t_arg, &mut f_buf[..=l]);
-                hermite_coulomb_r(l, pair.gamma, dx, dy, dz, &f_buf[..=l], &mut r_buf, &mut tmp_buf);
-                let mut acc = 0.0;
-                for &(ti, ui, vi, w) in &pair.terms {
-                    acc += w * r_buf[hermite_idx(ti as usize, ui as usize, vi as usize)];
-                }
-                v_elec += acc;
-            }
+            v_elec += self.eval_pair_with_bufs(pair, c, &mut f_buf, &mut r_buf, &mut tmp_buf);
         }
 
         v_nuc - v_elec
     }
 
+    /// Evaluate ESP (in atomic units / Hartree per e) at a single Bohr coordinate `c`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn eval_point(&self, c: [f64; 3]) -> f64 {
+        self.eval_point_exact(c)
+    }
+
+    /// Evaluate exact all-pairs `f64` ESP at a batch of probe points in a single pair-parallel
+    /// pass (for pre-flight validation). Returns `None` if cancelled via `ctrl`.
+    #[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+    pub(crate) fn eval_probes_exact(
+        &self,
+        points_bohr: &[[f64; 3]],
+        ctrl: Option<&EvalControl>,
+    ) -> Option<Vec<f64>> {
+        if ctrl.is_some_and(EvalControl::is_cancelled) {
+            return None;
+        }
+        if points_bohr.is_empty() {
+            return Some(Vec::new());
+        }
+        let k = points_bohr.len();
+        let mut out: Vec<f64> = points_bohr
+            .iter()
+            .map(|&pt| self.eval_nuclear_at(pt))
+            .collect();
+        if self.pairs.is_empty() {
+            return Some(out);
+        }
+
+        let n_chunks = self.pairs.len().div_ceil(PROBE_PAIR_CHUNK);
+        let chunk_slots: Vec<Mutex<Vec<f64>>> =
+            (0..n_chunks).map(|_| Mutex::new(Vec::new())).collect();
+
+        let completed = parallel_units(n_chunks, 0, ctrl, |chunk_idx| {
+            let start = chunk_idx * PROBE_PAIR_CHUNK;
+            let end = (start + PROBE_PAIR_CHUNK).min(self.pairs.len());
+            let mut local_elec = vec![0.0f64; k];
+            let mut f_buf = [0.0f64; MAX_L_SUM + 1];
+            let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
+            let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
+
+            for (pair_off, pair) in self.pairs[start..end].iter().enumerate() {
+                if (pair_off & 127) == 0 && ctrl.is_some_and(EvalControl::is_cancelled) {
+                    return;
+                }
+                for (pt, slot) in points_bohr.iter().zip(&mut local_elec) {
+                    *slot +=
+                        self.eval_pair_with_bufs(pair, *pt, &mut f_buf, &mut r_buf, &mut tmp_buf);
+                }
+            }
+            *chunk_slots[chunk_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = local_elec;
+        });
+
+        if !completed {
+            return None;
+        }
+        let mut total_elec = vec![0.0f64; k];
+        for slot in chunk_slots {
+            let local = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+            for (acc, v) in total_elec.iter_mut().zip(local) {
+                *acc += v;
+            }
+        }
+        for (dst, e) in out.iter_mut().zip(total_elec) {
+            *dst -= e;
+        }
+        Some(out)
+    }
+
     /// Evaluate ESP at a list of Bohr points in parallel with progress & cancellation support.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn eval_points(
         &self,
         points_bohr: &[[f64; 3]],
         ctrl: Option<&EvalControl>,
     ) -> Option<Vec<f32>> {
+        self.eval_points_in_range(points_bohr, ctrl, (0, 1000))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_brick_screened(
+        &self,
+        brick_pts: &[[f64; 3]],
+        brick_lo: [f64; 3],
+        brick_hi: [f64; 3],
+        r_fars: &[f32],
+        acc_buf: &mut [f64; ESP_BRICK_ITEMS],
+        f_buf: &mut [f64; MAX_L_SUM + 1],
+        r_buf: &mut [f64; MAX_HERMITE_LEN],
+        tmp_buf: &mut [f64; MAX_HERMITE_LEN],
+    ) {
+        let m = brick_pts.len();
+        acc_buf[..m].fill(0.0);
+        for (node_id, node) in self.multipole.nodes.iter().enumerate() {
+            let rf = r_fars[node_id] as f64;
+            let d_min = aabb_min_distance(node.center, brick_lo, brick_hi);
+            if rf.is_finite() && d_min >= rf {
+                for (pt, slot) in brick_pts.iter().zip(&mut acc_buf[..m]) {
+                    *slot += eval_multipole_node_at(node, *pt);
+                }
+            } else {
+                let has_nuc = node.nuc_charge != 0.0;
+                let has_pairs = node.tier_ranges.iter().any(|&(s, e)| s < e);
+                if !has_nuc && !has_pairs {
+                    continue;
+                }
+                for (pt, slot) in brick_pts.iter().zip(&mut acc_buf[..m]) {
+                    if has_nuc {
+                        let dx = pt[0] - node.center[0];
+                        let dy = pt[1] - node.center[1];
+                        let dz = pt[2] - node.center[2];
+                        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if r > 1e-6 {
+                            *slot += node.nuc_charge / r;
+                        }
+                    }
+                    for &(s, e) in &node.tier_ranges {
+                        for pair in &self.pairs[s as usize..e as usize] {
+                            *slot -= self.eval_pair_with_bufs(pair, *pt, f_buf, r_buf, tmp_buf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluate ESP at a list of Bohr points in parallel, advancing progress monotonically
+    /// within `range` (`0..=1000` permille).
+    pub(crate) fn eval_points_in_range(
+        &self,
+        points_bohr: &[[f64; 3]],
+        ctrl: Option<&EvalControl>,
+        range: (u32, u32),
+    ) -> Option<Vec<f32>> {
         let n = points_bohr.len();
         if n == 0 {
+            if ctrl.is_some_and(EvalControl::is_cancelled) {
+                return None;
+            }
+            if let Some(c) = ctrl {
+                c.advance_progress(range.1.max(range.0));
+            }
             return Some(Vec::new());
         }
         let mut out = vec![0.0f32; n];
-        let n_threads = std::thread::available_parallelism()
-            .map(|t| t.get().min(8))
-            .unwrap_or(1)
-            .min(n.div_ceil(64).max(1));
-        let done = AtomicUsize::new(0);
-        let chunk = n.div_ceil(n_threads).max(1);
+        let exact = ctrl.is_some_and(|c| c.exact);
+        let completed = if exact {
+            let n_units = n.div_ceil(POINT_UNIT);
+            let done_units = AtomicUsize::new(0);
+            let slots: Vec<Mutex<&mut [f32]>> =
+                out.chunks_mut(POINT_UNIT).map(Mutex::new).collect();
 
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for (t, out_chunk) in out.chunks_mut(chunk).enumerate() {
-                let start = t * chunk;
+            let ok = parallel_units(n_units, 0, ctrl, |u| {
+                let start = u * POINT_UNIT;
+                let mut out_chunk = slots[u].lock().unwrap_or_else(|e| e.into_inner());
                 let pts = &points_bohr[start..start + out_chunk.len()];
-                let done = &done;
-                handles.push(s.spawn(move || {
-                    for (local_i, (&pt, slot)) in pts.iter().zip(out_chunk.iter_mut()).enumerate() {
-                        if (local_i & 63) == 0 {
-                            if ctrl.is_some_and(EvalControl::is_cancelled) {
-                                return;
-                            }
-                            let cur = done.fetch_add(64.min(pts.len() - local_i), Ordering::Relaxed)
-                                + 64.min(pts.len() - local_i);
-                            if let Some(c) = ctrl {
-                                c.set_progress(cur.min(n), n);
+                for (&pt, slot) in pts.iter().zip(out_chunk.iter_mut()) {
+                    *slot = self.eval_point_exact(pt) as f32;
+                }
+                let finished = done_units.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(c) = ctrl {
+                    update_progress_range(c, (finished * POINT_UNIT).min(n), n, range);
+                }
+            });
+            drop(slots);
+            ok
+        } else {
+            let acc = ctrl.map_or(ScreeningAccuracy::Standard, |c| c.screening);
+            let r_fars: Vec<f32> = self
+                .multipole
+                .nodes
+                .iter()
+                .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+                .collect();
+            let (sorted_pts, orig_indices) = morton_sort_points(points_bohr);
+            let mut sorted_out = vec![0.0f32; n];
+            let n_units = n.div_ceil(POINT_UNIT);
+            let done_units = AtomicUsize::new(0);
+            let slots: Vec<Mutex<&mut [f32]>> =
+                sorted_out.chunks_mut(POINT_UNIT).map(Mutex::new).collect();
+
+            let ok = parallel_units(n_units, 0, ctrl, |u| {
+                let unit_start = u * POINT_UNIT;
+                let mut out_chunk = slots[u].lock().unwrap_or_else(|e| e.into_inner());
+                let unit_len = out_chunk.len();
+                let mut acc_buf = [0.0f64; ESP_BRICK_ITEMS];
+                let mut f_buf = [0.0f64; MAX_L_SUM + 1];
+                let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
+                let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
+                let mut off = 0usize;
+                while off < unit_len {
+                    if ctrl.is_some_and(EvalControl::is_cancelled) {
+                        return;
+                    }
+                    let b_len = (unit_len - off).min(ESP_BRICK_ITEMS);
+                    let pts = &sorted_pts[unit_start + off..unit_start + off + b_len];
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for p in pts {
+                        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                            for a in 0..3 {
+                                lo[a] = lo[a].min(p[a]);
+                                hi[a] = hi[a].max(p[a]);
                             }
                         }
-                        *slot = self.eval_point(pt) as f32;
                     }
-                }));
+                    if !lo[0].is_finite() {
+                        lo = [0.0; 3];
+                        hi = [0.0; 3];
+                    }
+                    self.eval_brick_screened(
+                        pts,
+                        lo,
+                        hi,
+                        &r_fars,
+                        &mut acc_buf,
+                        &mut f_buf,
+                        &mut r_buf,
+                        &mut tmp_buf,
+                    );
+                    for (dst, &val) in out_chunk[off..off + b_len].iter_mut().zip(&acc_buf[..b_len])
+                    {
+                        *dst = val as f32;
+                    }
+                    off += b_len;
+                }
+                let finished = done_units.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(c) = ctrl {
+                    update_progress_range(c, (finished * POINT_UNIT).min(n), n, range);
+                }
+            });
+            drop(slots);
+            if ok {
+                for (sorted_idx, &orig_idx) in orig_indices.iter().enumerate() {
+                    out[orig_idx] = sorted_out[sorted_idx];
+                }
             }
-            for h in handles {
-                let _ = h.join();
-            }
-        });
+            ok
+        };
 
-        if ctrl.is_some_and(EvalControl::is_cancelled) {
+        if !completed {
             return None;
         }
         if let Some(c) = ctrl {
-            c.set_progress(n, n);
+            c.advance_progress(range.1.max(range.0));
         }
         Some(out)
     }
 
-    /// Evaluate ESP on a full 3D grid (for Cube export).
-    #[allow(dead_code)]
+    /// Evaluate ESP on a full 3D grid without materializing a coordinate buffer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn eval_on_grid(
         &self,
         spec: GridSpec,
         label: String,
         ctrl: Option<&EvalControl>,
     ) -> Option<ScalarGrid> {
+        self.eval_on_grid_in_range(spec, label, ctrl, (0, 1000))
+    }
+
+    /// Evaluate ESP on a full 3D grid without materializing a coordinate buffer, advancing
+    /// progress monotonically within `range` (`0..=1000` permille).
+    pub(crate) fn eval_on_grid_in_range(
+        &self,
+        spec: GridSpec,
+        label: String,
+        ctrl: Option<&EvalControl>,
+        range: (u32, u32),
+    ) -> Option<ScalarGrid> {
         let [nx, ny, nz] = spec.dims;
-        let mut pts = Vec::with_capacity(nx * ny * nz);
-        for i in 0..nx {
-            let fi = i as f64;
-            for j in 0..ny {
-                let fj = j as f64;
-                for k in 0..nz {
-                    let fk = k as f64;
-                    pts.push([
-                        spec.origin[0] + fi * spec.axes[0][0] + fj * spec.axes[1][0] + fk * spec.axes[2][0],
-                        spec.origin[1] + fi * spec.axes[0][1] + fj * spec.axes[1][1] + fk * spec.axes[2][1],
-                        spec.origin[2] + fi * spec.axes[0][2] + fj * spec.axes[1][2] + fk * spec.axes[2][2],
-                    ]);
-                }
+        let ny_nz = ny.checked_mul(nz)?;
+        let n = nx.checked_mul(ny_nz)?;
+        if n == 0 {
+            if ctrl.is_some_and(EvalControl::is_cancelled) {
+                return None;
             }
+            if let Some(c) = ctrl {
+                c.advance_progress(range.1.max(range.0));
+            }
+            return Some(ScalarGrid::with_range(
+                spec.origin,
+                spec.axes,
+                spec.dims,
+                Vec::new(),
+                FieldKind::Potential,
+                label,
+                false,
+                0.0,
+                0.0,
+            ));
         }
-        let data = self.eval_points(&pts, ctrl)?;
-        Some(ScalarGrid::new(
+        let mut out = vec![0.0f32; n];
+        let exact = ctrl.is_some_and(|c| c.exact);
+        let done_slabs = AtomicUsize::new(0);
+        let mut global_min = f32::INFINITY;
+        let mut global_max = f32::NEG_INFINITY;
+
+        let completed = if exact {
+            let cancel_step = (ny / 16).max(1);
+            let slots: Vec<Mutex<(&mut [f32], f32, f32)>> = out
+                .chunks_mut(ny_nz)
+                .map(|s| Mutex::new((s, f32::INFINITY, f32::NEG_INFINITY)))
+                .collect();
+
+            let ok = parallel_units(nx, 0, ctrl, |i| {
+                let mut guard = slots[i].lock().unwrap_or_else(|e| e.into_inner());
+                let (slice_mut, slot_min, slot_max) = &mut *guard;
+                let mut local_min = f32::INFINITY;
+                let mut local_max = f32::NEG_INFINITY;
+                for j in 0..ny {
+                    if j % cancel_step == 0 && ctrl.is_some_and(EvalControl::is_cancelled) {
+                        return;
+                    }
+                    let base = j * nz;
+                    for k in 0..nz {
+                        let v = self.eval_point_exact(voxel_bohr(&spec, i, j, k)) as f32;
+                        slice_mut[base + k] = v;
+                        if v.is_finite() {
+                            local_min = local_min.min(v);
+                            local_max = local_max.max(v);
+                        }
+                    }
+                }
+                *slot_min = local_min;
+                *slot_max = local_max;
+                let d = done_slabs.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(c) = ctrl {
+                    update_progress_range(c, d, nx, range);
+                }
+            });
+
+            if ok {
+                for slot in slots {
+                    let (_, s_min, s_max) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+                    global_min = global_min.min(s_min);
+                    global_max = global_max.max(s_max);
+                }
+            } else {
+                drop(slots);
+            }
+            ok
+        } else {
+            const BRICK_DIM: usize = 4;
+            let acc = ctrl.map_or(ScreeningAccuracy::Standard, |c| c.screening);
+            let r_fars: Vec<f32> = self
+                .multipole
+                .nodes
+                .iter()
+                .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+                .collect();
+            let slab_stride = BRICK_DIM.checked_mul(ny_nz)?;
+            let n_xbricks = nx.div_ceil(BRICK_DIM);
+            let cancel_step = (ny.div_ceil(BRICK_DIM) / 4).max(1);
+            let slots: Vec<Mutex<(&mut [f32], f32, f32)>> = out
+                .chunks_mut(slab_stride)
+                .map(|s| Mutex::new((s, f32::INFINITY, f32::NEG_INFINITY)))
+                .collect();
+
+            let ok = parallel_units(n_xbricks, 0, ctrl, |bx| {
+                let i0 = bx * BRICK_DIM;
+                let i1 = (i0 + BRICK_DIM).min(nx);
+                let mut guard = slots[bx].lock().unwrap_or_else(|e| e.into_inner());
+                let (slice_mut, slot_min, slot_max) = &mut *guard;
+                let mut local_min = f32::INFINITY;
+                let mut local_max = f32::NEG_INFINITY;
+                let mut brick_pts = [[0.0f64; 3]; ESP_BRICK_ITEMS];
+                let mut brick_offs = [0usize; ESP_BRICK_ITEMS];
+                let mut acc_buf = [0.0f64; ESP_BRICK_ITEMS];
+                let mut f_buf = [0.0f64; MAX_L_SUM + 1];
+                let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
+                let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
+
+                let mut j0 = 0usize;
+                while j0 < ny {
+                    if (j0 / BRICK_DIM).is_multiple_of(cancel_step)
+                        && ctrl.is_some_and(EvalControl::is_cancelled)
+                    {
+                        return;
+                    }
+                    let j1 = (j0 + BRICK_DIM).min(ny);
+                    let mut k0 = 0usize;
+                    while k0 < nz {
+                        let k1 = (k0 + BRICK_DIM).min(nz);
+                        let mut lo = [f64::INFINITY; 3];
+                        let mut hi = [f64::NEG_INFINITY; 3];
+                        let mut m = 0usize;
+                        for i in i0..i1 {
+                            let i_base = (i - i0) * ny_nz;
+                            for j in j0..j1 {
+                                let j_base = i_base + j * nz;
+                                for k in k0..k1 {
+                                    let p = voxel_bohr(&spec, i, j, k);
+                                    for a in 0..3 {
+                                        lo[a] = lo[a].min(p[a]);
+                                        hi[a] = hi[a].max(p[a]);
+                                    }
+                                    brick_pts[m] = p;
+                                    brick_offs[m] = j_base + k;
+                                    m += 1;
+                                }
+                            }
+                        }
+                        self.eval_brick_screened(
+                            &brick_pts[..m],
+                            lo,
+                            hi,
+                            &r_fars,
+                            &mut acc_buf,
+                            &mut f_buf,
+                            &mut r_buf,
+                            &mut tmp_buf,
+                        );
+                        for t in 0..m {
+                            let v = acc_buf[t] as f32;
+                            slice_mut[brick_offs[t]] = v;
+                            if v.is_finite() {
+                                local_min = local_min.min(v);
+                                local_max = local_max.max(v);
+                            }
+                        }
+                        k0 += BRICK_DIM;
+                    }
+                    j0 += BRICK_DIM;
+                }
+                *slot_min = local_min;
+                *slot_max = local_max;
+                let d = done_slabs.fetch_add(i1 - i0, Ordering::Relaxed) + (i1 - i0);
+                if let Some(c) = ctrl {
+                    update_progress_range(c, d, nx, range);
+                }
+            });
+
+            if ok {
+                for slot in slots {
+                    let (_, s_min, s_max) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+                    global_min = global_min.min(s_min);
+                    global_max = global_max.max(s_max);
+                }
+            } else {
+                drop(slots);
+            }
+            ok
+        };
+
+        if !completed {
+            return None;
+        }
+        if let Some(c) = ctrl {
+            c.advance_progress(range.1.max(range.0));
+        }
+        Some(ScalarGrid::with_range(
             spec.origin,
             spec.axes,
             spec.dims,
-            data,
+            out,
             FieldKind::Potential,
             label,
             false,
+            global_min,
+            global_max,
         ))
     }
+}
+
+#[inline]
+fn update_progress_range(ctrl: &EvalControl, done: usize, total: usize, range: (u32, u32)) {
+    if total == 0 {
+        return;
+    }
+    let lo = range.0.min(1000);
+    let hi = range.1.max(lo).min(1000);
+    let span = (hi - lo) as u64;
+    let pm = lo + ((done.min(total) as u64 * span) / total as u64).min(span) as u32;
+    ctrl.advance_progress(pm);
 }
 
 /// Evaluate electronic potential of a single shell at `c` (used in unit tests for point-charge limit).
@@ -409,7 +1069,7 @@ const fn hermite_len(l: usize) -> usize {
 
 /// Dense index for `(t, u, v)` grouped by `ord = t + u + v`.
 #[inline]
-const fn hermite_idx(t: usize, u: usize, v: usize) -> usize {
+pub(crate) const fn hermite_idx(t: usize, u: usize, v: usize) -> usize {
     let ord = t + u + v;
     let base = ord * (ord + 1) * (ord + 2) / 6;
     let rem = ord - t;
@@ -769,5 +1429,878 @@ mod tests {
                 "near-center ESP mismatch for l={l}, alpha={alpha} (highest |m|): got {v_hi_m:.12}, expected {expected:.12}"
             );
         }
+    }
+
+    #[test]
+    fn esp_grid_matches_point_eval() {
+        let c_a = [-0.6, 0.2, -0.15];
+        let c_b = [0.75, -0.35, 0.4];
+        let sh_s = Shell::new(
+            c_a,
+            0,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![3.4, 0.62],
+            &[0.55, 0.55],
+            true,
+            true,
+        );
+        let sh_p = Shell::new(
+            c_b,
+            1,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![1.8, 0.45],
+            &[0.45, 0.65],
+            true,
+            true,
+        );
+        let wf = Wavefunction {
+            atoms: vec![
+                Atom { s: "H".into(), p: [0.0; 3] },
+                Atom { s: "C".into(), p: [0.0; 3] },
+            ],
+            coords_bohr: vec![c_a, c_b],
+            nuclear_charges: vec![1.0, 6.0],
+            shells: vec![sh_s, sh_p],
+            nbf: 4,
+            n_alpha: 2,
+            n_beta: 2,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![
+                Orbital {
+                    index_1based: 1,
+                    energy_eh: -0.9,
+                    occ: 2.0,
+                    spin: Spin::Alpha,
+                    sym: String::new(),
+                    coefs: vec![0.7, 0.3, -0.2, 0.4],
+                },
+                Orbital {
+                    index_1based: 2,
+                    energy_eh: -0.4,
+                    occ: 2.0,
+                    spin: Spin::Alpha,
+                    sym: String::new(),
+                    coefs: vec![-0.25, 0.6, 0.5, -0.35],
+                },
+            ],
+            densities: Vec::new(),
+        };
+        let dm = wf.total_density_lower_tri().unwrap();
+        let esp = EspEvaluator::new(&wf, &dm);
+
+        let spec = GridSpec {
+            origin: [-1.7, -1.1, -0.8],
+            axes: [
+                [0.45, 0.03, -0.02],
+                [-0.02, 0.50, 0.04],
+                [0.01, -0.03, 0.55],
+            ],
+            dims: [7, 5, 3],
+        };
+        let grid = esp
+            .eval_on_grid(spec, "test-esp".into(), None)
+            .expect("grid eval should succeed");
+        assert_eq!(grid.dims, [7, 5, 3]);
+        assert_eq!(grid.data.len(), 7 * 5 * 3);
+
+        let mut expected_min = f32::INFINITY;
+        let mut expected_max = f32::NEG_INFINITY;
+        for i in 0..7 {
+            for j in 0..5 {
+                for k in 0..3 {
+                    let idx = (i * 5 + j) * 3 + k;
+                    let pt = voxel_bohr(&spec, i, j, k);
+                    let expected = esp.eval_point(pt) as f32;
+                    assert_eq!(
+                        grid.data[idx], expected,
+                        "voxel ({i}, {j}, {k}) mismatch: got {}, expected {expected}",
+                        grid.data[idx]
+                    );
+                    expected_min = expected_min.min(expected);
+                    expected_max = expected_max.max(expected);
+                }
+            }
+        }
+        assert_eq!(grid.min_val, expected_min);
+        assert_eq!(grid.max_val, expected_max);
+
+        // Zero-dimension grids must not divide by zero or panic.
+        for dims in [[0, 5, 3], [7, 0, 3], [7, 5, 0]] {
+            let empty_spec = GridSpec { dims, ..spec };
+            let empty = esp
+                .eval_on_grid(empty_spec, "empty".into(), None)
+                .expect("zero-dimension grid should return empty ScalarGrid");
+            assert_eq!(empty.dims, dims);
+            assert!(empty.data.is_empty());
+            assert_eq!(empty.min_val, 0.0);
+            assert_eq!(empty.max_val, 0.0);
+        }
+
+        // EvalControl cancellation & progress updates.
+        let ctrl = EvalControl::default();
+        let completed = esp
+            .eval_on_grid(spec, "progress".into(), Some(&ctrl))
+            .expect("un-cancelled grid should finish");
+        assert_eq!(completed.data.len(), 7 * 5 * 3);
+        assert_eq!(ctrl.progress.load(Ordering::Relaxed), 1000);
+
+        ctrl.cancel.store(true, Ordering::Relaxed);
+        assert!(esp.eval_on_grid(spec, "cancelled".into(), Some(&ctrl)).is_none());
+    }
+
+    const GOLDEN_POINTS_SS: [[f64; 3]; 5] = [
+        [0.10, -0.20, 0.30],
+        [1.40, -0.80, 0.60],
+        [-1.90, 1.20, -0.70],
+        [3.20, 2.10, -1.50],
+        [-4.50, -2.00, 3.00],
+    ];
+    const GOLDEN_POINTS_DF: [[f64; 3]; 5] = [
+        [0.15, 0.25, -0.35],
+        [1.30, -0.95, 0.75],
+        [-1.60, 1.10, 0.85],
+        [2.80, -1.70, -1.40],
+        [-3.90, 2.40, -2.10],
+    ];
+    const GOLDEN_POINTS_H: [[f64; 3]; 5] = [
+        [0.05, 0.45, -0.55],
+        [1.25, -0.70, 0.90],
+        [-1.50, 0.85, 1.15],
+        [2.60, 1.40, -1.80],
+        [-3.40, -2.20, 2.50],
+    ];
+    const GOLDEN_POINTS_I: [[f64; 3]; 5] = [
+        [0.40, -0.30, 0.50],
+        [1.10, 0.75, -0.60],
+        [-1.75, -1.25, 0.95],
+        [3.00, 4.00, 0.00],
+        [-2.80, 3.10, -2.40],
+    ];
+
+    fn make_wf_ss() -> Wavefunction {
+        let c_a = [-0.60, 0.20, -0.10];
+        let c_b = [0.70, -0.30, 0.40];
+        let sh_a = Shell::new(
+            c_a,
+            0,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![2.5, 0.75],
+            &[0.52, 0.58],
+            true,
+            true,
+        );
+        let sh_b = Shell::new(
+            c_b,
+            0,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![1.6, 0.42],
+            &[0.48, 0.62],
+            true,
+            true,
+        );
+        Wavefunction {
+            atoms: vec![
+                Atom { s: "H".into(), p: [0.0; 3] },
+                Atom { s: "H".into(), p: [0.0; 3] },
+            ],
+            coords_bohr: vec![c_a, c_b],
+            nuclear_charges: vec![1.0, 1.0],
+            shells: vec![sh_a, sh_b],
+            nbf: 2,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.6,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs: vec![0.68, 0.54],
+            }],
+            densities: Vec::new(),
+        }
+    }
+
+    fn make_wf_df() -> Wavefunction {
+        let c_a = [-0.50, 0.15, -0.20];
+        let c_b = [0.65, -0.25, 0.35];
+        let sh_d = Shell::new(
+            c_a,
+            2,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![1.8, 0.50],
+            &[0.55, 0.55],
+            true,
+            true,
+        );
+        let sh_f = Shell::new(
+            c_b,
+            3,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![1.4, 0.40],
+            &[0.46, 0.64],
+            true,
+            true,
+        );
+        let na = sh_d.nbf();
+        let nb = sh_f.nbf();
+        let nbf = na + nb;
+        let s_mat = crate::chem::basis::compute_overlap_matrix(&[sh_d.clone(), sh_f.clone()]);
+        let mut raw_c = vec![0.0_f64; nbf];
+        for (i, slot) in raw_c.iter_mut().enumerate() {
+            *slot = ((i as f64 * 1.13 + 0.4).sin()) * if i % 2 == 0 { 1.0 } else { -0.8 };
+        }
+        let mut norm2 = 0.0;
+        for i in 0..nbf {
+            for j in 0..nbf {
+                norm2 += raw_c[i] * s_mat[i * nbf + j] * raw_c[j];
+            }
+        }
+        for c in &mut raw_c {
+            *c /= norm2.sqrt();
+        }
+        Wavefunction {
+            atoms: vec![
+                Atom { s: "C".into(), p: [0.0; 3] },
+                Atom { s: "N".into(), p: [0.0; 3] },
+            ],
+            coords_bohr: vec![c_a, c_b],
+            nuclear_charges: vec![6.0, 7.0],
+            shells: vec![sh_d, sh_f],
+            nbf,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.7,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs: raw_c,
+            }],
+            densities: Vec::new(),
+        }
+    }
+
+    fn make_wf_h() -> Wavefunction {
+        let c_a = [-0.25, 0.15, -0.10];
+        let c_b = [0.35, -0.20, 0.25];
+        let sh_h = Shell::new(c_a, 5, true, ShellConvention::MoldenFlipFg, vec![6.0], &[1.0], true, true);
+        let sh_i2 = Shell::new(c_b, 6, true, ShellConvention::MoldenFlipFg, vec![5.5], &[1.0], true, true);
+        let s2 = crate::chem::basis::compute_overlap_matrix(&[sh_h.clone(), sh_i2.clone()]);
+        let mut raw_c = vec![0.0_f64; 24];
+        raw_c[5] = 0.5;
+        raw_c[9] = -0.35;
+        raw_c[18] = 0.6;
+        raw_c[23] = -0.45;
+        let mut norm2 = 0.0;
+        for i in 0..24 {
+            for j in 0..24 {
+                norm2 += raw_c[i] * s2[i * 24 + j] * raw_c[j];
+            }
+        }
+        for c in &mut raw_c {
+            *c /= norm2.sqrt();
+        }
+        Wavefunction {
+            atoms: vec![
+                Atom { s: "Li".into(), p: [0.0; 3] },
+                Atom { s: "He".into(), p: [0.0; 3] },
+            ],
+            coords_bohr: vec![c_a, c_b],
+            nuclear_charges: vec![3.0, 2.0],
+            shells: vec![sh_h, sh_i2],
+            nbf: 24,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.8,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs: raw_c,
+            }],
+            densities: Vec::new(),
+        }
+    }
+
+    fn make_wf_i() -> Wavefunction {
+        let sh_i = Shell::new(
+            [0.0, 0.0, 0.0],
+            6,
+            true,
+            ShellConvention::MoldenFlipFg,
+            vec![35.0],
+            &[1.0],
+            true,
+            true,
+        );
+        let mut coefs = vec![0.0_f64; 13];
+        coefs[0] = 1.0;
+        Wavefunction {
+            atoms: vec![Atom {
+                s: "He".into(),
+                p: [0.0; 3],
+            }],
+            coords_bohr: vec![[0.0; 3]],
+            nuclear_charges: vec![2.0],
+            shells: vec![sh_i],
+            nbf: 13,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.5,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs,
+            }],
+            densities: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn esp_refactor_preserves_values() {
+        let golden_ss = [
+            3.43369515845082240e-1_f64,
+            2.85268705410602230e-1,
+            -6.03072071915378149e-2,
+            -3.43162444519368171e-3,
+            -1.14863725917202508e-2,
+        ];
+        let golden_df = [
+            1.46883100621263409e1_f64,
+            8.23599683744926914e0,
+            4.88186025374091148e0,
+            3.12617972555224277e0,
+            2.14805302316392233e0,
+        ];
+        let golden_h = [
+            4.54944195466578272e0_f64,
+            1.74230955328106063e0,
+            1.48486403107524190e0,
+            8.55640684285467135e-1,
+            6.33227875836615328e-1,
+        ];
+        let golden_i = [
+            -2.92895899804723747e-2_f64,
+            4.39258590014568462e-3,
+            1.07692302594619704e-3,
+            2.17715868699674964e-4,
+            6.27428939928842411e-5,
+        ];
+
+        let assert_layout_and_pair_sum = |name: &str, esp: &EspEvaluator, pts: &[[f64; 3]]| {
+            assert_eq!(esp.term_index.len(), esp.term_weight.len());
+            assert!(esp.n_lo <= esp.pairs.len());
+
+            let mut cursor = 0usize;
+            for (k, pr) in esp.pairs.iter().enumerate() {
+                if k < esp.n_lo {
+                    assert!(pr.l_sum <= 8, "{name} pair {k} in lo has l_sum={}", pr.l_sum);
+                } else {
+                    assert!(
+                        (9..=MAX_L_SUM).contains(&pr.l_sum),
+                        "{name} pair {k} in hi has l_sum={}",
+                        pr.l_sum
+                    );
+                }
+                assert_eq!(
+                    pr.term_start as usize, cursor,
+                    "{name} pair {k} term_start not contiguous"
+                );
+                let end = cursor + pr.term_count as usize;
+                assert!(end <= esp.term_index.len());
+                for &hi in &esp.term_index[cursor..end] {
+                    assert!((hi as usize) < MAX_HERMITE_LEN);
+                }
+                if pr.l_sum == 0 {
+                    assert_eq!(pr.term_count, 1);
+                    assert_eq!(esp.term_index[cursor], 0);
+                }
+                cursor = end;
+            }
+            assert_eq!(cursor, esp.term_index.len());
+
+            for (idx, &pt) in pts.iter().enumerate() {
+                let total = esp.eval_point(pt);
+                let pair_sum: f64 = (0..esp.pairs.len()).map(|k| esp.eval_pair_at(k, pt)).sum();
+                let elec_from_total = esp.eval_nuclear_at(pt) - total;
+                let elec_tol = 1e-14_f64.max(1e-12 * elec_from_total.abs());
+                assert!(
+                    (pair_sum - elec_from_total).abs() <= elec_tol,
+                    "{name}[{idx}] pair sum mismatch: sum={pair_sum:.17e}, v_nuc-v={elec_from_total:.17e}"
+                );
+            }
+        };
+
+        for (name, wf, pts, expected_vals) in [
+            ("s-s", make_wf_ss(), GOLDEN_POINTS_SS, golden_ss),
+            ("d-f", make_wf_df(), GOLDEN_POINTS_DF, golden_df),
+            ("h-i", make_wf_h(), GOLDEN_POINTS_H, golden_h),
+            ("i", make_wf_i(), GOLDEN_POINTS_I, golden_i),
+        ] {
+            let dm = wf.total_density_lower_tri().unwrap();
+            let esp = EspEvaluator::new(&wf, &dm);
+            assert_layout_and_pair_sum(name, &esp, &pts);
+
+            for (idx, (&pt, &exp)) in pts.iter().zip(&expected_vals).enumerate() {
+                let got = esp.eval_point(pt);
+                let tol = 1e-14_f64.max(1e-12 * exp.abs());
+                assert!(
+                    (got - exp).abs() <= tol,
+                    "{name}[{idx}] mismatch: got={got:.17e}, expected={exp:.17e}, diff={:.3e}",
+                    (got - exp).abs()
+                );
+            }
+        }
+
+        // Mixed s + g + h system verifies a strict lo/hi split including the l_sum=8 / l_sum=9 boundary.
+        let c_a = [-0.30, 0.10, -0.05];
+        let c_c = [0.05, 0.30, -0.25];
+        let c_b = [0.40, -0.15, 0.20];
+        let sh_s = Shell::new(c_a, 0, true, ShellConvention::MoldenFlipFg, vec![1.5], &[1.0], true, true);
+        let sh_g = Shell::new(c_c, 4, true, ShellConvention::MoldenFlipFg, vec![2.5], &[1.0], true, true);
+        let sh_h = Shell::new(c_b, 5, true, ShellConvention::MoldenFlipFg, vec![4.0], &[1.0], true, true);
+        let off_g = sh_s.nbf();
+        let off_h = off_g + sh_g.nbf();
+        let nbf = off_h + sh_h.nbf();
+        let mut coefs = vec![0.0_f64; nbf];
+        coefs[0] = 0.5;
+        coefs[off_g] = 0.45;
+        coefs[off_h - 1] = -0.35;
+        coefs[off_h] = 0.45;
+        coefs[nbf - 1] = -0.4;
+        let wf_mixed = Wavefunction {
+            atoms: vec![
+                Atom { s: "H".into(), p: [0.0; 3] },
+                Atom { s: "He".into(), p: [0.0; 3] },
+                Atom { s: "Li".into(), p: [0.0; 3] },
+            ],
+            coords_bohr: vec![c_a, c_c, c_b],
+            nuclear_charges: vec![1.0, 2.0, 3.0],
+            shells: vec![sh_s, sh_g, sh_h],
+            nbf,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.6,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs,
+            }],
+            densities: Vec::new(),
+        };
+        let dm_mixed = wf_mixed.total_density_lower_tri().unwrap();
+        let esp_mixed = EspEvaluator::new(&wf_mixed, &dm_mixed);
+        assert!(esp_mixed.n_lo > 0 && esp_mixed.n_lo < esp_mixed.pairs.len());
+        assert!(
+            esp_mixed.pairs[..esp_mixed.n_lo].iter().any(|p| p.l_sum == 8),
+            "mixed fixture should include an l_sum == 8 pair in lo partition"
+        );
+        assert!(
+            esp_mixed.pairs[esp_mixed.n_lo..].iter().any(|p| p.l_sum == 9),
+            "mixed fixture should include an l_sum == 9 pair in hi partition"
+        );
+        assert_layout_and_pair_sum("mixed-s-g-h", &esp_mixed, &GOLDEN_POINTS_H);
+    }
+
+    #[test]
+    fn esp_points_and_grid_dynamic_blocks_match_point_eval() {
+        let sh = Shell::new(
+            [0.0, 0.0, 0.0],
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![0.8, 0.25],
+            &[0.6, 0.4],
+            true,
+            true,
+        );
+        let wf = Wavefunction {
+            atoms: vec![Atom {
+                s: "H".into(),
+                p: [0.0; 3],
+            }],
+            coords_bohr: vec![[0.0, 0.0, 0.0]],
+            nuclear_charges: vec![1.0],
+            shells: vec![sh],
+            nbf: 1,
+            n_alpha: 1,
+            n_beta: 0,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.5,
+                occ: 1.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs: vec![1.0],
+            }],
+            densities: Vec::new(),
+        };
+        let dm = wf.total_density_lower_tri().unwrap();
+        let esp = EspEvaluator::new(&wf, &dm);
+
+        // Multi-block point evaluation (> 2 * 256 points, partial trailing block).
+        let pts: Vec<[f64; 3]> = (0..600)
+            .map(|idx| {
+                let t = idx as f64 * 0.03;
+                [0.8 + t.cos() * 1.5, -0.5 + t.sin() * 1.3, 0.2 + (idx % 11) as f64 * 0.15]
+            })
+            .collect();
+        let ctrl = EvalControl {
+            threads: 3,
+            ..EvalControl::default()
+        };
+        let got_pts = esp
+            .eval_points_in_range(&pts, Some(&ctrl), (150, 575))
+            .expect("multi-block point eval should finish");
+        assert_eq!(got_pts.len(), pts.len());
+        for (i, (&got, &pt)) in got_pts.iter().zip(&pts).enumerate() {
+            let expected = esp.eval_point(pt) as f32;
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "point {i} mismatch: got={got}, expected={expected}"
+            );
+        }
+        assert_eq!(ctrl.progress.load(Ordering::Relaxed), 575);
+
+        ctrl.cancel.store(true, Ordering::Relaxed);
+        assert!(esp.eval_points_in_range(&pts, Some(&ctrl), (150, 575)).is_none());
+
+        // Dynamic x-slab grid evaluation with ny=17 (exercises ny/16 cancel checks) and threads=3.
+        let spec = GridSpec {
+            origin: [-2.0, -1.5, -0.7],
+            axes: [[0.25, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.4]],
+            dims: [19, 17, 3],
+        };
+        let g_ctrl = EvalControl {
+            threads: 3,
+            ..EvalControl::default()
+        };
+        let grid = esp
+            .eval_on_grid_in_range(spec, "dyn-esp".into(), Some(&g_ctrl), (100, 900))
+            .expect("grid eval should finish");
+        let mut expected_min = f32::INFINITY;
+        let mut expected_max = f32::NEG_INFINITY;
+        for i in 0..spec.dims[0] {
+            for j in 0..spec.dims[1] {
+                for k in 0..spec.dims[2] {
+                    let idx = (i * spec.dims[1] + j) * spec.dims[2] + k;
+                    let expected = esp.eval_point(voxel_bohr(&spec, i, j, k)) as f32;
+                    assert_eq!(
+                        grid.data[idx].to_bits(),
+                        expected.to_bits(),
+                        "grid ({i},{j},{k}) mismatch"
+                    );
+                    expected_min = expected_min.min(expected);
+                    expected_max = expected_max.max(expected);
+                }
+            }
+        }
+        assert_eq!(grid.min_val.to_bits(), expected_min.to_bits());
+        assert_eq!(grid.max_val.to_bits(), expected_max.to_bits());
+        assert_eq!(g_ctrl.progress.load(Ordering::Relaxed), 900);
+    }
+
+    fn make_wf_six_center_spdf() -> Wavefunction {
+        let coords = [
+            [-2.4, -0.6, -0.3],
+            [-1.3, 0.8, 0.4],
+            [-0.2, -0.5, 0.9],
+            [0.9, 0.7, -0.6],
+            [1.8, -0.4, 0.2],
+            [2.7, 0.5, -0.5],
+        ];
+        let charges = [6.0, 7.0, 8.0, 1.0, 16.0, 26.0];
+        let symbols = ["C", "N", "O", "H", "S", "Fe"];
+        let mut atoms = Vec::with_capacity(coords.len());
+        let mut shells = Vec::new();
+        for (i, &c) in coords.iter().enumerate() {
+            atoms.push(Atom {
+                s: symbols[i].into(),
+                p: [c[0] as f32, c[1] as f32, c[2] as f32],
+            });
+            let l_pair = match i % 3 {
+                0 => (0u8, 3u8),
+                1 => (1u8, 2u8),
+                _ => (0u8, 2u8),
+            };
+            shells.push(Shell::new(
+                c,
+                l_pair.0,
+                true,
+                ShellConvention::MoldenFlipFg,
+                vec![3.2 + i as f64 * 0.2, 0.65],
+                &[0.52, 0.58],
+                true,
+                true,
+            ));
+            shells.push(Shell::new(
+                c,
+                l_pair.1,
+                true,
+                ShellConvention::MoldenFlipFg,
+                vec![1.9 + i as f64 * 0.15, 0.42],
+                &[0.47, 0.63],
+                true,
+                true,
+            ));
+        }
+        let nbf: usize = shells.iter().map(Shell::nbf).sum();
+        let mut coefs0 = vec![0.0f64; nbf];
+        let mut coefs1 = vec![0.0f64; nbf];
+        for i in 0..nbf {
+            coefs0[i] = ((i as f64 * 0.73 + 0.2).sin()) * 0.25;
+            coefs1[i] = ((i as f64 * 1.19 - 0.5).cos()) * 0.25;
+        }
+        Wavefunction {
+            atoms,
+            coords_bohr: coords.to_vec(),
+            nuclear_charges: charges.to_vec(),
+            shells,
+            nbf,
+            n_alpha: 2,
+            n_beta: 2,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![
+                Orbital {
+                    index_1based: 1,
+                    energy_eh: -0.9,
+                    occ: 2.0,
+                    spin: Spin::Alpha,
+                    sym: String::new(),
+                    coefs: coefs0,
+                },
+                Orbital {
+                    index_1based: 2,
+                    energy_eh: -0.45,
+                    occ: 2.0,
+                    spin: Spin::Alpha,
+                    sym: String::new(),
+                    coefs: coefs1,
+                },
+            ],
+            densities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn esp_evaluator_new_with_ctrl_cancels_cleanly_and_matches_serial() {
+        let wf = make_wf_six_center_spdf();
+        let dm = wf.total_density_lower_tri().unwrap();
+
+        // 1. Pre-cancelled EvalControl returns None immediately.
+        let pre_cancelled = EvalControl::default();
+        pre_cancelled.cancel.store(true, Ordering::Relaxed);
+        assert!(EspEvaluator::new_with_ctrl(&wf, &dm, Some(&pre_cancelled), (0, 150)).is_none());
+
+        // 2. Multi-threaded (4) vs single-threaded (1) produce identical pairs and advance to 150.
+        let ctrl_serial = EvalControl {
+            threads: 1,
+            ..EvalControl::default()
+        };
+        let ctrl_mt = EvalControl {
+            threads: 4,
+            ..EvalControl::default()
+        };
+        let ev_serial = EspEvaluator::new_with_ctrl(&wf, &dm, Some(&ctrl_serial), (0, 150))
+            .expect("serial build should succeed");
+        let ev_mt = EspEvaluator::new_with_ctrl(&wf, &dm, Some(&ctrl_mt), (0, 150))
+            .expect("parallel build should succeed");
+        assert_eq!(ctrl_serial.progress.load(Ordering::Relaxed), 150);
+        assert_eq!(ctrl_mt.progress.load(Ordering::Relaxed), 150);
+        assert_eq!(ev_serial.n_lo, ev_mt.n_lo);
+        assert_eq!(ev_serial.pairs.len(), ev_mt.pairs.len());
+        assert!(!ev_serial.pairs.is_empty());
+        for (a, b) in ev_serial.pairs.iter().zip(&ev_mt.pairs) {
+            assert_eq!(a.p, b.p);
+            assert_eq!(a.gamma, b.gamma);
+            assert_eq!(a.l_sum, b.l_sum);
+            assert_eq!(a.atom_idx, b.atom_idx);
+            assert_eq!(a.term_start, b.term_start);
+            assert_eq!(a.term_count, b.term_count);
+            let s = a.term_start as usize;
+            let e = s + a.term_count as usize;
+            assert_eq!(ev_serial.term_index[s..e], ev_mt.term_index[s..e]);
+            assert_eq!(ev_serial.term_weight[s..e], ev_mt.term_weight[s..e]);
+        }
+
+        // 3. Mid-build cancellation via on_progress when progress >= 40 returns None cleanly.
+        let mut mid_ctrl = EvalControl {
+            threads: 1,
+            ..EvalControl::default()
+        };
+        let p_ref = std::sync::Arc::clone(&mid_ctrl.progress);
+        let c_ref = std::sync::Arc::clone(&mid_ctrl.cancel);
+        mid_ctrl.on_progress = Some(std::sync::Arc::new(move || {
+            if p_ref.load(Ordering::Relaxed) >= 40 {
+                c_ref.store(true, Ordering::Relaxed);
+            }
+        }));
+        assert!(EspEvaluator::new_with_ctrl(&wf, &dm, Some(&mid_ctrl), (0, 150)).is_none());
+        assert!(mid_ctrl.cancel.load(Ordering::Relaxed));
+        assert!(mid_ctrl.progress.load(Ordering::Relaxed) < 150);
+    }
+
+    #[test]
+    fn eval_probes_exact_matches_eval_point_exact_and_packs_term_orders() {
+        // 1. Verify angular_tier, hermite_ord_u16, and pack_term_index_ord round-trip.
+        assert_eq!(NUM_ESP_TIERS, 4);
+        for l in 0..=MAX_L_SUM {
+            let expected_tier = match l {
+                0..=2 => 0,
+                3..=4 => 1,
+                5..=8 => 2,
+                _ => 3,
+            };
+            assert_eq!(angular_tier(l), expected_tier, "angular_tier({l})");
+        }
+        for ord in 0..=MAX_L_SUM {
+            let lo = ord * (ord + 1) * (ord + 2) / 6;
+            let hi = (ord + 1) * (ord + 2) * (ord + 3) / 6;
+            for idx in lo..hi {
+                let idx_u16 = idx as u16;
+                let got_ord = hermite_ord_u16(idx_u16);
+                assert_eq!(got_ord as usize, ord, "hermite_ord_u16({idx})");
+                let packed = pack_term_index_ord(idx_u16, got_ord);
+                assert_eq!(packed & 0xFFFF, idx as u32);
+                assert_eq!(packed >> 16, ord as u32);
+            }
+        }
+
+        // 2. Verify one-center shell pairs set atom_idx == Some(a) and two-center pairs set None.
+        let mut wf = make_wf_six_center_spdf();
+        // Heavy nuclear charges to stress large-magnitude nuclear/electronic cancellation.
+        wf.nuclear_charges = vec![29.0, 47.0, 79.0, 1.0, 82.0, 26.0];
+        let dm = wf.total_density_lower_tri().unwrap();
+        let eval = EspEvaluator::new(&wf, &dm);
+        let mut saw_one_center = false;
+        let mut saw_two_center = false;
+        for pr in &eval.pairs {
+            match pr.atom_idx {
+                Some(a) => {
+                    saw_one_center = true;
+                    let c = wf.coords_bohr[a as usize];
+                    let dx = pr.p[0] - c[0];
+                    let dy = pr.p[1] - c[1];
+                    let dz = pr.p[2] - c[2];
+                    assert!(
+                        dx * dx + dy * dy + dz * dz < 1e-18,
+                        "one-center pair atom_idx={a} has shifted center {:?} vs {c:?}",
+                        pr.p
+                    );
+                }
+                None => saw_two_center = true,
+            }
+        }
+        assert!(saw_one_center && saw_two_center);
+
+        // 3. Verify eval_probes_exact matches eval_point_exact to <= 1e-13 Ha across 32 points.
+        let pts: Vec<[f64; 3]> = (0..32)
+            .map(|i| {
+                let t = i as f64 * 0.37;
+                [
+                    -3.0 + (i as f64) * 0.21,
+                    t.sin() * 2.3,
+                    t.cos() * 1.9,
+                ]
+            })
+            .collect();
+        let ctrl_mt = EvalControl {
+            threads: 4,
+            ..EvalControl::default()
+        };
+        let got = eval
+            .eval_probes_exact(&pts, Some(&ctrl_mt))
+            .expect("eval_probes_exact should succeed");
+        assert_eq!(got.len(), pts.len());
+        for (i, (&g, &pt)) in got.iter().zip(&pts).enumerate() {
+            let exp = eval.eval_point_exact(pt);
+            assert!(
+                (g - exp).abs() <= 1e-13,
+                "probe {i} mismatch: got={g:.17e}, exp={exp:.17e}, diff={:.3e}",
+                (g - exp).abs()
+            );
+        }
+
+        // Multi-chunk (> 2048 pairs) path check.
+        let coords_big: Vec<[f64; 3]> = (0..6)
+            .map(|i| [i as f64 * 0.7 - 1.75, (i % 2) as f64 * 0.35, (i % 3) as f64 * 0.2])
+            .collect();
+        let shells_big: Vec<Shell> = coords_big
+            .iter()
+            .flat_map(|&c| {
+                [
+                    Shell::new(c, 0, true, ShellConvention::Fchk, vec![5.0, 2.5, 1.2, 0.6, 0.3, 0.15], &[0.2; 6], true, true),
+                    Shell::new(c, 1, true, ShellConvention::Fchk, vec![4.0, 2.0, 1.0, 0.5, 0.25, 0.12], &[0.2; 6], true, true),
+                ]
+            })
+            .collect();
+        let nbf_big: usize = shells_big.iter().map(Shell::nbf).sum();
+        let wf_big = Wavefunction {
+            atoms: (0..6).map(|_| Atom { s: "Fe".into(), p: [0.0; 3] }).collect(),
+            coords_bohr: coords_big,
+            nuclear_charges: vec![26.0, 79.0, 82.0, 47.0, 29.0, 6.0],
+            shells: shells_big,
+            nbf: nbf_big,
+            n_alpha: 1,
+            n_beta: 1,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.7,
+                occ: 2.0,
+                spin: Spin::Alpha,
+                sym: String::new(),
+                coefs: (0..nbf_big).map(|i| ((i as f64 * 0.91).sin()) * 0.3).collect(),
+            }],
+            densities: Vec::new(),
+        };
+        let dm_big = wf_big.total_density_lower_tri().unwrap();
+        let eval_big = EspEvaluator::new(&wf_big, &dm_big);
+        assert!(eval_big.pairs.len() > 2048, "expected > 2048 pairs, got {}", eval_big.pairs.len());
+        let got_big = eval_big
+            .eval_probes_exact(&pts, Some(&ctrl_mt))
+            .expect("multi-chunk eval_probes_exact should succeed");
+        for (i, (&g, &pt)) in got_big.iter().zip(&pts).enumerate() {
+            let exp = eval_big.eval_point_exact(pt);
+            assert!(
+                (g - exp).abs() <= 1e-13,
+                "big probe {i} mismatch: got={g:.17e}, exp={exp:.17e}, diff={:.3e}",
+                (g - exp).abs()
+            );
+        }
+        assert_eq!(eval_big.eval_probes_exact(&[], Some(&ctrl_mt)), Some(Vec::new()));
+        let cancelled = EvalControl::default();
+        cancelled.cancel.store(true, Ordering::Relaxed);
+        assert!(eval_big.eval_probes_exact(&pts, Some(&cancelled)).is_none());
     }
 }

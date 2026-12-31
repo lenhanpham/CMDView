@@ -1,5 +1,6 @@
 //! Persistent user settings (`settings.ini`), CLI/environment overrides, and GPU crash marker.
 
+use crate::chem::screening::ScreeningAccuracy;
 use crate::platform;
 use crate::render::material::{BackgroundStyle, LightPreset, MaterialPreset, QualityPreset, RenderSettings};
 use std::ffi::OsString;
@@ -33,10 +34,41 @@ impl RendererPreference {
     }
 }
 
+/// User-selected compute mode (CLI > env > `settings.ini` > Auto).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ComputePreference {
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl ComputePreference {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "gpu" => Some(Self::Gpu),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
 /// Parsed command-line options.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CliOptions {
     pub(crate) renderer: Option<RendererPreference>,
+    #[allow(dead_code)]
+    pub(crate) compute: Option<ComputePreference>,
+    pub(crate) reset_gpu_compute: bool,
     pub(crate) file: Option<PathBuf>,
 }
 
@@ -69,6 +101,24 @@ impl CliOptions {
                     }
                     continue;
                 }
+                if let Some(val) = s.strip_prefix("--compute=") {
+                    if let Some(pref) = ComputePreference::parse(val) {
+                        out.compute = Some(pref);
+                    }
+                    continue;
+                }
+                if s == "--compute" {
+                    if let Some(next) = it.next()
+                        && let Some(pref) = next.to_str().and_then(ComputePreference::parse)
+                    {
+                        out.compute = Some(pref);
+                    }
+                    continue;
+                }
+                if s == "--reset-gpu-compute" {
+                    out.reset_gpu_compute = true;
+                    continue;
+                }
                 if s.starts_with("--") {
                     continue;
                 }
@@ -85,6 +135,9 @@ impl CliOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) renderer: RendererPreference,
+    pub(crate) compute: ComputePreference,
+    pub(crate) cpu_threads: u16,
+    pub(crate) screening: ScreeningAccuracy,
     pub(crate) quality: QualityPreset,
     pub(crate) light_preset: LightPreset,
     pub(crate) atom_material: MaterialPreset,
@@ -96,6 +149,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             renderer: RendererPreference::Auto,
+            compute: ComputePreference::Auto,
+            cpu_threads: 0,
+            screening: ScreeningAccuracy::Standard,
             quality: QualityPreset::Balanced,
             light_preset: LightPreset::Headlight,
             atom_material: MaterialPreset::Plastic,
@@ -122,6 +178,21 @@ impl Settings {
                 "renderer" => {
                     if let Some(p) = RendererPreference::parse(val) {
                         s.renderer = p;
+                    }
+                }
+                "compute" => {
+                    if let Some(c) = ComputePreference::parse(val) {
+                        s.compute = c;
+                    }
+                }
+                "cpu_threads" => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        s.cpu_threads = n;
+                    }
+                }
+                "screening" => {
+                    if let Some(sc) = ScreeningAccuracy::parse(val) {
+                        s.screening = sc;
                     }
                 }
                 "quality" => {
@@ -162,12 +233,18 @@ impl Settings {
         format!(
             "# CMDView user settings\n\
              renderer={}\n\
+             compute={}\n\
+             cpu_threads={}\n\
+             screening={}\n\
              quality={}\n\
              lighting={}\n\
              atom_material={}\n\
              bond_material={}\n\
              background=#{:06x}\n",
             self.renderer.as_str(),
+            self.compute.as_str(),
+            self.cpu_threads,
+            self.screening.as_str(),
             quality_str(self.quality),
             light_str(self.light_preset),
             material_str(self.atom_material),
@@ -241,6 +318,38 @@ pub(crate) fn env_renderer_override() -> Option<String> {
     std::env::var("CMDVIEW_RENDERER").ok()
 }
 
+/// Resolve compute preference with priority: CLI > `CMDVIEW_COMPUTE` env > saved `settings.ini`.
+#[allow(dead_code)]
+pub(crate) fn resolve_compute_preference(
+    cli: Option<ComputePreference>,
+    env: Option<String>,
+    saved: ComputePreference,
+) -> ComputePreference {
+    if let Some(c) = cli {
+        return c;
+    }
+    if let Some(e) = env.as_deref().and_then(ComputePreference::parse) {
+        return e;
+    }
+    saved
+}
+
+#[allow(dead_code)]
+pub(crate) fn env_compute_override() -> Option<String> {
+    std::env::var("CMDVIEW_COMPUTE").ok()
+}
+
+pub(crate) fn available_cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+/// Resolve persisted `cpu_threads` (`0` = auto) against the available logical core count.
+pub(crate) fn resolve_cpu_threads(setting: u16, available: usize) -> usize {
+    crate::chem::orbital_eval::resolve_threads(setting as usize, available)
+}
+
 #[allow(dead_code)]
 pub(crate) fn env_allow_software_gpu() -> bool {
     std::env::var("CMDVIEW_ALLOW_SOFTWARE_GPU")
@@ -273,6 +382,76 @@ pub(crate) fn clear_crash_marker() {
     if let Some(p) = crash_marker_path() {
         let _ = std::fs::remove_file(p);
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn compute_marker_path() -> Option<PathBuf> {
+    platform::config_dir().map(|d| d.join("compute-init.lock"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn has_compute_marker() -> bool {
+    compute_marker_path().is_some_and(|p| p.exists())
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_compute_marker_at(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, "compute-init-in-progress\n");
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_compute_marker() {
+    if let Some(p) = compute_marker_path() {
+        write_compute_marker_at(&p);
+    }
+}
+
+pub(crate) fn try_clear_compute_marker_at(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Failed to remove GPU compute crash lock '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
+pub(crate) fn clear_compute_marker_at(path: &Path) {
+    if let Err(msg) = try_clear_compute_marker_at(path) {
+        platform::log_error(&msg);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn clear_compute_marker() {
+    if let Some(p) = compute_marker_path() {
+        clear_compute_marker_at(&p);
+    }
+}
+
+pub(crate) fn reset_gpu_compute_at(path: Option<&Path>) -> Result<(), String> {
+    let Some(p) = path else {
+        return Ok(());
+    };
+    match try_clear_compute_marker_at(p) {
+        Ok(()) => {
+            platform::log_error("GPU compute crash marker cleared; GPU compute reset.");
+            Ok(())
+        }
+        Err(msg) => {
+            platform::log_error(&msg);
+            Err(msg)
+        }
+    }
+}
+
+pub(crate) fn reset_gpu_compute() -> Result<(), String> {
+    let path = compute_marker_path();
+    reset_gpu_compute_at(path.as_deref())
 }
 
 fn quality_str(q: QualityPreset) -> &'static str {

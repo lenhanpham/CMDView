@@ -733,7 +733,7 @@ mod tests {
 
     #[test]
     fn gaussian_properties_extract_summary_thermo_charges_forces_and_convergence() {
-        let path = Path::new("tests/2-methyloxirane_Raman.out");
+        let path = Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out");
         assert!(has_metadata_fast(Some(path), false));
         let p = from_file(path).expect("parse Gaussian properties");
         assert!(p.program.as_deref().unwrap_or("").contains("Gaussian 09"));
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn orca_properties_support_case_insensitive_out_and_log_extensions() {
-        let out_path = Path::new("tests/Orca_7/raman-orca_rhf.out");
+        let out_path = Path::new("tests/Orca_gbw/raman-orca_rhf.out");
         let tmp_log = std::env::temp_dir().join(format!("CMDVIEW_ORCA_{}.LOG", std::process::id()));
         std::fs::copy(out_path, &tmp_log).unwrap();
 
@@ -888,7 +888,7 @@ mod tests {
         }
 
         // 3. OpenMolcas RASSCF (1a1.rasscf.molden): Mulliken charges parsed, multi-ref HOMO/LUMO suppressed
-        let p_ras = from_file(Path::new("tests/orbitals/1a1.rasscf.molden")).unwrap();
+        let p_ras = from_file(Path::new("tests/molden/1a1.rasscf.molden")).unwrap();
         assert!(p_ras.program.as_deref().unwrap_or("").contains("OpenMolcas"));
         assert_eq!(p_ras.charge_sets.len(), 1);
         assert_eq!(p_ras.charge_sets[0].name, "Mulliken");
@@ -946,7 +946,7 @@ mod tests {
         );
 
         // 5. Wavefunction enrichment with .unso suppresses HOMO/LUMO while populating formula/mass/BF/MOs
-        let wf = crate::io::volumetric::gbw::load_gbw_snapshot(Path::new("tests/Orca_7/orca_uno.unso"))
+        let wf = crate::io::volumetric::gbw::load_gbw_snapshot(Path::new("tests/Orca_gbw/orca_uno.unso"))
             .map(|(s, src)| match src {
                 crate::io::volumetric::FieldSource::Wavefunction(w) => (s.atoms, w),
                 _ => unreachable!(),
@@ -962,7 +962,7 @@ mod tests {
         assert!(p_wf.homo_eh.is_none() && p_wf.lumo_eh.is_none());
 
         // 6. CSV formatting & file export for Summary, Charges, and Forces
-        let g = from_file(Path::new("tests/2-methyloxirane_Raman.out")).unwrap();
+        let g = from_file(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out")).unwrap();
         let csv_sum = format_properties_csv(&g, PropsCsvTab::Summary, 0);
         let csv_chg = format_properties_csv(&g, PropsCsvTab::Charges, 0);
         let csv_frc = format_properties_csv(&g, PropsCsvTab::Forces, 0);
@@ -1122,8 +1122,8 @@ ORBITAL ENERGIES
         assert_eq!(p_two.method.as_deref(), Some("MP2"));
         assert!((p_two.final_energy_eh.unwrap() - (-76.25)).abs() < 1e-8);
 
-        // Internal Link1 step in combined Opt+Freq (tests/water-raman.log) must keep user's Opt + Freq (Raman) route
-        let p_wr = from_file(Path::new("tests/water-raman.log")).unwrap();
+        // Internal Link1 step in combined Opt+Freq (tests/gaussian_outputs/water-raman.log) must keep user's Opt + Freq (Raman) route
+        let p_wr = from_file(Path::new("tests/gaussian_outputs/water-raman.log")).unwrap();
         assert_eq!(p_wr.calc_type.as_deref(), Some("Opt + Freq (Raman)"));
 
         // 3. Molden [FORCES] invalid / excessive declared atom count must fail cleanly without capacity panic
@@ -1233,8 +1233,8 @@ NORMAL MODES
             "Job 1 thermochemistry must be cleared when user Job 2 starts"
         );
 
-        // Internal Link1 step in combined Opt+Freq (tests/water-raman.log) must keep both Opt and Thermo
-        let p_wr = from_file(Path::new("tests/water-raman.log")).unwrap();
+        // Internal Link1 step in combined Opt+Freq (tests/gaussian_outputs/water-raman.log) must keep both Opt and Thermo
+        let p_wr = from_file(Path::new("tests/gaussian_outputs/water-raman.log")).unwrap();
         assert_eq!(p_wr.calc_type.as_deref(), Some("Opt + Freq (Raman)"));
         assert!(p_wr.opt_steps.is_some());
         assert!(p_wr.thermo.gibbs_eh.is_some() && p_wr.thermo.enthalpy_eh.is_some());
@@ -1388,12 +1388,12 @@ FINAL SINGLE POINT ENERGY      -76.100000
         assert_eq!(ps.method.as_deref(), Some("B3LYP"));
 
         // Real ORCA UHF fixture (`!Freq UKS wB97M-D4 ...`): Method must be wB97M-D4, not UKS
-        let p_uhf = from_file(Path::new("tests/Orca_7/raman-orca_uhf.out")).unwrap();
+        let p_uhf = from_file(Path::new("tests/Orca_gbw/raman-orca_uhf.out")).unwrap();
         assert_eq!(p_uhf.method.as_deref(), Some("wB97M-D4"));
 
         // 2. Standalone .unso enrichment must label Calculation as Unrestricted Natural Spin-Orbitals
         let (unso_s, unso_src) =
-            crate::io::volumetric::gbw::load_gbw_snapshot(Path::new("tests/Orca_7/orca_uno.unso")).unwrap();
+            crate::io::volumetric::gbw::load_gbw_snapshot(Path::new("tests/Orca_gbw/orca_uno.unso")).unwrap();
         let crate::io::volumetric::FieldSource::Wavefunction(unso_wf) = unso_src else {
             unreachable!()
         };
@@ -1402,7 +1402,7 @@ FINAL SINGLE POINT ENERGY      -76.100000
         assert_eq!(p_unso.calc_type.as_deref(), Some("Unrestricted Natural Spin-Orbitals"));
 
         // 3. Gaussian Tetrazine-irc.log: `# OF POINTS ALONG THE PATH` / `# OF STEPS` must NOT reset IRC route!
-        let p_irc = from_file(Path::new("tests/gaussian-outputs/Tetrazine-irc.log")).unwrap();
+        let p_irc = from_file(Path::new("tests/gaussian_outputs/Tetrazine-irc.log")).unwrap();
         assert_eq!(p_irc.calc_type.as_deref(), Some("IRC"));
         assert!(p_irc.final_energy_eh.is_some());
         assert!(p_irc.basis.is_some());
@@ -1441,13 +1441,13 @@ FINAL SINGLE POINT ENERGY      -76.100000
         );
 
         // 5. Gaussian composite CH3-CH3-G4MP2.log must report final G4MP2 Energy (-650.597659 Eh)
-        let p_g4 = from_file(Path::new("tests/gaussian-outputs/CH3-CH3-G4MP2.log")).unwrap();
+        let p_g4 = from_file(Path::new("tests/gaussian_outputs/CH3-CH3-G4MP2.log")).unwrap();
         assert_eq!(p_g4.method.as_deref(), Some("G4MP2"));
         assert_eq!(p_g4.final_energy_label.as_deref(), Some("G4MP2 Energy"));
         assert!((p_g4.final_energy_eh.unwrap() - (-650.597659)).abs() < 1e-6);
 
         // 6. Gaussian relaxed ModRedundant scan Tetrazine-scan.log (`on scan point`) must report Potential Surface Scan
-        let p_scan = from_file(Path::new("tests/gaussian-outputs/Tetrazine-scan.log")).unwrap();
+        let p_scan = from_file(Path::new("tests/gaussian_outputs/Tetrazine-scan.log")).unwrap();
         assert_eq!(p_scan.calc_type.as_deref(), Some("Potential Surface Scan"));
     }
 }

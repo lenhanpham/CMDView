@@ -4,10 +4,13 @@ pub(crate) mod basis;
 pub(crate) mod bonds;
 pub(crate) mod elements;
 pub(crate) mod esp;
+pub(crate) mod esp_multipole;
 pub(crate) mod grid;
 pub(crate) mod math;
 pub(crate) mod neighbors;
 pub(crate) mod orbital_eval;
+pub(crate) mod probes;
+pub(crate) mod screening;
 
 pub(crate) use basis::Wavefunction;
 pub(crate) use grid::ScalarGrid;

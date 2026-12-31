@@ -87,6 +87,13 @@ impl App {
                         if !ctrl.enabled || !self.trigger_render_action(ctrl.action) {
                             return;
                         }
+                        if matches!(
+                            ctrl.action,
+                            crate::app::render_view::RenderAction::ResetGpuCompute
+                        ) {
+                            self.render_win.win.btn_focus = None;
+                            self.render_win.win.tooltip.clear();
+                        }
                     }
                     Key::Character("1") => {
                         self.trigger_render_action(crate::app::render_view::RenderAction::Tab(RenderTab::Renderer));

@@ -1,38 +1,232 @@
-// GPU compute shader for analytic molecular electrostatic potential (ESP) at arbitrary Bohr points
-// using pre-contracted McMurchie-Davidson Hermite Coulomb pairs and Boys functions F_0..F_8.
+// GPU compute shader for error-bounded multipole far-field ESP and angular-tiered
+// near-field McMurchie-Davidson Hermite Coulomb evaluation.
+//
+// Accumulation uses exact 96-bit signed fixed-point arithmetic (scale = 2^48,
+// range +-2^47 Ha, resolution 3.55e-15 Ha) packed in native `vec4<u32>`
+// (`(w0, w1, w2, ovf)`), converted once at output to a non-overlapping
+// `vec2<f32>` = (hi, lo) pair. Integer accumulation avoids fast-math algebraic
+// reassociation of error-free float transforms across GPU compilers while
+// preserving full cancellation accuracy for large heavy-atom potentials.
+// Distance and asymptotic Boys terms use IEEE `1.0 / sqrt(r2)` and precomputed
+// `asymp_f0_pref = 0.5 * sqrt(pi / gamma)` packed in `GpuHermitePair.info.w`.
+//
+// Scale invariance: packed term weights store D_tilde_{t,u,v} = D_{t,u,v} * (2*gamma)^(ord/2)
+// and packed indices store `(ord << 16) | hi`.
+//
+// Every pass computes the identical canonical 64-item brick AABB (`64` Morton-sorted points
+// or `4x4x4` grid voxels with `z0 = gid.z & ~3u`, padded outward by `1e-5` bohr) directly
+// from uniform/read-only inputs with zero workgroup shared memory or barriers, so
+// `Multipole` and `Tier 0..=3` form a strict partition of unity even when Tier 3 runs
+// at `WG_POINTS = 32` / `WG_GRID_Z = 2`.
 
 struct EspUniform {
-    // [n_points, n_nuc, n_pairs, 0]
+    // [n_items, n_nodes (or node_begin), pair_begin, pair_end]
     counts: vec4<u32>,
+    // [flags, node_end, tier, 0]; flags bit 2 (4u) = flat-range mode (skip node filtering)
+    flags: vec4<u32>,
+    // Grid geometry used by *_grid entry points (zeroed for *_points)
+    origin_slab: vec4<f32>,
+    ax0: vec4<f32>,
+    ax1: vec4<f32>,
+    ax2: vec4<f32>,
+    // [slab_nx, ny, nz, 0]
+    dims: vec4<u32>,
 };
 
-struct GpuNucleus {
-    // [x, y, z, charge]
-    pos_q: vec4<f32>,
+struct GpuMultipoleNode {
+    // [cx, cy, cz, r_far]
+    center_rfar: vec4<f32>,
+    nuc_charge: f32,
+    max_ord: u32,
+    moment_offset: u32,
+    flags: u32,
 };
 
 struct GpuHermitePair {
     // [px, py, pz, gamma]
     p_gamma: vec4<f32>,
-    // [term_start, term_count, l_sum, 0]
+    // [term_start, term_count, l_sum, asymp_f0_pref_bits]
     info: vec4<u32>,
 };
 
 struct GpuHermiteTerm {
-    // packed = (t << 16) | (u << 8) | v
-    packed_tuv: u32,
+    // (ord << 16) | hi
+    index_ord: u32,
+    // scale-invariant weight D_{t,u,v} * (2*gamma)^(ord/2)
     weight: f32,
 };
 
 @group(0) @binding(0) var<uniform> u_esp: EspUniform;
+// --- BEGIN ESP_POINTS_BINDING ---
 @group(0) @binding(1) var<storage, read> points: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> nuclei: array<GpuNucleus>;
-@group(0) @binding(3) var<storage, read> pairs: array<GpuHermitePair>;
-@group(0) @binding(4) var<storage, read> terms: array<GpuHermiteTerm>;
-@group(0) @binding(5) var<storage, read_write> out_esp: array<f32>;
+// --- END ESP_POINTS_BINDING ---
+@group(0) @binding(2) var<storage, read> nodes: array<GpuMultipoleNode>;
+// --- BEGIN ESP_TIER_BINDINGS ---
+@group(0) @binding(3) var<storage, read> node_tier_ranges: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> pairs: array<GpuHermitePair>;
+@group(0) @binding(6) var<storage, read> terms: array<GpuHermiteTerm>;
+// --- END ESP_TIER_BINDINGS ---
+@group(0) @binding(5) var<storage, read_write> out_esp: array<vec2<f32>>;
+// --- BEGIN ESP_MP_BINDINGS ---
+@group(0) @binding(7) var<storage, read> moments: array<f32>;
+// --- END ESP_MP_BINDINGS ---
+
+const MAX_L: u32 = 8u;
+const MAX_L_PLUS_1: u32 = MAX_L + 1u;
+const MAX_R: u32 = 165u;
+const WG_POINTS: u32 = 64u;
+const WG_GRID_Z: u32 = 4u;
 
 const PI: f32 = 3.14159265;
-const SQRT_PI: f32 = 1.77245385;
+const FAR_FINITE_LIMIT: f32 = 3.402823e38;
+const INF_POS: f32 = 3.4028234e38;
+
+// Exact 96-bit signed fixed-point accumulator in `vec4<u32>` = (w0, w1, w2, ovf):
+// value = (w2*2^64 + w1*2^32 + w0) * 2^-48.
+fn fx_zero() -> vec4<u32> {
+    return vec4<u32>(0u, 0u, 0u, 0u);
+}
+
+fn fx_add_fx(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+    let s0 = a.x + b.x;
+    let carry0 = select(0u, 1u, s0 < a.x);
+    let s1a = a.y + b.y;
+    let c1a = select(0u, 1u, s1a < a.y);
+    let s1 = s1a + carry0;
+    let c1b = select(0u, 1u, s1 < s1a);
+    let s2 = a.z + b.z + c1a + c1b;
+    let sign_same = ((a.z ^ b.z) & 0x80000000u) == 0u;
+    let sign_flip = ((a.z ^ s2) & 0x80000000u) != 0u;
+    let ovf = select(a.w | b.w, 1u, sign_same && sign_flip);
+    return vec4<u32>(s0, s1, s2, ovf);
+}
+
+fn fx_add_f32(acc: vec4<u32>, x: f32) -> vec4<u32> {
+    let ux = bitcast<u32>(x);
+    let exp = (ux >> 23u) & 0xFFu;
+    if (exp == 0xFFu) {
+        return vec4<u32>(acc.x, acc.y, acc.z, 1u);
+    }
+    if (exp == 0u) {
+        return acc;
+    }
+    let bit_pos = i32(exp) - 102;
+    if (bit_pos <= -24) {
+        return acc;
+    }
+    if (bit_pos >= 72) {
+        return vec4<u32>(acc.x, acc.y, acc.z, 1u);
+    }
+    let mant = (ux & 0x7FFFFFu) | 0x800000u;
+    var m0 = 0u;
+    var m1 = 0u;
+    var m2 = 0u;
+    if (bit_pos < 0) {
+        m0 = mant >> u32(-bit_pos);
+    } else if (bit_pos < 32) {
+        let sh = u32(bit_pos);
+        m0 = mant << sh;
+        if (sh != 0u) {
+            m1 = mant >> (32u - sh);
+        }
+    } else if (bit_pos < 64) {
+        let sh = u32(bit_pos - 32);
+        m1 = mant << sh;
+        if (sh != 0u) {
+            m2 = mant >> (32u - sh);
+        }
+    } else {
+        m2 = mant << u32(bit_pos - 64);
+    }
+    if ((m2 & 0x80000000u) != 0u) {
+        return vec4<u32>(acc.x, acc.y, acc.z, 1u);
+    }
+    if ((ux & 0x80000000u) != 0u) {
+        m0 = ~m0 + 1u;
+        let c0 = select(0u, 1u, m0 == 0u);
+        m1 = ~m1 + c0;
+        let c1 = select(0u, 1u, c0 == 1u && m1 == 0u);
+        m2 = ~m2 + c1;
+    }
+    return fx_add_fx(acc, vec4<u32>(m0, m1, m2, 0u));
+}
+
+fn fx_msb(m0: u32, m1: u32, m2: u32) -> i32 {
+    if (m2 != 0u) {
+        return 64 + i32(firstLeadingBit(m2));
+    }
+    if (m1 != 0u) {
+        return 32 + i32(firstLeadingBit(m1));
+    }
+    if (m0 != 0u) {
+        return i32(firstLeadingBit(m0));
+    }
+    return -1;
+}
+
+fn fx_extract_f32_top24(m0: u32, m1: u32, m2: u32, msb: i32) -> f32 {
+    let shift = msb - 23;
+    if (shift <= 0) {
+        return f32(m0) * bitcast<f32>(79u << 23u);
+    }
+    let word_idx = shift >> 5;
+    let bit_off = u32(shift & 31);
+    var lo_w = select(m1, m0, word_idx == 0);
+    lo_w = select(lo_w, m2, word_idx == 2);
+    var hi_w = select(m2, m1, word_idx == 0);
+    hi_w = select(hi_w, 0u, word_idx == 2);
+    var top24 = lo_w >> bit_off;
+    if (bit_off != 0u) {
+        top24 = top24 | (hi_w << (32u - bit_off));
+    }
+    top24 = top24 & 0xFFFFFFu;
+    return f32(top24) * bitcast<f32>(u32(shift + 79) << 23u);
+}
+
+fn fx_to_df32(acc: vec4<u32>) -> vec2<f32> {
+    if (acc.w != 0u) {
+        return vec2<f32>(bitcast<f32>(0x7FC00000u), 0.0);
+    }
+    let neg = (acc.z & 0x80000000u) != 0u;
+    var m0 = acc.x;
+    var m1 = acc.y;
+    var m2 = acc.z;
+    if (neg) {
+        m0 = ~m0 + 1u;
+        let c0 = select(0u, 1u, m0 == 0u);
+        m1 = ~m1 + c0;
+        let c1 = select(0u, 1u, c0 == 1u && m1 == 0u);
+        m2 = ~m2 + c1;
+    }
+    let msb = fx_msb(m0, m1, m2);
+    if (msb < 0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let hi_mag = fx_extract_f32_top24(m0, m1, m2, msb);
+    let shift = msb - 23;
+    var lo_mag = 0.0;
+    if (shift > 0) {
+        var r0 = m0;
+        var r1 = m1;
+        var r2 = m2;
+        if (shift < 32) {
+            r0 = m0 & ((1u << u32(shift)) - 1u);
+            r1 = 0u;
+            r2 = 0u;
+        } else if (shift < 64) {
+            r1 = m1 & ((1u << u32(shift - 32)) - 1u);
+            r2 = 0u;
+        } else {
+            r2 = m2 & ((1u << u32(shift - 64)) - 1u);
+        }
+        let msb2 = fx_msb(r0, r1, r2);
+        if (msb2 >= 0) {
+            lo_mag = fx_extract_f32_top24(r0, r1, r2, msb2);
+        }
+    }
+    let sgn = select(1.0, -1.0, neg);
+    return vec2<f32>(sgn * hi_mag, sgn * lo_mag);
+}
 
 fn hermite_idx(t: u32, u: u32, v: u32) -> u32 {
     let ord = t + u + v;
@@ -41,29 +235,119 @@ fn hermite_idx(t: u32, u: u32, v: u32) -> u32 {
     return base + (rem * (rem + 1u)) / 2u + v;
 }
 
-fn erfc_large(x: f32) -> f32 {
-    var cf = x;
-    for (var k = 12; k >= 1; k = k - 1) {
-        cf = x + (0.5 * f32(k)) / cf;
-    }
-    return exp(-x * x) / (SQRT_PI * cf);
+fn aabb_min_dist(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
+    let dx = max(max(lo.x - c.x, c.x - hi.x), 0.0);
+    let dy = max(max(lo.y - c.y, c.y - hi.y), 0.0);
+    let dz = max(max(lo.z - c.z, c.z - hi.z), 0.0);
+    return sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-fn boys_f0(t: f32) -> f32 {
-    if (t < 1e-5) {
-        return 1.0 - t / 3.0 + t * t * 0.1;
+fn node_is_far_rfar(center_rfar: vec4<f32>, brick_lo: vec3<f32>, brick_hi: vec3<f32>) -> bool {
+    let r_far = center_rfar.w;
+    if (r_far >= FAR_FINITE_LIMIT) {
+        return false;
     }
-    if (t >= 26.0) {
-        return 0.5 * sqrt(PI / t);
+    return aabb_min_dist(center_rfar.xyz, brick_lo, brick_hi) >= r_far;
+}
+
+// --- BEGIN ESP_POINTS_HELPER ---
+fn compute_canonical_point_brick(
+    gid_x: u32,
+    n_items: u32,
+    out_lo: ptr<function, vec3<f32>>,
+    out_hi: ptr<function, vec3<f32>>,
+) {
+    let base = gid_x & ~63u;
+    let end = min(base + 64u, n_items);
+    if (end > base) {
+        var lo = vec3<f32>(INF_POS);
+        var hi = vec3<f32>(-INF_POS);
+        for (var i = base; i < end; i = i + 1u) {
+            let p = points[i].xyz;
+            lo = min(lo, p);
+            hi = max(hi, p);
+        }
+        *out_lo = lo - vec3<f32>(1e-5);
+        *out_hi = hi + vec3<f32>(1e-5);
+    } else {
+        *out_lo = vec3<f32>(0.0);
+        *out_hi = vec3<f32>(0.0);
+    }
+}
+// --- END ESP_POINTS_HELPER ---
+
+// --- BEGIN ESP_GRID_HELPER ---
+fn compute_canonical_grid_brick(
+    gid: vec3<u32>,
+    out_lo: ptr<function, vec3<f32>>,
+    out_hi: ptr<function, vec3<f32>>,
+) {
+    let slab_nx = u_esp.dims.x;
+    let ny = u_esp.dims.y;
+    let nz = u_esp.dims.z;
+    let bx0 = gid.x & ~3u;
+    let by0 = gid.y & ~3u;
+    let bz0 = gid.z & ~3u;
+    let bx1 = min(bx0 + 4u, slab_nx);
+    let by1 = min(by0 + 4u, ny);
+    let bz1 = min(bz0 + 4u, nz);
+    if (bx0 < bx1 && by0 < by1 && bz0 < bz1) {
+        let x_lo = u_esp.origin_slab.w + f32(bx0);
+        let x_hi = u_esp.origin_slab.w + f32(bx1 - 1u);
+        let y_lo = f32(by0);
+        let y_hi = f32(by1 - 1u);
+        let z_lo = f32(bz0);
+        let z_hi = f32(bz1 - 1u);
+        let orig = u_esp.origin_slab.xyz;
+        let ax0 = u_esp.ax0.xyz;
+        let ax1 = u_esp.ax1.xyz;
+        let ax2 = u_esp.ax2.xyz;
+        let x0v = x_lo * ax0;
+        let x1v = x_hi * ax0;
+        let y0v = y_lo * ax1;
+        let y1v = y_hi * ax1;
+        let z0v = z_lo * ax2;
+        let z1v = z_hi * ax2;
+        let lo = orig + min(x0v, x1v) + min(y0v, y1v) + min(z0v, z1v);
+        let hi = orig + max(x0v, x1v) + max(y0v, y1v) + max(z0v, z1v);
+        *out_lo = lo - vec3<f32>(1e-5);
+        *out_hi = hi + vec3<f32>(1e-5);
+    } else {
+        *out_lo = vec3<f32>(0.0);
+        *out_hi = vec3<f32>(0.0);
+    }
+}
+// --- END ESP_GRID_HELPER ---
+
+// --- BEGIN ESP_BOYS_COMMON ---
+fn erfc_large(x: f32) -> f32 {
+    var cf = x;
+    for (var k = 16; k >= 1; k = k - 1) {
+        cf = x + (0.5 * f32(k)) / cf;
+    }
+    return exp(-x * x) / (sqrt(PI) * cf);
+}
+
+fn boys_f0(t: f32, asymp_f0: f32) -> f32 {
+    if (t < 1e-4) {
+        let t2 = t * t;
+        return 1.0 - t / 3.0 + t2 * 0.1 - (t2 * t) / 42.0;
+    }
+    if (t >= 30.0) {
+        return asymp_f0;
     }
     if (t < 14.0) {
         var sum = 1.0;
+        var comp = 0.0;
         var term = 1.0;
         let two_t = 2.0 * t;
-        for (var k = 1u; k < 44u; k = k + 1u) {
+        for (var k = 1u; k < 112u; k = k + 1u) {
             term = term * (two_t / f32(2u * k + 1u));
-            sum = sum + term;
-            if (term < 1e-7 * sum) {
+            let y = term - comp;
+            let s = sum + y;
+            comp = (s - sum) - y;
+            sum = s;
+            if (term < 1e-8 * sum) {
                 break;
             }
         }
@@ -72,16 +356,406 @@ fn boys_f0(t: f32) -> f32 {
     let sq = sqrt(t);
     return 0.5 * sqrt(PI / t) * (1.0 - erfc_large(sq));
 }
+// --- END ESP_BOYS_COMMON ---
 
-fn boys_vec(m_max: u32, t: f32, out_f: ptr<function, array<f32, 9>>) {
-    if (t < 1e-5) {
+// --- BEGIN ESP_MULTIPOLE_SECTION ---
+fn mp_seed(n: u32) -> f32 {
+    switch (n) {
+        case 0u: { return 1.0; }
+        case 1u: { return -1.0; }
+        case 2u: { return 3.0; }
+        case 3u: { return -15.0; }
+        case 4u: { return 105.0; }
+        case 5u: { return -945.0; }
+        default: { return 10395.0; }
+    }
+}
+
+fn eval_multipole_node_high(
+    off: u32,
+    max_ord: u32,
+    u: vec3<f32>,
+    inv_r: f32,
+    acc: ptr<function, vec4<u32>>,
+) {
+    let m_ord = clamp(max_ord, 3u, 6u);
+    var buf: array<f32, 84>;
+    buf[0] = mp_seed(m_ord);
+
+    for (var n_rev = 0u; n_rev < m_ord; n_rev = n_rev + 1u) {
+        let n = m_ord - 1u - n_rev;
+        let ord_lim = m_ord - n;
+        for (var ord_rev = 0u; ord_rev < ord_lim; ord_rev = ord_rev + 1u) {
+            let ord = ord_lim - ord_rev;
+            for (var t_rev = 0u; t_rev <= ord; t_rev = t_rev + 1u) {
+                let ti = ord - t_rev;
+                let rem = ord - ti;
+                for (var u_rev = 0u; u_rev <= rem; u_rev = u_rev + 1u) {
+                    let ui = rem - u_rev;
+                    let vi = rem - ui;
+                    var val = 0.0;
+                    if (ti > 0u) {
+                        val = u.x * buf[hermite_idx(ti - 1u, ui, vi)];
+                        if (ti > 1u) {
+                            val = val + f32(ti - 1u) * buf[hermite_idx(ti - 2u, ui, vi)];
+                        }
+                    } else if (ui > 0u) {
+                        val = u.y * buf[hermite_idx(0u, ui - 1u, vi)];
+                        if (ui > 1u) {
+                            val = val + f32(ui - 1u) * buf[hermite_idx(0u, ui - 2u, vi)];
+                        }
+                    } else {
+                        val = u.z * buf[hermite_idx(0u, 0u, vi - 1u)];
+                        if (vi > 1u) {
+                            val = val + f32(vi - 1u) * buf[hermite_idx(0u, 0u, vi - 2u)];
+                        }
+                    }
+                    buf[hermite_idx(ti, ui, vi)] = val;
+                }
+            }
+        }
+        buf[0] = mp_seed(n);
+    }
+
+    var local_acc = *acc;
+    var inv_r_pow = inv_r;
+    for (var ord = 0u; ord <= m_ord; ord = ord + 1u) {
+        let lo = (ord * (ord + 1u) * (ord + 2u)) / 6u;
+        let hi = ((ord + 1u) * (ord + 2u) * (ord + 3u)) / 6u;
+        var ord_sum = 0.0;
+        for (var idx = lo; idx < hi; idx = idx + 1u) {
+            let m = moments[off + idx];
+            if (m != 0.0) {
+                ord_sum = ord_sum + m * buf[idx];
+            }
+        }
+        local_acc = fx_add_f32(local_acc, ord_sum * inv_r_pow);
+        inv_r_pow = inv_r_pow * inv_r;
+    }
+    *acc = local_acc;
+}
+
+fn eval_multipole_node(
+    center: vec3<f32>,
+    max_ord: u32,
+    off: u32,
+    c: vec3<f32>,
+    acc: ptr<function, vec4<u32>>,
+) {
+    let d = center - c;
+    let r = sqrt(dot(d, d));
+    if (r <= 1e-6 || max_ord > 6u) {
+        return;
+    }
+    let inv_r = 1.0 / r;
+    if (max_ord == 0u) {
+        *acc = fx_add_f32(*acc, moments[off] * inv_r);
+        return;
+    }
+    let u = d * inv_r;
+    if (max_ord >= 3u) {
+        eval_multipole_node_high(off, max_ord, u, inv_r, acc);
+        return;
+    }
+    let inv_r2 = inv_r * inv_r;
+    var local_acc = fx_add_f32(*acc, moments[off] * inv_r);
+    let s1 = -(moments[off + 1u] * u.x + moments[off + 2u] * u.y + moments[off + 3u] * u.z);
+    local_acc = fx_add_f32(local_acc, s1 * inv_r2);
+    if (max_ord == 2u) {
+        let s2 = moments[off + 4u] * (3.0 * u.x * u.x - 1.0)
+            + moments[off + 5u] * (3.0 * u.x * u.y)
+            + moments[off + 6u] * (3.0 * u.x * u.z)
+            + moments[off + 7u] * (3.0 * u.y * u.y - 1.0)
+            + moments[off + 8u] * (3.0 * u.y * u.z)
+            + moments[off + 9u] * (3.0 * u.z * u.z - 1.0);
+        local_acc = fx_add_f32(local_acc, s2 * (inv_r2 * inv_r));
+    }
+    *acc = local_acc;
+}
+
+fn eval_multipole_acc(c: vec3<f32>, brick_lo: vec3<f32>, brick_hi: vec3<f32>) -> vec2<f32> {
+    let n_nodes = u_esp.flags.y;
+    var acc = fx_zero();
+    for (var ni = 0u; ni < n_nodes; ni = ni + 1u) {
+        let center_rfar = nodes[ni].center_rfar;
+        if (node_is_far_rfar(center_rfar, brick_lo, brick_hi)) {
+            let max_ord = nodes[ni].max_ord;
+            if (max_ord <= 6u) {
+                let off = nodes[ni].moment_offset;
+                eval_multipole_node(center_rfar.xyz, max_ord, off, c, &acc);
+            }
+        } else {
+            let q_nuc = nodes[ni].nuc_charge;
+            if (q_nuc != 0.0) {
+                let dc = c - center_rfar.xyz;
+                let r = sqrt(dot(dc, dc));
+                if (r > 1e-6) {
+                    acc = fx_add_f32(acc, q_nuc / r);
+                }
+            }
+        }
+    }
+    return fx_to_df32(acc);
+}
+
+// --- BEGIN ESP_MP_POINTS_EP ---
+@compute @workgroup_size(WG_POINTS, 1, 1)
+fn cs_esp_multipole_points(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let n_items = u_esp.counts.x;
+    if (idx >= n_items) {
+        return;
+    }
+    var brick_lo = vec3<f32>(0.0);
+    var brick_hi = vec3<f32>(0.0);
+    compute_canonical_point_brick(idx, n_items, &brick_lo, &brick_hi);
+    let c = points[idx].xyz;
+    out_esp[idx] = eval_multipole_acc(c, brick_lo, brick_hi);
+}
+// --- END ESP_MP_POINTS_EP ---
+
+// --- BEGIN ESP_MP_GRID_EP ---
+@compute @workgroup_size(4, 4, WG_GRID_Z)
+fn cs_esp_multipole_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let slab_nx = u_esp.dims.x;
+    let ny = u_esp.dims.y;
+    let nz = u_esp.dims.z;
+    if (gid.x >= slab_nx || gid.y >= ny || gid.z >= nz) {
+        return;
+    }
+    var brick_lo = vec3<f32>(0.0);
+    var brick_hi = vec3<f32>(0.0);
+    compute_canonical_grid_brick(gid, &brick_lo, &brick_hi);
+    let c = u_esp.origin_slab.xyz
+        + (u_esp.origin_slab.w + f32(gid.x)) * u_esp.ax0.xyz
+        + f32(gid.y) * u_esp.ax1.xyz
+        + f32(gid.z) * u_esp.ax2.xyz;
+    let idx = (gid.x * ny + gid.y) * nz + gid.z;
+    out_esp[idx] = eval_multipole_acc(c, brick_lo, brick_hi);
+}
+// --- END ESP_MP_GRID_EP ---
+// --- END ESP_MULTIPOLE_SECTION ---
+
+// --- BEGIN ESP_TIER0_SECTION ---
+fn boys_f012(t: f32) -> vec3<f32> {
+    if (t < 1e-4) {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let f0 = 1.0 - t / 3.0 + t2 * 0.1 - t3 / 42.0;
+        let f1 = (1.0 / 3.0) - t * 0.2 + t2 / 14.0 - t3 / 54.0;
+        let f2 = 0.2 - t / 7.0 + t2 / 18.0 - t3 / 66.0;
+        return vec3<f32>(f0, f1, f2);
+    }
+    let exp_mt = exp(-t);
+    let two_t = 2.0 * t;
+    if (t < 18.0) {
+        var sum = 0.2;
+        var comp = 0.0;
+        var term = 0.2;
+        for (var k = 1u; k < 112u; k = k + 1u) {
+            term = term * (two_t / f32(2u * (2u + k) + 1u));
+            let y = term - comp;
+            let s = sum + y;
+            comp = (s - sum) - y;
+            sum = s;
+            if (term < 1e-8 * sum) {
+                break;
+            }
+        }
+        let f2 = exp_mt * sum;
+        let f1 = (two_t * f2 + exp_mt) / 3.0;
+        let f0 = two_t * f1 + exp_mt;
+        return vec3<f32>(f0, f1, f2);
+    }
+    let sq = sqrt(t);
+    let f0 = 0.5 * sqrt(PI / t) * (1.0 - erfc_large(sq));
+    let inv2t = 0.5 / t;
+    let f1 = (f0 - exp_mt) * inv2t;
+    let f2 = (3.0 * f1 - exp_mt) * inv2t;
+    return vec3<f32>(f0, f1, f2);
+}
+
+// Register-only Tier-0 evaluator (l_sum <= 2): zero dynamically indexed private arrays.
+fn eval_pair_tier0(p_gamma: vec4<f32>, info: vec4<u32>, c: vec3<f32>) -> f32 {
+    let d = p_gamma.xyz - c;
+    let gamma = p_gamma.w;
+    let r2 = dot(d, d);
+    let r = sqrt(r2);
+    let inv_r = select(0.0, 1.0 / r, r > 1e-6);
+    let t_arg = gamma * r2;
+    let l = min(info.z, 2u);
+    let asymp_f0 = bitcast<f32>(info.w) * inv_r;
+
+    if (l == 0u) {
+        return terms[info.x].weight * boys_f0(t_arg, asymp_f0);
+    }
+
+    var ds = vec3<f32>(0.0);
+    var s0 = 0.0;
+    var s1 = 0.0;
+    var s2 = 0.0;
+    var p1 = 1.0;
+    var p2 = 1.0;
+    if (t_arg >= 42.0) {
+        let inv_s2t = inv_r / sqrt(2.0 * gamma);
+        ds = d * inv_r;
+        s0 = asymp_f0;
+        s1 = -asymp_f0;
+        s2 = 3.0 * asymp_f0;
+        p1 = inv_s2t;
+        p2 = inv_s2t * inv_s2t;
+    } else {
+        let s2g = sqrt(2.0 * gamma);
+        ds = d * s2g;
+        let fv = boys_f012(t_arg);
+        s0 = fv.x;
+        s1 = -fv.y;
+        s2 = fv.z;
+    }
+
+    var r0 = s0;
+    var r1 = 0.0;
+    var r2v = 0.0;
+    var r3 = 0.0;
+    var r4 = 0.0;
+    var r5 = 0.0;
+    var r6 = 0.0;
+    var r7 = 0.0;
+    var r8 = 0.0;
+    var r9 = 0.0;
+    if (l == 1u) {
+        r1 = ds.x * s1 * p1;
+        r2v = ds.y * s1 * p1;
+        r3 = ds.z * s1 * p1;
+    } else {
+        let b0 = s1;
+        let b1 = ds.x * s2;
+        let b2 = ds.y * s2;
+        let b3 = ds.z * s2;
+        r1 = ds.x * b0 * p1;
+        r2v = ds.y * b0 * p1;
+        r3 = ds.z * b0 * p1;
+        r4 = (ds.x * b1 + b0) * p2;
+        r5 = (ds.x * b2) * p2;
+        r6 = (ds.x * b3) * p2;
+        r7 = (ds.y * b2 + b0) * p2;
+        r8 = (ds.y * b3) * p2;
+        r9 = (ds.z * b3 + b0) * p2;
+    }
+
+    let t0 = info.x;
+    let tc = info.y;
+    var contrib = 0.0;
+    var comp = 0.0;
+    for (var k = 0u; k < tc; k = k + 1u) {
+        let hi = terms[t0 + k].index_ord & 0xFFFFu;
+        let w = terms[t0 + k].weight;
+        var rv = 0.0;
+        switch (hi) {
+            case 0u: { rv = r0; }
+            case 1u: { rv = r1; }
+            case 2u: { rv = r2v; }
+            case 3u: { rv = r3; }
+            case 4u: { rv = r4; }
+            case 5u: { rv = r5; }
+            case 6u: { rv = r6; }
+            case 7u: { rv = r7; }
+            case 8u: { rv = r8; }
+            case 9u: { rv = r9; }
+            default: { rv = 0.0; }
+        }
+        let y = w * rv - comp;
+        let s = contrib + y;
+        comp = (s - contrib) - y;
+        contrib = s;
+    }
+    return contrib;
+}
+
+fn eval_tier0_acc(c: vec3<f32>, brick_lo: vec3<f32>, brick_hi: vec3<f32>) -> vec2<f32> {
+    let node_begin = u_esp.counts.y;
+    let pair_begin = u_esp.counts.z;
+    let pair_end = u_esp.counts.w;
+    let node_end = u_esp.flags.y;
+    let tier = u_esp.flags.z;
+    let flat_mode = (u_esp.flags.x & 4u) != 0u;
+
+    var acc = fx_zero();
+    if (flat_mode) {
+        for (var pi = pair_begin; pi < pair_end; pi = pi + 1u) {
+            let pg = pairs[pi].p_gamma;
+            let inf = pairs[pi].info;
+            acc = fx_add_f32(acc, -eval_pair_tier0(pg, inf, c));
+        }
+    } else {
+        for (var ni = node_begin; ni < node_end; ni = ni + 1u) {
+            let tr = node_tier_ranges[ni * 4u + tier];
+            if (tr.x < tr.y && tr.x < pair_end && tr.y > pair_begin) {
+                if (!node_is_far_rfar(nodes[ni].center_rfar, brick_lo, brick_hi)) {
+                    let lo = max(tr.x, pair_begin) - pair_begin;
+                    let hi = min(tr.y, pair_end) - pair_begin;
+                    for (var pi = lo; pi < hi; pi = pi + 1u) {
+                        let pg = pairs[pi].p_gamma;
+                        let inf = pairs[pi].info;
+                        acc = fx_add_f32(acc, -eval_pair_tier0(pg, inf, c));
+                    }
+                }
+            }
+        }
+    }
+    return fx_to_df32(acc);
+}
+
+// --- BEGIN ESP_T0_POINTS_EP ---
+@compute @workgroup_size(WG_POINTS, 1, 1)
+fn cs_esp_tier0_points(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let n_items = u_esp.counts.x;
+    if (idx >= n_items) {
+        return;
+    }
+    var brick_lo = vec3<f32>(0.0);
+    var brick_hi = vec3<f32>(0.0);
+    compute_canonical_point_brick(idx, n_items, &brick_lo, &brick_hi);
+    let c = points[idx].xyz;
+    out_esp[idx] = eval_tier0_acc(c, brick_lo, brick_hi);
+}
+// --- END ESP_T0_POINTS_EP ---
+
+// --- BEGIN ESP_T0_GRID_EP ---
+@compute @workgroup_size(4, 4, WG_GRID_Z)
+fn cs_esp_tier0_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let slab_nx = u_esp.dims.x;
+    let ny = u_esp.dims.y;
+    let nz = u_esp.dims.z;
+    if (gid.x >= slab_nx || gid.y >= ny || gid.z >= nz) {
+        return;
+    }
+    var brick_lo = vec3<f32>(0.0);
+    var brick_hi = vec3<f32>(0.0);
+    compute_canonical_grid_brick(gid, &brick_lo, &brick_hi);
+    let c = u_esp.origin_slab.xyz
+        + (u_esp.origin_slab.w + f32(gid.x)) * u_esp.ax0.xyz
+        + f32(gid.y) * u_esp.ax1.xyz
+        + f32(gid.z) * u_esp.ax2.xyz;
+    let idx = (gid.x * ny + gid.y) * nz + gid.z;
+    out_esp[idx] = eval_tier0_acc(c, brick_lo, brick_hi);
+}
+// --- END ESP_T0_GRID_EP ---
+// --- END ESP_TIER0_SECTION ---
+
+// --- BEGIN ESP_TIER_HIGH_SECTION ---
+fn boys_vec(m_max: u32, t: f32, out_f: ptr<function, array<f32, MAX_L_PLUS_1>>) {
+    if (t < 1e-4) {
+        let t2 = t * t;
+        let t3 = t2 * t;
         for (var m = 0u; m <= m_max; m = m + 1u) {
             let d = f32(2u * m + 1u);
-            (*out_f)[m] = 1.0 / d - t / (d + 2.0);
+            (*out_f)[m] = 1.0 / d - t / (d + 2.0) + (0.5 * t2) / (d + 4.0) - (t3 / 6.0) / (d + 6.0);
         }
         return;
     }
-    if (t >= 26.0) {
+    if (t >= 42.0) {
         (*out_f)[0] = 0.5 * sqrt(PI / t);
         let inv2t = 0.5 / t;
         for (var m = 0u; m < m_max; m = m + 1u) {
@@ -90,14 +764,18 @@ fn boys_vec(m_max: u32, t: f32, out_f: ptr<function, array<f32, 9>>) {
         return;
     }
     let exp_mt = exp(-t);
-    if (t < 14.0) {
+    let two_t = 2.0 * t;
+    if (t < 18.0) {
         var sum = 1.0 / f32(2u * m_max + 1u);
+        var comp = 0.0;
         var term = sum;
-        let two_t = 2.0 * t;
-        for (var k = 1u; k < 56u; k = k + 1u) {
+        for (var k = 1u; k < 112u; k = k + 1u) {
             term = term * (two_t / f32(2u * (m_max + k) + 1u));
-            sum = sum + term;
-            if (term < 1e-7 * sum) {
+            let y = term - comp;
+            let s = sum + y;
+            comp = (s - sum) - y;
+            sum = s;
+            if (term < 1e-8 * sum) {
                 break;
             }
         }
@@ -115,143 +793,174 @@ fn boys_vec(m_max: u32, t: f32, out_f: ptr<function, array<f32, 9>>) {
     }
 }
 
-@compute @workgroup_size(64, 1, 1)
-fn cs_esp(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= u_esp.counts.x) {
-        return;
+// Compact single-buffer in-place tiered evaluator for Tiers 1-3 (MAX_L = 4/8/12, MAX_R = 35/165/455).
+fn eval_pair_tier(p_gamma: vec4<f32>, info: vec4<u32>, c: vec3<f32>) -> f32 {
+    let d = p_gamma.xyz - c;
+    let gamma = p_gamma.w;
+    let r2 = dot(d, d);
+    let r = sqrt(r2);
+    let inv_r = select(0.0, 1.0 / r, r > 1e-6);
+    let t_arg = gamma * r2;
+    let l = min(info.z, MAX_L);
+    let asymp_f0 = bitcast<f32>(info.w) * inv_r;
+
+    if (l == 0u) {
+        return terms[info.x].weight * boys_f0(t_arg, asymp_f0);
     }
 
-    let c = points[idx].xyz;
-    let n_nuc = u_esp.counts.y;
-    let n_pairs = u_esp.counts.z;
+    var f_buf: array<f32, MAX_L_PLUS_1>;
+    var seeds: array<f32, MAX_L_PLUS_1>;
+    var pow_scale: array<f32, MAX_L_PLUS_1>;
+    var r_buf: array<f32, MAX_R>;
 
-    var v_nuc = 0.0;
-    for (var i = 0u; i < n_nuc; i = i + 1u) {
-        let nq = nuclei[i].pos_q;
-        if (nq.w == 0.0) {
-            continue;
+    var ds = vec3<f32>(0.0);
+    pow_scale[0] = 1.0;
+
+    if (t_arg >= 42.0) {
+        ds = d * inv_r;
+        seeds[0] = asymp_f0;
+        for (var n = 1u; n <= l; n = n + 1u) {
+            seeds[n] = -f32(2u * n - 1u) * seeds[n - 1u];
         }
-        let d = length(c - nq.xyz);
-        if (d > 1e-6) {
-            v_nuc = v_nuc + nq.w / d;
+        let inv_s2t = inv_r / sqrt(2.0 * gamma);
+        for (var ord = 1u; ord <= l; ord = ord + 1u) {
+            pow_scale[ord] = pow_scale[ord - 1u] * inv_s2t;
+        }
+    } else {
+        let s2g = sqrt(2.0 * gamma);
+        ds = d * s2g;
+        boys_vec(l, t_arg, &f_buf);
+        var sign = 1.0;
+        for (var n = 0u; n <= l; n = n + 1u) {
+            seeds[n] = sign * f_buf[n];
+            sign = -sign;
+        }
+        for (var ord = 1u; ord <= l; ord = ord + 1u) {
+            pow_scale[ord] = 1.0;
         }
     }
 
-    var v_elec = 0.0;
-    var comp = 0.0;
-    var f_buf: array<f32, 9>;
-    var r_a: array<f32, 165>;
-    var r_b: array<f32, 165>;
-
-    for (var pi = 0u; pi < n_pairs; pi = pi + 1u) {
-        let pr = pairs[pi];
-        let d = pr.p_gamma.xyz - c;
-        let gamma = pr.p_gamma.w;
-        let r2 = dot(d, d);
-        let t_arg = gamma * r2;
-        let l = min(pr.info.z, 8u);
-
-        var contrib = 0.0;
-        if (l == 0u) {
-            contrib = terms[pr.info.x].weight * boys_f0(t_arg);
-        } else {
-            boys_vec(l, t_arg, &f_buf);
-            let neg2g = -2.0 * gamma;
-            var pow_n2g: array<f32, 9>;
-            pow_n2g[0] = 1.0;
-            for (var n = 1u; n <= l; n = n + 1u) {
-                pow_n2g[n] = pow_n2g[n - 1u] * neg2g;
-            }
-
-            var prev_is_a = true;
-            r_a[0] = pow_n2g[l] * f_buf[l];
-
-            for (var n_rev = 0u; n_rev < l; n_rev = n_rev + 1u) {
-                let n = l - 1u - n_rev;
-                let max_ord = l - n;
-                if (prev_is_a) {
-                    r_b[0] = pow_n2g[n] * f_buf[n];
-                    for (var ord = 1u; ord <= max_ord; ord = ord + 1u) {
-                        for (var t_rev = 0u; t_rev <= ord; t_rev = t_rev + 1u) {
-                            let ti = ord - t_rev;
-                            let rem = ord - ti;
-                            for (var u_rev = 0u; u_rev <= rem; u_rev = u_rev + 1u) {
-                                let ui = rem - u_rev;
-                                let vi = rem - ui;
-                                var val = 0.0;
-                                if (ti > 0u) {
-                                    val = d.x * r_a[hermite_idx(ti - 1u, ui, vi)];
-                                    if (ti > 1u) {
-                                        val = val + f32(ti - 1u) * r_a[hermite_idx(ti - 2u, ui, vi)];
-                                    }
-                                } else if (ui > 0u) {
-                                    val = d.y * r_a[hermite_idx(0u, ui - 1u, vi)];
-                                    if (ui > 1u) {
-                                        val = val + f32(ui - 1u) * r_a[hermite_idx(0u, ui - 2u, vi)];
-                                    }
-                                } else {
-                                    val = d.z * r_a[hermite_idx(0u, 0u, vi - 1u)];
-                                    if (vi > 1u) {
-                                        val = val + f32(vi - 1u) * r_a[hermite_idx(0u, 0u, vi - 2u)];
-                                    }
-                                }
-                                r_b[hermite_idx(ti, ui, vi)] = val;
-                            }
+    r_buf[0] = seeds[l];
+    for (var n_rev = 0u; n_rev < l; n_rev = n_rev + 1u) {
+        let n = l - 1u - n_rev;
+        let max_ord = l - n;
+        for (var ord_rev = 0u; ord_rev < max_ord; ord_rev = ord_rev + 1u) {
+            let ord = max_ord - ord_rev;
+            for (var t_rev = 0u; t_rev <= ord; t_rev = t_rev + 1u) {
+                let ti = ord - t_rev;
+                let rem = ord - ti;
+                for (var u_rev = 0u; u_rev <= rem; u_rev = u_rev + 1u) {
+                    let ui = rem - u_rev;
+                    let vi = rem - ui;
+                    var val = 0.0;
+                    if (ti > 0u) {
+                        val = ds.x * r_buf[hermite_idx(ti - 1u, ui, vi)];
+                        if (ti > 1u) {
+                            val = val + f32(ti - 1u) * r_buf[hermite_idx(ti - 2u, ui, vi)];
+                        }
+                    } else if (ui > 0u) {
+                        val = ds.y * r_buf[hermite_idx(0u, ui - 1u, vi)];
+                        if (ui > 1u) {
+                            val = val + f32(ui - 1u) * r_buf[hermite_idx(0u, ui - 2u, vi)];
+                        }
+                    } else {
+                        val = ds.z * r_buf[hermite_idx(0u, 0u, vi - 1u)];
+                        if (vi > 1u) {
+                            val = val + f32(vi - 1u) * r_buf[hermite_idx(0u, 0u, vi - 2u)];
                         }
                     }
-                } else {
-                    r_a[0] = pow_n2g[n] * f_buf[n];
-                    for (var ord = 1u; ord <= max_ord; ord = ord + 1u) {
-                        for (var t_rev = 0u; t_rev <= ord; t_rev = t_rev + 1u) {
-                            let ti = ord - t_rev;
-                            let rem = ord - ti;
-                            for (var u_rev = 0u; u_rev <= rem; u_rev = u_rev + 1u) {
-                                let ui = rem - u_rev;
-                                let vi = rem - ui;
-                                var val = 0.0;
-                                if (ti > 0u) {
-                                    val = d.x * r_b[hermite_idx(ti - 1u, ui, vi)];
-                                    if (ti > 1u) {
-                                        val = val + f32(ti - 1u) * r_b[hermite_idx(ti - 2u, ui, vi)];
-                                    }
-                                } else if (ui > 0u) {
-                                    val = d.y * r_b[hermite_idx(0u, ui - 1u, vi)];
-                                    if (ui > 1u) {
-                                        val = val + f32(ui - 1u) * r_b[hermite_idx(0u, ui - 2u, vi)];
-                                    }
-                                } else {
-                                    val = d.z * r_b[hermite_idx(0u, 0u, vi - 1u)];
-                                    if (vi > 1u) {
-                                        val = val + f32(vi - 1u) * r_b[hermite_idx(0u, 0u, vi - 2u)];
-                                    }
-                                }
-                                r_a[hermite_idx(ti, ui, vi)] = val;
-                            }
-                        }
+                    r_buf[hermite_idx(ti, ui, vi)] = val;
+                }
+            }
+        }
+        r_buf[0] = seeds[n];
+    }
+
+    let t0 = info.x;
+    let tc = info.y;
+    var contrib = 0.0;
+    var comp = 0.0;
+    for (var k = 0u; k < tc; k = k + 1u) {
+        let idx_ord = terms[t0 + k].index_ord;
+        let w = terms[t0 + k].weight;
+        let hi = idx_ord & 0xFFFFu;
+        let ord = idx_ord >> 16u;
+        let y = w * (r_buf[hi] * pow_scale[ord]) - comp;
+        let s = contrib + y;
+        comp = (s - contrib) - y;
+        contrib = s;
+    }
+    return contrib;
+}
+
+fn eval_tier_acc(c: vec3<f32>, brick_lo: vec3<f32>, brick_hi: vec3<f32>) -> vec2<f32> {
+    let node_begin = u_esp.counts.y;
+    let pair_begin = u_esp.counts.z;
+    let pair_end = u_esp.counts.w;
+    let node_end = u_esp.flags.y;
+    let tier = u_esp.flags.z;
+    let flat_mode = (u_esp.flags.x & 4u) != 0u;
+
+    var acc = fx_zero();
+    if (flat_mode) {
+        for (var pi = pair_begin; pi < pair_end; pi = pi + 1u) {
+            let pg = pairs[pi].p_gamma;
+            let inf = pairs[pi].info;
+            acc = fx_add_f32(acc, -eval_pair_tier(pg, inf, c));
+        }
+    } else {
+        for (var ni = node_begin; ni < node_end; ni = ni + 1u) {
+            let tr = node_tier_ranges[ni * 4u + tier];
+            if (tr.x < tr.y && tr.x < pair_end && tr.y > pair_begin) {
+                if (!node_is_far_rfar(nodes[ni].center_rfar, brick_lo, brick_hi)) {
+                    let lo = max(tr.x, pair_begin) - pair_begin;
+                    let hi = min(tr.y, pair_end) - pair_begin;
+                    for (var pi = lo; pi < hi; pi = pi + 1u) {
+                        let pg = pairs[pi].p_gamma;
+                        let inf = pairs[pi].info;
+                        acc = fx_add_f32(acc, -eval_pair_tier(pg, inf, c));
                     }
                 }
-                prev_is_a = !prev_is_a;
-            }
-
-            let t0 = pr.info.x;
-            let tc = pr.info.y;
-            for (var k = 0u; k < tc; k = k + 1u) {
-                let tm = terms[t0 + k];
-                let ti = (tm.packed_tuv >> 16u) & 255u;
-                let ui = (tm.packed_tuv >> 8u) & 255u;
-                let vi = tm.packed_tuv & 255u;
-                let hi = hermite_idx(ti, ui, vi);
-                let rv = select(r_b[hi], r_a[hi], prev_is_a);
-                contrib = contrib + tm.weight * rv;
             }
         }
-
-        let y = contrib - comp;
-        let s = v_elec + y;
-        comp = (s - v_elec) - y;
-        v_elec = s;
     }
-
-    out_esp[idx] = v_nuc - v_elec;
+    return fx_to_df32(acc);
 }
+
+// --- BEGIN ESP_TH_POINTS_EP ---
+@compute @workgroup_size(WG_POINTS, 1, 1)
+fn cs_esp_tier_points(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let n_items = u_esp.counts.x;
+    if (idx >= n_items) {
+        return;
+    }
+    var brick_lo = vec3<f32>(0.0);
+    var brick_hi = vec3<f32>(0.0);
+    compute_canonical_point_brick(idx, n_items, &brick_lo, &brick_hi);
+    let c = points[idx].xyz;
+    out_esp[idx] = eval_tier_acc(c, brick_lo, brick_hi);
+}
+// --- END ESP_TH_POINTS_EP ---
+
+// --- BEGIN ESP_TH_GRID_EP ---
+@compute @workgroup_size(4, 4, WG_GRID_Z)
+fn cs_esp_tier_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let slab_nx = u_esp.dims.x;
+    let ny = u_esp.dims.y;
+    let nz = u_esp.dims.z;
+    if (gid.x >= slab_nx || gid.y >= ny || gid.z >= nz) {
+        return;
+    }
+    var brick_lo = vec3<f32>(0.0);
+    var brick_hi = vec3<f32>(0.0);
+    compute_canonical_grid_brick(gid, &brick_lo, &brick_hi);
+    let c = u_esp.origin_slab.xyz
+        + (u_esp.origin_slab.w + f32(gid.x)) * u_esp.ax0.xyz
+        + f32(gid.y) * u_esp.ax1.xyz
+        + f32(gid.z) * u_esp.ax2.xyz;
+    let idx = (gid.x * ny + gid.y) * nz + gid.z;
+    out_esp[idx] = eval_tier_acc(c, brick_lo, brick_hi);
+}
+// --- END ESP_TH_GRID_EP ---
+// --- END ESP_TIER_HIGH_SECTION ---

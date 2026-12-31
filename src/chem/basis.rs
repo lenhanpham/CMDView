@@ -3,6 +3,7 @@
 
 use crate::chem::Atom;
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Spin {
@@ -263,37 +264,154 @@ impl Wavefunction {
     /// Build lower-triangular density matrix `P_ij = sum_k occ_k * C_{ik} * C_{jk}` from occupied orbitals.
     /// If `spin_diff` is true, computes `P_alpha - P_beta` (or direct UNSO spin density).
     pub(crate) fn density_from_orbitals(&self, spin_diff: bool) -> Vec<f64> {
+        self.density_from_orbitals_ctrl(spin_diff, None)
+            .unwrap_or_default()
+    }
+
+    /// Build lower-triangular density matrix `P_ij = sum_k occ_k * C_{ik} * C_{jk}` from occupied orbitals,
+    /// honouring `EvalControl.threads`, progress updates (`0..=1000`), and cancellation.
+    /// Returns `None` if cancelled via `ctrl`.
+    pub(crate) fn density_from_orbitals_ctrl(
+        &self,
+        spin_diff: bool,
+        ctrl: Option<&crate::chem::orbital_eval::EvalControl>,
+    ) -> Option<Vec<f64>> {
+        self.density_from_orbitals_ctrl_range(spin_diff, ctrl, (0, 1000))
+    }
+
+    /// Same as `density_from_orbitals_ctrl`, reporting monotonic progress within `progress_range` (permille).
+    pub(crate) fn density_from_orbitals_ctrl_range(
+        &self,
+        spin_diff: bool,
+        ctrl: Option<&crate::chem::orbital_eval::EvalControl>,
+        progress_range: (u32, u32),
+    ) -> Option<Vec<f64>> {
+        use crate::chem::orbital_eval::EvalControl;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        if ctrl.is_some_and(EvalControl::is_cancelled) {
+            return None;
+        }
         let n = self.nbf;
-        let mut tri = vec![0.0f64; n * (n + 1) / 2];
-        if !spin_diff && self.occ_kind == OrbitalOccupationKind::SpinDensity {
-            return tri;
-        }
-        for mo in &self.orbitals {
-            if mo.occ.abs() < 1e-10 || mo.coefs.len() != n {
-                continue;
+        let total_elems = n * (n + 1) / 2;
+        let mut tri = vec![0.0f64; total_elems];
+        let (p0, p1) = progress_range;
+        let p0 = p0.min(1000);
+        let p1 = p1.max(p0).min(1000);
+
+        if n == 0 || (!spin_diff && self.occ_kind == OrbitalOccupationKind::SpinDensity) {
+            if let Some(c) = ctrl {
+                c.advance_progress(p1);
             }
-            let w = if self.occ_kind == OrbitalOccupationKind::SpinDensity {
-                mo.occ
-            } else if spin_diff {
-                match mo.spin {
-                    Spin::Alpha => mo.occ,
-                    Spin::Beta => -mo.occ,
+            return Some(tri);
+        }
+
+        let active_mos: Vec<(&[f64], f64)> = self
+            .orbitals
+            .iter()
+            .filter(|mo| mo.occ.abs() >= 1e-10 && mo.coefs.len() == n)
+            .map(|mo| {
+                let w = if self.occ_kind == OrbitalOccupationKind::SpinDensity {
+                    mo.occ
+                } else if spin_diff {
+                    match mo.spin {
+                        Spin::Alpha => mo.occ,
+                        Spin::Beta => -mo.occ,
+                    }
+                } else {
+                    mo.occ
+                };
+                (mo.coefs.as_slice(), w)
+            })
+            .collect();
+
+        if active_mos.is_empty() {
+            if let Some(c) = ctrl {
+                c.advance_progress(p1);
+            }
+            return Some(tri);
+        }
+
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let requested = ctrl.map_or(0, |c| c.threads);
+        let n_threads = crate::chem::orbital_eval::resolve_threads(requested, avail).min(n.max(1));
+
+        // Partition rows into disjoint lower-triangle blocks with balanced element counts.
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_threads);
+        let mut r0 = 0usize;
+        for t in 0..n_threads {
+            if r0 >= n {
+                break;
+            }
+            if t + 1 == n_threads {
+                ranges.push((r0, n));
+                break;
+            }
+            let target = ((t + 1) as u128 * total_elems as u128 / n_threads as u128) as usize;
+            let mut r1 = r0 + 1;
+            while r1 < n && (r1 * (r1 + 1) / 2) < target {
+                r1 += 1;
+            }
+            let max_r1 = n.saturating_sub(n_threads - 1 - t).max(r0 + 1);
+            r1 = r1.min(max_r1);
+            ranges.push((r0, r1));
+            r0 = r1;
+        }
+
+        let done_elems = AtomicU64::new(0);
+        let span = p1.saturating_sub(p0) as u64;
+        let eval_block = |block: &mut [f64], start_off: usize, row_start: usize, row_end: usize| {
+            for i in row_start..row_end {
+                if ctrl.is_some_and(EvalControl::is_cancelled) {
+                    return;
                 }
-            } else {
-                mo.occ
-            };
-            for i in 0..n {
-                let ci = mo.coefs[i] * w;
-                if ci.abs() < 1e-14 {
-                    continue;
+                let row_len = i + 1;
+                let local_row = i * row_len / 2 - start_off;
+                let row_slice = &mut block[local_row..local_row + row_len];
+                // Sum orbitals in the exact same order as serial execution for bit-for-bit parity.
+                for &(coefs, w) in &active_mos {
+                    let ci = coefs[i] * w;
+                    if ci.abs() < 1e-14 {
+                        continue;
+                    }
+                    for j in 0..row_len {
+                        row_slice[j] += ci * coefs[j];
+                    }
                 }
-                let row = i * (i + 1) / 2;
-                for j in 0..=i {
-                    tri[row + j] += ci * mo.coefs[j];
+                if let Some(c) = ctrl {
+                    let done = done_elems.fetch_add(row_len as u64, Ordering::Relaxed) + row_len as u64;
+                    let pm = p0 + ((done * span) / total_elems as u64).min(span) as u32;
+                    c.advance_progress(pm);
                 }
             }
+        };
+
+        if ranges.len() == 1 {
+            eval_block(&mut tri, 0, ranges[0].0, ranges[0].1);
+        } else {
+            let mut rest = tri.as_mut_slice();
+            let mut block_start = 0usize;
+            std::thread::scope(|s| {
+                for (row_start, row_end) in ranges {
+                    let block_end = row_end * (row_end + 1) / 2;
+                    let (block, tail) = rest.split_at_mut(block_end - block_start);
+                    rest = tail;
+                    let start_off = block_start;
+                    block_start = block_end;
+                    s.spawn(move || eval_block(block, start_off, row_start, row_end));
+                }
+            });
         }
-        tri
+
+        if ctrl.is_some_and(EvalControl::is_cancelled) {
+            return None;
+        }
+        if let Some(c) = ctrl {
+            c.advance_progress(p1);
+        }
+        Some(tri)
     }
 
     /// Whether spin density is meaningful (UNSO spin orbitals, unrestricted, or explicit spin density matrix).
@@ -375,6 +493,71 @@ fn compute_shell_cutoff_r2(exps: &[f64], norm_coefs: &[f64], l: u8) -> f64 {
         }
     }
     max_r2.min(2500.0)
+}
+
+const CART_G_MOLDEN: [[u8; 3]; 15] = [
+    [4, 0, 0],
+    [0, 4, 0],
+    [0, 0, 4],
+    [3, 1, 0],
+    [3, 0, 1],
+    [1, 3, 0],
+    [0, 3, 1],
+    [1, 0, 3],
+    [0, 1, 3],
+    [2, 2, 0],
+    [2, 0, 2],
+    [0, 2, 2],
+    [2, 1, 1],
+    [1, 2, 1],
+    [1, 1, 2],
+];
+
+/// Cartesian monomial exponents `[lx, ly, lz]` for `l <= 6` in ascending `(lx, ly)` order
+/// (`Fchk` ordering for `l >= 4`; reversed for `Molden*` when `l = 5, 6`).
+pub(crate) fn cart_monomials(l: usize) -> &'static [[u8; 3]] {
+    static TABLES: [OnceLock<Vec<[u8; 3]>>; 7] = [const { OnceLock::new() }; 7];
+    assert!(l <= 6, "cart_monomials supports l <= 6, got {l}");
+    TABLES[l].get_or_init(|| {
+        let mut out = Vec::with_capacity((l + 1) * (l + 2) / 2);
+        let lu = l as u8;
+        for lx in 0..=lu {
+            for ly in 0..=(lu - lx) {
+                let lz = lu - lx - ly;
+                out.push([lx, ly, lz]);
+            }
+        }
+        out
+    })
+}
+
+/// Cached relative normalization factors aligned with `cart_monomials(l)` for `l <= 6`.
+fn cart_rel_norms(l: usize) -> &'static [f64] {
+    static TABLES: [OnceLock<Vec<f64>>; 7] = [const { OnceLock::new() }; 7];
+    assert!(l <= 6, "cart_rel_norms supports l <= 6, got {l}");
+    TABLES[l].get_or_init(|| {
+        let lu = l as u8;
+        cart_monomials(l)
+            .iter()
+            .map(|&[lx, ly, lz]| cart_rel_norm(lu, lx, ly, lz))
+            .collect()
+    })
+}
+
+/// Cached relative normalization factors aligned with `CART_G_MOLDEN`.
+fn cart_g_molden_norms() -> &'static [f64] {
+    static TABLE: OnceLock<[f64; 15]> = OnceLock::new();
+    TABLE.get_or_init(|| CART_G_MOLDEN.map(|[lx, ly, lz]| cart_rel_norm(4, lx, ly, lz)))
+}
+
+/// Stack-allocated power table `[1, v, v^2, ..., v^l]` (padded to length 7 for `l <= 6`).
+#[inline]
+fn axis_powers(v: f64, l: usize) -> [f64; 7] {
+    let mut p = [1.0f64; 7];
+    for i in 1..=l {
+        p[i] = p[i - 1] * v;
+    }
+    p
 }
 
 /// Cartesian component normalization ratio `sqrt((2L-1)!! / ((2lx-1)!! (2ly-1)!! (2lz-1)!!))`.
@@ -538,44 +721,14 @@ pub(crate) fn shell_cart_terms(l: u8, pure: bool, conv: ShellConvention) -> Vec<
         }
         (4, false) => {
             let comps = match conv {
-                ShellConvention::Fchk => [
-                    (0, 0, 4),
-                    (0, 1, 3),
-                    (0, 2, 2),
-                    (0, 3, 1),
-                    (0, 4, 0),
-                    (1, 0, 3),
-                    (1, 1, 2),
-                    (1, 2, 1),
-                    (1, 3, 0),
-                    (2, 0, 2),
-                    (2, 1, 1),
-                    (2, 2, 0),
-                    (3, 0, 1),
-                    (3, 1, 0),
-                    (4, 0, 0),
-                ],
-                ShellConvention::MoldenStandard | ShellConvention::MoldenFlipFg => [
-                    (4, 0, 0),
-                    (0, 4, 0),
-                    (0, 0, 4),
-                    (3, 1, 0),
-                    (3, 0, 1),
-                    (1, 3, 0),
-                    (0, 3, 1),
-                    (1, 0, 3),
-                    (0, 1, 3),
-                    (2, 2, 0),
-                    (2, 0, 2),
-                    (0, 2, 2),
-                    (2, 1, 1),
-                    (1, 2, 1),
-                    (1, 1, 2),
-                ],
+                ShellConvention::Fchk => cart_monomials(4),
+                ShellConvention::MoldenStandard | ShellConvention::MoldenFlipFg => {
+                    &CART_G_MOLDEN[..]
+                }
             };
             comps
                 .iter()
-                .map(|&(lx, ly, lz)| vec![t(lx, ly, lz, cart_rel_norm(4, lx, ly, lz))])
+                .map(|&[lx, ly, lz]| vec![t(lx, ly, lz, cart_rel_norm(4, lx, ly, lz))])
                 .collect()
         }
         (5, true) => {
@@ -798,7 +951,7 @@ pub(crate) fn shell_cart_terms(l: u8, pure: bool, conv: ShellConvention) -> Vec<
 /// Fast direct angular evaluation multiplied by radial value `rad`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_angular(
+pub(crate) fn eval_angular(
     l: u8,
     pure: bool,
     conv: ShellConvention,
@@ -984,18 +1137,42 @@ fn eval_angular(
             out[11] = C6P * (x6 - 15.0 * x4 * yy + 15.0 * xx * y4 - y6) * rad;
             out[12] = C6M * x * y * (3.0 * x4 - 10.0 * xx * yy + 3.0 * y4) * rad;
         }
-        _ => {
-            let terms = shell_cart_terms(l, pure, conv);
-            for (idx, list) in terms.iter().enumerate() {
-                let mut v = 0.0;
-                for term in list {
-                    v += term.coeff
-                        * x.powi(term.lx as i32)
-                        * y.powi(term.ly as i32)
-                        * z.powi(term.lz as i32);
+        (4, false) => {
+            let px = axis_powers(x, 4);
+            let py = axis_powers(y, 4);
+            let pz = axis_powers(z, 4);
+            let (monos, norms) = match conv {
+                ShellConvention::Fchk => (cart_monomials(4), cart_rel_norms(4)),
+                ShellConvention::MoldenStandard | ShellConvention::MoldenFlipFg => {
+                    (&CART_G_MOLDEN[..], cart_g_molden_norms())
                 }
-                out[idx] = v * rad;
+            };
+            for (idx, (&[lx, ly, lz], &norm)) in monos.iter().zip(norms).enumerate() {
+                out[idx] = norm * px[lx as usize] * py[ly as usize] * pz[lz as usize] * rad;
             }
+        }
+        (5 | 6, false) => {
+            let lu = l as usize;
+            let px = axis_powers(x, lu);
+            let py = axis_powers(y, lu);
+            let pz = axis_powers(z, lu);
+            let monos = cart_monomials(lu);
+            let norms = cart_rel_norms(lu);
+            match conv {
+                ShellConvention::Fchk => {
+                    for (idx, (&[lx, ly, lz], &norm)) in monos.iter().zip(norms).enumerate() {
+                        out[idx] = norm * px[lx as usize] * py[ly as usize] * pz[lz as usize] * rad;
+                    }
+                }
+                ShellConvention::MoldenStandard | ShellConvention::MoldenFlipFg => {
+                    for (idx, (&[lx, ly, lz], &norm)) in monos.iter().zip(norms).rev().enumerate() {
+                        out[idx] = norm * px[lx as usize] * py[ly as usize] * pz[lz as usize] * rad;
+                    }
+                }
+            }
+        }
+        _ => {
+            out[0] = rad;
         }
     }
 }
@@ -1444,9 +1621,215 @@ mod tests {
                     }],
                     densities: Vec::new(),
                 };
-                let val = eval_orbital_at_point(&wf, 0, [dx, dy, dz]);
+                let val = eval_orbital_at_point(&wf, 0, [dx, dy, dz], false);
                 assert!(val.is_finite() && val.abs() > 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn cartesian_h_i_angular_matches_previous() {
+        const POINTS: [([f64; 3], f64); 10] = [
+            ([0.73, -1.19, 0.61], 0.85),
+            ([-1.42, 0.37, 0.94], 1.12),
+            ([0.28, 0.91, -1.33], 0.43),
+            ([-0.67, -0.82, -0.55], 1.75),
+            ([1.85, -0.24, 0.47], 0.19),
+            ([0.0, 0.83, -0.62], 0.91),
+            ([0.52, 0.0, 1.17], 0.64),
+            ([-0.96, 1.24, 0.0], 0.77),
+            ([0.33, -0.49, 1.61], 0.31),
+            ([-1.11, 0.58, -0.89], 1.28),
+        ];
+        // Golden values captured from the pre-refactor `eval_angular` fallback arm (Fchk ordering).
+        const GOLDEN_H_FCHK: [[f64; 21]; 10] = [
+            [0.07179068558499999, -0.4201520451449999, 1.2520221173870405, -2.442469376541931, 3.1193051411549995, -2.028400610915, 0.2577403302149999, -1.3302967405423975, 3.3503488386586397, -5.062706837629908, 3.732938939414999, 0.47115499354251383, -2.055256010269585, 4.009433856099682, -3.4979627271142038, 0.5638412217803854, -1.9051736980248417, 2.145809067893587, 0.4417346387549998, -0.8617446231449998, 0.17621108540499994],
+            [0.8219725050879999, 0.970627107072, 0.583599188014672, 0.22971457400577516, 0.059193501024, 0.007766523184, -3.725109437952, -3.8793764642006554, -1.9713338165325232, -0.6010487075023423, -0.089419969632, 8.59583201397213, 7.565659512097792, 2.977972361144876, 0.5242151052798156, -12.985193042383433, -8.852845973759846, -2.011852566209022, 12.841640523264, 5.054688291072, -6.4663579939839995],
+            [-1.7894792233990007, 3.6731415638190006, -3.838979654532587, 2.626670289943349, -1.1765406058770003, 0.2683338223930001, 1.1301974042520004, -2.045940864884203, 1.807204099320742, -0.9577950309291696, 0.24769275913200006, -0.3634536951036769, 0.5560627997909976, -0.3804640209096299, 0.11641751977588252, 0.07651656739024779, -0.09067881949625277, 0.03582077531565617, -0.010545652992000002, 0.007215446784000001, 0.0007400458240000002],
+            [-0.08807476562500002, -0.3939344062500001, -0.8971467109698485, -1.3375641872641377, -1.3055015819999998, -0.6487947255999997, -0.3218732343750001, -1.2696530111132556, -2.443771438395797, -2.8221973047026534, -1.5903382907999997, -0.5989428294978661, -1.996740077713639, -2.976957934045789, -1.984901036902054, -0.7296212650246733, -1.8841230964917035, -1.6218093838102154, -0.5818636188750003, -0.8675057590500004, -0.2362718937250001],
+            [0.004357555132999999, -0.006675403608, 0.005206900821794267, -0.0026588429728311154, 0.0008888279040000001, -0.000151289856, 0.05145623614500001, -0.06951850429434021, 0.0458287675549325, -0.018127052274124023, 0.0034985779200000003, 0.3093857302533139, -0.3532634165692713, 0.18038982973750026, -0.04119461328435714, 1.2177948956779376, -1.0770804931977338, 0.3175418107335863, 3.138048324375, -1.6024076550000002, 4.117297446875001],
+            [-0.08336808771200001, 0.334816997424, -0.684671567076479, 0.9165764526991576, -0.8032795412459998, 0.35845269851299993, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.4031667428479995, 0.0, 0.0, 0.0, 0.0, 0.0, 1.8708889904639996, 0.0, 0.0, 0.0, 0.0, 1.2701467282460437, 0.0, 0.0, 0.0, 0.5645096569982415, 0.0, 0.0, 0.16424814182400002, 0.0, 0.024333058048000008],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 2.2573512980480004, 0.0, 0.0, 0.0, 0.0, -5.2428804341760005, 0.0, 0.0, 0.0, 6.200231341732764, 0.0, 0.0, -4.800179103276979, 0.0, 2.432868286464, -0.627836977152],
+            [3.353444120831001, -3.0618402842370007, 1.4234464359227261, -0.433222828324308, 0.086316365373, -0.008756732718999998, 2.0620557016290006, -1.6604263492396523, 0.652400365035711, -0.1538013064513099, 0.017692174268999997, 0.6456198120449184, -0.4393716744118054, 0.133721813951419, -0.018200673586866684, 0.13233201116448637, -0.06975827685359287, 0.012257596497277564, 0.017756795133000002, -0.005404241997000001, 0.0012131971830000004],
+            [-0.7147596094720001, 1.3973951915520002, -1.3910592358844667, 0.9065329851831356, -0.38675256729599994, 0.08401366630399998, -2.6743252803840005, 4.61106491880641, -3.879391397196524, 1.9582909212049948, -0.4823543255039999, -5.094899181133329, 7.424352501531279, -4.838342079649598, 1.4100988398486825, -6.354312461862916, 7.17244424499606, -2.6986374348828237, -5.188157433216002, 3.381046417152001, -2.1568744385280008],
+        ];
+        const GOLDEN_I_FCHK: [[f64; 28]; 10] = [
+            [0.043792318206849985, -0.283342293358107, 0.9573905986145885, -2.2098881988007064, 3.643538905396719, -4.103740688068963, 2.4137967269888496, 0.17381502029530935, -1.0172452827118923, 3.0313159425973555, -5.913550773263693, 7.552262274681536, -4.91103393818089, 0.3602806652084699, -1.859546754702579, 4.68326360591475, -7.076872236856549, 5.218064721004867, 0.5101501267434435, -2.2253592310375128, 4.341274565466623, -3.787471539172241, 0.5159730354463682, -1.7434309838476882, 1.9636372359462564, 0.3564998930556898, -0.6954670044856899, 0.12863409234564993],
+            [0.77265415478272, 1.0086845233251944, 0.6876854808370464, 0.32027846872662546, 0.1065461094687547, 0.02421312472730889, 0.00287361357808, -3.8711676300588542, -4.571272414218434, -2.7485229391330557, -1.0818654122119473, -0.2787781387522591, -0.03657727352423258, 10.12891894492199, 10.548385333970105, 5.360239953653393, 1.6343073248308142, 0.24314121223720797, -18.104544571166997, -15.93479486621016, -6.272206489891233, -1.1041020488756368, 23.114477320666246, 15.75863422406725, 3.5812267374368596, -20.15969423259053, -7.935198793679253, 9.18222835145728],
+            [2.3800073671206707, -5.400878350277459, 6.40051285296481, -5.181655589280281, 2.9963619727175983, -1.1836502678944645, 0.24418377837763006, -1.6618087231622953, 3.411081063333132, -3.5650874257299816, 2.4392703439205135, -1.0926002472871978, 0.24918953008304517, 0.6059657138901596, -1.0969499771476865, 0.9689490686053113, -0.5135305987201081, 0.13280274671324538, -0.1509449056504042, 0.2309368372942498, -0.1580094149908025, 0.04834902430586646, 0.026857206155796544, -0.031828136470815054, 0.012573041108946305, -0.0032644242534169286, 0.0022335534365484247, 0.00020721283072000008],
+            [0.048441121093750025, 0.23953097988282568, 0.6185481059235025, 1.0911605652179805, 1.374914864208142, 1.1834947689272337, 0.5320116749919998, 0.1957143372213332, 0.8753768537535993, 1.9935843448662358, 2.9722530232551145, 2.9010054701752925, 1.4417118094204484, 0.412948014201458, 1.628904281780949, 3.135242247176318, 3.6207445919653205, 2.0403282067538346, 0.5952117734011688, 1.9843015796240648, 2.9584132641667873, 1.9725362889656224, 0.6128012019009407, 1.58245510843272, 1.3621405889527018, 0.4309938709959035, 0.6425726803938925, 0.1583021687957501],
+            [0.00204805091251, -0.0034685700910675726, 0.0030677819373665584, -0.0018535396798582948, 0.0007999286536546571, -0.00023583269286128237, 3.630956544e-5, 0.026736894451979205, -0.04095864682005326, 0.031948272240996826, -0.016314011357104762, 0.0054536310224171545, -0.0009282776208369625, 0.18228270278883763, -0.2462679318576839, 0.16234750617697918, -0.0642147255545613, 0.012393643355061407, 0.848952414314437, -0.969352497737692, 0.49498850948307677, -0.11303774862489795, 2.824185379333621, -2.497854927829284, 0.7364104927551677, 6.4180994673391325, -3.2773273875774294, 7.617000276718753],
+            [0.05168821438144001, -0.2294955531370184, 0.5321343633223939, -0.8428915998250601, 0.9536611937897947, -0.7370889257559636, 0.29751573976579, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.6417050891321594, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.4199643542525964, 0.0, 0.0, 0.0, 0.0, 0.0, 1.8628894284760475, 0.0, 0.0, 0.0, 0.0, 0.9796446654184128, 0.0, 0.0, 0.0, 0.36797815871131806, 0.0, 0.0, 0.09442323955016994, 0.0, 0.012653190184960004],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.79911560957952, 0.0, 0.0, 0.0, 0.0, 0.0, -7.18731578462106, 0.0, 0.0, 0.0, 0.0, 9.637777632778409, 0.0, 0.0, 0.0, -8.828572088870715, 0.0, 0.0, 5.776649236712138, 0.0, -2.5820516065779087, 0.60272349806592],
+            [5.399045034537912, -5.449836793067637, 2.872859109993898, -1.03454300784608, 0.2661060423245766, -0.046758902877546145, 0.004290799032309999, 3.67029824839249, -3.351141878967056, 1.5579424532510369, -0.47415639881553273, 0.09447206907912384, -0.00958412295005604, 1.3030168974524594, -1.0492265501486575, 0.41225302443291123, -0.09718733640318375, 0.01117971837859125, 0.31601094843954974, -0.21505885810500433, 0.0654526959450013, -0.008908667322656818, 0.054742695163216254, -0.028857387198331263, 0.005070684429106987, 0.006478188962890693, -0.001971622727836298, 0.0004003550703900001],
+            [0.6361360524300801, -1.3749418751533562, 1.551968682502685, -1.1966990824727124, 0.6591115576239149, -0.2479912094693183, 0.048727926456319993, 2.631354278310734, -5.144445442989524, 5.121119916711863, -3.3373590468459327, 1.4238115991945344, -0.30929240731566665, 5.684246770842921, -9.800763978534771, 8.245600557305366, -4.162324204493242, 1.02523841705394, 8.388221958983756, -12.223424737273703, 7.965827356874997, -2.3215811799685357, 8.841762967246007, -9.980159504377081, 3.7550423711419723, 6.366653476930208, -4.149055074853393, 2.394130626766081],
+        ];
+
+        for l in 0..=6usize {
+            let monos = cart_monomials(l);
+            assert_eq!(monos.len(), (l + 1) * (l + 2) / 2);
+            for &[lx, ly, lz] in monos {
+                assert_eq!((lx + ly + lz) as usize, l);
+            }
+        }
+
+        let assert_rel = |got: f64, exp: f64, ctx: &str| {
+            if exp == 0.0 {
+                assert_eq!(got, 0.0, "{ctx}: got={got}, exp=0.0");
+            } else {
+                let rel = (got - exp).abs() / exp.abs();
+                assert!(rel <= 1e-14, "{ctx}: got={got:.17e}, exp={exp:.17e}, rel={rel:.3e}");
+            }
+        };
+
+        for (pi, &([x, y, z], rad)) in POINTS.iter().enumerate() {
+            // Cartesian g (l = 4) must remain exact across all conventions.
+            for conv in [
+                ShellConvention::Fchk,
+                ShellConvention::MoldenStandard,
+                ShellConvention::MoldenFlipFg,
+            ] {
+                let terms = shell_cart_terms(4, false, conv);
+                let mut out = [0.0_f64; 15];
+                eval_angular(4, false, conv, x, y, z, rad, &mut out);
+                for (i, list) in terms.iter().enumerate() {
+                    let mut exp = 0.0;
+                    for tm in list {
+                        exp += tm.coeff * x.powi(tm.lx as i32) * y.powi(tm.ly as i32) * z.powi(tm.lz as i32);
+                    }
+                    assert_rel(out[i], exp * rad, &format!("l=4 {conv:?} p={pi} i={i}"));
+                }
+            }
+
+            // Cartesian h (l = 5) and i (l = 6) against captured pre-refactor goldens.
+            let mut h_out = [0.0_f64; 21];
+            let mut i_out = [0.0_f64; 28];
+            for conv in [
+                ShellConvention::Fchk,
+                ShellConvention::MoldenStandard,
+                ShellConvention::MoldenFlipFg,
+            ] {
+                eval_angular(5, false, conv, x, y, z, rad, &mut h_out);
+                for idx in 0..21 {
+                    let exp = if conv == ShellConvention::Fchk {
+                        GOLDEN_H_FCHK[pi][idx]
+                    } else {
+                        GOLDEN_H_FCHK[pi][20 - idx]
+                    };
+                    assert_rel(h_out[idx], exp, &format!("l=5 {conv:?} p={pi} i={idx}"));
+                }
+                eval_angular(6, false, conv, x, y, z, rad, &mut i_out);
+                for idx in 0..28 {
+                    let exp = if conv == ShellConvention::Fchk {
+                        GOLDEN_I_FCHK[pi][idx]
+                    } else {
+                        GOLDEN_I_FCHK[pi][27 - idx]
+                    };
+                    assert_rel(i_out[idx], exp, &format!("l=6 {conv:?} p={pi} i={idx}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn density_from_orbitals_ctrl_matches_serial() {
+        use crate::chem::orbital_eval::EvalControl;
+        use std::sync::atomic::Ordering;
+
+        let nbf = 48usize;
+        let shells: Vec<Shell> = (0..nbf)
+            .map(|i| {
+                Shell::new(
+                    [i as f64 * 0.3, 0.0, 0.0],
+                    0,
+                    true,
+                    ShellConvention::Fchk,
+                    vec![0.8],
+                    &[1.0],
+                    true,
+                    true,
+                )
+            })
+            .collect();
+        let make_orb = |idx: usize, spin: Spin, occ: f64, seed: f64| Orbital {
+            index_1based: idx,
+            energy_eh: -1.0 + idx as f64 * 0.1,
+            occ,
+            spin,
+            sym: "A".into(),
+            coefs: (0..nbf)
+                .map(|j| {
+                    let v = ((j as f64 + 1.0) * seed + idx as f64 * 0.37).sin();
+                    if (j + idx) % 13 == 0 {
+                        v * 1e-15 // exercise ci.abs() < 1e-14 skip
+                    } else {
+                        v * 0.25
+                    }
+                })
+                .collect(),
+        };
+        let orbitals = vec![
+            make_orb(1, Spin::Alpha, 1.0, 0.71),
+            make_orb(2, Spin::Beta, 1.0, 0.71 + 1e-6),
+            make_orb(3, Spin::Alpha, 1.0, 1.13),
+            make_orb(4, Spin::Beta, 1.0, 1.13 - 2e-6),
+            make_orb(5, Spin::Alpha, 1.0, 1.91),
+            make_orb(6, Spin::Alpha, 0.0, 2.33), // unoccupied skip
+            make_orb(7, Spin::Beta, 0.5, 0.43),
+            make_orb(8, Spin::Alpha, 0.5, 2.71),
+        ];
+        let wf_tot = Wavefunction {
+            atoms: Vec::new(),
+            coords_bohr: Vec::new(),
+            nuclear_charges: Vec::new(),
+            shells: shells.clone(),
+            nbf,
+            n_alpha: 4,
+            n_beta: 3,
+            unrestricted: true,
+            occ_kind: OrbitalOccupationKind::TotalElectron,
+            orbitals: orbitals.clone(),
+            densities: Vec::new(),
+        };
+        let wf_unso = Wavefunction {
+            occ_kind: OrbitalOccupationKind::SpinDensity,
+            ..wf_tot.clone()
+        };
+
+        for (name, wf, spin_diff) in [
+            ("total_false", &wf_tot, false),
+            ("total_true", &wf_tot, true),
+            ("unso_false", &wf_unso, false),
+            ("unso_true", &wf_unso, true),
+        ] {
+            let serial = wf.density_from_orbitals(spin_diff);
+            for threads in [0usize, 1, 4] {
+                let ctrl = EvalControl {
+                    threads,
+                    ..EvalControl::default()
+                };
+                let got = wf
+                    .density_from_orbitals_ctrl(spin_diff, Some(&ctrl))
+                    .expect("expected non-cancelled density matrix");
+                assert_eq!(got.len(), serial.len(), "{name} threads={threads} len mismatch");
+                for (k, (&g, &s)) in got.iter().zip(&serial).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        s.to_bits(),
+                        "{name} threads={threads} idx={k} mismatch: got={g:.17e} serial={s:.17e}"
+                    );
+                }
+                assert_eq!(ctrl.progress.load(Ordering::Relaxed), 1000);
+            }
+        }
+
+        let cancelled = EvalControl {
+            threads: 4,
+            ..EvalControl::default()
+        };
+        cancelled.cancel.store(true, Ordering::Relaxed);
+        assert!(wf_tot.density_from_orbitals_ctrl(true, Some(&cancelled)).is_none());
     }
 }

@@ -9,8 +9,22 @@ impl App {
     pub(super) fn handle_surface_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                if self.surf_win.drag.take() == Some(crate::app::SurfaceDrag::Iso) {
+                    self.flush_pending_iso_rebuild();
+                }
                 self.surf_win.want = false;
                 self.close_color_picker();
+            }
+            WindowEvent::Focused(false) => {
+                if let Some(drag) = self.surf_win.drag.take() {
+                    if drag == crate::app::SurfaceDrag::Iso {
+                        self.flush_pending_iso_rebuild();
+                    } else if drag == crate::app::SurfaceDrag::ListScroll {
+                        crate::ui::VerticalScrollbar::mouse_up(&mut self.surf_win.scrollbar);
+                    }
+                    self.request_redraw_all();
+                }
+                return;
             }
             WindowEvent::RedrawRequested => return self.draw_surfaces(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -143,6 +157,14 @@ impl App {
                     Key::Named(NamedKey::Tab) => {
                         let delta = if self.input.mods.shift_key() { -1 } else { 1 };
                         let mask = self.surface_toolbar_enabled_mask();
+                        if self
+                            .surf_win
+                            .win
+                            .btn_focus
+                            .is_some_and(|i| i >= mask.len())
+                        {
+                            self.surf_win.win.btn_focus = None;
+                        }
                         self.surf_win.win.step_toolbar_focus_enabled(&mask, delta);
                     }
                     Key::Named(NamedKey::Enter) => {
@@ -203,6 +225,9 @@ impl App {
                         if self.surf_win.win.btn_focus.take().is_some() {
                             self.surf_win.win.tooltip.clear();
                         } else {
+                            if self.surf_win.drag.take() == Some(crate::app::SurfaceDrag::Iso) {
+                                self.flush_pending_iso_rebuild();
+                            }
                             self.surf_win.want = false;
                         }
                     }

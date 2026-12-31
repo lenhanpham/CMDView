@@ -9,7 +9,8 @@ struct GridUniform {
     ax2: vec4<f32>,
     // [slab_nx, ny, nz, n_shells]
     dims: vec4<u32>,
-    // [nbf, 0, 0, 0]
+    // [nbf, 0, share_bits, 0]
+    // share = bitcast<f32>(info.z): >0 budgeted screening, ==0 exact (skip G_A==0), <0 unscreened
     info: vec4<u32>,
 };
 
@@ -17,8 +18,10 @@ struct GpuShell {
     // [cx, cy, cz, cutoff_r2]
     center_cutoff: vec4<f32>,
     // [prim_start, prim_count, bf_start, packed_flags]
-    // packed_flags: bits 0..2 = l (0..4), bit 3 = pure, bits 4..5 = conv (0=Fchk, 1=MoldenStd, 2=MoldenFlipFg)
+    // packed_flags: bits 0..2 = l (0..6), bit 3 = pure, bits 4..5 = conv (0=Fchk, 1=MoldenStd, 2=MoldenFlipFg)
     info: vec4<u32>,
+    // [G_A, K(l, pure, conv), 0.0, 0.0]
+    bound: vec4<f32>,
 };
 
 struct GpuPrim {
@@ -30,7 +33,92 @@ struct GpuPrim {
 @group(0) @binding(1) var<storage, read> shells: array<GpuShell>;
 @group(0) @binding(2) var<storage, read> prims: array<GpuPrim>;
 @group(0) @binding(3) var<storage, read> mo_coefs: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out_slab: array<f32>;
+// candidates[0] = exact candidate count; candidates[1..=count] = shell indices.
+@group(0) @binding(4) var<storage, read> candidates: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out_slab: array<f32>;
+
+const WG_SIZE: u32 = 64u;
+const NEAR_CAP: u32 = 256u;
+
+var<workgroup> wg_near: array<u32, 256>;
+var<workgroup> wg_near_count: atomic<u32>;
+
+fn aabb_min_dist(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
+    let dx = max(max(lo.x - c.x, c.x - hi.x), 0.0);
+    let dy = max(max(lo.y - c.y, c.y - hi.y), 0.0);
+    let dz = max(max(lo.z - c.z, c.z - hi.z), 0.0);
+    return sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+fn shell_passes_brick(sh: GpuShell, dist: f32, share: f32) -> bool {
+    if (share < 0.0) {
+        return true;
+    }
+    let ga = sh.bound.x;
+    if (ga == 0.0) {
+        return false;
+    }
+    if (share == 0.0) {
+        return true;
+    }
+    let f32_max = 3.4028234e38;
+    if (!(ga > 0.0 && ga <= f32_max)) {
+        return true;
+    }
+    let k_ang = sh.bound.y;
+    if (!(k_ang > 0.0 && k_ang <= f32_max)) {
+        return true;
+    }
+    let scale = 1.0001 * ga * k_ang;
+    if (!(scale > 0.0 && scale <= f32_max)) {
+        return true;
+    }
+
+    let prim_start = sh.info.x;
+    let prim_count = sh.info.y;
+    let l = sh.info.w & 7u;
+    let lf = f32(l);
+    let dist2 = dist * dist;
+
+    var rad_bound = 0.0;
+    for (var p = 0u; p < prim_count; p = p + 1u) {
+        let pr = prims[prim_start + p];
+        let ca = abs(pr.coef);
+        if (ca == 0.0) {
+            continue;
+        }
+        let alpha = pr.alpha;
+        if (!(ca <= f32_max) || !(alpha > 0.0 && alpha <= f32_max)) {
+            return true;
+        }
+        var gl = 0.0;
+        let arg = alpha * dist2;
+        if (l == 0u) {
+            gl = exp(-arg);
+        } else if (2.0 * arg >= lf) {
+            var d_pow = 1.0;
+            for (var k = 0u; k < l; k = k + 1u) {
+                d_pow = d_pow * dist;
+            }
+            if (d_pow <= 1.0e30 && arg <= 80.0) {
+                gl = d_pow * exp(-arg);
+            } else {
+                gl = exp(lf * log(dist) - arg);
+            }
+        } else {
+            let base = lf / (2.0 * alpha * 2.7182818);
+            gl = pow(base, 0.5 * lf);
+        }
+        if (!(gl <= f32_max)) {
+            return true;
+        }
+        rad_bound = rad_bound + ca * gl;
+        if (scale * rad_bound > share) {
+            return true;
+        }
+    }
+    return scale * rad_bound > share;
+}
 
 fn eval_shell_radial(prim_start: u32, prim_count: u32, r2: f32) -> f32 {
     var rad = 0.0;
@@ -260,40 +348,103 @@ fn eval_shell_dot_mo(sh: GpuShell, dx: f32, dy: f32, dz: f32, rad: f32) -> f32 {
 }
 
 @compute @workgroup_size(4, 4, 4)
-fn cs_orbital(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_orbital(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wgid: vec3<u32>,
+) {
     let slab_nx = u_grid.dims.x;
     let ny = u_grid.dims.y;
     let nz = u_grid.dims.z;
-    if (gid.x >= slab_nx || gid.y >= ny || gid.z >= nz) {
-        return;
+    let in_bounds = gid.x < slab_nx && gid.y < ny && gid.z < nz;
+
+    // Clamp brick corner voxel indices so out-of-bounds threads never expand the brick AABB.
+    let bx0 = wgid.x * 4u;
+    let by0 = wgid.y * 4u;
+    let bz0 = wgid.z * 4u;
+    let bx1 = min(bx0 + 3u, max(slab_nx, 1u) - 1u);
+    let by1 = min(by0 + 3u, max(ny, 1u) - 1u);
+    let bz1 = min(bz0 + 3u, max(nz, 1u) - 1u);
+
+    let slab_i0 = u_grid.origin_slab.w;
+    let origin = u_grid.origin_slab.xyz;
+    let ax0 = u_grid.ax0.xyz;
+    let ax1 = u_grid.ax1.xyz;
+    let ax2 = u_grid.ax2.xyz;
+
+    // Enclose all 8 parallelepiped brick corners (supports skewed / non-orthogonal grids).
+    var brick_lo = vec3<f32>(3.4028234e38);
+    var brick_hi = vec3<f32>(-3.4028234e38);
+    for (var cx = 0u; cx < 2u; cx = cx + 1u) {
+        let fi = slab_i0 + f32(select(bx0, bx1, cx == 1u));
+        for (var cy = 0u; cy < 2u; cy = cy + 1u) {
+            let fj = f32(select(by0, by1, cy == 1u));
+            for (var cz = 0u; cz < 2u; cz = cz + 1u) {
+                let fk = f32(select(bz0, bz1, cz == 1u));
+                let corner = origin + ax0 * fi + ax1 * fj + ax2 * fk;
+                let pad = (abs(corner) + vec3<f32>(1.0)) * 1e-6;
+                brick_lo = min(brick_lo, corner - pad);
+                brick_hi = max(brick_hi, corner + pad);
+            }
+        }
     }
 
-    let fi = u_grid.origin_slab.w + f32(gid.x);
-    let fj = f32(gid.y);
-    let fk = f32(gid.z);
-    let p = u_grid.origin_slab.xyz + u_grid.ax0.xyz * fi + u_grid.ax1.xyz * fj + u_grid.ax2.xyz * fk;
+    let p = origin + ax0 * (slab_i0 + f32(gid.x)) + ax1 * f32(gid.y) + ax2 * f32(gid.z);
+    let share = bitcast<f32>(u_grid.info.z);
+    let n_cand = candidates[0];
 
-    let n_shells = u_grid.dims.w;
     var psi = 0.0;
-    var comp = 0.0; // Kahan compensation
-    for (var si = 0u; si < n_shells; si = si + 1u) {
-        let sh = shells[si];
-        let d = p - sh.center_cutoff.xyz;
-        let r2 = dot(d, d);
-        if (r2 > sh.center_cutoff.w) {
-            continue;
+    var comp = 0.0; // Kahan compensation across rounds and shells
+
+    // Screen slab candidates in bounded rounds of NEAR_CAP so wg_near can never overflow.
+    // All workgroupBarrier() calls stay in uniform control flow across all 64 invocations.
+    var cand_base = 0u;
+    loop {
+        if (cand_base >= n_cand) {
+            break;
         }
-        let rad = eval_shell_radial(sh.info.x, sh.info.y, r2);
-        if (rad == 0.0) {
-            continue;
+        if (lid == 0u) {
+            atomicStore(&wg_near_count, 0u);
         }
-        let term = eval_shell_dot_mo(sh, d.x, d.y, d.z, rad);
-        let y = term - comp;
-        let t = psi + y;
-        comp = (t - psi) - y;
-        psi = t;
+        workgroupBarrier();
+
+        let round_end = min(cand_base + NEAR_CAP, n_cand);
+        let round_len = round_end - cand_base;
+        for (var off = lid; off < round_len; off = off + WG_SIZE) {
+            let si = candidates[1u + cand_base + off];
+            let sh = shells[si];
+            let d_brick = aabb_min_dist(sh.center_cutoff.xyz, brick_lo, brick_hi);
+            if (shell_passes_brick(sh, d_brick, share)) {
+                let slot = atomicAdd(&wg_near_count, 1u);
+                wg_near[slot] = si;
+            }
+        }
+        workgroupBarrier();
+
+        if (in_bounds) {
+            let near_n = atomicLoad(&wg_near_count);
+            for (var ni = 0u; ni < near_n; ni = ni + 1u) {
+                let si = wg_near[ni];
+                let sh = shells[si];
+                let d = p - sh.center_cutoff.xyz;
+                let r2 = dot(d, d);
+                let rad = eval_shell_radial(sh.info.x, sh.info.y, r2);
+                if (rad == 0.0) {
+                    continue;
+                }
+                let term = eval_shell_dot_mo(sh, d.x, d.y, d.z, rad);
+                let y = term - comp;
+                let t = psi + y;
+                comp = (t - psi) - y;
+                psi = t;
+            }
+        }
+        workgroupBarrier();
+        cand_base = round_end;
     }
 
-    let out_idx = (gid.x * ny + gid.y) * nz + gid.z;
-    out_slab[out_idx] = psi;
+    if (in_bounds) {
+        let out_idx = (gid.x * ny + gid.y) * nz + gid.z;
+        out_slab[out_idx] = psi;
+    }
 }

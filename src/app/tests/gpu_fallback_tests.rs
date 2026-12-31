@@ -1,9 +1,12 @@
 //! Unit tests for renderer settings, CLI/env overrides, fallback policy, overlay alpha recovery, and WGSL validation.
 
 use crate::app::settings::{
-    resolve_renderer_preference, CliOptions, RendererPreference, Settings,
+    compute_marker_path, crash_marker_path, reset_gpu_compute_at, resolve_compute_preference,
+    resolve_cpu_threads, resolve_renderer_preference, write_compute_marker_at, CliOptions,
+    ComputePreference, RendererPreference, Settings,
 };
 use crate::app::App;
+use crate::chem::screening::ScreeningAccuracy;
 use crate::platform::display_has_remote_host;
 use crate::render::material::{LightPreset, MaterialPreset, QualityPreset};
 use std::ffi::OsString;
@@ -13,9 +16,9 @@ use std::path::PathBuf;
 fn cli_and_env_override_priority_works() {
     let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
 
-    let c1 = CliOptions::parse_args(args(&["cmdview", "tests/C2H4.xyz"]));
+    let c1 = CliOptions::parse_args(args(&["cmdview", "tests/xyz/C2H4.xyz"]));
     assert_eq!(c1.renderer, None);
-    assert_eq!(c1.file, Some(PathBuf::from("tests/C2H4.xyz")));
+    assert_eq!(c1.file, Some(PathBuf::from("tests/xyz/C2H4.xyz")));
 
     let c2 = CliOptions::parse_args(args(&["cmdview", "--cpu", "mol.xyz"]));
     assert_eq!(c2.renderer, Some(RendererPreference::Cpu));
@@ -50,12 +53,54 @@ fn cli_and_env_override_priority_works() {
         resolve_renderer_preference(None, None, RendererPreference::Auto),
         RendererPreference::Auto
     );
+
+    // Compute preference parsing, CLI parsing, and CLI > env > saved priority
+    assert_eq!(ComputePreference::parse("AUTO"), Some(ComputePreference::Auto));
+    assert_eq!(ComputePreference::parse("GPU"), Some(ComputePreference::Gpu));
+    assert_eq!(ComputePreference::parse(" cpu "), Some(ComputePreference::Cpu));
+    assert_eq!(ComputePreference::parse("bogus"), None);
+    assert_eq!(ComputePreference::Auto.as_str(), "auto");
+    assert_eq!(ComputePreference::Gpu.as_str(), "gpu");
+    assert_eq!(ComputePreference::Cpu.as_str(), "cpu");
+
+    assert_eq!(
+        resolve_compute_preference(
+            Some(ComputePreference::Cpu),
+            Some("gpu".into()),
+            ComputePreference::Auto
+        ),
+        ComputePreference::Cpu
+    );
+    assert_eq!(
+        resolve_compute_preference(None, Some("gpu".into()), ComputePreference::Cpu),
+        ComputePreference::Gpu
+    );
+    assert_eq!(
+        resolve_compute_preference(None, Some("bogus".into()), ComputePreference::Cpu),
+        ComputePreference::Cpu
+    );
+    assert_eq!(
+        resolve_compute_preference(None, None, ComputePreference::Auto),
+        ComputePreference::Auto
+    );
+
+    let cli = CliOptions::parse_args(args(&["x", "--compute=cpu", "--reset-gpu-compute"]));
+    assert_eq!(cli.compute, Some(ComputePreference::Cpu));
+    assert!(cli.reset_gpu_compute);
+
+    let cli_space = CliOptions::parse_args(args(&["x", "--compute", "gpu", "mol.xyz"]));
+    assert_eq!(cli_space.compute, Some(ComputePreference::Gpu));
+    assert!(!cli_space.reset_gpu_compute);
+    assert_eq!(cli_space.file, Some(PathBuf::from("mol.xyz")));
 }
 
 #[test]
 fn settings_ini_roundtrip_and_corrupt_recovery() {
     let s = Settings {
         renderer: RendererPreference::Gpu,
+        compute: ComputePreference::Cpu,
+        cpu_threads: 3,
+        screening: ScreeningAccuracy::Fast,
         quality: QualityPreset::Ultra,
         light_preset: LightPreset::StudioThreePoint,
         atom_material: MaterialPreset::Metal,
@@ -63,20 +108,72 @@ fn settings_ini_roundtrip_and_corrupt_recovery() {
         background_rgb: 0x112233,
     };
     let text = s.to_ini();
+    assert!(text.contains("cpu_threads=3\n"));
+    assert!(text.contains("screening=fast\n"));
     assert_eq!(Settings::parse_ini(&text), s);
+
+    assert_eq!(resolve_cpu_threads(0, 8), 4);
+    assert_eq!(resolve_cpu_threads(0, 7), 3);
+    assert_eq!(resolve_cpu_threads(0, 2), 1);
+    assert_eq!(resolve_cpu_threads(0, 1), 1);
+    assert_eq!(resolve_cpu_threads(0, 0), 1);
+    assert_eq!(resolve_cpu_threads(32, 8), 8);
+    assert_eq!(resolve_cpu_threads(3, 8), 3);
+
+    let s_default = Settings {
+        compute: ComputePreference::Cpu,
+        screening: ScreeningAccuracy::Exact,
+        ..Settings::default()
+    };
+    assert_eq!(s_default.cpu_threads, 0);
+    assert_eq!(Settings::parse_ini(&s_default.to_ini()).compute, ComputePreference::Cpu);
+    assert_eq!(Settings::parse_ini(&s_default.to_ini()).screening, ScreeningAccuracy::Exact);
+    assert_eq!(Settings::parse_ini("compute=nonsense\n").compute, ComputePreference::Auto);
+    assert_eq!(Settings::parse_ini("screening=nonsense\n").screening, ScreeningAccuracy::Standard);
+    assert_eq!(Settings::parse_ini("cpu_threads=bogus\n").cpu_threads, 0);
 
     // Corrupt lines, unknown keys, and bad hex values fall back gracefully to defaults.
     let corrupt = "\
         # comment\n\
         not_a_pair\n\
         renderer=quantum_banana\n\
+        compute=quantum_tpu\n\
+        cpu_threads=-5\n\
+        screening=quantum_screen\n\
         quality=high\n\
         background=zzzzzz\n\
         unknown_key=12345\n";
     let parsed = Settings::parse_ini(corrupt);
     assert_eq!(parsed.renderer, RendererPreference::Auto);
+    assert_eq!(parsed.compute, ComputePreference::Auto);
+    assert_eq!(parsed.cpu_threads, 0);
+    assert_eq!(parsed.screening, ScreeningAccuracy::Standard);
     assert_eq!(parsed.quality, QualityPreset::High);
     assert_eq!(parsed.background_rgb, 0xffffff);
+}
+
+#[test]
+fn compute_crash_marker_write_and_reset_isolated() {
+    if let (Some(compute_path), Some(gpu_path)) = (compute_marker_path(), crash_marker_path()) {
+        assert_eq!(compute_path.file_name().and_then(|n| n.to_str()), Some("compute-init.lock"));
+        assert_eq!(compute_path.parent(), gpu_path.parent());
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cmdview-compute-lock-test-{}",
+        std::process::id()
+    ));
+    let marker = dir.join("compute-init.lock");
+    let _ = std::fs::remove_file(&marker);
+    assert!(!marker.exists());
+
+    write_compute_marker_at(&marker);
+    assert!(marker.exists());
+
+    reset_gpu_compute_at(Some(&marker)).unwrap();
+    assert!(!marker.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -96,6 +193,10 @@ fn info_box_reports_renderer_status() {
     assert!(
         lines.iter().any(|l| l.starts_with("Renderer: CPU")),
         "Info box should report active renderer status: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("Compute:")),
+        "Info box should report active compute status: {lines:?}"
     );
 }
 
@@ -297,9 +398,301 @@ mod gpu_unit_tests {
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
             );
-            validator
+            let info = validator
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name} failed naga validation: {e:?}"));
+            let mut hlsl_out = String::new();
+            let hlsl_opts = naga::back::hlsl::Options::default();
+            for ep in &module.entry_points {
+                hlsl_out.clear();
+                let pipe_opts = naga::back::hlsl::PipelineOptions {
+                    entry_point: Some((ep.stage, ep.name.clone())),
+                    multisampled: false,
+                };
+                let mut writer =
+                    naga::back::hlsl::Writer::new(&mut hlsl_out, &hlsl_opts, &pipe_opts);
+                writer
+                    .write(&module, &info, None)
+                    .unwrap_or_else(|e| panic!("{name} ({}) failed HLSL translation: {e:?}", ep.name));
+                assert!(!hlsl_out.is_empty());
+            }
+        }
+        let ids = crate::gpu::compute::kernels::KernelId::ALL;
+        assert_eq!(ids.len(), 13, "expected 13 KernelId::ALL variants");
+        for id in ids {
+            let src = crate::gpu::compute::kernels::kernel_source(id);
+            match id {
+                crate::gpu::compute::kernels::KernelId::EspMultipolePoints => {
+                    assert!(src.contains("fn cs_esp_multipole_points"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspMultipoleGrid => {
+                    assert!(src.contains("fn cs_esp_multipole_grid"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Points => {
+                    assert!(src.contains("fn cs_esp_tier0_points"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Grid => {
+                    assert!(src.contains("fn cs_esp_tier0_grid"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Points => {
+                    assert!(src.contains("const MAX_L: u32 = 4u;"));
+                    assert!(src.contains("const MAX_R: u32 = 35u;"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Grid => {
+                    assert!(src.contains("const MAX_L: u32 = 4u;"));
+                    assert!(src.contains("const MAX_R: u32 = 35u;"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier2Points => {
+                    assert!(src.contains("const MAX_L: u32 = 8u;"));
+                    assert!(src.contains("const MAX_R: u32 = 165u;"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier2Grid => {
+                    assert!(src.contains("const MAX_L: u32 = 8u;"));
+                    assert!(src.contains("const MAX_R: u32 = 165u;"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier3Points => {
+                    assert!(src.contains("const MAX_L: u32 = 12u;"));
+                    assert!(src.contains("const MAX_R: u32 = 455u;"));
+                    assert!(src.contains("const WG_POINTS: u32 = 32u;"));
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier3Grid => {
+                    assert!(src.contains("const MAX_L: u32 = 12u;"));
+                    assert!(src.contains("const MAX_R: u32 = 455u;"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 2u;"));
+                }
+                _ => {}
+            }
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{id:?} failed to parse:\n{}", e.emit_to_string(&src)));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            let info = validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{id:?} failed naga validation: {e:?}"));
+            let (ep_name, bindings): (&str, &[u32]) = match id {
+                crate::gpu::compute::kernels::KernelId::OrbitalGrid => ("cs_orbital", &[0, 1, 2, 3, 4, 5]),
+                crate::gpu::compute::kernels::KernelId::DensityOrbitalsGrid => {
+                    ("cs_density_orbitals", &[0, 1, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::DensityMatrixGrid => {
+                    ("cs_density_matrix", &[0, 1, 2, 3, 4, 5, 6, 7])
+                }
+                crate::gpu::compute::kernels::KernelId::EspMultipolePoints => {
+                    ("cs_esp_multipole_points", &[0, 1, 2, 3, 5])
+                }
+                crate::gpu::compute::kernels::KernelId::EspMultipoleGrid => {
+                    ("cs_esp_multipole_grid", &[0, 2, 3, 5])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Points => {
+                    ("cs_esp_tier0_points", &[0, 1, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Points
+                | crate::gpu::compute::kernels::KernelId::EspTier2Points
+                | crate::gpu::compute::kernels::KernelId::EspTier3Points => {
+                    ("cs_esp_tier_points", &[0, 1, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier0Grid => {
+                    ("cs_esp_tier0_grid", &[0, 2, 3, 4, 5, 6])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier1Grid
+                | crate::gpu::compute::kernels::KernelId::EspTier2Grid
+                | crate::gpu::compute::kernels::KernelId::EspTier3Grid => {
+                    ("cs_esp_tier_grid", &[0, 2, 3, 4, 5, 6])
+                }
+            };
+            let mut binding_map = naga::back::hlsl::BindingMap::default();
+            for &b in bindings {
+                binding_map.insert(
+                    naga::ResourceBinding { group: 0, binding: b },
+                    naga::back::hlsl::BindTarget {
+                        space: 0,
+                        register: b,
+                        binding_array_size: None,
+                        dynamic_storage_buffer_offsets_index: None,
+                        restrict_indexing: true,
+                    },
+                );
+            }
+            let hlsl_opts = naga::back::hlsl::Options {
+                fake_missing_bindings: false,
+                binding_map,
+                ..naga::back::hlsl::Options::default()
+            };
+            let pipe_opts = naga::back::hlsl::PipelineOptions {
+                entry_point: Some((naga::ShaderStage::Compute, ep_name.to_string())),
+                multisampled: false,
+            };
+            let mut hlsl_out = String::new();
+            let mut writer = naga::back::hlsl::Writer::new(&mut hlsl_out, &hlsl_opts, &pipe_opts);
+            writer
+                .write(&module, &info, None)
+                .unwrap_or_else(|e| panic!("{id:?} failed DX12 HLSL translation: {e:?}"));
+            assert!(!hlsl_out.is_empty());
+        }
+    }
+
+    #[test]
+    fn esp_kernels_dx12_hlsl_avoid_warp_fxc_crash_patterns() {
+        use crate::gpu::compute::kernels::{KernelId, kernel_source};
+
+        type EspHlslCase = (KernelId, &'static str, &'static [(u32, u32)]);
+        let esp_cases: &[EspHlslCase] = &[
+            // (binding, dx12 register within its CBV/SRV/UAV class)
+            (
+                KernelId::EspMultipolePoints,
+                "cs_esp_multipole_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (5, 0)],
+            ),
+            (
+                KernelId::EspMultipoleGrid,
+                "cs_esp_multipole_grid",
+                &[(0, 0), (2, 0), (3, 1), (5, 0)],
+            ),
+            (
+                KernelId::EspTier0Points,
+                "cs_esp_tier0_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier0Grid,
+                "cs_esp_tier0_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+            (
+                KernelId::EspTier1Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier1Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+            (
+                KernelId::EspTier2Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier2Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+            (
+                KernelId::EspTier3Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier3Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+        ];
+
+        for &(id, ep_name, bindings) in esp_cases {
+            let src = kernel_source(id);
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{id:?} failed to parse:\n{}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{id:?} failed naga validation: {e:?}"));
+
+            for sm in [
+                naga::back::hlsl::ShaderModel::V5_1,
+                naga::back::hlsl::ShaderModel::V6_5,
+            ] {
+                let mut binding_map = naga::back::hlsl::BindingMap::default();
+                for &(b, reg) in bindings {
+                    binding_map.insert(
+                        naga::ResourceBinding { group: 0, binding: b },
+                        naga::back::hlsl::BindTarget {
+                            space: 0,
+                            register: reg,
+                            binding_array_size: None,
+                            dynamic_storage_buffer_offsets_index: None,
+                            restrict_indexing: false,
+                        },
+                    );
+                }
+                // Match wgpu-hal DX12 pipeline layout Naga options (`device.rs:1553-1575`).
+                let hlsl_opts = naga::back::hlsl::Options {
+                    shader_model: sm,
+                    binding_map,
+                    fake_missing_bindings: false,
+                    special_constants_binding: None,
+                    immediates_target: None,
+                    dynamic_storage_buffer_offsets_targets: Default::default(),
+                    zero_initialize_workgroup_memory: true,
+                    restrict_indexing: true,
+                    sampler_heap_target: Default::default(),
+                    sampler_buffer_binding_map: Default::default(),
+                    external_texture_binding_map: Default::default(),
+                    force_loop_bounding: true,
+                    task_dispatch_limits: None,
+                    mesh_shader_primitive_indices_clamp: true,
+                    ray_query_initialization_tracking: true,
+                };
+                let pipe_opts = naga::back::hlsl::PipelineOptions {
+                    entry_point: Some((naga::ShaderStage::Compute, ep_name.to_string())),
+                    multisampled: false,
+                };
+                let mut hlsl = String::new();
+                let mut writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts, &pipe_opts);
+                writer
+                    .write(&module, &info, None)
+                    .unwrap_or_else(|e| panic!("{id:?} ({sm:?}) failed DX12 HLSL write: {e:?}"));
+
+                assert!(
+                    !hlsl.contains("groupshared"),
+                    "{id:?} ({sm:?}) must not emit groupshared memory (avoids WARP JITBaseVariable::OptimizeCopy crash)"
+                );
+                assert!(
+                    !hlsl.contains("GroupMemoryBarrierWithGroupSync"),
+                    "{id:?} ({sm:?}) must not emit GroupMemoryBarrierWithGroupSync (avoids WARP ConstructLoadStoreSets crash)"
+                );
+                assert!(
+                    !hlsl.contains("struct Fx96"),
+                    "{id:?} ({sm:?}) must represent Fx96 as native uint4 rather than a custom struct"
+                );
+                assert!(
+                    !hlsl.contains("float buf_b[") && !hlsl.contains("float r_b["),
+                    "{id:?} ({sm:?}) must use single-buffer in-place Hermite recurrence"
+                );
+                match id {
+                    KernelId::EspMultipolePoints | KernelId::EspMultipoleGrid => {
+                        assert!(
+                            !hlsl.contains("boys_vec") && !hlsl.contains("eval_pair_tier"),
+                            "{id:?} ({sm:?}) must not include dead Boys/Hermite pair functions"
+                        );
+                    }
+                    KernelId::EspTier0Points | KernelId::EspTier0Grid => {
+                        assert!(
+                            !hlsl.contains("eval_pair_tier(") && !hlsl.contains("r_buf"),
+                            "{id:?} ({sm:?}) must remain register-only without high-L array helpers"
+                        );
+                    }
+                    _ => {
+                        assert!(
+                            !hlsl.contains("eval_pair_tier0"),
+                            "{id:?} ({sm:?}) must not include dead Tier-0 functions"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -923,26 +1316,27 @@ mod gpu_unit_tests {
         if tier != GpuTier::TierA {
             return;
         }
+        let dev = crate::gpu::compute::device::ComputeDevice::shared(device, queue, "test".into());
         let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
-        let g_mo = eval_orbital_on_grid_gpu(&device, &queue, &wf, 0, spec, "MO 1".into(), None)
+        let g_mo = eval_orbital_on_grid_gpu(&dev, &wf, 0, spec, "MO 1".into(), None)
             .expect("GPU orbital compute + CPU f64 validation")
             .expect("not cancelled");
         assert_eq!(g_mo.dims, spec.dims);
 
-        let g_dens = eval_density_from_orbitals_gpu(&device, &queue, &wf, false, spec, "Rho".into(), None)
+        let g_dens = eval_density_from_orbitals_gpu(&dev, &wf, false, spec, "Rho".into(), None)
             .expect("GPU orbital density + CPU f64 validation")
             .expect("not cancelled");
         assert_eq!(g_dens.dims, spec.dims);
 
         let dm = wf.total_density_lower_tri().unwrap();
-        let g_dm = eval_density_matrix_gpu(&device, &queue, &wf, &dm, FieldKind::Density, spec, "DM".into(), None)
+        let g_dm = eval_density_matrix_gpu(&dev, &wf, &dm, FieldKind::Density, spec, "DM".into(), None)
             .expect("GPU density matrix + CPU f64 validation")
             .expect("not cancelled");
         assert_eq!(g_dm.dims, spec.dims);
 
-        let esp_eval = EspEvaluator::new(&wf, &dm);
+        let esp_eval = std::sync::Arc::new(EspEvaluator::new(&wf, &dm));
         let pts = vec![[1.5, 0.5, 0.2], [-1.2, 0.8, 1.0], [0.0, 2.2, 0.7]];
-        let g_esp = eval_esp_points_gpu(&device, &queue, &esp_eval, &pts, None)
+        let g_esp = eval_esp_points_gpu(&dev, &esp_eval, &pts, None, (0, 1000))
             .expect("GPU ESP + CPU f64 validation")
             .expect("not cancelled");
         assert_eq!(g_esp.len(), pts.len());
@@ -1075,22 +1469,22 @@ mod gpu_unit_tests {
         if tier != GpuTier::TierA {
             return;
         }
+        let dev = crate::gpu::compute::device::ComputeDevice::shared(device, queue, "test".into());
         let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
-        let g_mo = eval_orbital_on_grid_gpu(&device, &queue, &wf, 0, spec, "HI MO".into(), None)
+        let g_mo = eval_orbital_on_grid_gpu(&dev, &wf, 0, spec, "HI MO".into(), None)
             .expect("GPU h/i orbital compute + 16-probe CPU f64 cross-check")
             .expect("not cancelled");
         assert_eq!(g_mo.dims, spec.dims);
 
         let g_dens =
-            eval_density_from_orbitals_gpu(&device, &queue, &wf, false, spec, "HI Rho".into(), None)
+            eval_density_from_orbitals_gpu(&dev, &wf, false, spec, "HI Rho".into(), None)
                 .expect("GPU h/i orbital density + 16-probe CPU f64 cross-check")
                 .expect("not cancelled");
         assert_eq!(g_dens.dims, spec.dims);
 
         let dm = wf.total_density_lower_tri().unwrap();
         let g_dm = eval_density_matrix_gpu(
-            &device,
-            &queue,
+            &dev,
             &wf,
             &dm,
             FieldKind::Density,
@@ -1102,15 +1496,40 @@ mod gpu_unit_tests {
         .expect("not cancelled");
         assert_eq!(g_dm.dims, spec.dims);
 
-        // High-l_sum (l_sum = 10..12 > 8) ESP must return Err immediately before dispatching esp.wgsl
-        // so `FieldState::request_computed_esp` routes seamlessly to multithreaded CPU f64.
-        let esp_eval = EspEvaluator::new(&wf, &dm);
+        // High-l_sum (l_sum = 10..12) ESP now evaluates on the GPU via the hi kernel variant.
+        let esp_eval = std::sync::Arc::new(EspEvaluator::new(&wf, &dm));
         assert!(esp_eval.pairs.iter().any(|p| p.l_sum > 8));
         let pts = vec![[1.5, 0.5, 0.2], [-1.2, 0.8, 1.0]];
-        assert!(
-            eval_esp_points_gpu(&device, &queue, &esp_eval, &pts, None).is_err(),
-            "eval_esp_points_gpu must refuse l_sum > 8 rather than indexing out-of-bounds in esp.wgsl"
-        );
+        let g_esp = eval_esp_points_gpu(&dev, &esp_eval, &pts, None, (0, 1000))
+            .expect("eval_esp_points_gpu must evaluate high-l_sum ESP via hi variant")
+            .expect("not cancelled");
+        let c_esp = esp_eval.eval_points(&pts, None).expect("CPU ESP failed");
+        assert_eq!(g_esp.len(), pts.len());
+        for (i, (&g, &c)) in g_esp.iter().zip(&c_esp).enumerate() {
+            assert!(
+                crate::chem::probes::within_tolerance(
+                    crate::chem::probes::ProbeKind::Esp,
+                    g as f64,
+                    c as f64,
+                ),
+                "high-l ESP mismatch at pt {i}: gpu={g:.6e} cpu={c:.6e}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_smoke_test_passes_on_headless_device() {
+        let allow_sw = crate::app::settings::env_allow_software_gpu();
+        let dev = match crate::gpu::compute::device::ComputeDevice::open_headless(allow_sw) {
+            Ok(d) => d,
+            Err(err) => {
+                eprintln!("SKIP: headless compute device unavailable ({err})");
+                return;
+            }
+        };
+        crate::gpu::compute::validate::run_compute_smoke_test(&dev)
+            .expect("compute smoke test must pass on available adapter");
+        assert!(!dev.has_failed(), "smoke test must leave device healthy");
     }
 }
 

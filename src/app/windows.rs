@@ -326,15 +326,17 @@ impl App {
         self.backend.detach_window();
         match crate::render::gpu::GpuBackend::new(window.clone(), adapter, tier) {
             Ok(gpu) => {
-                self.fields.gpu_compute = if tier == crate::gpu::probe::GpuTier::TierA {
-                    Some((gpu.ctx.device.clone(), gpu.ctx.queue.clone()))
-                } else {
-                    None
-                };
+                #[cfg(feature = "gpu")]
+                if tier == crate::gpu::probe::GpuTier::TierA {
+                    self.fields
+                        .compute
+                        .set_unavailable_next_gen("initializing GPU compute...".into());
+                }
                 self.backend = super::render_backend::RenderBackend::Gpu(Box::new(gpu));
                 self.gpu_last_adapter = Some((adapter.clone(), tier));
                 self.renderer_reason.clear();
                 self.cancel_dynamic_res();
+                self.refresh_compute_source();
                 self.view.overlay_dirty = true;
                 self.request_main_redraw_immediate();
             }
@@ -351,16 +353,263 @@ impl App {
     #[allow(dead_code)]
     pub(crate) fn switch_to_cpu(&mut self, reason: String) {
         #[cfg(feature = "gpu")]
+        if self
+            .fields
+            .compute
+            .current_device()
+            .is_some_and(|d| d.shared_with_renderer)
         {
-            self.fields.gpu_compute = None;
+            self.fields
+                .compute
+                .set_unavailable_next_gen("switching compute source...".into());
         }
         self.backend = super::render_backend::RenderBackend::default();
         if let Some(window) = self.window.clone() {
             self.backend.attach_window(&window);
         }
         self.renderer_reason = reason;
+        self.refresh_compute_source();
         self.view.overlay_dirty = true;
         self.request_main_redraw_immediate();
+    }
+
+    /// Reconcile `self.fields.compute` with the current preference, renderer tier, crash lock,
+    /// and wavefunction state. Headless GPU devices are opened only once a wavefunction is loaded.
+    pub(crate) fn refresh_compute_source(&mut self) {
+        use super::compute_slot::{decide_compute_source, ComputeSource};
+
+        self.fields
+            .sync_compute_settings(self.settings.cpu_threads, self.settings.screening);
+
+        #[cfg(feature = "gpu")]
+        {
+            self.poll_compute_init();
+        }
+        let renderer_tier_a = self.backend.is_tier_a();
+        let source = decide_compute_source(
+            self.compute_pref,
+            renderer_tier_a,
+            cfg!(feature = "gpu"),
+            self.compute_crash_locked,
+        );
+        match source {
+            ComputeSource::Cpu(reason) => {
+                self.fields
+                    .compute
+                    .set_unavailable_next_gen(reason.to_string());
+            }
+            ComputeSource::SharedRenderer => {
+                #[cfg(feature = "gpu")]
+                {
+                    if self
+                        .fields
+                        .compute
+                        .current_device()
+                        .is_some_and(|d| d.shared_with_renderer && !d.has_failed())
+                    {
+                        return;
+                    }
+                    let shared = match &self.backend {
+                        super::render_backend::RenderBackend::Gpu(gpu)
+                            if gpu.ctx.tier == crate::gpu::probe::GpuTier::TierA =>
+                        {
+                            Some((&gpu.ctx, gpu.ctx.adapter.name.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((ctx, name)) = shared {
+                        #[cfg(test)]
+                        let probe_guard =
+                            ComputeProbeGuard::acquire(self.test_compute_marker_path.as_deref());
+                        #[cfg(not(test))]
+                        let probe_guard = ComputeProbeGuard::acquire();
+                        let dev =
+                            crate::gpu::compute::device::ComputeDevice::from_context(ctx, name);
+                        let res = crate::gpu::compute::validate::run_compute_smoke_test(&dev);
+                        drop(probe_guard);
+                        match res {
+                            Ok(()) => {
+                                self.fields.compute.set_ready_next_gen(dev);
+                            }
+                            Err(err) if dev.has_failed() => {
+                                crate::platform::log_error(&format!(
+                                    "Shared GPU compute smoke test hit device failure: {err}"
+                                ));
+                                self.handle_gpu_runtime_fallback(err);
+                            }
+                            Err(err) => {
+                                crate::platform::log_error(&format!(
+                                    "Shared GPU compute smoke test failed: {err}"
+                                ));
+                                self.fields.compute.set_unavailable_next_gen(err);
+                            }
+                        }
+                    } else {
+                        self.fields
+                            .compute
+                            .set_unavailable_next_gen("shared Tier-A renderer unavailable".into());
+                    }
+                }
+            }
+            ComputeSource::Headless => {
+                #[cfg(feature = "gpu")]
+                {
+                    if self.compute_headless_disabled {
+                        return;
+                    }
+                    if self
+                        .fields
+                        .compute
+                        .current_device()
+                        .is_some_and(|d| !d.shared_with_renderer && !d.has_failed())
+                    {
+                        return;
+                    }
+                    if self.fields.wavefunction.is_none() {
+                        self.fields
+                            .compute
+                            .set_unavailable_next_gen("no wavefunction loaded".into());
+                        return;
+                    }
+                    self.spawn_headless_compute();
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn spawn_headless_compute(&mut self) {
+        if let Some(inflight_gen) = self.compute_headless_inflight {
+            if self.fields.compute.generation() != inflight_gen {
+                self.fields.compute.set_pending_next_gen();
+            }
+            return;
+        }
+        let slot = self.fields.compute.clone();
+        let gen_id = slot.set_pending_next_gen();
+        let allow_sw = super::settings::env_allow_software_gpu();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.compute_headless_inflight = Some(gen_id);
+        self.compute_init_rx = Some((gen_id, rx));
+        #[cfg(test)]
+        let marker_path = self.test_compute_marker_path.clone();
+
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            let probe_guard = ComputeProbeGuard::acquire(marker_path.as_deref());
+            #[cfg(not(test))]
+            let probe_guard = ComputeProbeGuard::acquire();
+            let res = crate::gpu::compute::device::ComputeDevice::open_headless(allow_sw).and_then(
+                |dev| {
+                    crate::gpu::compute::validate::run_compute_smoke_test(&dev)?;
+                    Ok(dev)
+                },
+            );
+            drop(probe_guard);
+            match res {
+                Ok(dev) => {
+                    let _ = slot.set_ready_if_gen(gen_id, dev);
+                }
+                Err(err) => {
+                    if slot.set_unavailable_if_gen(gen_id, err.clone()) {
+                        crate::platform::log_error(&format!(
+                            "Headless GPU compute init fallback to CPU: {err}"
+                        ));
+                    }
+                }
+            }
+            let _ = tx.send(gen_id);
+        });
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn compute_init_pending(&self) -> bool {
+        self.compute_headless_inflight.is_some()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn poll_compute_init(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+
+        let (inflight_gen, done_gen) = {
+            let Some((inflight_gen, rx)) = self.compute_init_rx.as_ref() else {
+                return false;
+            };
+            match rx.try_recv() {
+                Ok(g) => (*inflight_gen, Some(g)),
+                Err(TryRecvError::Disconnected) => (*inflight_gen, None),
+                Err(TryRecvError::Empty) => return false,
+            }
+        };
+        self.compute_init_rx = None;
+        self.compute_headless_inflight = None;
+        if done_gen.is_none() {
+            let _ = self.fields.compute.set_unavailable_if_gen(
+                inflight_gen,
+                "GPU compute init thread terminated unexpectedly".into(),
+            );
+            #[cfg(test)]
+            let locked = self
+                .test_compute_marker_path
+                .as_deref()
+                .is_some_and(std::path::Path::exists);
+            #[cfg(not(test))]
+            let locked = super::settings::has_compute_marker();
+            self.compute_crash_locked = locked;
+        }
+        if inflight_gen != self.fields.compute.generation() {
+            self.refresh_compute_source();
+        }
+        true
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn handle_compute_failure(&mut self, failure: super::fields::ComputeFailure) {
+        use super::compute_slot::{decide_compute_source, ComputeSource};
+        use std::sync::Arc;
+
+        let is_current = self
+            .fields
+            .compute
+            .current_device()
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &failure.device));
+        if !is_current {
+            return;
+        }
+        if failure.device.shared_with_renderer {
+            self.handle_gpu_runtime_fallback(failure.reason);
+        } else if self.compute_headless_loss.allow_reinit(Instant::now()) {
+            crate::platform::log_error(&format!(
+                "Headless GPU compute failed, retrying once: {}",
+                failure.reason
+            ));
+            self.fields
+                .compute
+                .set_unavailable_next_gen("re-initializing GPU compute...".into());
+            let source = decide_compute_source(
+                self.compute_pref,
+                self.backend.is_tier_a(),
+                cfg!(feature = "gpu"),
+                self.compute_crash_locked,
+            );
+            if source == ComputeSource::Headless && self.fields.wavefunction.is_some() {
+                self.spawn_headless_compute();
+            }
+        } else {
+            crate::platform::log_error(&format!(
+                "Headless GPU compute disabled after repeated failures: {}",
+                failure.reason
+            ));
+            self.compute_headless_disabled = true;
+            self.fields.compute.set_unavailable_next_gen(format!(
+                "disabled after repeated GPU compute errors: {}",
+                failure.reason
+            ));
+        }
+        self.view.overlay_dirty = true;
+        if self.view.show_info {
+            self.request_main_redraw_immediate();
+        }
     }
 
     /// Request an immediate redraw of the main 3D window only (does not repaint subwindows).
@@ -717,18 +966,24 @@ impl App {
     fn handle_gpu_runtime_fallback(&mut self, reason: String) {
         let now = Instant::now();
         // Drop broken GPU context before attempting re-init or CPU re-attach.
+        if self
+            .fields
+            .compute
+            .current_device()
+            .is_some_and(|d| d.shared_with_renderer)
+        {
+            self.fields
+                .compute
+                .set_unavailable_next_gen("re-initializing GPU compute...".into());
+        }
         self.backend = super::render_backend::RenderBackend::default();
         if self.gpu_loss_tracker.allow_reinit(now) {
             if let (Some(window), Some((adapter, tier))) =
                 (self.window.clone(), self.gpu_last_adapter.clone())
             {
                 if let Ok(gpu) = crate::render::gpu::GpuBackend::new(window, &adapter, tier) {
-                    self.fields.gpu_compute = if tier == crate::gpu::probe::GpuTier::TierA {
-                        Some((gpu.ctx.device.clone(), gpu.ctx.queue.clone()))
-                    } else {
-                        None
-                    };
                     self.backend = super::render_backend::RenderBackend::Gpu(Box::new(gpu));
+                    self.refresh_compute_source();
                     self.view.overlay_dirty = true;
                     self.request_main_redraw_immediate();
                     return;
@@ -769,5 +1024,70 @@ fn lower_quality(q: crate::render::material::QualityPreset) -> Option<crate::ren
         QualityPreset::High => Some(QualityPreset::Balanced),
         QualityPreset::Balanced => Some(QualityPreset::Performance),
         QualityPreset::Performance => None,
+    }
+}
+
+#[cfg(feature = "gpu")]
+static ACTIVE_COMPUTE_PROBES: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+#[cfg(feature = "gpu")]
+struct ComputeProbeGuard {
+    #[cfg(test)]
+    isolated_path: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "gpu")]
+impl ComputeProbeGuard {
+    #[cfg(not(test))]
+    fn acquire() -> Self {
+        let mut count = ACTIVE_COMPUTE_PROBES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *count == 0 {
+            super::settings::write_compute_marker();
+        }
+        *count += 1;
+        Self {}
+    }
+
+    #[cfg(test)]
+    fn acquire(isolated_path: Option<&std::path::Path>) -> Self {
+        if let Some(path) = isolated_path {
+            super::settings::write_compute_marker_at(path);
+            return Self {
+                isolated_path: Some(path.to_path_buf()),
+            };
+        }
+        let mut count = ACTIVE_COMPUTE_PROBES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *count == 0 {
+            super::settings::write_compute_marker();
+        }
+        *count += 1;
+        Self {
+            isolated_path: None,
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl Drop for ComputeProbeGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(path) = &self.isolated_path {
+            super::settings::clear_compute_marker_at(path);
+            return;
+        }
+        let mut count = ACTIVE_COMPUTE_PROBES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            super::settings::clear_compute_marker();
+        }
     }
 }

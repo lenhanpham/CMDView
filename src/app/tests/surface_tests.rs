@@ -18,34 +18,34 @@ use std::path::Path;
 #[test]
 fn parse_all_sample_cubes_in_tests_orbitals() {
     let cases: &[(&str, usize, [usize; 3], FieldKind)] = &[
-        ("tests/orbitals/test_homo.cube", 3, [40, 40, 40], FieldKind::Orbital),
-        ("tests/orbitals/orca.cube", 3, [40, 40, 40], FieldKind::Orbital),
+        ("tests/cube_fchk/test_homo.cube", 3, [40, 40, 40], FieldKind::Orbital),
+        ("tests/cube_fchk/orca.cube", 3, [40, 40, 40], FieldKind::Orbital),
         (
-            "tests/orbitals/218-NTO-complex_9b-ext-td-singlets-S2.cube",
+            "tests/cube_fchk/218-NTO-complex_9b-ext-td-singlets-S2.cube",
             113,
             [84, 84, 73],
             FieldKind::Orbital,
         ),
         (
-            "tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube",
+            "tests/cube_fchk/Re2LClCO6-2minus-SCFDensity.cube",
             55,
             [106, 72, 67],
             FieldKind::Density,
         ),
         (
-            "tests/orbitals/Re2LClCO6-2minus-potential.cube",
+            "tests/cube_fchk/Re2LClCO6-2minus-potential.cube",
             55,
             [106, 72, 67],
             FieldKind::Potential,
         ),
         (
-            "tests/orbitals/Re2LClCO6-2minus-spin.cube",
+            "tests/cube_fchk/Re2LClCO6-2minus-spin.cube",
             55,
             [106, 72, 67],
             FieldKind::SpinDensity,
         ),
-        ("tests/orbitals/homo-.cub", 4, [46, 53, 67], FieldKind::Orbital),
-        ("tests/orbitals/h2o-elf.cube", 3, [40, 40, 40], FieldKind::Elf),
+        ("tests/cube_fchk/homo-.cub", 4, [46, 53, 67], FieldKind::Orbital),
+        ("tests/cube_fchk/h2o-elf.cube", 3, [40, 40, 40], FieldKind::Elf),
     ];
 
     for &(path, exp_atoms, exp_dims, exp_kind) in cases {
@@ -234,7 +234,7 @@ fn trilinear_mapping_is_exact_for_linear_field_on_skewed_grid() {
 
 #[test]
 fn grid_arithmetic_and_cube_export_round_trip() {
-    let bytes = std::fs::read("tests/orbitals/test_homo.cube").unwrap();
+    let bytes = std::fs::read("tests/cube_fchk/test_homo.cube").unwrap();
     let parsed = parse_cube_bytes(&bytes, "test_homo.cube").unwrap();
     let g1 = &parsed.grids[0];
     let g2 = g1.scale(0.5, "half".into());
@@ -265,7 +265,7 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     assert!(!pitems0[3].enabled);
 
     // Load SCF density cube — Surfaces subwindow stays closed until explicitly opened via Surfaces menu
-    app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-SCFDensity.cube"));
+    app.open(Path::new("tests/cube_fchk/Re2LClCO6-2minus-SCFDensity.cube"));
     assert_eq!(app.mol.atoms.len(), 55);
     assert_eq!(app.fields.grids.len(), 1);
     assert_eq!(app.fields.surfaces.len(), 1);
@@ -277,7 +277,7 @@ fn esp_workflow_attach_rule_and_properties_menu() {
     assert!(pitems1[3].enabled);
 
     // Drop matching potential cube -> attaches as second field WITHOUT resetting molecule or auto-opening Surfaces
-    app.open(Path::new("tests/orbitals/Re2LClCO6-2minus-potential.cube"));
+    app.open(Path::new("tests/cube_fchk/Re2LClCO6-2minus-potential.cube"));
     assert_eq!(app.mol.atoms.len(), 55);
     assert_eq!(app.mol.origin, orig_origin);
     assert_eq!(app.fields.grids.len(), 2);
@@ -286,6 +286,7 @@ fn esp_workflow_attach_rule_and_properties_menu() {
 
     // Map potential onto density surface
     app.fields.set_surface_mapping(0, Some(1), app.mol.origin);
+    app.fields.flush_surface_builds();
     let surf = &app.fields.surfaces[0];
     assert_eq!(surf.mapped_field, Some(1));
     let (mn, mx) = surf.mapped_value_range().expect("mapped ESP range");
@@ -348,6 +349,7 @@ fn render_opaque_hides_atom_and_transparent_blends_with_background() {
     );
     app.fields.add_grids(vec![grid]);
     let si = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    app.fields.flush_surface_builds();
 
     // 1. Opaque blue surface covers the central gray carbon atom
     {
@@ -393,7 +395,7 @@ fn fchk_and_molden_parsers_and_orthonormality() {
     use crate::io::volumetric::{fchk::parse_fchk_str, molden::parse_molden_str};
 
     // 1. 4.fch (water, def2-TZVP with pure 5d and pure 7f)
-    let txt_4 = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let txt_4 = std::fs::read_to_string("tests/cube_fchk/4.fch").unwrap();
     let wf_4 = parse_fchk_str(&txt_4).expect("parse 4.fch");
     assert_eq!(wf_4.atoms.len(), 3);
     assert_eq!(wf_4.nbf, 43);
@@ -404,7 +406,7 @@ fn fchk_and_molden_parsers_and_orthonormality() {
     assert!(err_4 < 1e-4, "4.fch C^T S C error too large: {err_4}");
 
     // 2. ethene.fchk (6 atoms, 48 BF)
-    let txt_eth = std::fs::read_to_string("tests/orbitals/ethene.fchk").unwrap();
+    let txt_eth = std::fs::read_to_string("tests/cube_fchk/ethene.fchk").unwrap();
     let wf_eth = parse_fchk_str(&txt_eth).expect("parse ethene.fchk");
     assert_eq!(wf_eth.atoms.len(), 6);
     assert_eq!(wf_eth.nbf, 48);
@@ -414,7 +416,7 @@ fn fchk_and_molden_parsers_and_orthonormality() {
     assert!(err_eth < 1e-4, "ethene.fchk C^T S C error too large: {err_eth}");
 
     // 3. 1a1.rasscf.molden (4 atoms NbSi3, 75 MOs, [5D])
-    let txt_m = std::fs::read_to_string("tests/orbitals/1a1.rasscf.molden").unwrap();
+    let txt_m = std::fs::read_to_string("tests/molden/1a1.rasscf.molden").unwrap();
     let wf_m = parse_molden_str(&txt_m).expect("parse 1a1.rasscf.molden");
     assert_eq!(wf_m.atoms.len(), 4);
     assert_eq!(wf_m.orbitals.len(), 75);
@@ -433,8 +435,8 @@ fn wavefunction_orbital_and_density_integrals_and_equivalence() {
     use crate::io::volumetric::fchk::parse_fchk_str;
 
     for (path, exp_ne, mo_checks) in [
-        ("tests/orbitals/4.fch", 10.0_f64, &[3usize, 4, 5][..]),
-        ("tests/orbitals/ethene.fchk", 16.0_f64, &[6usize, 7, 8][..]),
+        ("tests/cube_fchk/4.fch", 10.0_f64, &[3usize, 4, 5][..]),
+        ("tests/cube_fchk/ethene.fchk", 16.0_f64, &[6usize, 7, 8][..]),
     ] {
         let txt = std::fs::read_to_string(path).unwrap();
         let wf = parse_fchk_str(&txt).unwrap();
@@ -481,14 +483,14 @@ fn wavefunction_orbital_and_density_integrals_and_equivalence() {
         let center = wf.coords_bohr[0];
         for offset in [[0.5, 0.3, -0.4], [-0.7, 0.8, 0.2], [0.1, -0.6, 0.9]] {
             let p = [center[0] + offset[0], center[1] + offset[1], center[2] + offset[2]];
-            let rho_dm = eval_density_matrix_at_point(&wf, &dm, p);
+            let rho_dm = eval_density_matrix_at_point(&wf, &dm, p, false);
             let rho_mo: f64 = wf
                 .orbitals
                 .iter()
                 .enumerate()
                 .filter(|(_, o)| o.occ > 1e-10)
                 .map(|(i, o)| {
-                    let psi = eval_orbital_at_point(&wf, i, p);
+                    let psi = eval_orbital_at_point(&wf, i, p, false);
                     o.occ * psi * psi
                 })
                 .sum();
@@ -505,11 +507,11 @@ fn molden_homo_crosschecks_against_reference_cube() {
     use crate::chem::orbital_eval::{eval_orbital_on_grid, GridSpec};
     use crate::io::volumetric::molden::parse_molden_str;
 
-    let cube_bytes = std::fs::read("tests/orbitals/homo-.cub").unwrap();
+    let cube_bytes = std::fs::read("tests/cube_fchk/homo-.cub").unwrap();
     let ref_cube = parse_cube_bytes(&cube_bytes, "homo-.cub").unwrap();
     let ref_grid = &ref_cube.grids[0];
 
-    let txt = std::fs::read_to_string("tests/orbitals/1a1.rasscf.molden").unwrap();
+    let txt = std::fs::read_to_string("tests/molden/1a1.rasscf.molden").unwrap();
     let wf = parse_molden_str(&txt).unwrap();
 
     // Check active / frontier orbitals (1a1.rasscf.molden is grouped by C2v symmetry irrep)
@@ -576,7 +578,7 @@ fn computed_esp_point_charge_water_dipole_and_symmetry() {
     );
 
     // 2. Neutral water (4.fch): far-field dipole decay & mirror symmetry across H-O-H plane
-    let txt = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let txt = std::fs::read_to_string("tests/cube_fchk/4.fch").unwrap();
     let wf = parse_fchk_str(&txt).unwrap();
     let dm = wf.total_density_lower_tri().unwrap();
     let esp = EspEvaluator::new(&wf, &dm);
@@ -635,7 +637,7 @@ fn wavefunction_ui_background_jobs_and_computed_esp_mapping() {
     use crate::chem::orbital_eval::GridQuality;
 
     let mut app = App::new();
-    app.open(Path::new("tests/orbitals/4.fch"));
+    app.open(Path::new("tests/cube_fchk/4.fch"));
     assert_eq!(app.mol.atoms.len(), 3);
     assert!(app.fields.wavefunction.is_some());
     assert_eq!(app.surf_win.tab, SurfaceTab::Orbitals);
@@ -655,6 +657,7 @@ fn wavefunction_ui_background_jobs_and_computed_esp_mapping() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(app.fields.active_job.is_none(), "HOMO job should finish quickly");
+    app.fields.flush_surface_builds();
     assert_eq!(app.fields.surfaces.len(), 1);
     assert!(app.fields.surfaces[0].total_triangles() > 50);
 
@@ -671,6 +674,7 @@ fn wavefunction_ui_background_jobs_and_computed_esp_mapping() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(app.fields.active_job.is_none());
+    app.fields.flush_surface_builds();
     assert!(app.fields.request_computed_esp(0, false, app.mol.origin));
     for _ in 0..300 {
         if app.fields.poll_job(app.mol.origin).is_some() {
@@ -967,6 +971,7 @@ fn vasp_chgcar_plus_locpot_attach_and_ev_mapping_workflow() {
 
     // Map LOCPOT onto CHGCAR density surface -> automatically uses eV units
     app.fields.set_surface_mapping(0, Some(1), app.mol.origin);
+    app.fields.flush_surface_builds();
     assert_eq!(app.fields.surfaces[0].appearance.map_units, DisplayUnits::Ev);
     assert!(app.fields.surfaces[0].is_mapped());
 
@@ -1244,11 +1249,13 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
 
     app.fields.add_grids(vec![g0, g1]);
     let si = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    app.fields.flush_surface_builds();
     assert!((app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6);
 
     // Manually perturb iso, then click Suggest (toolbar index 7) -> restores optimal iso & sets message
     app.fields.surfaces[si].iso = 0.001;
     assert!(app.trigger_surface_toolbar(7));
+    app.fields.flush_surface_builds();
     assert!((app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6);
     assert!(app.message.contains("Suggested MO iso"));
 
@@ -1259,6 +1266,7 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
     assert!(app.fields.iso_locked);
     assert!(!app.trigger_surface_toolbar(7), "Suggest must be blocked while locked");
     app.fields.switch_surface_to_field(si, 1, app.mol.origin);
+    app.fields.flush_surface_builds();
     assert!(
         (app.fields.surfaces[si].iso - s0_expected).abs() < 1e-6,
         "locked iso should remain {} when switching fields, got {}",
@@ -1275,6 +1283,7 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
     assert!(app.trigger_surface_toolbar(6));
     assert!(!app.fields.iso_locked);
     app.fields.switch_surface_to_field(si, 1, app.mol.origin);
+    app.fields.flush_surface_builds();
     assert!((app.fields.surfaces[si].iso - s1_expected).abs() < 1e-6);
 
     // Verify toolbar layout includes Lock, Suggest, and (+)/(-) Color Pick buttons within bounds
@@ -1331,6 +1340,7 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
     let loc_idx = range.start + 1;
 
     app.fields.set_surface_mapping(si, Some(esp_idx), app.mol.origin);
+    app.fields.flush_surface_builds();
     let mn_esp = app.fields.surfaces[si].appearance.map_min;
     let mx_esp = app.fields.surfaces[si].appearance.map_max;
     assert!(
@@ -1339,6 +1349,7 @@ fn iso_lock_and_suggest_toolbar_buttons_and_esp_p5_p95_mapping() {
     );
 
     app.fields.set_surface_mapping(si, Some(loc_idx), app.mol.origin);
+    app.fields.flush_surface_builds();
     let mn_loc = app.fields.surfaces[si].appearance.map_min;
     let mx_loc = app.fields.surfaces[si].appearance.map_max;
     assert!(
@@ -1475,6 +1486,7 @@ fn surface_color_wheel_picker_selects_live_cancels_and_commits() {
     );
     app.fields.add_grids(vec![grid]);
     let si = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    app.fields.flush_surface_builds();
     let orig_pos = app.fields.surfaces[si].appearance.pos_color;
 
     assert!(app.trigger_surface_toolbar(8));
@@ -1645,6 +1657,7 @@ fn remove_loaded_field_updates_surfaces_mappings_and_indices_safely() {
     let s2 = app.fields.create_surface_for_field(2, app.mol.origin).unwrap();
     // Map wrong_1.cube (index 1) onto surface s0, and field_2.cube (index 2) onto surface s2
     app.fields.set_surface_mapping(s0, Some(1), app.mol.origin);
+    app.fields.flush_surface_builds();
     assert!(app.fields.surfaces[s0].is_mapped());
     assert_eq!(s1, 1);
     assert_eq!(s2, 2);
@@ -1788,6 +1801,7 @@ fn orbital_suggested_iso_and_box_produce_closed_full_shape_lobes() {
         let _ = app.fields.poll_job(app.mol.origin);
         std::thread::sleep(Duration::from_millis(5));
     }
+    app.fields.flush_surface_builds();
     assert_eq!(app.fields.grids.len(), 1);
     assert_eq!(app.fields.surfaces.len(), 1);
     let diff_grid = &app.fields.grids[0];
@@ -1826,6 +1840,7 @@ fn orbital_suggested_iso_and_box_produce_closed_full_shape_lobes() {
         let _ = app.fields.poll_job(app.mol.origin);
         std::thread::sleep(Duration::from_millis(5));
     }
+    app.fields.flush_surface_builds();
     let comp_grid = &app.fields.grids[1];
     let comp_span_x = (comp_grid.dims[0] - 1) as f64 * comp_grid.axes[0][0];
     assert!(
@@ -1914,10 +1929,10 @@ fn orbital_suggested_iso_and_box_produce_closed_full_shape_lobes() {
     assert_eq!(mist_meshes.len(), 2, "both (+) and (-) p_x lobes must remain distinct above diffuse mist");
     assert_eq!(count_open_boundary_edges(&mist_meshes), 0);
 
-    // 4. Real-world RASSCF Molden orbital (`tests/orbitals/22.rasscf.molden`, MO 56 / 56a' on NbSi3
+    // 4. Real-world RASSCF Molden orbital (`tests/molden/22.rasscf.molden`, MO 56 / 56a' on NbSi3
     //    with diffuse ANO-RCC shells): previously sliced open with >200 boundary edges under fixed 5 Bohr
     //    box + 85% quantile; must now render as complete closed 3D lobes (`open_edges == 0`).
-    let molden_txt = std::fs::read_to_string("tests/orbitals/22.rasscf.molden").unwrap();
+    let molden_txt = std::fs::read_to_string("tests/molden/22.rasscf.molden").unwrap();
     let rwf = crate::io::volumetric::molden::parse_molden_str(&molden_txt).unwrap();
     let mi = 55usize; // MO 56 (56a')
     let new_spec = crate::chem::orbital_eval::auto_orbital_grid_spec(&rwf, mi, GridQuality::Coarse);
@@ -1948,7 +1963,7 @@ fn molden_near_end_homo_hover_and_click_align_with_painted_rows() {
     // Load `1a1.rasscf.molden` (75 MOs, last occupied > 0.25 at index 71 near the end of the list)
     // and open the Surfaces window WITHOUT scrolling first.
     let mut app = App::new();
-    app.open(Path::new("tests/orbitals/1a1.rasscf.molden"));
+    app.open(Path::new("tests/molden/1a1.rasscf.molden"));
     app.surf_win.want = true;
     app.surf_win.win.size = (840, 620);
 
@@ -2114,7 +2129,7 @@ fn gbw_format_routing_save_policy_and_error_reporting() {
     std::fs::write(&l5_path, &l5_bytes).unwrap();
 
     let mut app = App::new();
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app.mol.atoms.len(), 6);
 
     app.open(&v1_path);
@@ -2182,7 +2197,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
 
     // 1. Real ORCA 7 RHF .gbw vs ground-truth .molden.input parity (orbitals, density, ESP)
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert_eq!(app.mol.atoms.len(), 3);
     assert!(!app.surf_win.want, "opening .gbw must not auto-pop Surfaces window");
     assert_eq!(app.surf_win.selected_mo, Some(4), "Alpha HOMO must be selected");
@@ -2195,7 +2210,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     assert!(!wf_gbw_rhf.unrestricted);
 
     let mut app_molden = App::new();
-    app_molden.open(Path::new("tests/Orca_7/raman-orca_rhf.molden.input"));
+    app_molden.open(Path::new("tests/Orca_gbw/raman-orca_rhf.molden.input"));
     let wf_mol_rhf = app_molden
         .fields
         .wavefunction
@@ -2258,12 +2273,12 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
 
     // 2. Real ORCA 7 UHF: open .out structure first, then attach .gbw without resetting source_path
     let mut app_uhf = App::new();
-    let uhf_out = Path::new("tests/Orca_7/raman-orca_uhf.out");
+    let uhf_out = Path::new("tests/Orca_gbw/raman-orca_uhf.out");
     app_uhf.open(uhf_out);
     assert_eq!(app_uhf.mol.atoms.len(), 3);
     assert!(app_uhf.fields.wavefunction.is_none());
 
-    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf.gbw"));
+    app_uhf.open(Path::new("tests/Orca_gbw/raman-orca_uhf.gbw"));
     assert_eq!(
         app_uhf.mol.source_path.as_deref(),
         Some(uhf_out),
@@ -2280,7 +2295,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     );
 
     let mut app_uhf_mol = App::new();
-    app_uhf_mol.open(Path::new("tests/Orca_7/raman-orca_uhf.molden.input"));
+    app_uhf_mol.open(Path::new("tests/Orca_gbw/raman-orca_uhf.molden.input"));
     let wf_uhf_mol = app_uhf_mol.fields.wavefunction.clone().unwrap();
     for mo_idx in [4usize, 43 + 4] {
         let g_a = eval_orbital_on_grid(&wf_uhf, mo_idx, spec, "uhf_mo".into(), None).unwrap();
@@ -2298,7 +2313,7 @@ fn gbw_end_to_end_orbitals_density_spin_density_esp_and_attach() {
     let tmp_dir = std::env::temp_dir().join(format!("cmdview_gbw_e2e_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
 
-    let fch_txt = std::fs::read_to_string("tests/orbitals/4.fch").unwrap();
+    let fch_txt = std::fs::read_to_string("tests/cube_fchk/4.fch").unwrap();
     let wf_fch = parse_fchk_str(&fch_txt).unwrap();
 
     #[derive(Clone, Copy)]
@@ -2567,7 +2582,7 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
 
     // 1. Real aug-cc-pV6Z RHF (322 AOs, incl. g, h, and i shells): .gbw vs .molden.input
     let mut app_gbw = App::new();
-    app_gbw.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.gbw"));
+    app_gbw.open(Path::new("tests/Orca_gbw/raman-orca_rhf-v6z.gbw"));
     let wf_gbw = app_gbw
         .fields
         .wavefunction
@@ -2588,7 +2603,7 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
     );
 
     let mut app_mol = App::new();
-    app_mol.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.molden.input"));
+    app_mol.open(Path::new("tests/Orca_gbw/raman-orca_rhf-v6z.molden.input"));
     let wf_mol = app_mol
         .fields
         .wavefunction
@@ -2666,9 +2681,9 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
 
     // 2. Real aug-cc-pV6Z UHF (644 MOs: 322 Alpha + 322 Beta) attached onto .out vs .molden.input
     let mut app_uhf = App::new();
-    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.out"));
+    app_uhf.open(Path::new("tests/Orca_gbw/raman-orca_uhf-v6z.out"));
     assert_eq!(app_uhf.mol.atoms.len(), 3);
-    app_uhf.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.gbw"));
+    app_uhf.open(Path::new("tests/Orca_gbw/raman-orca_uhf-v6z.gbw"));
     let wf_uhf = app_uhf
         .fields
         .wavefunction
@@ -2681,7 +2696,7 @@ fn orca7_v6z_gbw_and_molden_with_g_h_i_shells_match_orthonormality_and_grids() {
     assert!(err_uhf_b < 1e-8, "aug-cc-pV6Z UHF full 322 Beta C^T S C error = {err_uhf_b}");
 
     let mut app_uhf_mol = App::new();
-    app_uhf_mol.open(Path::new("tests/Orca_7/raman-orca_uhf-v6z.molden.input"));
+    app_uhf_mol.open(Path::new("tests/Orca_gbw/raman-orca_uhf-v6z.molden.input"));
     let wf_uhf_mol = app_uhf_mol
         .fields
         .wavefunction
@@ -2717,7 +2732,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     // 1. Scene replacement failure atomicity: a .gbw with valid geometry & basis headers but a
     // corrupt NaN MO payload must NOT wipe the active scene or leave a geometry-only scene without
     // a wavefunction error modal.
-    let mut corrupt_mo_bytes = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let mut corrupt_mo_bytes = std::fs::read("tests/Orca_gbw/raman-orca_rhf.gbw").unwrap();
     let mo_off = u64::from_le_bytes(corrupt_mo_bytes[0x30..0x38].try_into().unwrap()) as usize;
     // ORCA 7 prefixed MO matrix payload starts after 12-byte MO header + 24-byte prefixed header.
     let first_mo_f64_off = mo_off + 12 + 24;
@@ -2727,7 +2742,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     std::fs::write(&corrupt_mo_path, &corrupt_mo_bytes).unwrap();
 
     let mut app = App::new();
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app.mol.atoms.len(), 6);
 
     app.open(&corrupt_mo_path);
@@ -2745,7 +2760,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     // 2. Deterministic TOCTOU single-snapshot proof (cross-platform): overwrite the .gbw file on
     // disk immediately after the first read completes, verifying that both attach and scene
     // replacement read the checkpoint exactly once and bind geometry + wavefunction to that snapshot.
-    let h2o_gbw = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let h2o_gbw = std::fs::read("tests/Orca_gbw/raman-orca_rhf.gbw").unwrap();
     // Build a valid 1-atom He ORCA 6 .gbw payload that an external writer swaps onto disk after read #1.
     let mut one_atom_gbw = vec![0u8; 0x80];
     one_atom_gbw[0x00..0x08].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes());
@@ -2783,7 +2798,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     let attach_gbw_path = tmp_dir.join("live_attach.gbw");
     std::fs::write(&attach_gbw_path, &h2o_gbw).unwrap();
     let mut app_attach = App::new();
-    app_attach.open(Path::new("tests/Orca_7/raman-orca_uhf.out"));
+    app_attach.open(Path::new("tests/Orca_gbw/raman-orca_uhf.out"));
     assert_eq!(app_attach.mol.atoms.len(), 3);
 
     let attach_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -2822,7 +2837,7 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
     let replace_gbw_path = tmp_dir.join("live_replace.gbw");
     std::fs::write(&replace_gbw_path, &h2o_gbw).unwrap();
     let mut app_replace = App::new();
-    app_replace.open(Path::new("tests/C2H4.xyz"));
+    app_replace.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app_replace.mol.atoms.len(), 6);
 
     let replace_reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -2878,7 +2893,7 @@ fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() 
     // Open wavefunction A (ORCA 7 RHF H2O) and compute MO 5 (index 4) at Coarse quality.
     let mut app = App::new();
     app.fields.grid_quality = GridQuality::Coarse;
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert!(app.fields.request_orbital(4, false, app.mol.origin));
     wait_job(&mut app);
     assert_eq!(app.fields.grids.len(), 1);
@@ -2902,7 +2917,7 @@ fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() 
 
     // Build wavefunction B at the identical H2O geometry by permuting the on-disk MO columns of
     // `raman-orca_rhf.gbw` (swap MO column 4 with MO column 0 in the [ao][mo] matrix).
-    let mut wf_b_bytes = std::fs::read("tests/Orca_7/raman-orca_rhf.gbw").unwrap();
+    let mut wf_b_bytes = std::fs::read("tests/Orca_gbw/raman-orca_rhf.gbw").unwrap();
     let mo_off = u64::from_le_bytes(wf_b_bytes[0x30..0x38].try_into().unwrap()) as usize;
     let n_mo = 43usize;
     let n_ao = 43usize;
@@ -2957,7 +2972,7 @@ fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() 
     let cur_gen = app.fields.wf_gen;
     let stale_gen = cur_gen.saturating_sub(1);
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut stale_grid = app.fields.grids[mo5_idx].clone();
+    let mut stale_grid = (*app.fields.grids[mo5_idx]).clone();
     stale_grid.label = "Stale MO".into();
     stale_grid.wf_gen = Some(stale_gen);
     tx.send(crate::app::fields::JobResult::Grid {
@@ -2972,6 +2987,10 @@ fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() 
         label: "Stale job".into(),
         ctrl: crate::chem::orbital_eval::EvalControl::default(),
         rx,
+        auto: false,
+        auto_surface_id: None,
+        esp_surface_id: None,
+        handle: None,
     });
     let grids_before = app.fields.grids.len();
     let _ = app.fields.poll_job(app.mol.origin);
@@ -2990,7 +3009,7 @@ fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() 
     assert!(valid_cube_out.exists(), "current-generation MO 5 Cube export must succeed");
 
     let stale_slot = app.fields.grids.len();
-    app.fields.grids.push(stale_grid);
+    app.fields.grids.push(std::sync::Arc::new(stale_grid));
     app.fields.selected_field = Some(stale_slot);
     let stale_cube_out = tmp_dir.join("stale_should_not_exist.cube");
     app.dialogs.test_next_save_path = Some(stale_cube_out.clone());
@@ -3019,7 +3038,7 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
 
     // 1. Existing Molden wavefunction named `*.molden.inp` imports as Molden wavefunction with DirectSaveAs.
     let orca_molden_inp = tmp_dir.join("orca_wf.molden.inp");
-    std::fs::copy("tests/Orca_7/raman-orca_rhf.molden.input", &orca_molden_inp).unwrap();
+    std::fs::copy("tests/Orca_gbw/raman-orca_rhf.molden.input", &orca_molden_inp).unwrap();
     let mut app_wf = App::new();
     app_wf.open(&orca_molden_inp);
     assert_eq!(app_wf.mol.atoms.len(), 3);
@@ -3078,7 +3097,7 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
     // 3. Save As and trajectory-coordinate export (`export::save_structure`) to new `*.molden.inp`
     // destinations must write Gaussian input files cleanly.
     let mut app_xyz = App::new();
-    app_xyz.open(Path::new("tests/C2H4.xyz"));
+    app_xyz.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app_xyz.mol.atoms.len(), 6);
 
     let save_as_dest = tmp_dir.join("saved_as.molden.inp");
@@ -3122,7 +3141,7 @@ fn attaching_wavefunction_cancels_pending_surface_edit_before_retiring_surface()
 
     let mut app = App::new();
     app.fields.grid_quality = GridQuality::Coarse;
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert!(app.fields.request_orbital(4, false, app.mol.origin));
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.fields.active_job.is_some() {
@@ -3144,7 +3163,7 @@ fn attaching_wavefunction_cancels_pending_surface_edit_before_retiring_surface()
         .create_surface_for_field(1, app.mol.origin)
         .expect("create external surface");
     app.fields.surfaces[ext_surf_idx].iso = 0.042;
-    app.fields.rebuild_surface(ext_surf_idx, app.mol.origin);
+    app.fields.rebuild_surface_blocking(ext_surf_idx, app.mol.origin);
     assert_eq!(app.fields.surfaces.len(), 2);
 
     // Select computed surface 0 and begin an isovalue text edit + slider drag on it.
@@ -3156,7 +3175,7 @@ fn attaching_wavefunction_cancels_pending_surface_edit_before_retiring_surface()
     app.surf_win.drag = Some(SurfaceDrag::Iso);
 
     // Attach a matching wavefunction: computed surface 0 is retired and external surface becomes selected.
-    app.open(Path::new("tests/Orca_7/raman-orca_uhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_uhf.gbw"));
     assert_eq!(app.fields.surfaces.len(), 1, "only external surface should survive");
     assert!(
         app.surf_win.active_input.is_none() && app.surf_win.drag.is_none(),
@@ -3222,7 +3241,7 @@ fn export_active_cube_borrows_grid_without_cloning_voxel_buffer() {
         min_val: 0.0,
         max_val: 0.0,
     };
-    app.fields.grids.push(large_grid);
+    app.fields.grids.push(std::sync::Arc::new(large_grid));
     app.fields.selected_field = Some(0);
 
     // 1. User cancels the save dialog (`test_next_save_path == None`): zero voxel clone.
@@ -3249,7 +3268,7 @@ fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
     use std::path::Path;
 
     // 1. Direct open of real ORCA 7 aug-cc-pV6Z `.unso` (Unrestricted Natural Spin-Orbitals)
-    let unso_path = Path::new("tests/Orca_7/orca_uno.unso");
+    let unso_path = Path::new("tests/Orca_gbw/orca_uno.unso");
     let mut app = App::new();
     app.open(unso_path);
     assert_eq!(app.mol.atoms.len(), 3, "orca_uno.unso must load 3-atom H2O geometry");
@@ -3314,7 +3333,7 @@ fn unso_format_loads_real_orca7_fixture_evaluates_orbitals_and_attaches() {
     );
 
     // 2. Attach `.unso` (and companion `.uno` / `.qro` / `.loc` / `.uco`) onto `orca_uno.log`
-    let out_path = Path::new("tests/Orca_7/orca_uno.log");
+    let out_path = Path::new("tests/Orca_gbw/orca_uno.log");
     let mut app_attach = App::new();
     app_attach.open(out_path);
     assert_eq!(app_attach.mol.atoms.len(), 3);
@@ -3408,7 +3427,7 @@ fn attaching_noncanonical_wavefunction_onto_xyz_refreshes_open_properties_window
     assert!(d.dipole_total_debye.is_some());
 
     // Opening a file with charges, switching to Charges tab, then opening a file without charges resets tab to Summary
-    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     app.toggle_properties_window();
     app.props_win.tab = PropsTab::Charges;
     app.open(Path::new("tests/molcas-molpro/h2co_freq.molden"));
@@ -3596,6 +3615,7 @@ fn parse_gbw_bytes_negative_occupations_and_unso_spin_density_semantics() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    app.fields.flush_surface_builds();
     assert_eq!(
         app.fields.density_options(),
         vec![
@@ -3621,7 +3641,7 @@ fn comment5_unso_with_single_potential_cube_allows_clearing_map_button() {
     use std::path::Path;
 
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    app.open(Path::new("tests/Orca_gbw/orca_uno.unso"));
     assert!(!app.fields.can_compute_wavefunction_esp());
 
     // Attach a single Potential grid and create a surface on it (grids.len() == 1, can_wf_esp == false)
@@ -3799,4 +3819,1897 @@ Occup= -0.350000
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn wait_for_job(app: &mut App) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.fields.active_job.is_some() {
+        if let Some(msg) = app.fields.poll_job(app.mol.origin) {
+            app.fields.flush_surface_builds();
+            return Some(msg);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background surface job"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.fields.flush_surface_builds();
+    None
+}
+
+#[test]
+fn density_request_completes_on_cpu_when_compute_slot_unavailable() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::DensityOption;
+    use crate::chem::orbital_eval::GridQuality;
+
+    let mut app = App::new();
+    let wf = synthetic_esp_test_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    app.fields.grid_quality = GridQuality::Coarse;
+    app.fields.compute = ComputeSlot::new_unavailable("test");
+
+    assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+    let msg = wait_for_job(&mut app).expect("density job should finish on CPU");
+    assert!(msg.starts_with("Computed "), "unexpected status: {msg}");
+    assert_eq!(app.fields.grids.len(), 1);
+    assert_eq!(app.fields.surfaces.len(), 1);
+
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(
+        info_lines.iter().any(|l| l.starts_with("Compute:")),
+        "Info box must report Compute status line: {info_lines:?}"
+    );
+}
+
+#[test]
+fn cache_hit_shares_voxel_buffer() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::DensityOption;
+    use crate::chem::orbital_eval::GridQuality;
+    use std::sync::Arc;
+
+    let mut app = App::new();
+    let wf = synthetic_esp_test_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    app.fields.grid_quality = GridQuality::Coarse;
+    app.fields.compute = ComputeSlot::new_unavailable("test");
+    let wf_gen = app.fields.wf_gen;
+    let dens_key = "dens:mat:0:Coarse";
+
+    // 1. Compute density (populates grids[0] and grid_cache with the same Arc<ScalarGrid>).
+    assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+    let msg = wait_for_job(&mut app).expect("density job should finish");
+    assert!(msg.starts_with("Computed "), "unexpected status: {msg}");
+    let dens_idx = app.fields.selected_field.expect("density field index");
+    let dens_arc: Arc<ScalarGrid> = Arc::clone(&app.fields.grids[dens_idx]);
+    let dens_ptr = dens_arc.data.as_ptr();
+    let cached_before = app
+        .fields
+        .cache_get(wf_gen, dens_key)
+        .expect("density entry must be cached");
+    assert!(Arc::ptr_eq(&dens_arc, &cached_before));
+    assert_eq!(cached_before.data.as_ptr(), dens_ptr);
+
+    // 2. Switch to and compute a second field (MO 1).
+    assert!(app.fields.request_orbital(0, false, app.mol.origin));
+    let msg2 = wait_for_job(&mut app).expect("orbital job should finish");
+    assert!(msg2.starts_with("Computed "), "unexpected status: {msg2}");
+    let orb_idx = app.fields.selected_field.expect("orbital field index");
+    assert_ne!(orb_idx, dens_idx);
+
+    // 3. Switch back to density via cache hit (replaces existing slot without cloning).
+    assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+    assert!(app.fields.active_job.is_none(), "expected synchronous cache hit");
+    let hit_idx = app.fields.selected_field.expect("selected density after cache hit");
+    assert_eq!(hit_idx, dens_idx);
+    assert!(Arc::ptr_eq(&app.fields.grids[hit_idx], &dens_arc));
+    assert_eq!(app.fields.grids[hit_idx].data.as_ptr(), dens_ptr);
+    let cached_after = app
+        .fields
+        .cache_get(wf_gen, dens_key)
+        .expect("density entry must remain cached");
+    assert!(Arc::ptr_eq(&app.fields.grids[hit_idx], &cached_after));
+
+    // 4. Remove the grid slot and reinstall strictly from cache: buffer pointer stays identical.
+    assert!(app.fields.remove_field(hit_idx).is_some());
+    assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+    assert!(app.fields.active_job.is_none(), "expected synchronous cache hit after remove");
+    let reinstall_idx = app.fields.selected_field.expect("reinstalled density field index");
+    assert!(Arc::ptr_eq(&app.fields.grids[reinstall_idx], &dens_arc));
+    assert_eq!(app.fields.grids[reinstall_idx].data.as_ptr(), dens_ptr);
+    let cached_reinstall = app
+        .fields
+        .cache_get(wf_gen, dens_key)
+        .expect("density entry must remain cached after reinstall");
+    assert!(Arc::ptr_eq(&app.fields.grids[reinstall_idx], &cached_reinstall));
+}
+
+fn synthetic_esp_test_wavefunction() -> crate::chem::basis::Wavefunction {
+    use crate::chem::basis::{
+        DensityMatrix, Orbital, OrbitalOccupationKind, Shell, ShellConvention, Spin, Wavefunction,
+    };
+    use crate::chem::Atom;
+
+    let centers = [[0.0, 0.0, 0.0], [1.8, 0.4, -0.3], [-1.2, 1.4, 0.6]];
+    let shells = vec![
+        Shell::new(centers[0], 0, true, ShellConvention::Fchk, vec![2.5, 0.6], &[0.4, 0.7], true, true),
+        Shell::new(centers[0], 1, true, ShellConvention::Fchk, vec![1.1, 0.35], &[0.5, 0.6], true, true),
+        Shell::new(centers[0], 2, true, ShellConvention::Fchk, vec![0.8], &[1.0], true, true),
+        Shell::new(centers[1], 0, true, ShellConvention::Fchk, vec![1.8, 0.5], &[0.45, 0.65], true, true),
+        Shell::new(centers[1], 4, true, ShellConvention::Fchk, vec![0.95], &[1.0], true, true),
+        Shell::new(centers[2], 5, true, ShellConvention::Fchk, vec![1.05], &[1.0], true, true),
+    ];
+    let nbf: usize = shells.iter().map(Shell::nbf).sum();
+    let mut coefs = vec![0.0_f64; nbf];
+    for (i, slot) in coefs.iter_mut().enumerate() {
+        *slot = if i % 3 == 0 { 0.2 } else { 0.08 };
+    }
+    let mut wf = Wavefunction {
+        atoms: vec![
+            Atom { s: "C".into(), p: [0.0, 0.0, 0.0] },
+            Atom { s: "O".into(), p: [(1.8 * BOHR_TO_ANG) as f32, (0.4 * BOHR_TO_ANG) as f32, (-0.3 * BOHR_TO_ANG) as f32] },
+            Atom { s: "N".into(), p: [(-1.2 * BOHR_TO_ANG) as f32, (1.4 * BOHR_TO_ANG) as f32, (0.6 * BOHR_TO_ANG) as f32] },
+        ],
+        coords_bohr: centers.to_vec(),
+        nuclear_charges: vec![6.0, 8.0, 7.0],
+        shells,
+        nbf,
+        n_alpha: 1,
+        n_beta: 1,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: vec![Orbital {
+            index_1based: 1,
+            energy_eh: -0.5,
+            occ: 2.0,
+            spin: Spin::Alpha,
+            sym: String::new(),
+            coefs,
+        }],
+        densities: Vec::new(),
+    };
+    let lower_tri = wf.density_from_orbitals(false);
+    wf.densities.push(DensityMatrix {
+        label: "Total SCF Density".into(),
+        lower_tri,
+        is_spin: false,
+    });
+    wf
+}
+
+fn attach_synthetic_sphere_surface(app: &mut App) {
+    let n = 22usize;
+    let step = 0.35_f64;
+    let half = (n as f64 - 1.0) * 0.5 * step;
+    let r2_ref = 2.4_f64 * 2.4_f64;
+    let mut data = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        let x = -half + i as f64 * step;
+        for j in 0..n {
+            let y = -half + j as f64 * step;
+            for k in 0..n {
+                let z = -half + k as f64 * step;
+                data.push((r2_ref - (x * x + y * y + z * z)) as f32);
+            }
+        }
+    }
+    let grid = ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        data,
+        FieldKind::Density,
+        "synth_sphere".into(),
+        false,
+    );
+    app.fields.add_grids(vec![grid]);
+    let si = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("sphere surface");
+    app.fields.flush_surface_builds();
+    assert!(app.fields.surfaces[si].meshes[0].pos.len() > 500);
+}
+
+fn sample_esp_job_progress(app: &mut App, also_grid: bool) -> (Vec<u32>, String) {
+    use std::sync::atomic::Ordering;
+
+    assert!(app.fields.request_computed_esp(0, also_grid, app.mol.origin));
+    let progress = app
+        .fields
+        .active_job
+        .as_ref()
+        .expect("ESP job should be spawned")
+        .ctrl
+        .progress
+        .clone();
+    let mut samples = vec![progress.load(Ordering::Relaxed)];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let msg = loop {
+        samples.push(progress.load(Ordering::Relaxed));
+        if let Some(m) = app.fields.poll_job(app.mol.origin) {
+            samples.push(progress.load(Ordering::Relaxed));
+            break m;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for ESP job"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    for pair in samples.windows(2) {
+        assert!(
+            pair[1] >= pair[0],
+            "ESP progress regressed from {} to {} (samples={samples:?})",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(
+        samples.last().copied(),
+        Some(1000),
+        "ESP progress should finish at 1000 (samples={samples:?})"
+    );
+    (samples, msg)
+}
+
+#[test]
+fn esp_progress_is_monotonic_and_evaluator_reused() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::ESP_EVAL_BUILDS;
+    use crate::chem::orbital_eval::GridQuality;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let mut app = App::new();
+    app.fields.compute = ComputeSlot::new_unavailable("test");
+    app.fields.grid_quality = GridQuality::Coarse;
+    app.fields.set_wavefunction(synthetic_esp_test_wavefunction());
+    attach_synthetic_sphere_surface(&mut app);
+
+    let global_before = ESP_EVAL_BUILDS.load(Ordering::Relaxed);
+    let local_before = app.fields.esp_eval_builds.load(Ordering::Relaxed);
+
+    // Job 1 (CPU, vertices only): builds evaluator once and caches it.
+    let (_s1, msg1) = sample_esp_job_progress(&mut app, false);
+    assert!(msg1.contains("ESP"), "unexpected message: {msg1}");
+    assert_eq!(
+        app.fields.esp_eval_builds.load(Ordering::Relaxed) - local_before,
+        1,
+        "first ESP job must build evaluator once"
+    );
+    assert!(
+        ESP_EVAL_BUILDS.load(Ordering::Relaxed) > global_before,
+        "global ESP_EVAL_BUILDS counter must increment on build"
+    );
+    let cached1 = Arc::clone(
+        &app.fields
+            .esp_eval_cache
+            .as_ref()
+            .expect("esp_eval_cache populated after job 1")
+            .2,
+    );
+
+    // Job 2 (CPU, vertices only): reuses cached evaluator with 0 builds.
+    let before_j2 = app.fields.esp_eval_builds.load(Ordering::Relaxed);
+    let (_s2, _msg2) = sample_esp_job_progress(&mut app, false);
+    assert_eq!(
+        app.fields.esp_eval_builds.load(Ordering::Relaxed) - before_j2,
+        0,
+        "second ESP job must reuse cached evaluator"
+    );
+    let cached2 = &app
+        .fields
+        .esp_eval_cache
+        .as_ref()
+        .expect("esp_eval_cache preserved after job 2")
+        .2;
+    assert!(Arc::ptr_eq(&cached1, cached2));
+
+    // Job 3 (CPU, vertices + grid): still reuses cached evaluator and never regresses across grid phase.
+    let before_j3 = app.fields.esp_eval_builds.load(Ordering::Relaxed);
+    let (_s3, _msg3) = sample_esp_job_progress(&mut app, true);
+    assert_eq!(
+        app.fields.esp_eval_builds.load(Ordering::Relaxed) - before_j3,
+        0,
+        "also_grid ESP job must reuse cached evaluator"
+    );
+
+    // set_wavefunction clears cache; next job rebuilds once.
+    app.fields.set_wavefunction(synthetic_esp_test_wavefunction());
+    assert!(
+        app.fields.esp_eval_cache.is_none(),
+        "set_wavefunction must clear esp_eval_cache"
+    );
+    let before_j4 = app.fields.esp_eval_builds.load(Ordering::Relaxed);
+    let (_s4, _msg4) = sample_esp_job_progress(&mut app, false);
+    assert_eq!(
+        app.fields.esp_eval_builds.load(Ordering::Relaxed) - before_j4,
+        1,
+        "ESP job after set_wavefunction must rebuild evaluator"
+    );
+
+    // clear clears cache.
+    app.fields.clear();
+    assert!(
+        app.fields.esp_eval_cache.is_none(),
+        "clear must clear esp_eval_cache"
+    );
+
+    // GPU path (runs when a hardware adapter exists or CMDVIEW_ALLOW_SOFTWARE_GPU=1).
+    #[cfg(feature = "gpu")]
+    if let Ok(dev) = crate::gpu::compute::device::ComputeDevice::open_headless(
+        crate::app::settings::env_allow_software_gpu(),
+    ) {
+        let mut gpu_app = App::new();
+        gpu_app.fields.grid_quality = GridQuality::Coarse;
+        gpu_app.fields.compute.set_ready_next_gen(dev);
+        gpu_app
+            .fields
+            .set_wavefunction(synthetic_esp_test_wavefunction());
+        attach_synthetic_sphere_surface(&mut gpu_app);
+
+        let g0 = gpu_app.fields.esp_eval_builds.load(Ordering::Relaxed);
+        let (_gs1, _) = sample_esp_job_progress(&mut gpu_app, false);
+        assert_eq!(gpu_app.fields.esp_eval_builds.load(Ordering::Relaxed) - g0, 1);
+        let g_cached1 = Arc::clone(&gpu_app.fields.esp_eval_cache.as_ref().unwrap().2);
+
+        let g1 = gpu_app.fields.esp_eval_builds.load(Ordering::Relaxed);
+        let (_gs2, _) = sample_esp_job_progress(&mut gpu_app, false);
+        assert_eq!(gpu_app.fields.esp_eval_builds.load(Ordering::Relaxed) - g1, 0);
+        assert!(Arc::ptr_eq(
+            &g_cached1,
+            &gpu_app.fields.esp_eval_cache.as_ref().unwrap().2
+        ));
+
+        let g2 = gpu_app.fields.esp_eval_builds.load(Ordering::Relaxed);
+        let (_gs3, _) = sample_esp_job_progress(&mut gpu_app, true);
+        assert_eq!(gpu_app.fields.esp_eval_builds.load(Ordering::Relaxed) - g2, 0);
+    }
+}
+
+fn synthetic_slow_density_wavefunction() -> crate::chem::basis::Wavefunction {
+    use crate::chem::basis::{
+        DensityMatrix, Orbital, OrbitalOccupationKind, Shell, ShellConvention, Spin, Wavefunction,
+    };
+    use crate::chem::Atom;
+
+    // 6-atom cluster with 18 shells (~60 basis functions) so Fine CPU density evaluation stays
+    // mid-slab well past 50 ms even on fast multi-core CPUs while finishing in a few seconds.
+    let centers = [
+        [0.0, 0.0, 0.0],
+        [2.2, 0.3, -0.2],
+        [-2.0, 1.1, 0.4],
+        [0.5, -2.3, 0.9],
+        [-0.8, 0.6, -2.4],
+        [1.4, 2.0, 1.6],
+    ];
+    let symbols = ["C", "O", "N", "C", "O", "N"];
+    let charges = [6.0, 8.0, 7.0, 6.0, 8.0, 7.0];
+    let mut atoms = Vec::with_capacity(centers.len());
+    let mut shells = Vec::with_capacity(centers.len() * 3);
+    for (i, &c) in centers.iter().enumerate() {
+        atoms.push(Atom {
+            s: symbols[i].into(),
+            p: [
+                (c[0] * BOHR_TO_ANG) as f32,
+                (c[1] * BOHR_TO_ANG) as f32,
+                (c[2] * BOHR_TO_ANG) as f32,
+            ],
+        });
+        shells.push(Shell::new(
+            c,
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![2.6, 0.65, 0.22],
+            &[0.35, 0.55, 0.3],
+            true,
+            true,
+        ));
+        shells.push(Shell::new(
+            c,
+            1,
+            true,
+            ShellConvention::Fchk,
+            vec![1.2, 0.38],
+            &[0.5, 0.6],
+            true,
+            true,
+        ));
+        shells.push(Shell::new(
+            c,
+            2,
+            true,
+            ShellConvention::Fchk,
+            vec![0.75],
+            &[1.0],
+            true,
+            true,
+        ));
+    }
+    let nbf: usize = shells.iter().map(Shell::nbf).sum();
+    let mut coefs_a = vec![0.0_f64; nbf];
+    let mut coefs_b = vec![0.0_f64; nbf];
+    for i in 0..nbf {
+        coefs_a[i] = if i % 2 == 0 { 0.08 } else { 0.04 };
+        coefs_b[i] = if i % 3 == 0 { 0.09 } else { -0.03 };
+    }
+    let mut wf = Wavefunction {
+        atoms,
+        coords_bohr: centers.to_vec(),
+        nuclear_charges: charges.to_vec(),
+        shells,
+        nbf,
+        n_alpha: 1,
+        n_beta: 1,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: vec![Orbital {
+            index_1based: 1,
+            energy_eh: -0.5,
+            occ: 2.0,
+            spin: Spin::Alpha,
+            sym: String::new(),
+            coefs: coefs_a.clone(),
+        }],
+        densities: Vec::new(),
+    };
+    let tri_a = wf.density_from_orbitals(false);
+    wf.orbitals[0].coefs = coefs_b;
+    let tri_b = wf.density_from_orbitals(false);
+    wf.orbitals[0].coefs = coefs_a;
+    wf.densities.push(DensityMatrix {
+        label: "First Density".into(),
+        lower_tri: tri_a,
+        is_spin: false,
+    });
+    wf.densities.push(DensityMatrix {
+        label: "Second Density".into(),
+        lower_tri: tri_b,
+        is_spin: false,
+    });
+    wf
+}
+
+#[test]
+fn cancelled_job_is_joined_before_successor_runs() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::{DensityOption, ACTIVE_POOLS};
+    use crate::chem::orbital_eval::GridQuality;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let mut app = App::new();
+    let wf = synthetic_slow_density_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    app.fields.grid_quality = GridQuality::Fine;
+    app.fields.compute = ComputeSlot::new_unavailable("cpu");
+
+    assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+    let wait_start = Instant::now();
+    while app.fields.active_pools.load(Ordering::SeqCst) == 0 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "first CPU density job never entered evaluator pool"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        ACTIVE_POOLS.load(Ordering::SeqCst) >= 1,
+        "global ACTIVE_POOLS must reflect active evaluator pool"
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        app.fields.active_job.is_some()
+            && app.fields.active_pools.load(Ordering::SeqCst) == 1
+            && app.fields.poll_job(app.mol.origin).is_none(),
+        "first Fine CPU density job must still be mid-slab at 50 ms"
+    );
+
+    // Start second Fine CPU density job; successor must join predecessor before entering pool.
+    assert!(app.fields.request_density(DensityOption::Matrix(1), false, app.mol.origin));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut final_msg = None;
+    while app.fields.active_job.is_some() {
+        assert!(
+            app.fields.active_pools.load(Ordering::SeqCst) <= 1,
+            "overlapping evaluator pools detected on FieldState"
+        );
+        if let Some(msg) = app.fields.poll_job(app.mol.origin) {
+            final_msg = Some(msg);
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for second density job");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert_eq!(final_msg.as_deref(), Some("Computed Second Density"));
+    assert_eq!(
+        app.fields.max_active_pools.load(Ordering::SeqCst),
+        1,
+        "predecessor job must be joined before successor enters compute pool"
+    );
+    assert_eq!(app.fields.active_pools.load(Ordering::SeqCst), 0);
+    assert_eq!(app.fields.grids.len(), 1);
+    assert_eq!(app.fields.grids[0].label, "Second Density");
+    let wf_gen = app.fields.wf_gen;
+    assert!(
+        app.fields.cache_get(wf_gen, "dens:mat:0:Fine").is_none(),
+        "cancelled first job result must never be cached or installed"
+    );
+    for h in app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn ui_thread_never_joins() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::DensityOption;
+    use crate::chem::orbital_eval::GridQuality;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let mut app = App::new();
+    let wf = synthetic_slow_density_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    app.fields.grid_quality = GridQuality::Fine;
+    app.fields.compute = ComputeSlot::new_unavailable("cpu");
+
+    assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+    let wait_start = Instant::now();
+    while app.fields.active_pools.load(Ordering::SeqCst) == 0 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "CPU density job never entered evaluator pool"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        app.fields.active_pools.load(Ordering::SeqCst),
+        1,
+        "worker must be mid-slab before cancel_job"
+    );
+
+    let t0 = Instant::now();
+    app.fields.cancel_job();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "cancel_job blocked UI thread for {elapsed:?} (expected < 5 ms)"
+    );
+    assert!(app.fields.active_job.is_none());
+    assert!(
+        !app.fields.retiring.is_empty(),
+        "cancelled worker handle must be moved to retiring instead of dropped"
+    );
+
+    // Clean up worker thread after verifying cancel_job did not join on the UI thread.
+    for h in app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
+    assert_eq!(app.fields.active_pools.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn auto_job_policy_respects_user_priority() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::{DensityOption, PendingAutoJob};
+    use crate::chem::orbital_eval::GridQuality;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let mut app = App::new();
+    app.fields.compute = ComputeSlot::new_unavailable("cpu");
+    app.fields.compute.set_force_ready(true);
+    app.fields.grid_quality = GridQuality::Coarse;
+    let wf = synthetic_slow_density_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    attach_synthetic_sphere_surface(&mut app);
+
+    // Switch to Fine for a reliably in-flight user job, queue an auto ESP job behind it.
+    app.fields.grid_quality = GridQuality::Fine;
+    assert!(app.fields.request_density(DensityOption::Matrix(0), true, app.mol.origin));
+    let user_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert!(!app.fields.active_job.as_ref().unwrap().auto);
+
+    // Auto job must NOT cancel user job; it queues in background_job.
+    assert!(app.fields.request_computed_esp_auto(0, false, app.mol.origin));
+    assert!(!user_ctrl.is_cancelled(), "auto job must never cancel a running user job");
+    assert_eq!(
+        app.fields.background_job,
+        Some(PendingAutoJob {
+            surf_idx: 0,
+            also_grid: false,
+            mol_origin_ang: app.mol.origin,
+        })
+    );
+
+    // Removing an unrelated surface? Keep surface 0; verify remove_surface clears if same.
+    // Here wait for user job to finish -> poll_job must automatically start the queued auto job.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let user_msg = loop {
+        if let Some(m) = app.fields.poll_job(app.mol.origin) {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for user job");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(user_msg, "Computed First Density");
+    assert!(
+        app.fields.background_job.is_none(),
+        "poll_job must consume background_job when starting it"
+    );
+    assert!(
+        app.fields.active_job.as_ref().is_some_and(|j| j.auto),
+        "queued auto ESP job must start automatically after user job completes"
+    );
+
+    // User request targeting the same surface cancels the running auto job and clears pending.
+    let auto_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert!(app.fields.request_computed_esp(0, false, app.mol.origin));
+    assert!(
+        auto_ctrl.is_cancelled(),
+        "user request must cancel a running auto job"
+    );
+    assert!(!app.fields.active_job.as_ref().unwrap().auto);
+    let esp_msg = wait_for_job(&mut app).expect("user ESP job should finish");
+    assert_eq!(esp_msg, "Mapped computed ESP onto surface");
+    assert!(app.fields.surfaces[0].mapped_computed_esp);
+    assert_eq!(app.fields.active_pools.load(Ordering::SeqCst), 0);
+    assert_eq!(app.fields.max_active_pools.load(Ordering::SeqCst), 1);
+
+    // Manually changing a surface's mapping clears pending auto ESP and cancels a running auto ESP
+    // job for that surface (both mapping to None and mapping to a field).
+    assert!(app.fields.request_computed_esp_auto(0, false, app.mol.origin));
+    let surf0_id = app.fields.surfaces[0].id;
+    let auto_ctrl_none = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert_eq!(
+        app.fields.active_job.as_ref().unwrap().auto_surface_id,
+        Some(surf0_id)
+    );
+    app.fields.background_job = Some(PendingAutoJob {
+        surf_idx: 0,
+        also_grid: false,
+        mol_origin_ang: app.mol.origin,
+    });
+    app.fields.set_surface_mapping(0, None, app.mol.origin);
+    assert!(
+        auto_ctrl_none.is_cancelled(),
+        "set_surface_mapping(None) must cancel a running auto ESP job targeting the surface"
+    );
+    assert!(app.fields.active_job.is_none());
+    assert!(
+        app.fields.background_job.is_none(),
+        "set_surface_mapping(None) must clear pending auto ESP for the surface"
+    );
+
+    assert!(app.fields.request_computed_esp_auto(0, false, app.mol.origin));
+    let auto_ctrl_field = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    app.fields.background_job = Some(PendingAutoJob {
+        surf_idx: 0,
+        also_grid: false,
+        mol_origin_ang: app.mol.origin,
+    });
+    app.fields.set_surface_mapping(0, Some(0), app.mol.origin);
+    assert!(
+        auto_ctrl_field.is_cancelled(),
+        "set_surface_mapping(Some) must cancel a running auto ESP job targeting the surface"
+    );
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.background_job.is_none());
+
+    // Cache-hit user requests (density, orbital, density-diff) must cancel an in-flight user job
+    // so the superseded job can never finish later and overwrite the cached selection.
+    // Reset wavefunction so Matrix(0) is uncached and stays in-flight on Fine quality.
+    app.fields
+        .set_wavefunction(synthetic_slow_density_wavefunction());
+    let wf_gen = app.fields.wf_gen;
+    let cached_grid = |label: &str| {
+        std::sync::Arc::new(
+            ScalarGrid::new(
+                [-1.0, -1.0, -1.0],
+                [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]],
+                [5, 5, 5],
+                vec![0.1; 125],
+                FieldKind::Density,
+                label.into(),
+                false,
+            )
+            .with_wf_gen(Some(wf_gen)),
+        )
+    };
+    app.fields
+        .cache_put(wf_gen, "dens:mat:1:Fine".into(), cached_grid("Cached Dens 1"));
+    app.fields
+        .cache_put(wf_gen, "mo:0:Fine".into(), cached_grid("Cached MO 1"));
+    app.fields
+        .cache_put(wf_gen, "dens:diff:0:1:Fine".into(), cached_grid("Cached Diff"));
+
+    for (kind, expected_lbl) in [
+        ("density", "Cached Dens 1"),
+        ("orbital", "Cached MO 1"),
+        ("diff", "Cached Diff"),
+    ] {
+        assert!(app.fields.request_density(DensityOption::Matrix(0), false, app.mol.origin));
+        assert!(
+            app.fields.active_job.is_some(),
+            "expected uncached slow user job for {kind} iteration"
+        );
+        let wait_start = Instant::now();
+        while app.fields.active_pools.load(Ordering::SeqCst) == 0 {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let inflight_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+        assert!(!app.fields.active_job.as_ref().unwrap().auto);
+        let ok = match kind {
+            "density" => app.fields.request_density(DensityOption::Matrix(1), false, app.mol.origin),
+            "orbital" => app.fields.request_orbital(0, false, app.mol.origin),
+            _ => app.fields.request_density_matrix_diff(0, 1, app.mol.origin),
+        };
+        assert!(ok, "{kind} cache-hit request should succeed");
+        assert!(
+            inflight_ctrl.is_cancelled(),
+            "{kind} cache-hit must cancel in-flight user job"
+        );
+        assert!(app.fields.active_job.is_none());
+        let sel = app.fields.selected_field.expect("selected cached field");
+        assert_eq!(app.fields.grids[sel].label, expected_lbl);
+        assert!(app.fields.poll_job(app.mol.origin).is_none());
+    }
+
+    // Verify remove_surface cancels a running auto ESP job for the removed surface and
+    // remaps/clears background_job cleanly.
+    app.fields.flush_surface_builds();
+    assert!(app.fields.request_computed_esp_auto(0, false, app.mol.origin));
+    let auto_ctrl_rm = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    app.fields.remove_surface(0);
+    assert!(
+        auto_ctrl_rm.is_cancelled(),
+        "remove_surface must cancel a running auto ESP job targeting the removed surface"
+    );
+    assert!(app.fields.active_job.is_none());
+
+    // Ensure 2 surfaces exist before testing remove_surface remapping (1 -> 0) and clearing (0 -> None).
+    let fi_remap = app.fields.add_grids(vec![(*cached_grid("Remap Field")).clone()]).start;
+    app.fields
+        .create_surface_for_field(fi_remap, app.mol.origin)
+        .expect("remap surface");
+    assert_eq!(app.fields.surfaces.len(), 2);
+
+    app.fields.background_job = Some(PendingAutoJob {
+        surf_idx: 1,
+        also_grid: false,
+        mol_origin_ang: app.mol.origin,
+    });
+    app.fields.remove_surface(0);
+    assert_eq!(
+        app.fields.background_job,
+        Some(PendingAutoJob {
+            surf_idx: 0,
+            also_grid: false,
+            mol_origin_ang: app.mol.origin,
+        })
+    );
+    app.fields.remove_surface(0);
+    assert!(app.fields.background_job.is_none());
+
+    // Verify remove_field cancels a running auto ESP job targeting a surface extracted from that field.
+    let fi_tmp = app.fields.add_grids(vec![(*cached_grid("Tmp Field")).clone()]).start;
+    let si_tmp = app
+        .fields
+        .create_surface_for_field(fi_tmp, app.mol.origin)
+        .expect("tmp surface");
+    app.fields.flush_surface_builds();
+    assert!(app.fields.request_computed_esp_auto(si_tmp, false, app.mol.origin));
+    let auto_ctrl_rf = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert!(app.fields.remove_field(fi_tmp).is_some());
+    assert!(
+        auto_ctrl_rf.is_cancelled(),
+        "remove_field must cancel a running auto ESP job targeting a removed surface"
+    );
+    assert!(app.fields.active_job.is_none());
+
+    app.fields.background_job = Some(PendingAutoJob {
+        surf_idx: 0,
+        also_grid: false,
+        mol_origin_ang: app.mol.origin,
+    });
+    app.fields.clear();
+    assert!(app.fields.background_job.is_none());
+    for h in app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
+}
+
+fn synthetic_builder_sphere_grid(n: usize) -> std::sync::Arc<ScalarGrid> {
+    let step = 6.0 / (n.saturating_sub(1).max(1) as f64);
+    let half = (n as f64 - 1.0) * 0.5 * step;
+    let mut data = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        let x = -half + i as f64 * step;
+        for j in 0..n {
+            let y = -half + j as f64 * step;
+            for k in 0..n {
+                let z = -half + k as f64 * step;
+                let r2 = x * x + y * y + z * z;
+                data.push((-0.25 * r2 as f32).exp());
+            }
+        }
+    }
+    std::sync::Arc::new(ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        data,
+        FieldKind::Density,
+        "synth_builder_sphere".into(),
+        false,
+    ))
+}
+
+#[test]
+fn surface_build_latest_wins_off_ui_thread() {
+    use crate::app::surface_build::{SurfaceBuildRequest, SurfaceBuilder};
+
+    let grid = synthetic_builder_sphere_grid(24);
+    let mut builder = SurfaceBuilder::new();
+    assert_eq!(builder.in_flight(), 0);
+    assert_eq!(builder.queued(), 0);
+
+    for (build_gen, iso) in [(1u64, 0.10f32), (2, 0.20), (3, 0.35)] {
+        builder.request(SurfaceBuildRequest {
+            build_gen,
+            surf_idx: 0,
+            surface_id: 0,
+            grid: std::sync::Arc::clone(&grid),
+            iso: Some(iso),
+            lobe_mode: LobeMode::PositiveOnly,
+            mapped: None,
+            map_auto: false,
+            mol_origin_ang: [0.0; 3],
+        });
+    }
+
+    let results = builder.flush();
+    assert_eq!(results.len(), 1, "only latest generation should be returned");
+    let res = &results[0];
+    assert_eq!(res.build_gen, 3, "expected gen 3 to win, got {}", res.build_gen);
+    assert_eq!(res.surf_idx, 0);
+    assert!((res.iso - 0.35).abs() < 1e-6);
+    assert!(!res.meshes.is_empty(), "extracted mesh should be non-empty");
+    assert_ne!(
+        res.worker_thread_id,
+        std::thread::current().id(),
+        "surface build must run off the caller/UI thread"
+    );
+
+    // Also confirm `iso == None` runs `suggest_isovalue` on the worker thread and surface deletion
+    // never installs a cancelled surface's result onto a shifted neighbor.
+    let mut app = App::new();
+    let g0 = (*grid).clone();
+    let g1 = (*grid).clone();
+    let expected_iso = g0.suggest_isovalue().iso;
+    app.fields.add_grids(vec![g0, g1]);
+    let s0 = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    let s1 = app.fields.create_surface_for_field(1, app.mol.origin).unwrap();
+    assert_eq!((s0, s1), (0, 1));
+    let surviving_id = app.fields.surfaces[1].id;
+    app.fields.surfaces[1].iso = 0.42;
+    app.fields.rebuild_surface(1, app.mol.origin);
+    app.fields.remove_surface(0);
+    app.fields.flush_surface_builds();
+    assert_eq!(app.fields.surfaces.len(), 1);
+    assert_eq!(app.fields.surfaces[0].id, surviving_id);
+    assert!((app.fields.surfaces[0].iso - 0.42).abs() < 1e-6);
+    assert!(!app.fields.surfaces[0].meshes.is_empty());
+
+    let s_auto = app.fields.create_surface_for_field(0, app.mol.origin).unwrap();
+    app.fields.flush_surface_builds();
+    assert!(
+        (app.fields.surfaces[s_auto].iso - expected_iso).abs() < 1e-6,
+        "worker auto-iso mismatch: got {}, expected {}",
+        app.fields.surfaces[s_auto].iso,
+        expected_iso
+    );
+    assert!(!app.fields.surfaces[s_auto].meshes.is_empty());
+
+    // Regression: calling set_surface_mapping(None) while a mapped build sits completed-but-unpolled
+    // must discard that stale result so m.val remains empty after polling/flushing.
+    let mut map_app = App::new();
+    let map_g0 = (*grid).clone();
+    let map_g1 = (*grid).clone();
+    map_app.fields.add_grids(vec![map_g0, map_g1]);
+    let msi = map_app
+        .fields
+        .create_surface_for_field(0, map_app.mol.origin)
+        .unwrap();
+    map_app.fields.flush_surface_builds();
+    map_app
+        .fields
+        .set_surface_mapping(msi, Some(1), map_app.mol.origin);
+    map_app.fields.wait_surface_builder_idle();
+    map_app.fields.set_surface_mapping(msi, None, map_app.mol.origin);
+    map_app.fields.flush_surface_builds();
+    assert!(map_app.fields.surfaces[msi].mapped_field.is_none());
+    assert!(
+        map_app.fields.surfaces[msi]
+            .meshes
+            .iter()
+            .all(|m| m.val.is_empty()),
+        "cleared mapping must not be overwritten by completed-but-unpolled mapped build"
+    );
+
+    // Regression: calling remove_field(mapped_idx) while a mapped build is pending must cancel
+    // that mapped build so values from the deleted field never install.
+    map_app
+        .fields
+        .set_surface_mapping(msi, Some(1), map_app.mol.origin);
+    map_app.fields.wait_surface_builder_idle();
+    assert!(map_app.fields.remove_field(1).is_some());
+    map_app.fields.flush_surface_builds();
+    assert_eq!(map_app.fields.surfaces.len(), 1);
+    assert!(map_app.fields.surfaces[0].mapped_field.is_none());
+    assert!(
+        map_app.fields.surfaces[0]
+            .meshes
+            .iter()
+            .all(|m| m.val.is_empty()),
+        "deleted mapped field values must never install onto surviving surface"
+    );
+
+    // Regression: calling request_computed_esp immediately after create_surface_for_field (before
+    // flush_surface_builds) defers ESP until the surface build installs fresh meshes and then runs
+    // automatically.
+    let mut esp_app = App::new();
+    let wf = synthetic_esp_test_wavefunction();
+    esp_app.mol.atoms = wf.atoms.clone();
+    esp_app.fields.set_wavefunction(wf);
+    esp_app.fields.grid_quality = crate::chem::orbital_eval::GridQuality::Coarse;
+    esp_app.fields.compute = crate::app::compute_slot::ComputeSlot::new_unavailable("cpu");
+    esp_app.fields.add_grids(vec![(*grid).clone()]);
+    let esi = esp_app
+        .fields
+        .create_surface_for_field(0, esp_app.mol.origin)
+        .unwrap();
+    assert!(
+        esp_app
+            .fields
+            .request_computed_esp(esi, false, esp_app.mol.origin)
+    );
+    if esp_app.fields.has_pending_surface_builds() {
+        assert!(
+            esp_app.fields.active_job.is_none(),
+            "ESP requested while surface build is pending should defer until build installs"
+        );
+    }
+    let esp_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut esp_msg = None;
+    while std::time::Instant::now() < esp_deadline {
+        let _ = esp_app.fields.poll_surface_builds();
+        if let Some(msg) = esp_app.fields.poll_job(esp_app.mol.origin) {
+            esp_msg = Some(msg);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(esp_msg.as_deref(), Some("Mapped computed ESP onto surface"));
+    assert!(esp_app.fields.surfaces[esi].mapped_computed_esp);
+    assert!(
+        !esp_app.fields.surfaces[esi].meshes.is_empty()
+            && esp_app.fields.surfaces[esi]
+                .meshes
+                .iter()
+                .all(|m| !m.pos.is_empty() && m.val.len() == m.pos.len()),
+        "deferred ESP must populate vertex values on the freshly extracted surface meshes"
+    );
+
+    // Regression: locking iso while pending_auto_iso is active must not lock placeholder 0.02 or 0.0.
+    let mut lock_app = App::new();
+    lock_app.fields.add_grids(vec![(*grid).clone(), (*grid).clone()]);
+    let _ = lock_app
+        .fields
+        .create_surface_for_field(0, lock_app.mol.origin)
+        .unwrap();
+    assert!(lock_app.fields.surfaces[0].iso > 0.0);
+    lock_app.fields.set_iso_locked(true);
+    let s_second = lock_app
+        .fields
+        .create_surface_for_field(1, lock_app.mol.origin)
+        .unwrap();
+    lock_app.fields.flush_surface_builds();
+    assert!(
+        (lock_app.fields.surfaces[s_second].iso - expected_iso).abs() < 1e-6,
+        "new surface while only pending_auto_iso exists must auto-suggest rather than lock placeholder"
+    );
+    assert!(
+        lock_app.fields.iso_lock_max_abs.is_some_and(|v| v > 0.0),
+        "iso_lock_max_abs should initialize once pending_auto_iso resolves"
+    );
+    assert!(!lock_app.fields.is_auto_iso_pending(0));
+    assert!(!lock_app.fields.is_auto_iso_pending(s_second));
+
+    // Regression: starting a newer user job (request_orbital) after a deferred user
+    // request_computed_esp must clear the stale deferred user ESP so surface 0's build finishing
+    // never cancels the newer user job.
+    let mut race_app = App::new();
+    let wf = synthetic_esp_test_wavefunction();
+    race_app.mol.atoms = wf.atoms.clone();
+    race_app.fields.set_wavefunction(wf);
+    race_app.fields.grid_quality = crate::chem::orbital_eval::GridQuality::Coarse;
+    race_app.fields.compute = crate::app::compute_slot::ComputeSlot::new_unavailable("cpu");
+    race_app.fields.add_grids(vec![(*grid).clone()]);
+    let rsi = race_app
+        .fields
+        .create_surface_for_field(0, race_app.mol.origin)
+        .unwrap();
+    assert!(
+        race_app
+            .fields
+            .request_computed_esp(rsi, false, race_app.mol.origin)
+    );
+    assert!(race_app.fields.request_orbital(0, false, race_app.mol.origin));
+    let orb_ctrl = race_app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    let orb_label = race_app.fields.active_job.as_ref().unwrap().label.clone();
+    race_app.fields.flush_surface_builds();
+    assert!(
+        !orb_ctrl.is_cancelled(),
+        "stale deferred user ESP must not cancel a newer user orbital job when build finishes"
+    );
+    assert_eq!(
+        race_app.fields.active_job.as_ref().map(|j| j.label.as_str()),
+        Some(orb_label.as_str())
+    );
+    race_app.fields.clear();
+    for h in race_app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn concurrent_surface_requests_bounded() {
+    use crate::app::surface_build::{SurfaceBuildRequest, SurfaceBuilder};
+
+    let grid = synthetic_builder_sphere_grid(24);
+    let mut builder = SurfaceBuilder::new();
+    let mut expected_last = [(0u64, 0.0f32); 3];
+
+    for i in 0..50usize {
+        let surf_idx = i % 3;
+        let build_gen = (i + 1) as u64;
+        let iso = 0.05 + 0.01 * (i as f32);
+        expected_last[surf_idx] = (build_gen, iso);
+        builder.request(SurfaceBuildRequest {
+            build_gen,
+            surf_idx,
+            surface_id: 0,
+            grid: std::sync::Arc::clone(&grid),
+            iso: Some(iso),
+            lobe_mode: LobeMode::PositiveOnly,
+            mapped: None,
+            map_auto: false,
+            mol_origin_ang: [0.0; 3],
+        });
+        let inflight = builder.in_flight();
+        let queued = builder.queued();
+        assert!(
+            inflight <= 1,
+            "expected in_flight() <= 1, got {inflight} at step {i}"
+        );
+        assert!(
+            queued <= 3,
+            "expected queued() <= 3, got {queued} at step {i}"
+        );
+    }
+
+    let results = builder.flush();
+    assert_eq!(builder.in_flight(), 0);
+    assert_eq!(builder.queued(), 0);
+    let mut installed = [None; 3];
+    for res in results {
+        assert_ne!(res.worker_thread_id, std::thread::current().id());
+        installed[res.surf_idx] = Some((res.build_gen, res.iso));
+    }
+    for surf_idx in 0..3 {
+        let (build_gen, iso) = installed[surf_idx].expect("surface should receive final result");
+        let (exp_gen, exp_iso) = expected_last[surf_idx];
+        assert_eq!(build_gen, exp_gen, "surface {surf_idx} gen mismatch");
+        assert!(
+            (iso - exp_iso).abs() < 1e-6,
+            "surface {surf_idx} iso mismatch: got {iso}, expected {exp_iso}"
+        );
+    }
+}
+
+fn reference_sort_auto_map_range(
+    meshes: &[crate::surface::SurfaceMesh],
+    kind: FieldKind,
+    native_ev: bool,
+) -> Option<(f32, f32)> {
+    let mut vals: Vec<f32> = Vec::new();
+    for m in meshes {
+        for &v in &m.val {
+            if v.is_finite() {
+                vals.push(v);
+            }
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    let p05 = vals[((n as f64 * 0.05) as usize).min(n - 1)];
+    let p95 = vals[((n as f64 * 0.95) as usize).min(n - 1)];
+    let symmetric = !native_ev
+        && (matches!(
+            kind,
+            FieldKind::Potential
+                | FieldKind::SpinDensity
+                | FieldKind::DensityDiff
+                | FieldKind::Orbital
+        ) || (p05 < 0.0 && p95 > 0.0));
+    if symmetric {
+        let m = p05.abs().max(p95.abs()).max(1e-4);
+        Some((-m, m))
+    } else if (p95 - p05).abs() < 1e-6 {
+        Some((p05 - 1e-3, p95 + 1e-3))
+    } else {
+        Some((p05, p95))
+    }
+}
+
+fn mesh_with_vals(vals: Vec<f32>) -> crate::surface::SurfaceMesh {
+    crate::surface::SurfaceMesh {
+        pos: Vec::new(),
+        nrm: Vec::new(),
+        val: vals,
+        tri: Vec::new(),
+        sign: 1,
+    }
+}
+
+#[test]
+fn auto_map_range_histogram_matches_sort() {
+    use crate::app::surface_build::compute_auto_map_range;
+
+    let n = 100_000usize;
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u01 = || -> f32 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 40) as u32) as f32 / (1u32 << 24) as f32
+    };
+
+    // 1. Skewed signed potential split across two meshes with non-finite values mixed in
+    let mut v1 = Vec::with_capacity(n / 2 + 2);
+    let mut v2 = Vec::with_capacity(n / 2 + 2);
+    v1.push(f32::NAN);
+    v2.push(f32::INFINITY);
+    v2.push(f32::NEG_INFINITY);
+    for i in 0..n {
+        let u = next_u01();
+        let val = (u - 0.35) * 2.4 + (u * u * u) * 1.1;
+        if i % 2 == 0 {
+            v1.push(val);
+        } else {
+            v2.push(val);
+        }
+    }
+    let meshes_signed = vec![mesh_with_vals(v1), mesh_with_vals(v2)];
+    let (min_s, max_s) = meshes_signed
+        .iter()
+        .flat_map(|m| m.val.iter().copied())
+        .filter(|v| v.is_finite())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        });
+    let tol_s = (max_s - min_s) / 4096.0 + 1e-6;
+    for (kind, native_ev) in [
+        (FieldKind::Potential, false),
+        (FieldKind::Potential, true),
+        (FieldKind::Other, false),
+    ] {
+        let (rmin, rmax) = reference_sort_auto_map_range(&meshes_signed, kind, native_ev).unwrap();
+        let (gmin, gmax) = compute_auto_map_range(&meshes_signed, kind, native_ev).unwrap();
+        assert!(
+            (gmin - rmin).abs() <= tol_s && (gmax - rmax).abs() <= tol_s,
+            "mismatch for ({kind:?}, native_ev={native_ev}): got=({gmin}, {gmax}), ref=({rmin}, {rmax}), tol={tol_s}"
+        );
+    }
+
+    // 2. Positive-only asymmetric density
+    let mut pos_vals = Vec::with_capacity(n);
+    for _ in 0..n {
+        let u = next_u01();
+        pos_vals.push(0.02 + u * u * 3.5);
+    }
+    let meshes_pos = vec![mesh_with_vals(pos_vals)];
+    let (min_p, max_p) = meshes_pos[0]
+        .val
+        .iter()
+        .copied()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        });
+    let tol_p = (max_p - min_p) / 4096.0 + 1e-6;
+    let (rmin, rmax) =
+        reference_sort_auto_map_range(&meshes_pos, FieldKind::Density, false).unwrap();
+    let (gmin, gmax) = compute_auto_map_range(&meshes_pos, FieldKind::Density, false).unwrap();
+    assert!(
+        (gmin - rmin).abs() <= tol_p && (gmax - rmax).abs() <= tol_p,
+        "positive density mismatch: got=({gmin}, {gmax}), ref=({rmin}, {rmax}), tol={tol_p}"
+    );
+
+    // 3. Adversarial step cliff right at p05 boundary (5% at 0.0, 95% at 1.0)
+    let mut cliff = vec![0.0f32; 5_000];
+    cliff.resize(n, 1.0);
+    let meshes_cliff = vec![mesh_with_vals(cliff)];
+    let (rmin, rmax) =
+        reference_sort_auto_map_range(&meshes_cliff, FieldKind::Other, false).unwrap();
+    let (gmin, gmax) = compute_auto_map_range(&meshes_cliff, FieldKind::Other, false).unwrap();
+    let tol_c = 1.0 / 4096.0 + 1e-6;
+    assert!(
+        (gmin - rmin).abs() <= tol_c && (gmax - rmax).abs() <= tol_c,
+        "cliff mismatch: got=({gmin}, {gmax}), ref=({rmin}, {rmax}), tol={tol_c}"
+    );
+
+    // 4. Constant field and empty/non-finite fallbacks
+    let meshes_const = vec![mesh_with_vals(vec![0.5; 256])];
+    assert_eq!(
+        compute_auto_map_range(&meshes_const, FieldKind::Other, false),
+        reference_sort_auto_map_range(&meshes_const, FieldKind::Other, false)
+    );
+    assert_eq!(
+        compute_auto_map_range(&meshes_const, FieldKind::Potential, false),
+        reference_sort_auto_map_range(&meshes_const, FieldKind::Potential, false)
+    );
+    let meshes_empty = vec![mesh_with_vals(vec![f32::NAN, f32::INFINITY])];
+    assert_eq!(compute_auto_map_range(&meshes_empty, FieldKind::Other, false), None);
+    assert_eq!(compute_auto_map_range(&[], FieldKind::Other, false), None);
+}
+
+#[test]
+fn auto_esp_waits_behind_user_job() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::PendingAutoJob;
+    use crate::chem::orbital_eval::GridQuality;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let mut app = App::new();
+    let wf = synthetic_slow_density_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    app.fields.compute = ComputeSlot::new_unavailable("test cpu fallback");
+    app.fields.compute.set_force_ready(true);
+    assert!(app.fields.compute.is_ready());
+    assert!(
+        app.fields.compute.wait_ready(Duration::from_millis(5)).is_none(),
+        "force_ready must still route compute execution to CPU fallback"
+    );
+
+    attach_synthetic_sphere_surface(&mut app);
+    // Mark surface 0 as already having computed ESP with a custom range.
+    let saved_min = -0.042_f32;
+    let saved_max = 0.042_f32;
+    app.fields.surfaces[0].mapped_computed_esp = true;
+    app.fields.surfaces[0].appearance.map_min = saved_min;
+    app.fields.surfaces[0].appearance.map_max = saved_max;
+    app.fields.surfaces[0].esp_stale = false;
+    let surf0_id = app.fields.surfaces[0].id;
+
+    // Start a slow user MO job on Fine quality (add_surface = true so surface 0 keeps its field).
+    app.fields.grid_quality = GridQuality::Fine;
+    assert!(app.fields.request_orbital(0, true, app.mol.origin));
+    let wait_start = Instant::now();
+    while app.fields.active_pools.load(Ordering::SeqCst) == 0 {
+        assert!(wait_start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let user_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert!(!app.fields.active_job.as_ref().unwrap().auto);
+
+    // First iso change installs while the user MO job is running: auto ESP must wait behind it.
+    let origin1 = [0.25_f32, -0.1, 0.05];
+    app.fields.surfaces[0].iso = 0.35;
+    app.fields.rebuild_surface(0, origin1);
+    app.fields.flush_surface_builds();
+    assert!(!user_ctrl.is_cancelled(), "auto ESP must never cancel a running user MO job");
+    assert!(!app.fields.surfaces[0].mapped_computed_esp);
+    assert!(!app.fields.surfaces[0].esp_stale);
+    assert!(
+        app.fields.surfaces[0].meshes.iter().all(|m| m.val.is_empty()),
+        "freshly rebuilt surface meshes should start without stale vertex values"
+    );
+    assert_eq!(app.fields.surfaces[0].appearance.map_min, saved_min);
+    assert_eq!(app.fields.surfaces[0].appearance.map_max, saved_max);
+    assert_eq!(
+        app.fields.background_job,
+        Some(PendingAutoJob {
+            surf_idx: 0,
+            also_grid: false,
+            mol_origin_ang: origin1,
+        })
+    );
+
+    // Second consecutive iso change replaces the queued pending auto job with the latest origin.
+    let origin2 = [-0.15_f32, 0.2, 0.1];
+    app.fields.surfaces[0].iso = 0.55;
+    app.fields.rebuild_surface(0, origin2);
+    app.fields.flush_surface_builds();
+    assert!(!user_ctrl.is_cancelled(), "second iso change must still not cancel user MO job");
+    assert_eq!(
+        app.fields.background_job,
+        Some(PendingAutoJob {
+            surf_idx: 0,
+            also_grid: false,
+            mol_origin_ang: origin2,
+        })
+    );
+
+    // Wait for user MO job to complete; poll_job must consume background_job and launch auto ESP.
+    let user_msg = wait_for_job(&mut app).expect("user MO job should complete");
+    assert!(user_msg.starts_with("Computed MO 1"), "unexpected user msg: {user_msg}");
+    assert!(app.fields.background_job.is_none());
+    assert!(
+        app.fields
+            .active_job
+            .as_ref()
+            .is_some_and(|j| j.auto && j.auto_surface_id == Some(surf0_id)),
+        "pending auto ESP must start immediately after user MO job completes"
+    );
+
+    let auto_msg = wait_for_job(&mut app).expect("auto ESP job should complete");
+    assert_eq!(auto_msg, "Mapped computed ESP onto surface");
+    assert!(app.fields.surfaces[0].mapped_computed_esp);
+    assert!(!app.fields.surfaces[0].esp_stale);
+    assert!(
+        !app.fields.surfaces[0].meshes.is_empty()
+            && app.fields.surfaces[0]
+                .meshes
+                .iter()
+                .all(|m| !m.pos.is_empty() && m.val.len() == m.pos.len())
+    );
+
+    // Consecutive iso changes while an auto ESP job is already running (no user job) cancel the
+    // stale auto job and start a fresh auto ESP job for the latest mesh.
+    app.fields.surfaces[0].iso = 0.45;
+    app.fields.rebuild_surface(0, origin2);
+    app.fields.flush_surface_builds();
+    let iso3_auto_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert!(app.fields.active_job.as_ref().unwrap().auto);
+    app.fields.surfaces[0].iso = 0.65;
+    app.fields.rebuild_surface(0, origin2);
+    app.fields.flush_surface_builds();
+    assert!(
+        iso3_auto_ctrl.is_cancelled(),
+        "second iso change must cancel stale running auto ESP job"
+    );
+    assert!(
+        app.fields
+            .active_job
+            .as_ref()
+            .is_some_and(|j| j.auto && j.auto_surface_id == Some(surf0_id)),
+        "replacement auto ESP job must start immediately after cancelling stale auto job"
+    );
+    assert_eq!(
+        wait_for_job(&mut app).as_deref(),
+        Some("Mapped computed ESP onto surface")
+    );
+    assert!(app.fields.surfaces[0].mapped_computed_esp);
+
+    // Cancelling surface 0's auto ESP job must NOT clobber an unrelated surface's user deferred ESP.
+    let g_slow = (*synthetic_builder_sphere_grid(48)).clone();
+    app.fields.add_grids(vec![g_slow]);
+    let s1 = app
+        .fields
+        .create_surface_for_field(app.fields.grids.len() - 1, app.mol.origin)
+        .expect("second surface");
+    let surf1_id = app.fields.surfaces[s1].id;
+    // Defer a user ESP request on surface 1 while surface 1's 48^3 build is pending.
+    assert!(app.fields.request_computed_esp(s1, false, app.mol.origin));
+    let s1_was_deferred = app.fields.has_pending_esp_after_build(surf1_id, false);
+    assert!(
+        s1_was_deferred,
+        "48^3 surface build should still be pending so user ESP defers"
+    );
+    // Kick off auto ESP on surface 0 via iso change #3 (without flushing s1's build yet? flush s0 via separate check).
+    // Note: flush_surface_builds would also install s1, so test auto-cancel directly via a queued auto job on s0:
+    assert!(app.fields.request_computed_esp_auto(0, false, origin2));
+    let stale_auto_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert!(app.fields.active_job.as_ref().unwrap().auto);
+    assert!(app.fields.request_computed_esp_auto(0, false, origin2));
+    assert!(stale_auto_ctrl.is_cancelled(), "stale auto job on surface 0 must be cancelled");
+    assert!(
+        app.fields.has_pending_esp_after_build(surf1_id, false),
+        "cancelling surface 0's auto ESP job must NOT clobber surface 1's pending user ESP"
+    );
+    // Now flush s1's build; s1's deferred user ESP must take over active_job with auto == false.
+    app.fields.flush_surface_builds();
+    assert!(
+        app.fields.active_job.as_ref().is_some_and(|j| !j.auto),
+        "surface 1's deferred user ESP must start once s1's build installs"
+    );
+    let _ = wait_for_job(&mut app);
+    assert!(
+        app.fields.surfaces[s1].mapped_computed_esp,
+        "surface 1's deferred user ESP must finish and map onto surface 1"
+    );
+
+    // Explicit clear operations (switch_surface_to_field, set_surface_mapping, set_wavefunction)
+    // must reset esp_stale = false and never queue auto ESP on rebuild.
+    // First verify an iso rebuild installing during an in-flight user (!auto) vertex-ESP job
+    // on a Ready slot preserves ESP intent and queues background_job without cancelling the user job.
+    app.fields.surfaces[0].mapped_computed_esp = false;
+    app.fields.surfaces[0].esp_stale = false;
+    let origin_u = [0.05_f32, -0.05, 0.12];
+    assert!(app.fields.request_computed_esp(0, false, origin_u));
+    let user_esp_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    assert!(!app.fields.active_job.as_ref().unwrap().auto);
+    assert_eq!(
+        app.fields.active_job.as_ref().unwrap().esp_surface_id,
+        Some(surf0_id)
+    );
+    app.fields.surfaces[0].iso = 0.3;
+    app.fields.rebuild_surface(0, origin_u);
+    app.fields.flush_surface_builds();
+    assert!(
+        !user_esp_ctrl.is_cancelled(),
+        "iso rebuild during user vertex-ESP job must never cancel the user job"
+    );
+    assert_eq!(
+        app.fields.background_job,
+        Some(PendingAutoJob {
+            surf_idx: 0,
+            also_grid: false,
+            mol_origin_ang: origin_u,
+        }),
+        "iso rebuild during user vertex-ESP job on Ready slot must queue auto ESP behind it"
+    );
+    let _ = wait_for_job(&mut app);
+    assert!(
+        app.fields
+            .active_job
+            .as_ref()
+            .is_some_and(|j| j.auto && j.auto_surface_id == Some(surf0_id)),
+        "queued auto ESP must start after stale user vertex-ESP job finishes"
+    );
+    assert_eq!(
+        wait_for_job(&mut app).as_deref(),
+        Some("Mapped computed ESP onto surface")
+    );
+    assert!(app.fields.surfaces[0].mapped_computed_esp);
+    assert!(!app.fields.surfaces[0].esp_stale);
+
+    // If compute transitions Ready -> Unavailable while background_job waits behind a user job,
+    // poll_job must NOT launch a CPU auto job and must mark the surface esp_stale = true.
+    app.fields.grid_quality = GridQuality::Fine;
+    assert!(app
+        .fields
+        .request_density(crate::app::fields::DensityOption::Matrix(0), true, app.mol.origin));
+    let wait_loss = Instant::now();
+    while app.fields.active_pools.load(Ordering::SeqCst) == 0 {
+        assert!(wait_loss.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.fields.surfaces[0].iso = 0.5;
+    app.fields.rebuild_surface(0, origin_u);
+    app.fields.flush_surface_builds();
+    assert!(app.fields.background_job.is_some());
+    assert!(!app.fields.surfaces[0].esp_stale);
+    let rev_before = app.fields.surface_rev;
+    app.fields.compute.set_force_ready(false);
+    assert!(!app.fields.compute.is_ready());
+    let loss_msg = wait_for_job(&mut app).expect("user density job should complete");
+    assert_eq!(loss_msg, "Computed First Density");
+    assert!(app.fields.background_job.is_none());
+    assert!(
+        app.fields.active_job.is_none(),
+        "poll_job must not start an auto CPU ESP job after slot becomes Unavailable"
+    );
+    assert!(app.fields.surfaces[0].esp_stale);
+    assert!(!app.fields.surfaces[0].mapped_computed_esp);
+    assert!(app.fields.surface_rev > rev_before);
+    app.fields.compute.set_force_ready(true);
+
+    app.fields.surfaces[0].mapped_computed_esp = true;
+    app.fields.surfaces[0].esp_stale = true;
+    app.fields.switch_surface_to_field(0, 0, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert!(!app.fields.surfaces[0].esp_stale);
+    assert!(!app.fields.surfaces[0].mapped_computed_esp);
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.background_job.is_none());
+
+    app.fields.surfaces[0].mapped_computed_esp = true;
+    app.fields.surfaces[0].esp_stale = true;
+    app.fields.set_surface_mapping(0, Some(0), app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert!(!app.fields.surfaces[0].esp_stale);
+    assert!(!app.fields.surfaces[0].mapped_computed_esp);
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.background_job.is_none());
+
+    app.fields.surfaces[0].mapped_computed_esp = true;
+    app.fields.surfaces[0].esp_stale = true;
+    app.fields.set_wavefunction(synthetic_esp_test_wavefunction());
+    assert!(!app.fields.surfaces[0].esp_stale);
+    assert!(!app.fields.surfaces[0].mapped_computed_esp);
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.background_job.is_none());
+
+    app.fields.clear();
+    for h in app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn esp_eviction_marks_evicted_surface_stale() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::{ActiveJob, PendingAutoJob};
+    use crate::chem::orbital_eval::EvalControl;
+    use std::sync::mpsc;
+
+    let mut app = App::new();
+    let wf = synthetic_slow_density_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    app.fields.compute = ComputeSlot::new_unavailable("test cpu fallback");
+    app.fields.compute.set_force_ready(true);
+
+    let g = (*synthetic_builder_sphere_grid(12)).clone();
+    app.fields.add_grids(vec![g]);
+    let sa = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("surface A");
+    let sb = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("surface B");
+    app.fields.flush_surface_builds();
+    let surf_a_id = app.fields.surfaces[sa].id;
+    let surf_b_id = app.fields.surfaces[sb].id;
+
+    // Hold a synthetic user job active so rebuilt surfaces queue into background_job.
+    let (_tx_hold, rx_hold) = mpsc::channel();
+    app.fields.active_job = Some(ActiveJob {
+        wf_gen: app.fields.wf_gen,
+        label: "user job".into(),
+        ctrl: EvalControl::default(),
+        rx: rx_hold,
+        auto: false,
+        auto_surface_id: None,
+        esp_surface_id: None,
+        handle: None,
+    });
+
+    app.fields.surfaces[sa].mapped_computed_esp = true;
+    app.fields.surfaces[sa].esp_stale = false;
+    app.fields.surfaces[sb].mapped_computed_esp = true;
+    app.fields.surfaces[sb].esp_stale = false;
+
+    // Surface A rebuilds first and enters background_job.
+    app.fields.surfaces[sa].iso = 0.35;
+    app.fields.rebuild_surface(sa, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert!(!app.fields.surfaces[sa].mapped_computed_esp);
+    assert!(!app.fields.surfaces[sa].esp_stale);
+    assert_eq!(
+        app.fields.background_job,
+        Some(PendingAutoJob {
+            surf_idx: sa,
+            also_grid: false,
+            mol_origin_ang: app.mol.origin,
+        })
+    );
+
+    // Surface B rebuilds and evicts surface A from background_job -> A must be marked esp_stale.
+    let rev_before = app.fields.surface_rev;
+    app.fields.surfaces[sb].iso = 0.45;
+    app.fields.rebuild_surface(sb, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert_eq!(
+        app.fields.background_job,
+        Some(PendingAutoJob {
+            surf_idx: sb,
+            also_grid: false,
+            mol_origin_ang: app.mol.origin,
+        })
+    );
+    assert!(
+        app.fields.surfaces[sa].esp_stale,
+        "evicting surface A from background_job must mark surface A esp_stale"
+    );
+    assert!(!app.fields.surfaces[sb].esp_stale);
+    assert!(app.fields.surface_rev > rev_before);
+
+    // Direct request_computed_esp_auto eviction also marks the evicted surface stale.
+    app.fields.surfaces[sb].esp_stale = false;
+    assert!(app.fields.request_computed_esp_auto(sa, false, app.mol.origin));
+    assert!(
+        app.fields.surfaces[sb].esp_stale,
+        "request_computed_esp_auto replacing background_job must mark evicted surface B esp_stale"
+    );
+    assert_eq!(app.fields.background_job.map(|j| j.surf_idx), Some(sa));
+
+    // Same-batch install_surface_results with active_job = None: B starts auto ESP and A goes stale.
+    drop(_tx_hold);
+    app.fields.active_job = None;
+    app.fields.background_job = None;
+    app.fields.surfaces[sa].mapped_computed_esp = true;
+    app.fields.surfaces[sa].esp_stale = false;
+    app.fields.surfaces[sb].mapped_computed_esp = true;
+    app.fields.surfaces[sb].esp_stale = false;
+    app.fields.surfaces[sa].iso = 0.30;
+    app.fields.surfaces[sb].iso = 0.40;
+    app.fields.rebuild_surface(sa, app.mol.origin);
+    app.fields.rebuild_surface(sb, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert!(
+        app.fields.surfaces[sa].esp_stale,
+        "same-batch rebuild installing A then B must mark evicted surface A esp_stale"
+    );
+    assert!(
+        app.fields
+            .active_job
+            .as_ref()
+            .is_some_and(|j| j.auto && j.auto_surface_id == Some(surf_b_id)),
+        "surface B should launch auto ESP after evicting surface A in the same batch"
+    );
+    let _ = wait_for_job(&mut app);
+
+    // pending_esp_after_build auto eviction (both auto->auto and user->auto).
+    let g_slow = (*synthetic_builder_sphere_grid(48)).clone();
+    app.fields.add_grids(vec![g_slow]);
+    let slow_fi = app.fields.grids.len() - 1;
+    let p_a = app
+        .fields
+        .create_surface_for_field(slow_fi, app.mol.origin)
+        .expect("slow surface A");
+    let p_b = app
+        .fields
+        .create_surface_for_field(slow_fi, app.mol.origin)
+        .expect("slow surface B");
+    let p_a_id = app.fields.surfaces[p_a].id;
+    let p_b_id = app.fields.surfaces[p_b].id;
+    app.fields.surfaces[p_a].esp_stale = false;
+    app.fields.surfaces[p_b].esp_stale = false;
+    assert!(app.fields.request_computed_esp_auto(p_a, false, app.mol.origin));
+    assert!(
+        app.fields.has_pending_esp_after_build(p_a_id, true),
+        "48^3 build for p_a should defer auto ESP into pending_esp_after_build"
+    );
+    let rev_before_auto = app.fields.surface_rev;
+    assert!(app.fields.request_computed_esp_auto(p_b, false, app.mol.origin));
+    assert!(app.fields.has_pending_esp_after_build(p_b_id, true));
+    assert!(
+        app.fields.surfaces[p_a].esp_stale,
+        "auto pending_esp_after_build overwrite must mark evicted surface p_a esp_stale"
+    );
+    assert!(app.fields.surface_rev > rev_before_auto);
+
+    // User (!auto) pending_esp_after_build for p_a overwriting auto pending_esp_after_build for p_b.
+    app.fields.surfaces[p_a].esp_stale = false;
+    app.fields.surfaces[p_b].esp_stale = false;
+    assert!(app.fields.request_computed_esp(p_a, false, app.mol.origin));
+    assert!(app.fields.has_pending_esp_after_build(p_a_id, false));
+    assert!(
+        app.fields.surfaces[p_b].esp_stale,
+        "user pending_esp_after_build overwriting auto pending_esp_after_build must mark p_b esp_stale"
+    );
+
+    // Keep test clean and verify surf_a_id was referenced consistently.
+    assert_ne!(surf_a_id, surf_b_id);
+    app.fields.flush_surface_builds();
+    app.fields.clear();
+    for h in app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn cancel_and_cache_hit_drain_background_job() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::app::fields::{ActiveJob, DensityOption};
+    use crate::chem::grid::{FieldKind, ScalarGrid};
+    use crate::chem::orbital_eval::EvalControl;
+    use std::sync::{mpsc, Arc};
+
+    let mut app = App::new();
+    let wf = synthetic_slow_density_wavefunction();
+    app.mol.atoms = wf.atoms.clone();
+    app.fields.set_wavefunction(wf);
+    app.fields.compute = ComputeSlot::new_unavailable("test cpu fallback");
+    app.fields.compute.set_force_ready(true);
+    app.surf_win.win.size = (840, 620);
+
+    let g = (*synthetic_builder_sphere_grid(12)).clone();
+    app.fields.add_grids(vec![g]);
+    let sa = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("surface A");
+    let sb = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("surface B");
+    app.fields.flush_surface_builds();
+    let surf_a_id = app.fields.surfaces[sa].id;
+    let surf_b_id = app.fields.surfaces[sb].id;
+
+    // Seed cached grids for MO 0, Matrix(0), and diff(0, 0) at the active quality.
+    let q_lbl = app.fields.grid_quality.label().to_string();
+    let wf_gen = app.fields.wf_gen;
+    let mk_cached = |label: &str, kind: FieldKind| {
+        Arc::new(
+            ScalarGrid::new(
+                [-1.0, -1.0, -1.0],
+                [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]],
+                [5, 5, 5],
+                vec![0.1; 125],
+                kind,
+                label.into(),
+                false,
+            )
+            .with_wf_gen(Some(wf_gen)),
+        )
+    };
+    app.fields
+        .cache_put(wf_gen, format!("mo:0:{q_lbl}"), mk_cached("MO 1", FieldKind::Orbital));
+    app.fields.cache_put(
+        wf_gen,
+        format!("dens:mat:0:{q_lbl}"),
+        mk_cached("First Density", FieldKind::Density),
+    );
+    app.fields.cache_put(
+        wf_gen,
+        format!("dens:diff:0:0:{q_lbl}"),
+        mk_cached("Diff 0-0", FieldKind::DensityDiff),
+    );
+
+    let hold_user_job = |app: &mut App| {
+        let (tx, rx) = mpsc::channel();
+        app.fields.active_job = Some(ActiveJob {
+            wf_gen: app.fields.wf_gen,
+            label: "user job".into(),
+            ctrl: EvalControl::default(),
+            rx,
+            auto: false,
+            auto_surface_id: None,
+            esp_surface_id: None,
+            handle: None,
+        });
+        tx
+    };
+    let click_cancel = |app: &mut App| {
+        let lay = app.surface_layout(840, 620, 1.0);
+        let r = lay.job_cancel_r;
+        app.surf_win.win.mouse = ((r.0 + r.2 / 2) as f32, (r.1 + r.3 / 2) as f32);
+        assert!(app.surface_mouse_down(), "clicking Cancel button should be handled");
+    };
+
+    // (a) Cache-hit orbital, density, and density-diff requests drain background_job for surface A.
+    for kind in 0..3 {
+        let _tx = hold_user_job(&mut app);
+        app.fields.surfaces[sa].mapped_computed_esp = true;
+        app.fields.surfaces[sa].esp_stale = false;
+        app.fields.surfaces[sa].iso = 0.35 + kind as f32 * 0.05;
+        app.fields.rebuild_surface(sa, app.mol.origin);
+        app.fields.flush_surface_builds();
+        assert_eq!(app.fields.background_job.map(|j| j.surf_idx), Some(sa));
+        let ok = match kind {
+            0 => app.fields.request_orbital(0, true, app.mol.origin),
+            1 => app
+                .fields
+                .request_density(DensityOption::Matrix(0), true, app.mol.origin),
+            _ => app.fields.request_density_matrix_diff(0, 0, app.mol.origin),
+        };
+        assert!(ok);
+        assert!(
+            app.fields.background_job.is_none(),
+            "cache-hit request kind {kind} must drain background_job"
+        );
+        assert!(
+            app.fields
+                .active_job
+                .as_ref()
+                .is_some_and(|j| j.auto && j.auto_surface_id == Some(surf_a_id)),
+            "cache-hit request kind {kind} must start queued auto ESP for surface A"
+        );
+        assert_eq!(
+            wait_for_job(&mut app).as_deref(),
+            Some("Mapped computed ESP onto surface")
+        );
+        assert!(app.fields.surfaces[sa].mapped_computed_esp);
+    }
+
+    // (b) Explicit user Cancel on a user MO/density job drains background_job for surface A.
+    let _tx = hold_user_job(&mut app);
+    app.fields.surfaces[sa].mapped_computed_esp = true;
+    app.fields.surfaces[sa].esp_stale = false;
+    app.fields.surfaces[sa].iso = 0.55;
+    app.fields.rebuild_surface(sa, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert_eq!(app.fields.background_job.map(|j| j.surf_idx), Some(sa));
+    click_cancel(&mut app);
+    assert!(app.fields.background_job.is_none());
+    assert!(
+        app.fields
+            .active_job
+            .as_ref()
+            .is_some_and(|j| j.auto && j.auto_surface_id == Some(surf_a_id)),
+        "cancelling user MO/density job must drain queued auto ESP for surface A"
+    );
+    assert_eq!(
+        wait_for_job(&mut app).as_deref(),
+        Some("Mapped computed ESP onto surface")
+    );
+    assert!(app.fields.surfaces[sa].mapped_computed_esp);
+
+    // (c1) Explicit user Cancel of an in-flight user vertex-ESP job marks surface A esp_stale and
+    // clears surface A's own queued background_job so it does not immediately restart.
+    app.fields.selected_surface = Some(sa);
+    app.fields.surfaces[sa].mapped_computed_esp = false;
+    app.fields.surfaces[sa].esp_stale = false;
+    assert!(app.fields.request_computed_esp(sa, false, app.mol.origin));
+    app.fields.surfaces[sa].iso = 0.60;
+    app.fields.rebuild_surface(sa, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert_eq!(app.fields.background_job.map(|j| j.surf_idx), Some(sa));
+    click_cancel(&mut app);
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.background_job.is_none());
+    assert!(app.fields.surfaces[sa].esp_stale);
+    assert!(app.show_recompute_esp_button());
+
+    // (c2) Explicit user Cancel of an in-flight auto ESP job marks surface A esp_stale.
+    app.fields.surfaces[sa].mapped_computed_esp = false;
+    app.fields.surfaces[sa].esp_stale = false;
+    assert!(app.fields.request_computed_esp_auto(sa, false, app.mol.origin));
+    click_cancel(&mut app);
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.surfaces[sa].esp_stale);
+
+    // (c3) Explicit user Cancel of surface A's user vertex-ESP job while surface B waits in
+    // background_job marks A esp_stale AND drains B's queued auto ESP.
+    app.fields.surfaces[sa].mapped_computed_esp = false;
+    app.fields.surfaces[sa].esp_stale = false;
+    app.fields.surfaces[sb].mapped_computed_esp = true;
+    app.fields.surfaces[sb].esp_stale = false;
+    assert!(app.fields.request_computed_esp(sa, false, app.mol.origin));
+    app.fields.surfaces[sb].iso = 0.50;
+    app.fields.rebuild_surface(sb, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert_eq!(app.fields.background_job.map(|j| j.surf_idx), Some(sb));
+    click_cancel(&mut app);
+    assert!(app.fields.surfaces[sa].esp_stale);
+    assert!(app.fields.background_job.is_none());
+    assert!(
+        app.fields
+            .active_job
+            .as_ref()
+            .is_some_and(|j| j.auto && j.auto_surface_id == Some(surf_b_id)),
+        "cancelling surface A ESP job must still drain surface B's queued auto ESP"
+    );
+    let _ = wait_for_job(&mut app);
+
+    app.fields.clear();
+    for h in app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
 }

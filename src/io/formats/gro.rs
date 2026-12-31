@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn gro_real_fixtures_parse_elements_coords_and_cells() {
         // 1. AlphaHelixR.gro: 212 atoms, orthorhombic box, standard peptide atom labels
-        let s1 = formats::open(Path::new("tests/AlphaHelixR.gro")).unwrap();
+        let s1 = formats::open(Path::new("tests/gromacs/AlphaHelixR.gro")).unwrap();
         assert_eq!(s1.atoms.len(), 212);
         assert_eq!(s1.atoms[0].s, "N");
         assert_eq!(s1.atoms[1].s, "H");
@@ -328,7 +328,7 @@ mod tests {
         assert!((cell1[3] - 90.0).abs() < 1e-3);
 
         // 2. api137COO-BN.gro: 724 atoms, CRLF, BBN/NBN nanomaterial + ORN/GUA + 9-float box
-        let s2 = formats::open(Path::new("tests/api137COO-BN.gro")).unwrap();
+        let s2 = formats::open(Path::new("tests/gromacs/api137COO-BN.gro")).unwrap();
         assert_eq!(s2.atoms.len(), 724);
         assert_eq!(s2.atoms[0].s, "B"); // BBN -> B
         // Verify NBN resolves to N (not Nb), and no false metals appear in the peptide/BN system

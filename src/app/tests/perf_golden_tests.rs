@@ -224,7 +224,7 @@ fn golden_scene_surfaces() -> App {
     app.fields.surfaces[s0].appearance.apply_preset(SurfacePreset::SoftOutline);
     app.fields.surfaces[s0].appearance.opacity = 1.0;
     app.fields.surfaces[s0].appearance.outline = true;
-    app.fields.rebuild_surface(s0, app.mol.origin);
+    app.fields.rebuild_surface_blocking(s0, app.mol.origin);
 
     let s1 = app.fields.create_surface_for_field(1, app.mol.origin).unwrap();
     app.fields.surfaces[s1].iso = 0.08;
@@ -232,7 +232,7 @@ fn golden_scene_surfaces() -> App {
     app.fields.surfaces[s1].appearance.opacity = 0.42;
     app.fields.surfaces[s1].appearance.layer_mode = TransparencyMode::AllLayers;
     app.fields.surfaces[s1].appearance.outline = true;
-    app.fields.rebuild_surface(s1, app.mol.origin);
+    app.fields.rebuild_surface_blocking(s1, app.mol.origin);
     app
 }
 
@@ -351,14 +351,14 @@ fn bench_cpu_paint_scene() {
     app.fields.surfaces[s0].appearance.apply_preset(SurfacePreset::SoftOutline);
     app.fields.surfaces[s0].appearance.opacity = 1.0;
     app.fields.surfaces[s0].appearance.outline = true;
-    app.fields.rebuild_surface(s0, app.mol.origin);
+    app.fields.rebuild_surface_blocking(s0, app.mol.origin);
     let s1 = app.fields.create_surface_for_field(1, app.mol.origin).unwrap();
     app.fields.surfaces[s1].iso = 0.08;
     app.fields.surfaces[s1].appearance.apply_preset(SurfacePreset::Glass);
     app.fields.surfaces[s1].appearance.opacity = 0.42;
     app.fields.surfaces[s1].appearance.layer_mode = TransparencyMode::AllLayers;
     app.fields.surfaces[s1].appearance.outline = true;
-    app.fields.rebuild_surface(s1, app.mol.origin);
+    app.fields.rebuild_surface_blocking(s1, app.mol.origin);
     let tris: usize = app.fields.surfaces.iter().map(|s| s.total_triangles()).sum();
 
     let mut times_ms = Vec::with_capacity(9);

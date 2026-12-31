@@ -13,16 +13,119 @@ mod uvvis_window;
 mod vib_window;
 
 use super::App;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Icon, Window, WindowId};
 
+const PROGRESS_WAKE_INTERVAL_MS: u64 = 100;
+
+/// Background-worker events sent through `EventLoopProxy` to wake the main event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserEvent {
+    ComputeProgress,
+    ComputeDone,
+    SurfaceBuilt,
+}
+
+/// Lock-free throttle gate ensuring progress wakeups are spaced by at least 100 ms while never
+/// suppressing the very first progress update at elapsed `0 ms`.
+pub(crate) fn try_claim_progress_slot(last_ms_tag: &AtomicU64, elapsed_ms: u64) -> bool {
+    let now_tag = elapsed_ms.saturating_add(1);
+    let mut prev = last_ms_tag.load(Ordering::Acquire);
+    loop {
+        if prev != 0 && now_tag < prev.saturating_add(PROGRESS_WAKE_INTERVAL_MS) {
+            return false;
+        }
+        match last_ms_tag.compare_exchange_weak(
+            prev,
+            now_tag,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Cross-thread waker backed by `EventLoopProxy<UserEvent>`.
+///
+/// Progress notifications are throttled to `>= 100 ms`; completion events wake immediately.
+#[derive(Clone)]
+pub(crate) struct Waker {
+    proxy: EventLoopProxy<UserEvent>,
+    origin: Instant,
+    /// Monotonic ms since `origin` offset by `+1` (`0` means no progress event has been sent yet).
+    last_progress_ms: Arc<AtomicU64>,
+}
+
+impl Waker {
+    pub(crate) fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self {
+            proxy,
+            origin: Instant::now(),
+            last_progress_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn wake_progress(&self) {
+        let elapsed_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if try_claim_progress_slot(&self.last_progress_ms, elapsed_ms) {
+            let _ = self.proxy.send_event(UserEvent::ComputeProgress);
+        }
+    }
+
+    pub(crate) fn wake_compute_done(&self) {
+        let _ = self.proxy.send_event(UserEvent::ComputeDone);
+    }
+
+    pub(crate) fn wake_surface_built(&self) {
+        let _ = self.proxy.send_event(UserEvent::SurfaceBuilt);
+    }
+
+    pub(crate) fn progress_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let w = self.clone();
+        Arc::new(move || w.wake_progress())
+    }
+}
+
 impl App {
+    /// Attach the event-loop waker so compute jobs and surface builds wake the UI directly.
+    pub(crate) fn set_waker(&mut self, waker: Waker) {
+        self.fields.set_waker(Some(waker));
+    }
+
+    /// Periodic timer deadline for background compute jobs or surface builds.
+    /// Always `None` because workers wake the event loop via `EventLoopProxy`.
+    pub(crate) fn job_wake_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Poll completed surface builds and the active compute job without losing redraw signals
+    /// if `poll_job` internally installs a surface build while the compute job is still pending.
+    pub(crate) fn poll_compute_and_surfaces(&mut self) -> bool {
+        let mut redraw = self.fields.poll_surface_builds();
+        if self.fields.active_job.is_some()
+            && let Some(msg) = self.fields.poll_job(self.mol.origin)
+        {
+            self.message = msg;
+            redraw = true;
+        }
+        if self.fields.poll_surface_builds() {
+            redraw = true;
+        }
+        if self.fields.take_surface_redraw() {
+            redraw = true;
+        }
+        redraw
+    }
+
     /// Đóng hộp thoại báo lỗi modal khi người dùng nhấn Enter/Esc/Space (trả về `true` nếu modal đang mở)
     pub(super) fn dismiss_error_on_key(&mut self, key: &Key) -> bool {
         if self.dialogs.error_prompt.is_none() {
@@ -39,7 +142,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -97,6 +200,38 @@ impl ApplicationHandler for App {
             return;
         }
         self.handle_main_event(el, event);
+    }
+
+    fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::ComputeProgress => {
+                let redraw_surfaces = self.poll_compute_and_surfaces();
+                #[cfg(feature = "gpu")]
+                if let Some(failure) = self.fields.take_compute_failure() {
+                    self.handle_compute_failure(failure);
+                }
+                if redraw_surfaces {
+                    self.request_redraw_all();
+                } else if self.fields.active_job.is_some() {
+                    self.surf_win.win.request_redraw();
+                }
+            }
+            UserEvent::ComputeDone => {
+                let redraw_surfaces = self.poll_compute_and_surfaces();
+                #[cfg(feature = "gpu")]
+                if let Some(failure) = self.fields.take_compute_failure() {
+                    self.handle_compute_failure(failure);
+                }
+                if redraw_surfaces {
+                    self.request_redraw_all();
+                }
+            }
+            UserEvent::SurfaceBuilt => {
+                if self.fields.poll_surface_builds() || self.fields.take_surface_redraw() {
+                    self.request_redraw_all();
+                }
+            }
+        }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
@@ -203,14 +338,22 @@ impl ApplicationHandler for App {
         if let Some(t) = self.color_win.win.tooltip.next_wake(now) {
             schedule(t);
         }
-        if self.fields.active_job.is_some() {
-            if let Some(msg) = self.fields.poll_job(self.mol.origin) {
-                self.message = msg;
-                self.request_redraw_all();
-            } else {
-                self.surf_win.win.request_redraw();
-                schedule(now + Duration::from_millis(50));
-            }
+        if self.poll_compute_and_surfaces() {
+            self.request_redraw_all();
+        }
+        if let Some(t) = self.job_wake_deadline() {
+            schedule(t);
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(failure) = self.fields.take_compute_failure() {
+            self.handle_compute_failure(failure);
+        }
+        #[cfg(feature = "gpu")]
+        if self.poll_compute_init() {
+            self.view.overlay_dirty = true;
+            self.request_redraw_all();
+        } else if self.compute_init_pending() {
+            schedule(now + Duration::from_millis(50));
         }
 
         if self.vib.playing && self.vib.mode.is_some() && self.vib.vibrations.is_some() {

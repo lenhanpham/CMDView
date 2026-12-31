@@ -9,7 +9,7 @@ use winit::keyboard::{Key, NamedKey};
 fn left_click_on_menu_options_toggles_state() {
     use crate::app::menu::{OpenSubmenu, VIEW_MENU_ROW};
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (900, 700);
     app.view.axes = true;
@@ -194,7 +194,7 @@ fn dihedral_measurement_for_four_selected_atoms() {
 
 #[test]
 fn export_publication_png_has_high_resolution_and_valid_chunks() {
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (900, 700);
     app.rotate(0.5, 0.7);
@@ -290,7 +290,7 @@ fn export_publication_png_has_high_resolution_and_valid_chunks() {
 
 #[test]
 fn export_coordinates_roundtrip_xyz_mol_mol2_cif_pdb_gro() {
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.mol.origin = [-2.0, -0.4, 0.4];
     let ref_cc = len(sub(app.mol.atoms[0].p, app.mol.atoms[1].p));
@@ -368,7 +368,7 @@ fn box_menu_uniform_size_hover_and_active_rendering() {
     assert_eq!(fitems_empty[4].label, "Export");
     assert_eq!(empty_app.view_menu_items()[9].label, "Settings");
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.plot.want = true; // Trajectory row (2) active (#2563EB) while File row (0) inactive (#F3F4F6)
 
@@ -633,7 +633,7 @@ fn subwindow_toolbar_buttons_share_menu_palette_hover_and_tooltips() {
 #[test]
 fn reset_centers_quantum_dot_in_main_window() {
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/QD.mol2"));
+    app.open(std::path::Path::new("tests/mol/QD.mol2"));
     assert_eq!(app.mol.atoms.len(), 1960);
 
     // Di chuyển, thu phóng và xoay lệch khỏi tâm rồi bấm Reset
@@ -745,7 +745,7 @@ fn smooth_truetype_font_renders_cleanly_at_150_percent_dpi() {
     use crate::render::{Buffers, Canvas};
     assert!(crate::render::font::has_ttf(), "system TrueType font should be discovered");
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.axes = true;
     app.view.symbols = true;
@@ -771,7 +771,7 @@ fn smooth_truetype_font_renders_cleanly_at_150_percent_dpi() {
 
 #[test]
 fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (640, 480);
     app.view.symbols = true;
@@ -887,7 +887,7 @@ fn export_visualization_writes_valid_svg_eps_glb_and_live_png() {
 #[test]
 fn build_export_scene_populates_radii_lighting_and_respects_outlines_flag() {
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
     app.render_settings.outlines = false;
     app.render_settings.depth_cue = true;
@@ -913,7 +913,7 @@ fn build_export_scene_populates_radii_lighting_and_respects_outlines_flag() {
 #[test]
 fn export_orbital_surface_emits_gouraud_svg_and_eps() {
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
     app.render_settings.outlines = false;
     let mut scene = app.build_export_scene();
@@ -1092,13 +1092,14 @@ fn build_export_scene_preserves_surface_group_outlines_and_lighting_rig_parity()
     use crate::surface::{Appearance, Surface, SurfaceMesh, SurfacePreset};
 
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
 
     let mut appearance = Appearance::from_preset(SurfacePreset::SoftOutline);
     appearance.mesh_overlay = true;
     app.fields.surfaces.push(Surface {
         id: 1,
+        build_gen: 0,
         field_idx: 0,
         iso: 0.05,
         meshes: vec![
@@ -1119,6 +1120,7 @@ fn build_export_scene_preserves_surface_group_outlines_and_lighting_rig_parity()
         ],
         mapped_field: None,
         mapped_computed_esp: false,
+        esp_stale: false,
         appearance,
         visible: true,
     });
@@ -1164,7 +1166,7 @@ fn export_all_eight_surface_presets_to_svg_and_eps_preserves_translucency_outlin
     use crate::surface::{Appearance, Surface, SurfaceMesh, SurfacePreset};
 
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (640, 480);
 
     let tmp = std::env::temp_dir().join(format!("cmdview_all8_surf_{}", std::process::id()));
@@ -1177,6 +1179,7 @@ fn export_all_eight_surface_presets_to_svg_and_eps_preserves_translucency_outlin
         app.fields.surfaces.clear();
         app.fields.surfaces.push(Surface {
             id: 1,
+            build_gen: 0,
             field_idx: 0,
             iso: 0.05,
             meshes: vec![
@@ -1212,6 +1215,7 @@ fn export_all_eight_surface_presets_to_svg_and_eps_preserves_translucency_outlin
             ],
             mapped_field: None,
             mapped_computed_esp: false,
+            esp_stale: false,
             appearance: Appearance::from_preset(preset),
             visible: true,
         });
@@ -1275,7 +1279,7 @@ fn typed_extensions_under_all_files_dispatch_supported_formats_and_reject_unknow
     use crate::chem::grid::{FieldKind, ScalarGrid};
     use crate::io::trajectory::Trajectory;
 
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.view.last_size = (320, 240);
 
@@ -1405,12 +1409,12 @@ fn gaussian_input_loads_fixtures_ignores_trailing_keywords_and_roundtrips_export
     use crate::chem::Atom;
     use std::path::Path;
 
-    // 1. Real fixtures in tests/gaussian-inputs (.com, .gau, .gjf) with ModRedundant ("B 102 108 F") & --link1--
+    // 1. Real fixtures in tests/gaussian_inputs (.com, .gau, .gjf) with ModRedundant ("B 102 108 F") & --link1--
     for (fixture, expected_atoms) in [
-        ("tests/gaussian-inputs/gau-1.com", 131usize),
-        ("tests/gaussian-inputs/gau-2.gau", 131usize),
-        ("tests/gaussian-inputs/gau-3.gjf", 101usize),
-        ("tests/gaussian-inputs/gau-4.gjf", 131usize),
+        ("tests/gaussian_inputs/gau-1.com", 131usize),
+        ("tests/gaussian_inputs/gau-2.gau", 131usize),
+        ("tests/gaussian_inputs/gau-3.gjf", 101usize),
+        ("tests/gaussian_inputs/gau-4.gjf", 131usize),
     ] {
         let s = formats::open(Path::new(fixture))
             .unwrap_or_else(|| panic!("failed to load fixture {fixture}"));
@@ -1472,7 +1476,7 @@ C H O 0
     }
 
     // 3. Export coordinates to .com, .gjf, .inp, .gau with wB97XD/6-31G(d) opt + freq template
-    let c2h4 = std::fs::read_to_string("tests/C2H4.xyz").unwrap();
+    let c2h4 = std::fs::read_to_string("tests/xyz/C2H4.xyz").unwrap();
     let mut app = load_xyz(&c2h4);
     app.mol.origin = [1.25, -0.5, 0.75];
 
@@ -1541,7 +1545,7 @@ fn save_overwrites_current_file_save_as_switches_target_and_hotkeys_match_spec()
 
     // 1. Open a writable coordinate file (.mol), mutate coordinates, and press Ctrl+S -> overwrites in place
     let work_mol = tmp.join("editable.mol");
-    std::fs::copy("tests/mol.mol", &work_mol).unwrap();
+    std::fs::copy("tests/mol/mol.mol", &work_mol).unwrap();
 
     let mut app = App::new();
     app.open(&work_mol);
@@ -1599,7 +1603,7 @@ fn save_overwrites_current_file_save_as_switches_target_and_hotkeys_match_spec()
 
     // 2. Read-only QM output (.out): Save activates Save As directly without modifying the .out file
     let work_out = tmp.join("raman.out");
-    std::fs::copy("tests/2-methyloxirane_Raman.out", &work_out).unwrap();
+    std::fs::copy("tests/gaussian_outputs/2-methyloxirane_Raman.out", &work_out).unwrap();
     let out_bytes_before = std::fs::read(&work_out).unwrap();
 
     app.open(&work_out);
@@ -1640,8 +1644,8 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
 
     // 1. Untouched geometry: Ctrl+S on charged ModRedundant/--link1-- fixture & CRLF fixture preserves exact bytes
     for fixture_rel in [
-        "tests/gaussian-inputs/gau-1.com",
-        "tests/gaussian-inputs/gau-3.gjf",
+        "tests/gaussian_inputs/gau-1.com",
+        "tests/gaussian_inputs/gau-3.gjf",
     ] {
         let fname = std::path::Path::new(fixture_rel).file_name().unwrap();
         let work = tmp.join(fname);
@@ -1664,7 +1668,7 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
     // 2. Moved atom on gau-1.com: updates moved atom's coordinates while preserving %chk, route,
     //    title, "1 1" charge/multiplicity, untouched atoms' 12-decimal coordinates, "B 102 108 F", and "--link1--"
     let work_com = tmp.join("charged_modred.com");
-    std::fs::copy("tests/gaussian-inputs/gau-1.com", &work_com).unwrap();
+    std::fs::copy("tests/gaussian_inputs/gau-1.com", &work_com).unwrap();
     let orig_had_crlf = std::fs::read_to_string(&work_com).unwrap().contains("\r\n");
     let mut app = App::new();
     app.open(&work_com);
@@ -1680,7 +1684,7 @@ fn gaussian_save_replaces_only_coordinates_and_preserves_all_job_sections() {
     );
 
     // Explicitly test both CRLF and LF preservation regardless of git core.autocrlf checkout OS
-    let lf_fixture = std::fs::read_to_string("tests/gaussian-inputs/gau-1.com")
+    let lf_fixture = std::fs::read_to_string("tests/gaussian_inputs/gau-1.com")
         .unwrap()
         .replace("\r\n", "\n");
     let crlf_fixture = lf_fixture.replace('\n', "\r\n");
@@ -1807,7 +1811,7 @@ fn multi_frame_save_warns_and_routes_to_save_as_without_data_loss() {
 
     // 1. Active multi-frame GRO trajectory: File -> Save is enabled, Ctrl+S opens warning modal instead of overwriting
     let work_gro = tmp.join("traj.gro");
-    std::fs::copy("tests/traj.gro", &work_gro).unwrap();
+    std::fs::copy("tests/gromacs/traj.gro", &work_gro).unwrap();
     let orig_gro_bytes = std::fs::read(&work_gro).unwrap();
 
     let mut app = App::new();
@@ -1905,7 +1909,7 @@ fn multi_frame_save_warns_and_routes_to_save_as_without_data_loss() {
     assert_eq!(std::fs::read(&work_gro).unwrap(), orig_gro_bytes);
 
     // 3. Multi-record .sdf library (multiple $$$$ records) is also protected from single-record overwrite
-    let one_mol = std::fs::read_to_string("tests/mol.mol").unwrap();
+    let one_mol = std::fs::read_to_string("tests/mol/mol.mol").unwrap();
     let multi_sdf_text = format!("{one_mol}\n$$$$\n{one_mol}\n$$$$\n");
     let multi_sdf_path = tmp.join("library.sdf");
     std::fs::write(&multi_sdf_path, &multi_sdf_text).unwrap();
@@ -2188,9 +2192,9 @@ fn non_coord_and_multi_set_files_route_save_to_save_as_without_modifying_origina
 
     // 1. Non-coordinate / non-input formats (.fchk, .cub, .out) -> DirectSaveAs (never overwritten)
     for src_rel in [
-        "tests/orbitals/ethene.fchk",
-        "tests/orbitals/homo-.cub",
-        "tests/2-methyloxirane_Raman.out",
+        "tests/cube_fchk/ethene.fchk",
+        "tests/cube_fchk/homo-.cub",
+        "tests/gaussian_outputs/2-methyloxirane_Raman.out",
     ] {
         let fname = std::path::Path::new(src_rel).file_name().unwrap();
         let copy_path = tmp.join(fname);
@@ -2395,7 +2399,7 @@ fn save_as_from_qm_output_retains_deferred_vibrations_optical_and_trajectory_loa
     // 1. Open QM output with deferred vibrational data, Save As to converted.xyz BEFORE pressing V,
     //    then press V and verify Vibrations still load from the original output while Ctrl+S updates converted.xyz.
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(std::path::Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     assert!(app.vib.vibrations.is_none(), "vibrations are deferred until requested");
 
     let converted_xyz = tmp.join("converted.xyz");
@@ -2424,7 +2428,7 @@ fn save_as_from_qm_output_retains_deferred_vibrations_optical_and_trajectory_loa
 
     // 2. Also verify deferred optical / trajectory loaders on an ORCA output after Save As
     let mut app_orca = App::new();
-    app_orca.open(std::path::Path::new("tests/Orca_7/raman-orca_rhf.out"));
+    app_orca.open(std::path::Path::new("tests/Orca_gbw/raman-orca_rhf.out"));
     let orca_xyz = tmp.join("orca_geom.xyz");
     app_orca.save_coordinates_to_new_path(orca_xyz, true);
     assert!(app_orca.handle_main_key(&Key::Character("v".into())));
@@ -2526,13 +2530,13 @@ fn opening_multi_frame_trajectory_skips_fingerprinting_before_range_selection() 
         crate::io::export::SaveTargetPolicy::MultiSetWarnSaveAs
     );
 
-    app.open(std::path::Path::new("tests/traj.gro"));
+    app.open(std::path::Path::new("tests/gromacs/traj.gro"));
     assert_eq!(
         app.mol.source_fingerprint, None,
         "multi-frame GRO trajectory must not compute whole-file source_fingerprint on open"
     );
 
-    app.open(std::path::Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(std::path::Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     assert_eq!(
         app.mol.source_fingerprint, None,
         "non-coordinate QM output must not compute source_fingerprint on open"
@@ -2564,7 +2568,7 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
 
     // 1. Plain XYZ disables Analyse -> Properties (#F8FAFC) with explanatory tooltip
     let mut app = App::new();
-    app.open(Path::new("tests/C2H4.xyz"));
+    app.open(Path::new("tests/xyz/C2H4.xyz"));
     app.view.last_size = (900, 700);
     let an_r = app.menu_item_rect(ANALYSE_MENU_ROW);
     app.input.mouse = ((an_r.0 + 10) as f32, (an_r.1 + 10) as f32);
@@ -2576,7 +2580,7 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
     assert!(!app.handle_main_key(&Key::Character("p".into())) || !app.props_win.want);
 
     // 2. Gaussian Raman output enables Analyse -> Properties (P), tabs, scheme cycle, picking & CSV
-    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     assert!(app.ensure_analyse_availability().0);
     assert!(app.handle_main_key(&Key::Character("p".into())));
     assert!(app.props_win.want);
@@ -2644,7 +2648,7 @@ fn analyse_properties_subwindow_tabs_tooltips_picking_dpi_and_csv() {
 
     // 3. Uppercase ORCA .LOG file opens Properties cleanly, skips disabled Forces on Tab, and Esc clears focus before closing
     let orca_log = tmp.join("WATER_RAMAN.LOG");
-    std::fs::copy("tests/Orca_7/raman-orca_rhf.out", &orca_log).unwrap();
+    std::fs::copy("tests/Orca_gbw/raman-orca_rhf.out", &orca_log).unwrap();
     app.open(&orca_log);
     app.toggle_properties_window();
     assert!(app.props_win.want);
@@ -2684,7 +2688,7 @@ fn npa_charge_scheme_renders_exact_scheme_npa_toolbar_label() {
     use crate::io::properties::{ChargeScheme, MolecularProperties};
 
     let mut app = App::new();
-    app.open(std::path::Path::new("tests/C2H4.xyz"));
+    app.open(std::path::Path::new("tests/xyz/C2H4.xyz"));
     let n = app.mol.atoms.len();
     app.props_win.data = Some(MolecularProperties {
         program: Some("Gaussian 16".into()),
@@ -2722,7 +2726,7 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
 
     // 1. Primary GBW fails properties::from_file -> falls back to attached Molden metadata
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert_eq!(app.mol.atoms.len(), 3);
     let mut molden_txt = String::from(
         "[Molden Format]\n\
@@ -2789,8 +2793,8 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
     assert!(chg_csv.contains("-0.660000"));
 
     // 2. Primary ORCA .out (43 BF) + attached cc-pV6Z .gbw (322 BF): replace orbital metadata & attribute B
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.out"));
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf-v6z.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.out"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf-v6z.gbw"));
     assert!(app.props_win.attached_wf_path.is_some(), "v6z GBW must attach onto raman-orca_rhf.out");
     app.toggle_properties_window();
     let d2 = app.props_win.data.as_ref().unwrap();
@@ -2807,8 +2811,8 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
     assert!(sum_csv.contains("322 BF, 322 MOs"));
 
     // Attaching non-canonical .unso onto canonical .log must clear canonical HOMO/LUMO from primary .log
-    app.open(Path::new("tests/Orca_7/orca_uno.log"));
-    app.open(Path::new("tests/Orca_7/orca_uno.unso"));
+    app.open(Path::new("tests/Orca_gbw/orca_uno.log"));
+    app.open(Path::new("tests/Orca_gbw/orca_uno.unso"));
     assert!(app.props_win.attached_wf_path.is_some());
     app.toggle_properties_window();
     let d_unso = app.props_win.data.as_ref().unwrap();
@@ -2816,7 +2820,7 @@ fn comment4_properties_attached_fallback_orbital_override_and_close_clears_scrol
     assert!(d_unso.homo_eh.is_none() && d_unso.lumo_eh.is_none());
 
     // 3. Closing Properties while dragging the scrollbar must clear scrollbar.dragging
-    app.open(Path::new("tests/2-methyloxirane_Raman.out"));
+    app.open(Path::new("tests/gaussian_outputs/2-methyloxirane_Raman.out"));
     app.toggle_properties_window();
     app.props_win.win.size = (660, 180);
     assert!(app.props_scrollbar(660, 180, 1.0).is_some());
@@ -2848,7 +2852,7 @@ fn comment6_properties_restores_file_origin_coordinates_in_charges_and_csv() {
 
     // raman-orca_rhf.gbw has non-zero center (`origin != [0, 0, 0]`) with O at (-2.093385, 0.796824, -0.264697) A
     let mut app = App::new();
-    app.open(Path::new("tests/Orca_7/raman-orca_rhf.gbw"));
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
     assert!(
         app.mol.origin[0].abs() > 1.0,
         "fixture must have non-zero centering origin: {:?}",
@@ -2881,4 +2885,1129 @@ fn comment6_properties_restores_file_origin_coordinates_in_charges_and_csv() {
         "Charges CSV must export file-origin X coordinate {:.6}, got:\n{csv}",
         expected_o[0]
     );
+}
+
+fn synthetic_iso_drag_grid() -> crate::chem::grid::ScalarGrid {
+    let n = 16usize;
+    let step = 0.4_f64;
+    let half = (n as f64 - 1.0) * 0.5 * step;
+    let mut data = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        let x = -half + i as f64 * step;
+        for j in 0..n {
+            let y = -half + j as f64 * step;
+            for k in 0..n {
+                let z = -half + k as f64 * step;
+                let r2 = x * x + y * y + z * z;
+                data.push((-0.25 * r2).exp() as f32);
+            }
+        }
+    }
+    crate::chem::grid::ScalarGrid::new(
+        [-half, -half, -half],
+        [[step, 0.0, 0.0], [0.0, step, 0.0], [0.0, 0.0, step]],
+        [n, n, n],
+        data,
+        crate::chem::grid::FieldKind::Density,
+        "synthetic-density".into(),
+        false,
+    )
+}
+
+#[test]
+fn iso_drag_with_gpu_preview_rebuilds_once_on_release() {
+    use crate::app::SurfaceDrag;
+
+    let mut app = load_xyz("2\n\nH -0.37 0.0 0.0\nH 0.37 0.0 0.0\n");
+    app.fields.add_grids(vec![synthetic_iso_drag_grid()]);
+    let si = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("create surface");
+    app.fields.flush_surface_builds();
+
+    app.test_force_gpu_preview = true;
+    app.surf_win.win.size = (840, 620);
+    let lay = app.surface_layout(840, 620, 1.0);
+    let r = lay.iso_slider_r;
+    let cy = (r.1 + r.3 / 2) as f32;
+    let x_start = r.0 as f32 + 8.0;
+    let x_end = (r.0 + r.2) as f32 - 8.0;
+
+    let req_before = app.fields.surface_build_request_count();
+    let gen_before = app.fields.surfaces[si].build_gen;
+    let rev_before = app.fields.surface_rev;
+    let iso_before = app.fields.surfaces[si].iso;
+
+    app.surf_win.win.mouse = (x_start, cy);
+    assert!(app.surface_mouse_down());
+    assert_eq!(app.surf_win.drag, Some(SurfaceDrag::Iso));
+
+    let mut last_iso = app.fields.surfaces[si].iso;
+    for step in 1..=20 {
+        let t = step as f32 / 20.0;
+        let x = x_start + (x_end - x_start) * t;
+        app.surf_win.win.mouse = (x, cy);
+        assert!(app.surface_mouse_move());
+        last_iso = app.fields.surfaces[si].iso;
+    }
+
+    assert_ne!(
+        last_iso, iso_before,
+        "dragging iso slider should update Surface::iso immediately"
+    );
+    assert_eq!(
+        app.fields.surface_build_request_count(),
+        req_before,
+        "GPU-previewed iso drag must not enqueue CPU rebuilds while dragging"
+    );
+    assert_eq!(
+        app.fields.surfaces[si].build_gen, gen_before,
+        "GPU-previewed iso drag must not bump build_gen while dragging"
+    );
+    assert_eq!(
+        app.fields.surface_rev, rev_before,
+        "GPU-previewed iso drag must not bump surface_rev while dragging"
+    );
+    assert!(!app.fields.has_pending_surface_builds());
+
+    assert!(app.surface_mouse_up());
+    assert!(app.surf_win.drag.is_none());
+    assert_eq!(
+        app.fields.surface_build_request_count() - req_before,
+        1,
+        "releasing GPU-previewed iso drag must enqueue exactly one rebuild"
+    );
+    assert_eq!(
+        app.fields.surfaces[si].build_gen - gen_before,
+        1,
+        "releasing GPU-previewed iso drag must bump build_gen once"
+    );
+
+    app.fields.flush_surface_builds();
+    assert!((app.fields.surfaces[si].iso - last_iso).abs() < 1e-6);
+    assert!(!app.fields.surfaces[si].meshes.is_empty());
+}
+
+#[test]
+fn iso_drag_on_cpu_enqueues_latest_wins_without_duplicate_release_rebuild() {
+    use crate::app::SurfaceDrag;
+
+    let mut app = load_xyz("2\n\nH -0.37 0.0 0.0\nH 0.37 0.0 0.0\n");
+    app.fields.add_grids(vec![synthetic_iso_drag_grid()]);
+    let _si = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("create surface");
+    app.fields.flush_surface_builds();
+
+    app.test_force_gpu_preview = false;
+    app.surf_win.win.size = (840, 620);
+    let lay = app.surface_layout(840, 620, 1.0);
+    let r = lay.iso_slider_r;
+    let cy = (r.1 + r.3 / 2) as f32;
+    let x_start = r.0 as f32 + 8.0;
+    let x_end = (r.0 + r.2) as f32 - 8.0;
+
+    let req_before = app.fields.surface_build_request_count();
+    app.surf_win.win.mouse = (x_start, cy);
+    assert!(app.surface_mouse_down());
+    assert_eq!(app.surf_win.drag, Some(SurfaceDrag::Iso));
+
+    for step in 1..=20 {
+        let t = step as f32 / 20.0;
+        let x = x_start + (x_end - x_start) * t;
+        app.surf_win.win.mouse = (x, cy);
+        assert!(app.surface_mouse_move());
+    }
+
+    let req_after_moves = app.fields.surface_build_request_count();
+    assert_eq!(
+        req_after_moves - req_before,
+        21,
+        "CPU iso drag should enqueue latest-wins requests on press and each move"
+    );
+
+    assert!(app.surface_mouse_up());
+    assert_eq!(
+        app.fields.surface_build_request_count(),
+        req_after_moves,
+        "CPU iso drag release must not enqueue a duplicate rebuild"
+    );
+    app.fields.flush_surface_builds();
+}
+
+#[test]
+fn iso_drag_pending_rebuild_flushes_on_lock_and_remaps_on_remove() {
+    use crate::app::SurfaceDrag;
+
+    let mut app = load_xyz("2\n\nH -0.37 0.0 0.0\nH 0.37 0.0 0.0\n");
+    app.fields
+        .add_grids(vec![synthetic_iso_drag_grid(), synthetic_iso_drag_grid()]);
+    let _s0 = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("surface 0");
+    let s1 = app
+        .fields
+        .create_surface_for_field(1, app.mol.origin)
+        .expect("surface 1");
+    app.fields.flush_surface_builds();
+
+    app.test_force_gpu_preview = true;
+    app.surf_win.win.size = (840, 620);
+    let lay = app.surface_layout(840, 620, 1.0);
+    let r = lay.iso_slider_r;
+    let cy = (r.1 + r.3 / 2) as f32;
+    let x = r.0 as f32 + (r.2 as f32 * 0.6);
+
+    // Locking mid-drag must flush pending_iso_rebuild exactly once.
+    app.fields.selected_surface = Some(s1);
+    let req_before = app.fields.surface_build_request_count();
+    app.surf_win.win.mouse = (x, cy);
+    assert!(app.surface_mouse_down());
+    assert_eq!(app.surf_win.drag, Some(SurfaceDrag::Iso));
+    assert_eq!(app.fields.pending_iso_rebuild, Some(s1));
+    assert!(app.trigger_surface_toolbar(6));
+    assert!(app.surf_win.drag.is_none());
+    assert_eq!(app.fields.pending_iso_rebuild, None);
+    assert_eq!(app.fields.surface_build_request_count() - req_before, 1);
+    app.fields.flush_surface_builds();
+
+    // Remap/clear on remove_surface, remove_field, and clear.
+    app.fields.stage_iso_drag(1, 0.2);
+    app.fields.remove_surface(0);
+    assert_eq!(app.fields.pending_iso_rebuild, Some(0));
+    app.fields.remove_surface(0);
+    assert_eq!(app.fields.pending_iso_rebuild, None);
+
+    let s0 = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("surface for field 0");
+    let s1 = app
+        .fields
+        .create_surface_for_field(1, app.mol.origin)
+        .expect("surface for field 1");
+    app.fields.flush_surface_builds();
+    app.fields.stage_iso_drag(s1, 0.25);
+    assert!(app.fields.remove_field(0).is_some());
+    assert_eq!(app.fields.pending_iso_rebuild, Some(s0));
+    assert!(app.fields.remove_field(0).is_some());
+    assert_eq!(app.fields.pending_iso_rebuild, None);
+
+    app.fields.add_grids(vec![synthetic_iso_drag_grid()]);
+    let sc = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("surface to clear");
+    app.fields.flush_surface_builds();
+    app.fields.stage_iso_drag(sc, 0.3);
+    app.fields.clear();
+    assert_eq!(app.fields.pending_iso_rebuild, None);
+}
+
+fn synthetic_h2_wavefunction() -> crate::chem::basis::Wavefunction {
+    use crate::chem::basis::{Orbital, OrbitalOccupationKind, Shell, ShellConvention, Spin, Wavefunction};
+    use crate::chem::grid::ANG_TO_BOHR;
+    use crate::chem::Atom;
+
+    let coords_ang = [[-0.37_f64, 0.0, 0.0], [0.37_f64, 0.0, 0.0]];
+    let coords_bohr: Vec<[f64; 3]> = coords_ang
+        .iter()
+        .map(|p| [p[0] * ANG_TO_BOHR, p[1] * ANG_TO_BOHR, p[2] * ANG_TO_BOHR])
+        .collect();
+    let atoms: Vec<Atom> = coords_ang
+        .iter()
+        .map(|p| Atom {
+            s: "H".to_string(),
+            p: [p[0] as f32, p[1] as f32, p[2] as f32],
+        })
+        .collect();
+    let shells: Vec<Shell> = coords_bohr
+        .iter()
+        .map(|&c| {
+            Shell::new(
+                c,
+                0,
+                true,
+                ShellConvention::Fchk,
+                vec![3.42525091, 0.62391373, 0.16885540],
+                &[0.15432897, 0.53532814, 0.44463454],
+                true,
+                true,
+            )
+        })
+        .collect();
+    Wavefunction {
+        atoms,
+        coords_bohr,
+        nuclear_charges: vec![1.0, 1.0],
+        shells,
+        nbf: 2,
+        n_alpha: 1,
+        n_beta: 1,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: vec![Orbital {
+            index_1based: 1,
+            energy_eh: -0.58,
+            occ: 2.0,
+            spin: Spin::Alpha,
+            sym: "sg".to_string(),
+            coefs: vec![0.5489, 0.5489],
+        }],
+        densities: Vec::new(),
+    }
+}
+
+#[test]
+fn job_completion_does_not_require_periodic_wakeups() {
+    use crate::app::fields::DensityOption;
+    use crate::chem::orbital_eval::GridQuality;
+    use std::time::{Duration, Instant};
+
+    let mut app = load_xyz("2\n\nH -0.37 0.0 0.0\nH 0.37 0.0 0.0\n");
+    assert!(
+        app.job_wake_deadline().is_none(),
+        "idle app must not schedule periodic job wakeups"
+    );
+
+    app.fields.set_wavefunction(synthetic_h2_wavefunction());
+    app.fields.grid_quality = GridQuality::Medium;
+    assert!(app
+        .fields
+        .request_density(DensityOption::TotalOrbital, true, app.mol.origin));
+    assert!(app.fields.active_job.is_some());
+    assert!(
+        app.job_wake_deadline().is_none(),
+        "active compute job must rely on EventLoopProxy wakeups, not periodic timers"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut done_msg = None;
+    while Instant::now() < deadline {
+        if let Some(msg) = app.fields.poll_job(app.mol.origin) {
+            done_msg = Some(msg);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(done_msg.is_some(), "compute job should complete");
+    assert!(app.fields.active_job.is_none());
+    assert!(!app.fields.grids.is_empty());
+
+    // Verify a pending surface build also requires no periodic timer wakeup.
+    let grid = synthetic_iso_drag_grid();
+    app.fields.add_grids(vec![grid]);
+    let surf_idx = app
+        .fields
+        .create_surface_for_field(app.fields.grids.len() - 1, app.mol.origin)
+        .expect("create surface");
+    app.fields.rebuild_surface(surf_idx, app.mol.origin);
+    assert!(
+        app.job_wake_deadline().is_none(),
+        "pending surface build must rely on EventLoopProxy wakeups, not periodic timers"
+    );
+
+    let surf_deadline = Instant::now() + Duration::from_secs(10);
+    while app.fields.has_pending_surface_builds() && Instant::now() < surf_deadline {
+        let _ = app.fields.poll_surface_builds();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !app.fields.has_pending_surface_builds(),
+        "surface build should complete and drain"
+    );
+    assert!(
+        !app.fields.surfaces[surf_idx].meshes.is_empty(),
+        "surface build should install extracted meshes"
+    );
+}
+
+#[test]
+fn waker_progress_throttle_allows_first_and_enforces_100ms_interval() {
+    use crate::app::events::try_claim_progress_slot;
+    use crate::chem::orbital_eval::EvalControl;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let last = AtomicU64::new(0);
+    // Very first progress update at elapsed 0 ms must not be suppressed.
+    assert!(try_claim_progress_slot(&last, 0));
+    assert!(!try_claim_progress_slot(&last, 0));
+    assert!(!try_claim_progress_slot(&last, 1));
+    assert!(!try_claim_progress_slot(&last, 50));
+    assert!(!try_claim_progress_slot(&last, 99));
+    assert!(try_claim_progress_slot(&last, 100));
+    assert!(!try_claim_progress_slot(&last, 150));
+    assert!(!try_claim_progress_slot(&last, 199));
+    assert!(try_claim_progress_slot(&last, 200));
+    assert!(try_claim_progress_slot(&last, 500));
+    assert!(!try_claim_progress_slot(&last, 599));
+    assert!(try_claim_progress_slot(&last, 600));
+
+    // Concurrent claimants at the same boundary: exactly one wins.
+    let shared = Arc::new(AtomicU64::new(0));
+    assert!(try_claim_progress_slot(&shared, 0));
+    let barrier = Arc::new(Barrier::new(8));
+    let wins = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let shared = Arc::clone(&shared);
+        let barrier = Arc::clone(&barrier);
+        let wins = Arc::clone(&wins);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            if try_claim_progress_slot(&shared, 100) {
+                wins.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(wins.load(Ordering::Relaxed), 1);
+
+    // EvalControl::on_progress fires only when progress actually changes/advances.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let ctrl = EvalControl {
+        on_progress: Some(Arc::new(move || {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+        })),
+        ..EvalControl::default()
+    };
+    ctrl.advance_progress(100);
+    ctrl.advance_progress(100);
+    ctrl.advance_progress(50);
+    ctrl.advance_progress(250);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    ctrl.set_progress(25, 100);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    ctrl.set_progress(50, 100);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn surface_build_installed_inside_poll_job_still_requests_redraw() {
+    use crate::app::fields::ActiveJob;
+    use crate::chem::orbital_eval::EvalControl;
+    use std::sync::mpsc;
+
+    let mut app = load_xyz("2\n\nH -0.37 0.0 0.0\nH 0.37 0.0 0.0\n");
+    app.fields.add_grids(vec![synthetic_iso_drag_grid()]);
+    let surf_idx = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("create surface");
+    app.fields.wait_surface_builder_idle();
+
+    // Keep sender alive so active_job.rx.try_recv() returns Empty, reproducing the race where a
+    // surface build completes after the caller's initial poll_surface_builds() and is drained
+    // inside poll_job() while the active compute job is still running.
+    let (_tx, rx) = mpsc::channel();
+    app.fields.active_job = Some(ActiveJob {
+        wf_gen: app.fields.wf_gen,
+        label: "pending".into(),
+        ctrl: EvalControl::default(),
+        rx,
+        auto: false,
+        auto_surface_id: None,
+        esp_surface_id: None,
+        handle: None,
+    });
+
+    assert!(app.fields.poll_job(app.mol.origin).is_none());
+    assert!(
+        !app.fields.has_pending_surface_builds(),
+        "poll_job drained the completed surface build"
+    );
+    assert!(
+        !app.fields.surfaces[surf_idx].meshes.is_empty(),
+        "poll_job installed the extracted mesh"
+    );
+    assert!(
+        app.poll_compute_and_surfaces(),
+        "event loop poll must still request a full redraw after poll_job installed a surface"
+    );
+    assert!(
+        !app.poll_compute_and_surfaces(),
+        "redraw-needed flag must clear after being consumed"
+    );
+
+    // Same race when a queued SurfaceBuilt event runs after poll_job drained the completed queue.
+    app.fields.rebuild_surface(surf_idx, app.mol.origin);
+    app.fields.wait_surface_builder_idle();
+    assert!(app.fields.poll_job(app.mol.origin).is_none());
+    assert!(
+        app.fields.poll_surface_builds() || app.fields.take_surface_redraw(),
+        "SurfaceBuilt handler must still observe the surface installed inside poll_job"
+    );
+    assert!(
+        !(app.fields.poll_surface_builds() || app.fields.take_surface_redraw()),
+        "SurfaceBuilt redraw flag must clear after being consumed"
+    );
+}
+
+#[test]
+fn esp_stale_when_no_compute_device() {
+    use crate::app::compute_slot::ComputeSlot;
+    use crate::render::{Buffers, Canvas};
+    use std::time::{Duration, Instant};
+
+    let mut app = load_xyz("2\n\nH -0.37 0.0 0.0\nH 0.37 0.0 0.0\n");
+    app.fields.compute = ComputeSlot::new_unavailable("no GPU device");
+    assert!(!app.fields.compute.is_ready());
+    app.fields.set_wavefunction(synthetic_h2_wavefunction());
+    assert!(app.fields.can_compute_wavefunction_esp());
+
+    app.fields.add_grids(vec![synthetic_iso_drag_grid()]);
+    let si = app
+        .fields
+        .create_surface_for_field(0, app.mol.origin)
+        .expect("create surface");
+    app.fields.flush_surface_builds();
+
+    // Simulate computed ESP already applied with a saved range.
+    let saved_min = -0.055_f32;
+    let saved_max = 0.055_f32;
+    app.fields.surfaces[si].mapped_computed_esp = true;
+    app.fields.surfaces[si].appearance.map_min = saved_min;
+    app.fields.surfaces[si].appearance.map_max = saved_max;
+    app.fields.surfaces[si].esp_stale = false;
+    assert!(!app.show_recompute_esp_button());
+
+    // Change iso with slot Unavailable -> esp_stale = true, no job started, old range kept.
+    app.fields.surfaces[si].iso = 0.45;
+    app.fields.rebuild_surface(si, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert!(app.fields.surfaces[si].esp_stale);
+    assert!(!app.fields.surfaces[si].mapped_computed_esp);
+    assert!(app.fields.surfaces[si].meshes.iter().all(|m| m.val.is_empty()));
+    assert_eq!(app.fields.surfaces[si].appearance.map_min, saved_min);
+    assert_eq!(app.fields.surfaces[si].appearance.map_max, saved_max);
+    assert!(app.fields.active_job.is_none());
+    assert!(app.fields.background_job.is_none());
+    assert!(app.show_recompute_esp_button());
+
+    // Inspect toolbar button, exact tooltip copy, geometry, and rendered pixels.
+    app.surf_win.win.size = (840, 620);
+    let lay = app.surface_layout(840, 620, 1.0);
+    let btns = app.surface_toolbar_buttons(&lay);
+    let idx = btns
+        .iter()
+        .position(|b| b.label == "Recompute ESP")
+        .expect("Recompute ESP button should be present when esp_stale is true");
+    assert!(btns[idx].enabled);
+    assert_eq!(btns[idx].tooltip.title, "Recompute ESP");
+    assert_eq!(btns[idx].tooltip.shortcut, "");
+    assert_eq!(
+        btns[idx].tooltip.desc,
+        "ESP colouring needs recomputing after the isovalue change."
+    );
+    assert_eq!(btns[idx].rect.3, 22);
+    assert!(btns[idx].rect.1 >= lay.unit_r[0].1 + lay.unit_r[0].3);
+    assert!(btns[idx].rect.1 + btns[idx].rect.3 <= lay.right_r.1 + lay.right_r.3);
+
+    // Paint surfaces window and ensure button draws non-white pixels in its rect.
+    let (w, h) = app.surf_win.win.size;
+    let mut px = vec![0xffffffu32; (w * h) as usize];
+    let mut buf = Buffers::default();
+    let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
+    app.paint_surfaces(&mut canvas, 1.0);
+    let r = btns[idx].rect;
+    let mut non_white = 0usize;
+    for y in r.1..(r.1 + r.3) {
+        for x in r.0..(r.0 + r.2) {
+            if px[(y * w + x) as usize] != 0xffffff {
+                non_white += 1;
+            }
+        }
+    }
+    assert!(non_white > 50, "expected Recompute ESP button to render visibly");
+
+    // Tab focus cycling reaches Recompute ESP and shows its tooltip immediately.
+    let mask = app.surface_toolbar_enabled_mask();
+    assert!(mask.get(idx).copied().unwrap_or(false));
+    app.surf_win.win.btn_focus = None;
+    let mut reached = false;
+    for _ in 0..mask.len() {
+        assert!(app.surf_win.win.step_toolbar_focus_enabled(&mask, 1));
+        if app.surf_win.win.btn_focus == Some(idx) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab focus must cycle onto Recompute ESP button");
+    let now = Instant::now();
+    assert_eq!(
+        app.surf_win.win.tooltip.render_state_at(now).map(|(row, _)| row),
+        Some(idx),
+        "Tab focus must bypass the 450 ms delay and start fading in Recompute ESP tooltip immediately"
+    );
+    assert_eq!(
+        app.surf_win
+            .win
+            .tooltip
+            .render_state_at(now + crate::ui::tooltip::TOOLTIP_FADE_IN)
+            .map(|(row, op)| (row, op > 0.99)),
+        Some((idx, true)),
+        "Recompute ESP tooltip must reach full opacity after the 120 ms fade-in"
+    );
+
+    // Shift+Tab cycles away and back cleanly.
+    assert!(app.surf_win.win.step_toolbar_focus_enabled(&mask, -1));
+    assert_ne!(app.surf_win.win.btn_focus, Some(idx));
+    assert!(app.surf_win.win.step_toolbar_focus_enabled(&mask, 1));
+    assert_eq!(app.surf_win.win.btn_focus, Some(idx));
+
+    // Enter activation starts a user ESP job, clears esp_stale, focus, and tooltip.
+    assert!(app.trigger_surface_toolbar(idx));
+    assert!(!app.fields.surfaces[si].esp_stale);
+    assert!(!app.show_recompute_esp_button());
+    assert!(app.surf_win.win.btn_focus.is_none());
+    assert!(app.surf_win.win.tooltip.render_state_at(Instant::now()).is_none());
+    assert!(app.fields.active_job.as_ref().is_some_and(|j| !j.auto));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut done = None;
+    while Instant::now() < deadline {
+        if let Some(m) = app.fields.poll_job(app.mol.origin) {
+            done = Some(m);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(done.as_deref(), Some("Mapped computed ESP onto surface"));
+    assert!(app.fields.surfaces[si].mapped_computed_esp);
+    assert!(!app.fields.surfaces[si].esp_stale);
+    assert!(
+        !app.fields.surfaces[si].meshes.is_empty()
+            && app.fields.surfaces[si]
+                .meshes
+                .iter()
+                .all(|m| !m.pos.is_empty() && m.val.len() == m.pos.len())
+    );
+
+    // Mouse click on Recompute ESP also starts a user ESP job after another iso change.
+    app.fields.surfaces[si].iso = 0.55;
+    app.fields.rebuild_surface(si, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert!(app.fields.surfaces[si].esp_stale);
+    let btns2 = app.surface_toolbar_buttons(&lay);
+    let br = btns2[idx].rect;
+    app.surf_win.win.mouse = ((br.0 + br.2 / 2) as f32, (br.1 + br.3 / 2) as f32);
+    assert!(app.surface_mouse_down());
+    assert!(!app.fields.surfaces[si].esp_stale);
+    assert!(app.fields.active_job.as_ref().is_some_and(|j| !j.auto));
+
+    // Iso rebuild installing while that user (!auto) vertex-ESP job is in flight on an Unavailable
+    // slot must NOT cancel the user job and must restore esp_stale = true so Recompute ESP stays
+    // available after the stale job result is discarded.
+    let user_esp_ctrl = app.fields.active_job.as_ref().unwrap().ctrl.clone();
+    let surf_id = app.fields.surfaces[si].id;
+    assert_eq!(
+        app.fields.active_job.as_ref().unwrap().esp_surface_id,
+        Some(surf_id)
+    );
+    app.fields.surfaces[si].iso = 0.65;
+    app.fields.rebuild_surface(si, app.mol.origin);
+    app.fields.flush_surface_builds();
+    assert!(
+        !user_esp_ctrl.is_cancelled(),
+        "iso rebuild must never cancel an in-flight user vertex-ESP job"
+    );
+    assert!(
+        app.fields.surfaces[si].esp_stale,
+        "iso rebuild during user vertex-ESP job on Unavailable slot must restore esp_stale = true"
+    );
+    assert!(app.show_recompute_esp_button());
+    let deadline2 = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline2 {
+        if app.fields.poll_job(app.mol.origin).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !app.fields.surfaces[si].mapped_computed_esp,
+        "stale user vertex-ESP result must be discarded after iso rebuild"
+    );
+    assert!(
+        app.fields.surfaces[si].esp_stale,
+        "esp_stale must remain true after discarded user vertex-ESP job finishes"
+    );
+    assert!(app.show_recompute_esp_button());
+}
+
+#[test]
+fn render_window_compute_section_controls() {
+    use crate::app::render_view::RenderAction;
+    use crate::app::settings::{write_compute_marker_at, ComputePreference, Settings};
+    use crate::app::RenderTab;
+    use crate::chem::screening::ScreeningAccuracy;
+    use crate::render::{Buffers, Canvas};
+    use crate::ui::px;
+    use std::time::Instant;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "cmdview-render-compute-ui-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let lock_path = tmp.join("compute-init.lock");
+    let settings_path = tmp.join("settings.ini");
+
+    let mut app = App::new();
+    app.test_compute_marker_path = Some(lock_path.clone());
+    app.test_settings_path = Some(settings_path.clone());
+    app.render_win.want = true;
+    app.render_win.tab = RenderTab::Renderer;
+    app.render_win.win.size = (520, 560);
+
+    // Check layout geometry at 1x and 2x DPI: zero overlap, in bounds, uniform 22*scale height.
+    for &(w, h, scale) in &[(520i32, 560i32, 1.0f32), (1040, 1120, 2.0)] {
+        let lay = app.render_layout(w, h, scale);
+        let pad = px(12, scale);
+        let expected_h = px(22, scale);
+        for (i, a) in lay.controls.iter().enumerate() {
+            assert!(a.rect.0 >= pad, "control {} left out of bounds: {:?}", a.label, a.rect);
+            assert!(a.rect.1 >= pad, "control {} top out of bounds: {:?}", a.label, a.rect);
+            assert!(
+                a.rect.0 + a.rect.2 <= w - pad,
+                "control {} right out of bounds: {:?} (w={w})",
+                a.label,
+                a.rect
+            );
+            assert!(
+                a.rect.1 + a.rect.3 <= h - pad,
+                "control {} bottom out of bounds: {:?} (h={h})",
+                a.label,
+                a.rect
+            );
+            assert_eq!(a.rect.3, expected_h, "control {} height mismatch", a.label);
+            for b in &lay.controls[i + 1..] {
+                let overlap_x = a.rect.0 < b.rect.0 + b.rect.2 && b.rect.0 < a.rect.0 + a.rect.2;
+                let overlap_y = a.rect.1 < b.rect.1 + b.rect.3 && b.rect.1 < a.rect.1 + a.rect.3;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "controls {:?} ({:?}) and {:?} ({:?}) overlap at scale={scale}",
+                    a.label,
+                    a.rect,
+                    b.label,
+                    b.rect
+                );
+            }
+        }
+        let mut px_buf = vec![0xffffffu32; (w * h) as usize];
+        let mut buf = Buffers::default();
+        let mut canvas = Canvas { px: &mut px_buf, buf: &mut buf, w, h };
+        app.paint_render_window(&mut canvas, scale);
+    }
+
+    let click_action = |app: &mut App, action: RenderAction| {
+        let lay = app.render_layout(520, 560, 1.0);
+        let ctrl = lay
+            .controls
+            .iter()
+            .find(|c| c.action == action)
+            .unwrap_or_else(|| panic!("missing control for action {action:?}"));
+        assert!(ctrl.enabled, "control for {action:?} should be enabled");
+        app.render_win.win.mouse = (
+            (ctrl.rect.0 + ctrl.rect.2 / 2) as f32,
+            (ctrl.rect.1 + ctrl.rect.3 / 2) as f32,
+        );
+        assert!(app.render_mouse_down());
+    };
+
+    // Exact tooltip specs for all Compute controls.
+    {
+        let lay = app.render_layout(520, 560, 1.0);
+        let find = |action: RenderAction| {
+            lay.controls
+                .iter()
+                .find(|c| c.action == action)
+                .unwrap_or_else(|| panic!("missing control {action:?}"))
+        };
+        for pref in [ComputePreference::Auto, ComputePreference::Gpu, ComputePreference::Cpu] {
+            let c = find(RenderAction::SetCompute(pref));
+            assert_eq!(c.tooltip.title, "Compute device");
+            assert_eq!(
+                c.tooltip.desc,
+                "Where surface fields (ESP, densities, orbitals) are calculated. Auto uses a hardware GPU when available."
+            );
+        }
+        for action in [
+            RenderAction::StepCpuThreads(-1),
+            RenderAction::StepCpuThreads(1),
+            RenderAction::SetCpuThreadsAuto,
+        ] {
+            let c = find(action);
+            assert_eq!(c.tooltip.title, "CPU threads");
+            assert_eq!(
+                c.tooltip.desc,
+                "Maximum CPU threads used when calculating on the CPU. Auto uses half of available CPUs so other tasks stay responsive."
+            );
+        }
+        for acc in [
+            ScreeningAccuracy::Exact,
+            ScreeningAccuracy::Standard,
+            ScreeningAccuracy::Fast,
+        ] {
+            let c = find(RenderAction::SetScreening(acc));
+            assert_eq!(c.tooltip.title, "Screening accuracy");
+            assert_eq!(
+                c.tooltip.desc,
+                "Controls how aggressively negligible contributions are skipped. Exact skips only exact zeros; Fast is quickest within the validation tolerance."
+            );
+        }
+        let reset = find(RenderAction::ResetGpuCompute);
+        assert!(!reset.enabled, "Reset GPU compute must be disabled without lock");
+        assert_eq!(reset.tooltip.title, "Reset GPU compute");
+        assert_eq!(
+            reset.tooltip.desc,
+            "Clears the record of a previous GPU compute crash so the GPU is tried again."
+        );
+
+        // Hovering the disabled Reset GPU compute button still displays its tooltip.
+        app.render_win.win.mouse = (
+            (reset.rect.0 + reset.rect.2 / 2) as f32,
+            (reset.rect.1 + reset.rect.3 / 2) as f32,
+        );
+        let btns = App::render_toolbar_buttons(&lay);
+        let reset_idx = lay
+            .controls
+            .iter()
+            .position(|c| c.action == RenderAction::ResetGpuCompute)
+            .unwrap();
+        let t0 = Instant::now();
+        app.render_win.win.update_toolbar_hover_at(&btns, t0);
+        assert_eq!(app.render_win.win.btn_hover, Some(reset_idx));
+        app.render_win
+            .win
+            .tooltip
+            .tick_at(t0 + std::time::Duration::from_millis(500));
+        assert_eq!(app.render_win.win.tooltip.active_row(), Some(reset_idx));
+    }
+
+    // All enabled controls are Tab-focusable and disabled Reset is skipped.
+    {
+        let lay = app.render_layout(520, 560, 1.0);
+        let mask: Vec<bool> = lay.controls.iter().map(|c| c.enabled).collect();
+        let enabled_indices: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &e)| e.then_some(i))
+            .collect();
+        let reset_idx = lay
+            .controls
+            .iter()
+            .position(|c| c.action == RenderAction::ResetGpuCompute)
+            .unwrap();
+        app.render_win.win.btn_focus = None;
+        let mut visited = Vec::new();
+        for _ in 0..enabled_indices.len() {
+            assert!(app.render_win.win.step_toolbar_focus_enabled(&mask, 1));
+            let f = app.render_win.win.btn_focus.unwrap();
+            assert_ne!(f, reset_idx, "disabled Reset must be skipped by Tab");
+            visited.push(f);
+        }
+        assert_eq!(visited, enabled_indices);
+    }
+
+    // Clicking CPU sets settings.compute (and compute_pref) and persists to settings_path.
+    click_action(&mut app, RenderAction::SetCompute(ComputePreference::Cpu));
+    assert_eq!(app.settings.compute, ComputePreference::Cpu);
+    assert_eq!(app.compute_pref, ComputePreference::Cpu);
+    if cfg!(feature = "gpu") {
+        assert!(app.fields.compute.status_text().contains("user selected CPU"));
+    } else {
+        assert!(app.fields.compute.status_text().contains("built without GPU support"));
+    }
+    let saved = Settings::load_from(&settings_path);
+    assert_eq!(saved.compute, ComputePreference::Cpu);
+
+    // CPU-threads stepper increments from Auto (0) -> 1, decrements back to 0 (or Auto resets).
+    assert_eq!(app.settings.cpu_threads, 0);
+    click_action(&mut app, RenderAction::StepCpuThreads(1));
+    assert_eq!(app.settings.cpu_threads, 1);
+    assert_eq!(Settings::load_from(&settings_path).cpu_threads, 1);
+    click_action(&mut app, RenderAction::StepCpuThreads(-1));
+    assert_eq!(app.settings.cpu_threads, 0);
+    assert_eq!(Settings::load_from(&settings_path).cpu_threads, 0);
+    click_action(&mut app, RenderAction::StepCpuThreads(1));
+    assert_eq!(app.settings.cpu_threads, 1);
+    click_action(&mut app, RenderAction::SetCpuThreadsAuto);
+    assert_eq!(app.settings.cpu_threads, 0);
+
+    // Screening buttons update and save settings.screening.
+    click_action(&mut app, RenderAction::SetScreening(ScreeningAccuracy::Fast));
+    assert_eq!(app.settings.screening, ScreeningAccuracy::Fast);
+    assert_eq!(Settings::load_from(&settings_path).screening, ScreeningAccuracy::Fast);
+    click_action(&mut app, RenderAction::SetScreening(ScreeningAccuracy::Exact));
+    assert_eq!(app.settings.screening, ScreeningAccuracy::Exact);
+    assert_eq!(Settings::load_from(&settings_path).screening, ScreeningAccuracy::Exact);
+
+    // SaveDefaults / ResetDefaults preserve compute, cpu_threads, and screening.
+    click_action(&mut app, RenderAction::StepCpuThreads(1));
+    click_action(&mut app, RenderAction::SaveDefaults);
+    let saved_after_defaults = Settings::load_from(&settings_path);
+    assert_eq!(saved_after_defaults.compute, ComputePreference::Cpu);
+    assert_eq!(saved_after_defaults.cpu_threads, 1);
+    assert_eq!(saved_after_defaults.screening, ScreeningAccuracy::Exact);
+    click_action(&mut app, RenderAction::ResetDefaults);
+    assert_eq!(app.settings.compute, ComputePreference::Cpu);
+    assert_eq!(app.settings.cpu_threads, 1);
+    assert_eq!(app.settings.screening, ScreeningAccuracy::Exact);
+
+    // With a test lock file present, Reset GPU compute becomes enabled, is Tab-focusable,
+    // removes the lock file, clears compute_crash_locked, and refreshes compute source.
+    write_compute_marker_at(&lock_path);
+    app.compute_pref = ComputePreference::Auto;
+    app.settings.compute = ComputePreference::Auto;
+    app.compute_crash_locked = true;
+    app.refresh_compute_source();
+    if cfg!(feature = "gpu") {
+        assert!(app
+            .fields
+            .compute
+            .status_text()
+            .contains("previous GPU compute crash"));
+    } else {
+        assert!(app
+            .fields
+            .compute
+            .status_text()
+            .contains("built without GPU support"));
+    }
+
+    {
+        let lay = app.render_layout(520, 560, 1.0);
+        let mask: Vec<bool> = lay.controls.iter().map(|c| c.enabled).collect();
+        let reset_idx = lay
+            .controls
+            .iter()
+            .position(|c| c.action == RenderAction::ResetGpuCompute)
+            .unwrap();
+        assert!(mask[reset_idx], "Reset GPU compute must be enabled with lock present");
+        app.render_win.win.btn_focus = None;
+        let mut saw_reset = false;
+        for _ in 0..lay.controls.len() {
+            if app.render_win.win.step_toolbar_focus_enabled(&mask, 1)
+                && app.render_win.win.btn_focus == Some(reset_idx)
+            {
+                saw_reset = true;
+                break;
+            }
+        }
+        assert!(saw_reset, "enabled Reset GPU compute must be Tab-focusable");
+    }
+
+    click_action(&mut app, RenderAction::ResetGpuCompute);
+    assert!(!lock_path.exists(), "clicking Reset must delete the lock file");
+    assert!(!app.compute_crash_locked);
+    assert!(!app
+        .fields
+        .compute
+        .status_text()
+        .contains("previous GPU compute crash"));
+    {
+        let lay = app.render_layout(520, 560, 1.0);
+        let reset = lay
+            .controls
+            .iter()
+            .find(|c| c.action == RenderAction::ResetGpuCompute)
+            .unwrap();
+        assert!(!reset.enabled, "Reset GPU compute must be disabled after clearing lock");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn reset_gpu_compute_failure_preserves_crash_lock() {
+    use crate::app::render_view::RenderAction;
+    use crate::app::settings::{reset_gpu_compute_at, try_clear_compute_marker_at, ComputePreference};
+    use crate::app::RenderTab;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "cmdview-reset-lock-fail-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    // Place a directory at the lock path so std::fs::remove_file deterministically fails.
+    let lock_path = tmp.join("compute-init.lock");
+    std::fs::create_dir_all(&lock_path).unwrap();
+    let settings_path = tmp.join("settings.ini");
+
+    assert!(reset_gpu_compute_at(None).is_ok());
+    assert!(try_clear_compute_marker_at(&tmp.join("missing.lock")).is_ok());
+
+    let mut app = App::new();
+    app.test_compute_marker_path = Some(lock_path.clone());
+    app.test_settings_path = Some(settings_path);
+    app.compute_pref = ComputePreference::Auto;
+    app.settings.compute = ComputePreference::Auto;
+    app.compute_crash_locked = true;
+    app.refresh_compute_source();
+    assert!(!app.fields.compute.is_ready(), "crash-locked app must stay on CPU");
+    app.render_win.want = true;
+    app.render_win.tab = RenderTab::Renderer;
+    app.render_win.win.size = (520, 560);
+
+    let lay = app.render_layout(520, 560, 1.0);
+    let ctrl = lay
+        .controls
+        .iter()
+        .find(|c| c.action == RenderAction::ResetGpuCompute)
+        .expect("missing Reset GPU compute button");
+    assert!(ctrl.enabled);
+    app.render_win.win.mouse = (
+        (ctrl.rect.0 + ctrl.rect.2 / 2) as f32,
+        (ctrl.rect.1 + ctrl.rect.3 / 2) as f32,
+    );
+    assert!(app.render_mouse_down());
+
+    assert!(lock_path.exists(), "failed remove_file must leave lock path intact");
+    assert!(app.compute_crash_locked, "failed reset must keep compute_crash_locked true");
+    assert!(
+        app.message.contains("Failed to remove GPU compute crash lock"),
+        "expected failure message, got {:?}",
+        app.message
+    );
+    assert!(!app.fields.compute.is_ready(), "compute must remain on CPU after failed reset");
+    if cfg!(feature = "gpu") {
+        assert!(app
+            .fields
+            .compute
+            .status_text()
+            .contains("previous GPU compute crash"));
+    }
+    let lay_after = app.render_layout(520, 560, 1.0);
+    let reset_after = lay_after
+        .controls
+        .iter()
+        .find(|c| c.action == RenderAction::ResetGpuCompute)
+        .expect("missing Reset GPU compute button after failed reset");
+    assert!(
+        reset_after.enabled,
+        "Reset GPU compute must remain enabled after failed deletion"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn compute_settings_propagate_into_eval_control_and_jobs() {
+    use crate::app::render_view::RenderAction;
+    use crate::app::settings::ComputePreference;
+    use crate::app::RenderTab;
+    use crate::chem::basis::{Orbital, OrbitalOccupationKind, Shell, ShellConvention, Spin, Wavefunction};
+    use crate::chem::screening::ScreeningAccuracy;
+    use crate::chem::Atom;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "cmdview-eval-ctrl-settings-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let settings_path = tmp.join("settings.ini");
+    let lock_path = tmp.join("compute-init.lock");
+
+    let mut app = App::new();
+    app.test_settings_path = Some(settings_path);
+    app.test_compute_marker_path = Some(lock_path);
+    app.compute_pref = ComputePreference::Cpu;
+    app.settings.compute = ComputePreference::Cpu;
+    app.settings.cpu_threads = 2;
+    app.settings.screening = ScreeningAccuracy::Fast;
+    app.refresh_compute_source();
+    app.render_win.want = true;
+    app.render_win.tab = RenderTab::Renderer;
+    app.render_win.win.size = (520, 560);
+
+    let click_action = |app: &mut App, action: RenderAction| {
+        let lay = app.render_layout(520, 560, 1.0);
+        let ctrl = lay
+            .controls
+            .iter()
+            .find(|c| c.action == action)
+            .unwrap_or_else(|| panic!("missing control for action {action:?}"));
+        assert!(ctrl.enabled, "control for {action:?} should be enabled");
+        app.render_win.win.mouse = (
+            (ctrl.rect.0 + ctrl.rect.2 / 2) as f32,
+            (ctrl.rect.1 + ctrl.rect.3 / 2) as f32,
+        );
+        assert!(app.render_mouse_down());
+    };
+
+    assert_eq!(app.fields.cpu_threads, 2);
+    assert_eq!(app.fields.screening, ScreeningAccuracy::Fast);
+    let ctrl0 = app.fields.make_eval_control();
+    assert_eq!(ctrl0.threads, 2);
+    assert_eq!(ctrl0.screening, ScreeningAccuracy::Fast);
+
+    // UI actions propagate immediately to FieldState and EvalControl.
+    click_action(&mut app, RenderAction::SetScreening(ScreeningAccuracy::Exact));
+    click_action(&mut app, RenderAction::SetCpuThreadsAuto);
+    assert_eq!(app.fields.cpu_threads, 0);
+    assert_eq!(app.fields.screening, ScreeningAccuracy::Exact);
+    let ctrl1 = app.fields.make_eval_control();
+    assert_eq!(ctrl1.threads, 0);
+    assert_eq!(ctrl1.screening, ScreeningAccuracy::Exact);
+
+    click_action(&mut app, RenderAction::StepCpuThreads(1));
+    assert_eq!(app.fields.cpu_threads, 1);
+
+    // Preserved across set_wavefunction and reflected on launched job EvalControl.
+    let wf = Wavefunction {
+        atoms: vec![Atom { s: "H".into(), p: [0.0; 3] }],
+        coords_bohr: vec![[0.0, 0.0, 0.0]],
+        nuclear_charges: vec![1.0],
+        shells: vec![Shell::new(
+            [0.0, 0.0, 0.0],
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![1.0],
+            &[1.0],
+            true,
+            true,
+        )],
+        nbf: 1,
+        n_alpha: 1,
+        n_beta: 0,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: vec![Orbital {
+            index_1based: 1,
+            energy_eh: -0.5,
+            occ: 1.0,
+            spin: Spin::Alpha,
+            sym: String::new(),
+            coefs: vec![1.0],
+        }],
+        densities: Vec::new(),
+    };
+    app.fields.set_wavefunction(wf);
+    assert_eq!(app.fields.cpu_threads, 1);
+    assert_eq!(app.fields.screening, ScreeningAccuracy::Exact);
+    assert!(app.fields.request_orbital(0, true, [0.0; 3]));
+    let job = app.fields.active_job.as_ref().expect("orbital job should launch");
+    assert_eq!(job.ctrl.threads, 1);
+    assert_eq!(job.ctrl.screening, ScreeningAccuracy::Exact);
+    app.fields.cancel_job();
+    for h in app.fields.retiring.drain(..) {
+        let _ = h.join();
+    }
+
+    // Preserved across clear().
+    app.fields.clear();
+    assert_eq!(app.fields.cpu_threads, 1);
+    assert_eq!(app.fields.screening, ScreeningAccuracy::Exact);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

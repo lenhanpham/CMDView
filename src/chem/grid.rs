@@ -134,6 +134,36 @@ pub(crate) fn detect_field_kind(meta: &str, data: &[f32], has_mo_header: bool) -
     }
 }
 
+/// Inverse of the 3x3 column matrix `M = [axes[0], axes[1], axes[2]]`.
+/// Multiplying `inv * (p - origin)` yields fractional voxel indices `[fx, fy, fz]`.
+pub(crate) fn invert_axes(axes: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let a = axes[0];
+    let b = axes[1];
+    let c = axes[2];
+    let c00 = b[1] * c[2] - c[1] * b[2];
+    let c01 = -(b[0] * c[2] - c[0] * b[2]);
+    let c02 = b[0] * c[1] - c[0] * b[1];
+
+    let c10 = -(a[1] * c[2] - c[1] * a[2]);
+    let c11 = a[0] * c[2] - c[0] * a[2];
+    let c12 = -(a[0] * c[1] - c[0] * a[1]);
+
+    let c20 = a[1] * b[2] - b[1] * a[2];
+    let c21 = -(a[0] * b[2] - b[0] * a[2]);
+    let c22 = a[0] * b[1] - b[0] * a[1];
+
+    let det = a[0] * c00 + a[1] * c01 + a[2] * c02;
+    if det.abs() < 1e-18 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    Some([
+        [c00 * inv_det, c01 * inv_det, c02 * inv_det],
+        [c10 * inv_det, c11 * inv_det, c12 * inv_det],
+        [c20 * inv_det, c21 * inv_det, c22 * inv_det],
+    ])
+}
+
 /// 3D regular (possibly skewed) scalar grid stored in Bohr coordinates, x-outer / z-inner order.
 #[derive(Clone, Debug)]
 pub(crate) struct ScalarGrid {
@@ -515,6 +545,40 @@ impl ScalarGrid {
         }
     }
 
+    /// Construct a `ScalarGrid` using caller-provided extrema without rescanning `data`.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_range(
+        origin: [f64; 3],
+        axes: [[f64; 3]; 3],
+        dims: [usize; 3],
+        data: Vec<f32>,
+        kind: FieldKind,
+        label: String,
+        periodic: bool,
+        min_val: f32,
+        max_val: f32,
+    ) -> Self {
+        let (mn, mx) = if min_val.is_finite() && max_val.is_finite() {
+            (min_val, max_val)
+        } else {
+            (0.0, 0.0)
+        };
+        Self {
+            origin,
+            axes,
+            dims,
+            data,
+            kind,
+            label,
+            periodic,
+            native_ev: false,
+            wf_gen: None,
+            min_val: mn,
+            max_val: mx,
+        }
+    }
+
     pub(crate) fn with_native_ev(mut self, native_ev: bool) -> Self {
         self.native_ev = native_ev;
         self
@@ -592,35 +656,7 @@ impl ScalarGrid {
     /// Inverse of the 3x3 column matrix `M = [axes[0], axes[1], axes[2]]`.
     /// Multiplying `inv * (p - origin)` yields fractional voxel indices `[fx, fy, fz]`.
     pub(crate) fn inv_axes(&self) -> Option<[[f64; 3]; 3]> {
-        let a = self.axes[0];
-        let b = self.axes[1];
-        let c = self.axes[2];
-        // Matrix M has columns a, b, c:
-        // m00=a0 m01=b0 m02=c0
-        // m10=a1 m11=b1 m12=c1
-        // m20=a2 m21=b2 m22=c2
-        let c00 = b[1] * c[2] - c[1] * b[2];
-        let c01 = -(b[0] * c[2] - c[0] * b[2]);
-        let c02 = b[0] * c[1] - c[0] * b[1];
-
-        let c10 = -(a[1] * c[2] - c[1] * a[2]);
-        let c11 = a[0] * c[2] - c[0] * a[2];
-        let c12 = -(a[0] * c[1] - c[0] * a[1]);
-
-        let c20 = a[1] * b[2] - b[1] * a[2];
-        let c21 = -(a[0] * b[2] - b[0] * a[2]);
-        let c22 = a[0] * b[1] - b[0] * a[1];
-
-        let det = a[0] * c00 + a[1] * c01 + a[2] * c02;
-        if det.abs() < 1e-18 {
-            return None;
-        }
-        let inv_det = 1.0 / det;
-        Some([
-            [c00 * inv_det, c01 * inv_det, c02 * inv_det],
-            [c10 * inv_det, c11 * inv_det, c12 * inv_det],
-            [c20 * inv_det, c21 * inv_det, c22 * inv_det],
-        ])
+        invert_axes(&self.axes)
     }
 
     /// Inverse-transpose of `M = [axes[0], axes[1], axes[2]]` for transforming voxel gradients to Cartesian.
@@ -883,5 +919,26 @@ impl ScalarGrid {
             self.periodic,
         )
         .with_native_ev(self.native_ev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_grid_with_range_preserves_given_extrema() {
+        let g = ScalarGrid::with_range(
+            [0.0; 3],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [1, 1, 2],
+            vec![1.0, 2.0],
+            FieldKind::Density,
+            "t".into(),
+            false,
+            1.0,
+            2.0,
+        );
+        assert_eq!((g.min_val, g.max_val), (1.0, 2.0));
     }
 }
