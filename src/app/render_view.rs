@@ -139,6 +139,9 @@ const BG_PRESETS: [(&str, BackgroundStyle, &str); 6] = [
     ),
 ];
 
+// Leave room below the Lighting controls for the footer and its divider.
+pub(crate) const SETTINGS_MIN_HEIGHT: u32 = 450;
+
 impl App {
     pub(crate) fn set_render_tab(&mut self, tab: RenderTab) {
         if tab.is_visual() {
