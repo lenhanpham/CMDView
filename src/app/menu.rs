@@ -1168,48 +1168,44 @@ impl App {
         changed
     }
 
-    pub(crate) fn clear_menu_keyboard_focus_at(&mut self, now: Instant) -> bool {
-        let mut changed = self.view.menu_focus.take().is_some()
+    pub(crate) fn clear_menu_focus_at(&mut self, now: Instant) -> bool {
+        let cleared = self.view.menu_focus.take().is_some()
             | self.view.sub_focus.take().is_some()
             | self.view.fly_focus.take().is_some();
+        if cleared {
+            let open_row = self.view.open_submenu.map(OpenSubmenu::menu_row);
+            let menu_target =
+                if self.view.menu_hover.is_some() && self.view.menu_hover == open_row {
+                    None
+                } else {
+                    self.view.menu_hover
+                };
+            self.view.tooltip.set_target_at(menu_target, now, false);
 
-        let open_row = self.view.open_submenu.map(OpenSubmenu::menu_row);
-        let menu_target = if self.view.menu_hover.is_some() && self.view.menu_hover == open_row {
-            None
-        } else {
-            self.view.menu_hover
-        };
-        if self.view.tooltip.set_target_at(menu_target, now, false) {
-            changed = true;
-        }
+            let open_fly_row = if self.view.open_submenu == Some(OpenSubmenu::View) {
+                self.view.open_flyout.map(OpenFlyout::view_row)
+            } else {
+                None
+            };
+            let sub_target = if self.view.open_submenu.is_none()
+                || (self.view.sub_hover.is_some() && self.view.sub_hover == open_fly_row)
+            {
+                None
+            } else {
+                self.view.sub_hover
+            };
+            self.view.sub_tooltip.set_target_at(sub_target, now, false);
 
-        let open_fly_row = if self.view.open_submenu == Some(OpenSubmenu::View) {
-            self.view.open_flyout.map(OpenFlyout::view_row)
-        } else {
-            None
-        };
-        let sub_target = if self.view.open_submenu.is_none()
-            || (self.view.sub_hover.is_some() && self.view.sub_hover == open_fly_row)
-        {
-            None
-        } else {
-            self.view.sub_hover
-        };
-        if self.view.sub_tooltip.set_target_at(sub_target, now, false) {
-            changed = true;
+            let fly_target = if self.view.open_submenu == Some(OpenSubmenu::View)
+                && self.view.open_flyout.is_some()
+            {
+                self.view.fly_hover
+            } else {
+                None
+            };
+            self.view.fly_tooltip.set_target_at(fly_target, now, false);
         }
-
-        let fly_target = if self.view.open_submenu == Some(OpenSubmenu::View)
-            && self.view.open_flyout.is_some()
-        {
-            self.view.fly_hover
-        } else {
-            None
-        };
-        if self.view.fly_tooltip.set_target_at(fly_target, now, false) {
-            changed = true;
-        }
-        changed
+        cleared
     }
 
     pub(crate) fn update_menu_hover(&mut self) -> bool {

@@ -4636,7 +4636,7 @@ fn external_review_tooltip_retarget_flyout_precedence_header_z_order_and_setting
         let _ = app.view.sub_tooltip.tick_at(t0);
         assert_eq!(app.view.sub_tooltip.render_state_at(t0), Some((0, 1.0)));
 
-        assert!(app.clear_menu_keyboard_focus_at(t0));
+        assert!(app.clear_menu_focus_at(t0));
         assert_eq!(app.view.sub_focus, None);
         // After 150 ms hide delay + 100 ms fade-out, unhovered submenu tooltip is dismissed.
         let _ = app.view.sub_tooltip.tick_at(t0 + Duration::from_millis(150));
@@ -4658,7 +4658,7 @@ fn external_review_tooltip_retarget_flyout_precedence_header_z_order_and_setting
         app.view.sub_tooltip.set_target_at(Some(1), t1, true);
         let t1_vis = t1 + Duration::from_millis(130);
         let _ = app.view.sub_tooltip.tick_at(t1_vis);
-        assert!(app.clear_menu_keyboard_focus_at(t1_vis));
+        assert!(app.clear_menu_focus_at(t1_vis));
         assert_eq!(app.view.sub_focus, None);
         assert_eq!(
             app.view.sub_tooltip.render_state_at(t1 + Duration::from_secs(1)),
@@ -4673,7 +4673,7 @@ fn external_review_tooltip_retarget_flyout_precedence_header_z_order_and_setting
         let t2 = Instant::now() + Duration::from_secs(3);
         let _ = app.view.fly_tooltip.tick_at(t2);
         assert_eq!(app.view.fly_tooltip.render_state_at(t2), Some((0, 1.0)));
-        assert!(app.clear_menu_keyboard_focus_at(t2));
+        assert!(app.clear_menu_focus_at(t2));
         let _ = app.view.fly_tooltip.tick_at(t2 + Duration::from_millis(150));
         let _ = app.view.fly_tooltip.tick_at(t2 + Duration::from_millis(260));
         assert_eq!(
