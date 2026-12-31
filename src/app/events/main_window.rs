@@ -91,9 +91,8 @@ impl App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
-                    let focus_cleared = self.view.menu_focus.take().is_some()
-                        | self.view.sub_focus.take().is_some()
-                        | self.view.fly_focus.take().is_some();
+                    let focus_cleared =
+                        self.clear_menu_keyboard_focus_at(std::time::Instant::now());
                     if button == MouseButton::Left && self.traj_mouse_down() {
                         self.request_main_redraw_immediate();
                         return;

@@ -10,7 +10,8 @@ use crate::render::Canvas;
 use crate::ui::{
     layout::Rect,
     px, rect,
-    widgets::{wrap_text_ui, ToolbarButton, TooltipSpec},
+    scrollbar::{ScrollbarGeometry, ScrollbarState, VerticalScrollbar},
+    widgets::{draw_button_state, wrap_text_ui, ToolbarButton, TooltipSpec},
 };
 
 /// Logical action associated with a clickable button in the `Render` subwindow.
@@ -70,8 +71,16 @@ pub(crate) struct RenderSlider {
 
 pub(crate) struct RenderLayout {
     pub(crate) controls: Vec<RenderControl>,
+    pub(crate) paint_rects: Vec<Rect>,
+    pub(crate) slider_paint_tracks: Vec<Rect>,
     pub(crate) sliders: Vec<RenderSlider>,
     pub(crate) content_y: i32,
+    pub(crate) body_w: i32,
+    pub(crate) view_top: i32,
+    pub(crate) footer_div_y: i32,
+    pub(crate) header_count: usize,
+    pub(crate) footer_start: usize,
+    pub(crate) scrollbar: Option<ScrollbarGeometry>,
 }
 
 struct ComputeSectionGeometry {
@@ -137,6 +146,8 @@ impl App {
         }
         if self.render_win.tab != tab {
             self.render_win.tab = tab;
+            self.render_win.scroll_y = 0;
+            self.render_win.scrollbar = ScrollbarState::default();
             self.render_win.win.btn_hover = None;
             self.render_win.win.btn_focus = None;
             self.render_win.win.tooltip.clear();
@@ -213,12 +224,24 @@ impl App {
             });
         }
 
-        let content_y = tab_y + bh + px(14, scale);
+        let header_count = controls.len();
+        let mut paint_rects: Vec<Rect> = controls.iter().map(|c| c.rect).collect();
+        let sep_y = tab_y + bh + px(8, scale);
+        let base_content_y = tab_y + bh + px(14, scale);
+        let footer_y = (h - pad - bh).max(sep_y + px(28, scale));
+        let footer_div_y = footer_y - px(10, scale);
+        let view_top = sep_y + 1;
+        let view_bot = footer_div_y.max(view_top);
         let is_gpu = self.backend.is_gpu();
         let is_tier_a = self.backend.is_tier_a();
         let gpu_compiled = cfg!(feature = "gpu");
 
-        match self.render_win.tab {
+        let build_body = |avail_w: i32| -> (Vec<RenderControl>, Vec<RenderSlider>) {
+            let mut controls = Vec::with_capacity(28);
+            let mut sliders = Vec::new();
+            let content_y = base_content_y;
+
+            match self.render_win.tab {
             RenderTab::Renderer => {
                 // Status card takes 68*scale px
                 let mut y = content_y + px(82, scale);
@@ -898,13 +921,75 @@ impl App {
                     });
                 }
             }
+            }
+            (controls, sliders)
+        };
+
+        let (mut body_ctrls, mut raw_sliders) = build_body(avail_w);
+        let mut raw_max_y = base_content_y + px(60, scale);
+        for c in &body_ctrls {
+            raw_max_y = raw_max_y.max(c.rect.1 + c.rect.3);
+        }
+        for s in &raw_sliders {
+            raw_max_y = raw_max_y.max(s.track.1 + s.track.3);
+        }
+        if self.render_win.tab == RenderTab::Materials && !is_gpu {
+            raw_max_y += px(24, scale);
+        }
+        let content_end = raw_max_y + px(8, scale);
+
+        let (body_w, scroll_px, scrollbar) = if content_end > view_bot {
+            let sb_w = px(10, scale).max(8);
+            let bw = (avail_w - sb_w - px(4, scale)).max(px(180, scale));
+            (body_ctrls, raw_sliders) = build_body(bw);
+            let view_h = (view_bot - view_top).max(1) as usize;
+            let total_h = (content_end - view_top).max(1) as usize;
+            let max_scroll = total_h.saturating_sub(view_h);
+            let clamped_scroll = self.render_win.scroll_y.min(max_scroll);
+            let sb = VerticalScrollbar::layout(
+                w - pad - sb_w,
+                view_top + px(4, scale),
+                sb_w,
+                (view_bot - view_top - px(8, scale)).max(px(24, scale)),
+                scale,
+                total_h,
+                view_h,
+                clamped_scroll,
+            );
+            (bw, clamped_scroll as i32, sb)
+        } else {
+            (avail_w, 0, None)
+        };
+
+        for mut c in body_ctrls {
+            let unclipped = (c.rect.0, c.rect.1 - scroll_px, c.rect.2, c.rect.3);
+            let y0 = unclipped.1.max(view_top);
+            let y1 = (unclipped.1 + unclipped.3).min(view_bot);
+            if y1 > y0 {
+                c.rect = (unclipped.0, y0, unclipped.2, y1 - y0);
+                controls.push(c);
+                paint_rects.push(unclipped);
+            }
         }
 
-        // Persistent global footer bar across all 6 tabs
-        let footer_y = h - pad - bh;
+        let mut slider_paint_tracks = Vec::with_capacity(raw_sliders.len());
+        for mut s in raw_sliders {
+            let unclipped = (s.track.0, s.track.1 - scroll_px, s.track.2, s.track.3);
+            let y0 = unclipped.1.max(view_top);
+            let y1 = (unclipped.1 + unclipped.3).min(view_bot);
+            if y1 > y0 {
+                s.track = (unclipped.0, y0, unclipped.2, y1 - y0);
+                sliders.push(s);
+                slider_paint_tracks.push(unclipped);
+            }
+        }
+
+        // Persistent global footer bar across all 6 tabs (never overlaps scrollable body region)
+        let footer_start = controls.len();
         let bw2 = (avail_w - gap) / 2;
+        let save_rect = (pad, footer_y, bw2, bh);
         controls.push(RenderControl {
-            rect: (pad, footer_y, bw2, bh),
+            rect: save_rect,
             label: "Save as Defaults",
             active: false,
             enabled: true,
@@ -915,8 +1000,10 @@ impl App {
             },
             action: RenderAction::SaveDefaults,
         });
+        paint_rects.push(save_rect);
+        let reset_rect = (pad + bw2 + gap, footer_y, bw2, bh);
         controls.push(RenderControl {
-            rect: (pad + bw2 + gap, footer_y, bw2, bh),
+            rect: reset_rect,
             label: "Reset Defaults",
             active: false,
             enabled: true,
@@ -927,8 +1014,21 @@ impl App {
             },
             action: RenderAction::ResetDefaults,
         });
+        paint_rects.push(reset_rect);
 
-        RenderLayout { controls, sliders, content_y }
+        RenderLayout {
+            controls,
+            paint_rects,
+            slider_paint_tracks,
+            sliders,
+            content_y: base_content_y - scroll_px,
+            body_w,
+            view_top,
+            footer_div_y,
+            header_count,
+            footer_start,
+            scrollbar,
+        }
     }
 
     pub(crate) fn render_toolbar_buttons<'a>(layout: &'a RenderLayout) -> Vec<ToolbarButton<'a>> {
@@ -1275,14 +1375,8 @@ impl App {
         let pad = px(12, scale);
         let layout = self.render_layout(w, h, scale);
 
-        // Divider under tabs
-        let sep_y = layout.content_y - px(6, scale);
-        for x in pad..(w - pad) {
-            canvas.set(x, sep_y, 0xe2e8f0);
-        }
-
-        // Section headings and status card per tab
-        let avail_w = (w - pad * 2).max(px(240, scale));
+        // Section headings and status card per tab (uses body_w so optional scrollbar never overlaps)
+        let avail_w = layout.body_w;
         let heading = |canvas: &mut Canvas, x: i32, y: i32, text: &str| {
             canvas.text_ui(x, y + px(6, scale), text, 0x334155, 12.0 * scale, true, 1.0);
         };
@@ -1375,10 +1469,14 @@ impl App {
                 heading(canvas, pad, layout.content_y + px(4, scale), "Apply Material To");
                 heading(canvas, pad, layout.content_y + px(54, scale), "Material Presets");
                 if !self.backend.is_gpu() {
-                    let footer_div_y = h - pad - px(22, scale) - px(10, scale);
+                    let note_y = if layout.scrollbar.is_some() {
+                        layout.content_y + px(224, scale)
+                    } else {
+                        layout.footer_div_y - px(12, scale)
+                    };
                     canvas.text_ui(
                         pad,
-                        footer_div_y - px(12, scale),
+                        note_y,
                         "Live PBR shading requires GPU; selected presets also apply to publication exports.",
                         0x64748b,
                         11.0 * scale,
@@ -1404,37 +1502,129 @@ impl App {
             }
         }
 
-        // Global footer divider above Save as Defaults / Reset Defaults
-        let footer_div_y = h - pad - px(22, scale) - px(10, scale);
+        // Paint scrollable body sliders and buttons first using unclipped paint rectangles
+        for (sl, &paint_track) in layout.sliders.iter().zip(&layout.slider_paint_tracks) {
+            paint_slider(canvas, sl, paint_track, scale);
+        }
+        for i in layout.header_count..layout.footer_start {
+            let c = &layout.controls[i];
+            let hovered = c.enabled
+                && (self.render_win.win.btn_hover == Some(i)
+                    || self.render_win.win.btn_focus == Some(i));
+            draw_button_state(
+                canvas,
+                layout.paint_rects[i],
+                c.label,
+                c.active,
+                hovered,
+                c.enabled,
+                scale,
+            );
+        }
+
+        // Mask fixed header and fixed footer regions so scrolled body content clips cleanly
+        let header_mask_end = layout.view_top.clamp(0, h);
+        if w > 0 && header_mask_end > 0 {
+            canvas.px[..(header_mask_end * w) as usize].fill(0xf8fafc);
+        }
+        let footer_mask_start = layout.footer_div_y.clamp(0, h);
+        if w > 0 && footer_mask_start < h {
+            canvas.px[(footer_mask_start * w) as usize..].fill(0xf8fafc);
+        }
+
+        let sep_y = layout.view_top - 1;
         for x in pad..(w - pad) {
-            canvas.set(x, footer_div_y, 0xe2e8f0);
+            canvas.set(x, sep_y, 0xe2e8f0);
+            canvas.set(x, layout.footer_div_y, 0xe2e8f0);
         }
 
-        // Paint sliders
-        for sl in &layout.sliders {
-            paint_slider(canvas, sl, scale);
+        // Paint fixed header tabs and fixed footer buttons on top of the masks
+        for i in (0..layout.header_count).chain(layout.footer_start..layout.controls.len()) {
+            let c = &layout.controls[i];
+            let hovered = c.enabled
+                && (self.render_win.win.btn_hover == Some(i)
+                    || self.render_win.win.btn_focus == Some(i));
+            draw_button_state(
+                canvas,
+                layout.paint_rects[i],
+                c.label,
+                c.active,
+                hovered,
+                c.enabled,
+                scale,
+            );
         }
 
-        // Paint all buttons via SubWindow toolbar helper
+        if let Some(sb) = layout.scrollbar {
+            VerticalScrollbar::paint(
+                canvas,
+                sb,
+                self.render_win.win.mouse,
+                self.render_win.scrollbar.dragging,
+                scale,
+            );
+        }
+
         let btns = Self::render_toolbar_buttons(&layout);
-        self.render_win.win.paint_toolbar(canvas, &btns, scale);
         self.render_win.win.paint_toolbar_tooltip(canvas, &btns, scale);
+    }
+
+    pub(crate) fn render_mouse_wheel(&mut self, steps: f32) -> bool {
+        let (w, h) = self.render_win.win.size;
+        let scale = self.render_win.win.scale();
+        let layout = self.render_layout(w, h, scale);
+        let Some(sb) = layout.scrollbar else {
+            return false;
+        };
+        let step_px = (px(32, scale) as f32 * (-steps)).round() as isize;
+        if step_px == 0 {
+            return false;
+        }
+        let cur = self.render_win.scroll_y.min(sb.max_scroll);
+        let next = (cur as isize + step_px).clamp(0, sb.max_scroll as isize) as usize;
+        if next != self.render_win.scroll_y {
+            self.render_win.scroll_y = next;
+            let refreshed = self.render_layout(w, h, scale);
+            let btns = Self::render_toolbar_buttons(&refreshed);
+            let _ = self
+                .render_win
+                .win
+                .update_toolbar_hover_at(&btns, std::time::Instant::now());
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn render_mouse_move(&mut self) -> bool {
         let (w, h) = self.render_win.win.size;
         let scale = self.render_win.win.scale();
         let layout = self.render_layout(w, h, scale);
-        if let Some(drag) = self.render_win.drag {
-            if let Some(sl) = layout.sliders.iter().find(|s| s.drag == drag && s.enabled) {
-                let frac = ((self.render_win.win.mouse.0 - sl.track.0 as f32) / sl.track.2.max(1) as f32).clamp(0.0, 1.0);
-                let val = sl.min + frac * (sl.max - sl.min);
-                self.apply_render_slider(drag, val);
-                return true;
-            }
+        if self.render_win.scrollbar.dragging
+            && let Some(sb) = layout.scrollbar
+        {
+            VerticalScrollbar::mouse_move(
+                sb,
+                self.render_win.win.mouse.1,
+                &self.render_win.scrollbar,
+                &mut self.render_win.scroll_y,
+            );
+            return true;
+        }
+        if let Some(drag) = self.render_win.drag
+            && let Some(sl) = layout.sliders.iter().find(|s| s.drag == drag && s.enabled)
+        {
+            let frac = ((self.render_win.win.mouse.0 - sl.track.0 as f32)
+                / sl.track.2.max(1) as f32)
+                .clamp(0.0, 1.0);
+            let val = sl.min + frac * (sl.max - sl.min);
+            self.apply_render_slider(drag, val);
+            return true;
         }
         let btns = Self::render_toolbar_buttons(&layout);
-        self.render_win.win.update_toolbar_hover_at(&btns, std::time::Instant::now())
+        self.render_win
+            .win
+            .update_toolbar_hover_at(&btns, std::time::Instant::now())
     }
 
     pub(crate) fn render_mouse_down(&mut self) -> bool {
@@ -1443,6 +1633,17 @@ impl App {
         let pt = self.render_win.win.mouse;
         let layout = self.render_layout(w, h, scale);
         self.render_win.win.btn_focus = None;
+
+        if let Some(sb) = layout.scrollbar
+            && VerticalScrollbar::mouse_down(
+                sb,
+                pt,
+                &mut self.render_win.scrollbar,
+                &mut self.render_win.scroll_y,
+            )
+        {
+            return true;
+        }
 
         for sl in &layout.sliders {
             if sl.enabled && rect::contains(sl.track, pt) {
@@ -1463,33 +1664,34 @@ impl App {
     }
 
     pub(crate) fn render_mouse_up(&mut self) -> bool {
-        self.render_win.drag.take().is_some()
+        let sb_end = VerticalScrollbar::mouse_up(&mut self.render_win.scrollbar);
+        self.render_win.drag.take().is_some() || sb_end
     }
 }
 
-fn paint_slider(canvas: &mut Canvas, sl: &RenderSlider, scale: f32) {
+fn paint_slider(canvas: &mut Canvas, sl: &RenderSlider, track: Rect, scale: f32) {
     let label_col = if sl.enabled { 0x334155 } else { 0x94a3b8 };
     let val_col = if sl.enabled { 0x1e40af } else { 0x94a3b8 };
-    let ty = sl.track.1 - px(9, scale);
-    canvas.text_ui(sl.track.0, ty, sl.label, label_col, 11.5 * scale, false, 1.0);
+    let ty = track.1 - px(9, scale);
+    canvas.text_ui(track.0, ty, sl.label, label_col, 11.5 * scale, false, 1.0);
     let vw = Canvas::measure_text_ui(&sl.value_text, 11.5 * scale, true);
-    canvas.text_ui(sl.track.0 + sl.track.2 - vw, ty, &sl.value_text, val_col, 11.5 * scale, true, 1.0);
+    canvas.text_ui(track.0 + track.2 - vw, ty, &sl.value_text, val_col, 11.5 * scale, true, 1.0);
 
     let bar_h = px(6, scale).max(4);
-    let bar_y = sl.track.1 + (sl.track.3 - bar_h) / 2;
+    let bar_y = track.1 + (track.3 - bar_h) / 2;
     let track_bg = if sl.enabled { 0xe2e8f0 } else { 0xf1f5f9 };
     let track_bd = if sl.enabled { 0xcbd5e1 } else { 0xe2e8f0 };
-    canvas.rounded_rect(sl.track.0, bar_y, sl.track.2, bar_h, (bar_h as f32) * 0.5, track_bg, track_bd, 1.0);
+    canvas.rounded_rect(track.0, bar_y, track.2, bar_h, (bar_h as f32) * 0.5, track_bg, track_bd, 1.0);
 
     let frac = ((sl.value - sl.min) / (sl.max - sl.min).max(1e-5)).clamp(0.0, 1.0);
-    let fill_w = ((sl.track.2 as f32) * frac).round() as i32;
+    let fill_w = ((track.2 as f32) * frac).round() as i32;
     if fill_w > 2 {
         let fill_col = if sl.enabled { 0x2563eb } else { 0xcbd5e1 };
-        canvas.rounded_rect(sl.track.0, bar_y, fill_w, bar_h, (bar_h as f32) * 0.5, fill_col, fill_col, 1.0);
+        canvas.rounded_rect(track.0, bar_y, fill_w, bar_h, (bar_h as f32) * 0.5, fill_col, fill_col, 1.0);
     }
 
-    let knob_x = sl.track.0 as f32 + (sl.track.2 as f32) * frac;
-    let knob_y = (sl.track.1 + sl.track.3 / 2) as f32;
+    let knob_x = track.0 as f32 + (track.2 as f32) * frac;
+    let knob_y = (track.1 + track.3 / 2) as f32;
     let knob_r = 6.0 * scale;
     let knob_fill = if sl.enabled { 0xffffff } else { 0xf8fafc };
     let knob_bd = if sl.enabled { 0x2563eb } else { 0xcbd5e1 };

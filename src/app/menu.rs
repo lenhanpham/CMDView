@@ -1168,6 +1168,50 @@ impl App {
         changed
     }
 
+    pub(crate) fn clear_menu_keyboard_focus_at(&mut self, now: Instant) -> bool {
+        let mut changed = self.view.menu_focus.take().is_some()
+            | self.view.sub_focus.take().is_some()
+            | self.view.fly_focus.take().is_some();
+
+        let open_row = self.view.open_submenu.map(OpenSubmenu::menu_row);
+        let menu_target = if self.view.menu_hover.is_some() && self.view.menu_hover == open_row {
+            None
+        } else {
+            self.view.menu_hover
+        };
+        if self.view.tooltip.set_target_at(menu_target, now, false) {
+            changed = true;
+        }
+
+        let open_fly_row = if self.view.open_submenu == Some(OpenSubmenu::View) {
+            self.view.open_flyout.map(OpenFlyout::view_row)
+        } else {
+            None
+        };
+        let sub_target = if self.view.open_submenu.is_none()
+            || (self.view.sub_hover.is_some() && self.view.sub_hover == open_fly_row)
+        {
+            None
+        } else {
+            self.view.sub_hover
+        };
+        if self.view.sub_tooltip.set_target_at(sub_target, now, false) {
+            changed = true;
+        }
+
+        let fly_target = if self.view.open_submenu == Some(OpenSubmenu::View)
+            && self.view.open_flyout.is_some()
+        {
+            self.view.fly_hover
+        } else {
+            None
+        };
+        if self.view.fly_tooltip.set_target_at(fly_target, now, false) {
+            changed = true;
+        }
+        changed
+    }
+
     pub(crate) fn update_menu_hover(&mut self) -> bool {
         self.update_menu_hover_at(Instant::now())
     }
@@ -1175,9 +1219,22 @@ impl App {
     pub(crate) fn update_menu_hover_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
 
-        // 1. Submenu & Level 3 flyout hover & tooltips
+        // 1. Submenu & Level 3 flyout hover & tooltips (give open Level 3 card precedence over
+        // covered View rows when narrow viewports cause the two cards to overlap)
         if let Some(kind) = self.view.open_submenu {
-            let direct_sub = self.submenu_hover_at(self.input.mouse);
+            let (cw, ch) = self.view.last_size;
+            let scale = self.scale();
+            let over_open_flyout = kind == OpenSubmenu::View
+                && cw > 0
+                && ch > 0
+                && self.view.open_flyout.is_some_and(|f| {
+                    rect::contains(self.flyout_layout_at(f, cw, ch, scale).panel_r, self.input.mouse)
+                });
+            let direct_sub = if over_open_flyout {
+                None
+            } else {
+                self.submenu_hover_at(self.input.mouse)
+            };
             if direct_sub.is_some() && self.view.sub_focus.take().is_some() {
                 changed = true;
             }
@@ -1399,19 +1456,10 @@ impl App {
     }
 
     pub(crate) fn click_menu(&mut self) -> bool {
-        let hdr = if self.view.show_menu {
-            self.menu_toggle_rect()
-        } else {
-            self.menu_panel_rect()
-        };
-        if rect::contains(hdr, self.input.mouse) {
-            self.view.show_menu = !self.view.show_menu;
-            if !self.view.show_menu {
-                self.clear_menu_tooltip();
-            }
-            return true;
-        }
-        if let Some(kind) = self.view.open_submenu {
+        // Route clicks in reverse paint order: Level 3 flyout -> Level 2 submenu -> header -> Level 1
+        if !self.menu_modal_blocked()
+            && let Some(kind) = self.view.open_submenu
+        {
             let (cw, ch) = self.view.last_size;
             let scale = self.scale();
             if kind == OpenSubmenu::View
@@ -1440,18 +1488,27 @@ impl App {
                     return true;
                 }
             }
-            if let Some(row) = self.menu_hover_at(self.input.mouse) {
-                self.view.menu_focus = None;
-                self.trigger_menu(row);
-                return true;
+        }
+        let hdr = if self.view.show_menu {
+            self.menu_toggle_rect()
+        } else {
+            self.menu_panel_rect()
+        };
+        if rect::contains(hdr, self.input.mouse) {
+            self.view.show_menu = !self.view.show_menu;
+            if !self.view.show_menu {
+                self.clear_menu_tooltip();
             }
-            // Click outside closes the open submenu/flyout without picking atoms behind it
-            self.close_submenu();
             return true;
         }
         if let Some(row) = self.menu_hover_at(self.input.mouse) {
             self.view.menu_focus = None;
             self.trigger_menu(row);
+            return true;
+        }
+        if !self.menu_modal_blocked() && self.view.open_submenu.is_some() {
+            // Click outside closes the open submenu/flyout without picking atoms behind it
+            self.close_submenu();
             return true;
         }
         false

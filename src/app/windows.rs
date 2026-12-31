@@ -941,6 +941,7 @@ impl App {
                 .ensure_open(el, "CMDView — Settings", (520, 560));
         } else {
             self.render_win.win.close();
+            self.render_win.scrollbar = crate::ui::ScrollbarState::default();
         }
 
         if self.dialogs.export_prompt.is_some() {
