@@ -303,7 +303,7 @@ impl App {
                 let threads_tip = || TooltipSpec {
                     title: "CPU threads",
                     shortcut: "",
-                    desc: "Maximum CPU threads used when calculating on the CPU. Auto keeps one core free for the interface.",
+                    desc: "Maximum CPU threads used when calculating on the CPU. Auto uses half of available CPUs so other tasks stay responsive.",
                 };
                 controls.push(RenderControl {
                     rect: (pad, cs.threads_row_y, bw_step, bh),

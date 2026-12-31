@@ -44,7 +44,7 @@ pub(crate) struct EvalControl {
     pub(crate) cancel: Arc<AtomicBool>,
     /// When `true`, skip `cutoff_r2`, xy-column, coefficient, and small-value AO screens.
     pub(crate) exact: bool,
-    /// Worker thread cap for CPU evaluators (`0` = automatic `max(1, available - 1)`).
+    /// Worker thread cap for CPU evaluators (`0` = automatic `max(1, available / 2)`).
     pub(crate) threads: usize,
     /// Screening accuracy budget for GPU compute kernels.
     #[allow(dead_code)]
@@ -854,11 +854,11 @@ pub(crate) fn voxel_bohr(spec: &GridSpec, i: usize, j: usize, k: usize) -> [f64;
     ]
 }
 
-/// Resolve a requested CPU thread count (`0` = auto, keeping one core free) against `available`.
+/// Resolve a requested CPU thread count (`0` = auto, using half of available CPUs) against `available`.
 pub(crate) fn resolve_threads(requested: usize, available: usize) -> usize {
     let avail = available.max(1);
     if requested == 0 {
-        avail.saturating_sub(1).max(1)
+        (avail / 2).max(1)
     } else {
         requested.min(avail)
     }
@@ -866,7 +866,7 @@ pub(crate) fn resolve_threads(requested: usize, available: usize) -> usize {
 
 /// Execute work units `0..n_units` dynamically via a shared atomic counter inside
 /// `std::thread::scope`. When `threads` is `0`, falls back to `ctrl.threads` (`0` = automatic
-/// `max(1, available - 1)`). Returns `false` if cancelled via `ctrl`.
+/// `max(1, available / 2)`). Returns `false` if cancelled via `ctrl`.
 pub(crate) fn parallel_units(
     n_units: usize,
     threads: usize,
@@ -1173,6 +1173,24 @@ mod tests {
             empty_called.store(true, Ordering::Relaxed);
         }));
         assert!(!empty_called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn resolve_threads_defaults_to_half_available_cpus() {
+        assert_eq!(resolve_threads(0, 0), 1);
+        assert_eq!(resolve_threads(0, 1), 1);
+        assert_eq!(resolve_threads(0, 2), 1);
+        assert_eq!(resolve_threads(0, 3), 1);
+        assert_eq!(resolve_threads(0, 4), 2);
+        assert_eq!(resolve_threads(0, 7), 3);
+        assert_eq!(resolve_threads(0, 8), 4);
+        assert_eq!(resolve_threads(0, 12), 6);
+        assert_eq!(resolve_threads(0, 16), 8);
+        assert_eq!(resolve_threads(0, 32), 16);
+        // Explicit non-zero requests are honored up to `available`.
+        assert_eq!(resolve_threads(1, 8), 1);
+        assert_eq!(resolve_threads(7, 8), 7);
+        assert_eq!(resolve_threads(32, 8), 8);
     }
 
     #[test]

@@ -112,8 +112,11 @@ fn settings_ini_roundtrip_and_corrupt_recovery() {
     assert!(text.contains("screening=fast\n"));
     assert_eq!(Settings::parse_ini(&text), s);
 
-    assert_eq!(resolve_cpu_threads(0, 8), 7);
+    assert_eq!(resolve_cpu_threads(0, 8), 4);
+    assert_eq!(resolve_cpu_threads(0, 7), 3);
+    assert_eq!(resolve_cpu_threads(0, 2), 1);
     assert_eq!(resolve_cpu_threads(0, 1), 1);
+    assert_eq!(resolve_cpu_threads(0, 0), 1);
     assert_eq!(resolve_cpu_threads(32, 8), 8);
     assert_eq!(resolve_cpu_threads(3, 8), 3);
 

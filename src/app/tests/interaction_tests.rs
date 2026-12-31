@@ -3647,7 +3647,7 @@ fn render_window_compute_section_controls() {
             assert_eq!(c.tooltip.title, "CPU threads");
             assert_eq!(
                 c.tooltip.desc,
-                "Maximum CPU threads used when calculating on the CPU. Auto keeps one core free for the interface."
+                "Maximum CPU threads used when calculating on the CPU. Auto uses half of available CPUs so other tasks stay responsive."
             );
         }
         for acc in [
