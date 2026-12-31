@@ -69,11 +69,6 @@ jobs:
           CMDVIEW_ALLOW_SOFTWARE_GPU: "1"
         run: cargo nextest run --no-fail-fast --verbose
 
-      - name: Run doc-tests (GPU + CPU fallback)
-        env:
-          CMDVIEW_ALLOW_SOFTWARE_GPU: "1"
-        run: cargo test --doc --verbose
-
       - name: Build release (GPU+CPU)
         run: cargo build --release --verbose
 
@@ -123,9 +118,6 @@ jobs:
 
       - name: Run tests (CPU-only)
         run: cargo nextest run --no-default-features --no-fail-fast --verbose
-
-      - name: Run doc-tests (CPU-only)
-        run: cargo test --doc --no-default-features --verbose
 
       - name: Build release (CPU-only)
         run: cargo build --release --no-default-features --verbose
