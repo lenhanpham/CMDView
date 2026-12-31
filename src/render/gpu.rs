@@ -195,8 +195,6 @@ impl GpuRenderer {
     ) {
         let recreate_base = self.targets.as_ref().is_none_or(|t| t.size != (w, h));
         if recreate_base {
-            self.accum_frame_sig = None;
-            self.accum_samples = 0;
             let depth_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
             let depth_gen = self.next_depth_gen;
             self.next_depth_gen = self.next_depth_gen.wrapping_add(1).max(1);
@@ -413,6 +411,7 @@ impl GpuRenderer {
         let surface_use_rig = use_pbr && frame.look.surface_uses_pbr_lighting();
         let scene_is_linear = if use_hdr { use_pbr } else { swapchain_is_srgb };
         if self.targets.as_ref().is_none_or(|t| t.size != (w, h)) {
+            self.targets = None;
             self.accum_frame_sig = None;
             self.accum_samples = 0;
         }

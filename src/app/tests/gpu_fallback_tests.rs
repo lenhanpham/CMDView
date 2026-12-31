@@ -1793,6 +1793,177 @@ mod gpu_unit_tests {
             );
         }
     }
+
+    #[test]
+    fn gpu_five_sample_rgss_preserves_first_sample_on_fresh_and_resized_targets() {
+        use crate::app::tests::load_xyz;
+        use crate::render::gpu::{create_headless_device, GpuRenderer};
+        use crate::render::material::{QualityPreset, RenderSettings};
+
+        let Some((device, queue, tier)) = create_headless_device() else {
+            eprintln!("SKIP: no headless wgpu adapter available");
+            return;
+        };
+        if tier != crate::gpu::probe::GpuTier::TierA {
+            eprintln!("SKIP: progressive HDR accumulation only active on TierA (got {tier:?})");
+            return;
+        }
+
+        let mut renderer = GpuRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            tier,
+        )
+        .expect("GpuRenderer creation failed");
+
+        // Diagonal diatomic bond + spheres produce subpixel silhouette edges across all 4 RGSS offsets.
+        let mut app = load_xyz("2\n\nC -0.6 0.55 0.0\nO 0.6 -0.55 0.0\n");
+        app.view.show_menu = false;
+        app.view.axes = false;
+        app.render_settings = RenderSettings {
+            quality: QualityPreset::Balanced,
+            ..RenderSettings::default()
+        };
+        app.bump_style_rev();
+
+        let (w, h) = (128u32, 128u32);
+        let px_fresh = app
+            .render_headless_gpu_samples(&mut renderer, &device, &queue, w, h, 5)
+            .expect("fresh-target 5-sample render failed");
+        let px_warm = app
+            .render_headless_gpu_samples(&mut renderer, &device, &queue, w, h, 5)
+            .expect("warm-target 5-sample render failed");
+
+        let diff_fresh = px_fresh
+            .iter()
+            .zip(&px_warm)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff_fresh, 0,
+            "fresh-target 5-sample render differed at {diff_fresh} pixels from warm-target render (first sample lost during target creation)"
+        );
+
+        // Resize while `sample_index > 0` (samples 3..8 = 5 passes at (96, 80)): size-change guard must
+        // reset accumulation to eff_sample [0, 1, 2, 3, 4] and match a warm 5-sample (96, 80) render.
+        let (rw, rh) = (96u32, 80u32);
+        app.sync_scene_cache(true);
+        let rcam = app.make_camera(rw as i32, rh as i32, 1.0, None);
+        let rframe = app.build_frame(rcam, &[], None);
+        let rtex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test Resized Mid-Accum Color"),
+            size: wgpu::Extent3d {
+                width: rw,
+                height: rh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let rview = rtex.create_view(&wgpu::TextureViewDescriptor::default());
+        let rbpr = (rw * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let rstaging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Test Resized Mid-Accum Staging"),
+            size: (rbpr as u64) * (rh as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        for s in 3..8u32 {
+            let is_last = s == 7;
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Test Resized Mid-Accum Encoder"),
+            });
+            renderer.encode_scene_pass(
+                &device,
+                &queue,
+                &mut enc,
+                &rview,
+                rw,
+                rh,
+                &rframe,
+                s,
+                s == 3,
+                is_last,
+            );
+            if is_last {
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &rtex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &rstaging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(rbpr),
+                            rows_per_image: Some(rh),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: rw,
+                        height: rh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            queue.submit(std::iter::once(enc.finish()));
+        }
+        let rslice = rstaging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        rslice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let rmapped = rslice.get_mapped_range().unwrap();
+        let mut px_mid_resize = Vec::with_capacity((rw * rh) as usize);
+        for row in 0..rh {
+            let start = (row * rbpr) as usize;
+            let (pixels, _) = rmapped[start..start + (rw * 4) as usize].as_chunks::<4>();
+            for px in pixels {
+                px_mid_resize.push(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32));
+            }
+        }
+        drop(rmapped);
+        rstaging.unmap();
+
+        let px_resize_warm = app
+            .render_headless_gpu_samples(&mut renderer, &device, &queue, rw, rh, 5)
+            .expect("warm (96, 80) 5-sample render failed");
+        let diff_mid_resize = px_mid_resize
+            .iter()
+            .zip(&px_resize_warm)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff_mid_resize, 0,
+            "mid-accumulation resize (samples 3..8) differed at {diff_mid_resize} pixels from warm 5-sample render"
+        );
+
+        // Resize back to (w, h) and verify 5-sample parity holds.
+        let px_after_resize = app
+            .render_headless_gpu_samples(&mut renderer, &device, &queue, w, h, 5)
+            .expect("post-resize 5-sample render failed");
+
+        let diff_resize = px_after_resize
+            .iter()
+            .zip(&px_warm)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff_resize, 0,
+            "post-resize 5-sample render differed at {diff_resize} pixels from warm-target render (first sample lost during resize target recreation)"
+        );
+    }
 }
 
 #[test]
