@@ -4033,7 +4033,7 @@ fn compute_settings_propagate_into_eval_control_and_jobs() {
 
 #[test]
 fn settings_window_six_tabs_global_footer_and_contextual_entry_points() {
-    use crate::app::render_view::RenderAction;
+    use crate::app::render_view::{RenderAction, SETTINGS_MIN_HEIGHT};
     use crate::app::settings::ComputePreference;
     use crate::app::RenderTab;
     use crate::render::{Buffers, Canvas};
@@ -4058,7 +4058,8 @@ fn settings_window_six_tabs_global_footer_and_contextual_entry_points() {
     let mut app = App::new();
     app.render_win.want = true;
 
-    for &(w, h, scale) in &[(520i32, 560i32, 1.0f32), (1040, 1120, 2.0)] {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let (w, h) = (px(520, scale), px(SETTINGS_MIN_HEIGHT as i32, scale));
         let pad = px(12, scale);
         let expected_h = px(22, scale);
         for tab in RenderTab::ALL {
@@ -4127,6 +4128,14 @@ fn settings_window_six_tabs_global_footer_and_contextual_entry_points() {
             // Global footer divider (#E2E8F0) sits 10*scale px above footer buttons.
             let footer_div_y = (h - pad - expected_h) - px(10, scale);
             assert_eq!(px_buf[(footer_div_y * w + w / 2) as usize], 0xe2e8f0);
+            for control in &lay.controls {
+                if !matches!(control.action, RenderAction::SaveDefaults | RenderAction::ResetDefaults) {
+                    assert!(control.rect.1 + control.rect.3 <= footer_div_y, "{tab:?}: {}", control.label);
+                }
+            }
+            for slider in &lay.sliders {
+                assert!(slider.track.1 + slider.track.3 <= footer_div_y, "{tab:?}: {}", slider.label);
+            }
         }
     }
 
@@ -4446,6 +4455,62 @@ fn three_level_menu_flyouts_dividers_hover_bridge_and_keyboard() {
     assert!(app.render_win.want);
     assert_eq!(app.render_win.tab, RenderTab::Compute);
     let _ = FILE_MENU_ROW;
+}
+
+#[test]
+fn clearing_keyboard_focus_retargets_submenu_and_flyout_tooltips() {
+    use crate::app::menu::{OpenFlyout, OpenSubmenu};
+    use std::time::{Duration, Instant};
+
+    let mut app = App::new();
+    let start = Instant::now();
+    app.toggle_submenu(OpenSubmenu::File);
+    app.view.sub_focus = Some(0);
+    app.view.sub_tooltip.set_target_at(Some(0), start, true);
+    let press = start + Duration::from_secs(1);
+    assert!(app.clear_menu_focus_at(press));
+    assert_eq!(app.view.sub_focus, None);
+
+    // Tooltips use their normal hide delay and fade even if dragging never updates hover.
+    let after_delay = press + Duration::from_secs(1);
+    app.view.sub_tooltip.tick_at(after_delay);
+    assert!(app.view.sub_tooltip.render_state_at(after_delay + Duration::from_secs(1)).is_none());
+
+    app.toggle_submenu(OpenSubmenu::View);
+    app.open_flyout_panel(OpenFlyout::Style);
+    app.view.fly_focus = Some(1);
+    app.view.fly_hover = Some(1);
+    app.view.fly_tooltip.set_target_at(Some(1), start, true);
+    assert!(app.clear_menu_focus_at(press));
+    assert_eq!(app.view.fly_focus, None);
+    app.view.fly_tooltip.tick_at(after_delay);
+    assert_eq!(app.view.fly_tooltip.render_state_at(after_delay), Some((1, 1.0)));
+}
+
+#[test]
+fn overlapping_flyout_takes_precedence_over_view_rows_and_menu_header() {
+    use crate::app::menu::{OpenFlyout, OpenSubmenu};
+
+    let mut app = App::new();
+    app.view.last_size = (200, 700);
+    app.toggle_submenu(OpenSubmenu::View);
+    app.open_flyout_panel(OpenFlyout::Style);
+    app.input.mouse = (100.0, 247.0);
+    app.update_menu_hover();
+    assert_eq!(app.view.open_flyout, Some(OpenFlyout::Style));
+    assert_eq!(app.view.sub_hover, None);
+    assert_eq!(app.view.fly_hover, Some(1));
+    assert!(app.click_menu());
+    assert_eq!(app.view.style, Style::Sphere);
+
+    app.view.last_size = (340, 160);
+    app.toggle_submenu(OpenSubmenu::View);
+    app.open_flyout_panel(OpenFlyout::Bonds);
+    app.mol.method = Method::Length;
+    app.input.mouse = (20.0, 20.0);
+    assert!(app.click_menu());
+    assert!(app.view.show_menu);
+    assert!(app.mol.method == Method::Valence);
 }
 
 #[test]

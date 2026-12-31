@@ -959,7 +959,7 @@ impl App {
         sub.items.iter().position(|&r| rect::contains(r, pt))
     }
 
-    pub(crate) fn flyout_hover_at(&self, pt: (f32, f32)) -> Option<usize> {
+    fn flyout_card_at(&self, pt: (f32, f32)) -> Option<SubmenuLayout> {
         if self.view.open_submenu != Some(OpenSubmenu::View) || self.menu_modal_blocked() {
             return None;
         }
@@ -969,7 +969,7 @@ impl App {
             return None;
         }
         let fly = self.flyout_layout_at(kind, cw, ch, self.scale());
-        fly.items.iter().position(|&r| rect::contains(r, pt))
+        rect::contains(fly.panel_r, pt).then_some(fly)
     }
 
     fn is_over_btn_tooltip_or_bridge(btn: Rect, tip_r: Rect, pt: (f32, f32)) -> bool {
@@ -1168,16 +1168,41 @@ impl App {
         changed
     }
 
+    fn sub_tooltip_target(&self) -> Option<usize> {
+        self.view.sub_hover.or(self.view.sub_focus).filter(|&row| {
+            self.view.open_flyout.map(OpenFlyout::view_row) != Some(row)
+        })
+    }
+
+    pub(crate) fn clear_menu_focus_at(&mut self, now: Instant) -> bool {
+        let cleared = self.view.menu_focus.take().is_some()
+            | self.view.sub_focus.take().is_some()
+            | self.view.fly_focus.take().is_some();
+        if cleared {
+            let sub_target = self.sub_tooltip_target();
+            self.view.sub_tooltip.set_target_at(sub_target, now, false);
+            self.view.fly_tooltip.set_target_at(self.view.fly_hover, now, false);
+        }
+        cleared
+    }
+
     pub(crate) fn update_menu_hover(&mut self) -> bool {
         self.update_menu_hover_at(Instant::now())
     }
 
     pub(crate) fn update_menu_hover_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
+        let mut over_flyout = false;
 
         // 1. Submenu & Level 3 flyout hover & tooltips
         if let Some(kind) = self.view.open_submenu {
-            let direct_sub = self.submenu_hover_at(self.input.mouse);
+            let pt = self.input.mouse;
+            let mut fly_card = self.flyout_card_at(pt);
+            let direct_sub = if fly_card.is_some() {
+                None
+            } else {
+                self.submenu_hover_at(pt)
+            };
             if direct_sub.is_some() && self.view.sub_focus.take().is_some() {
                 changed = true;
             }
@@ -1189,6 +1214,7 @@ impl App {
                 if let Some(fkind) = OpenFlyout::from_view_row(sub_row) {
                     if self.view.open_flyout != Some(fkind) {
                         self.open_flyout_panel(fkind);
+                        fly_card = self.flyout_card_at(pt);
                         changed = true;
                     }
                 } else if self.view.open_flyout.is_some() {
@@ -1201,7 +1227,9 @@ impl App {
             if kind == OpenSubmenu::View
                 && let Some(fkind) = self.view.open_flyout
             {
-                let direct_fly = self.flyout_hover_at(self.input.mouse);
+                let direct_fly = fly_card
+                    .as_ref()
+                    .and_then(|fly| fly.items.iter().position(|&r| rect::contains(r, pt)));
                 if direct_fly.is_some() {
                     if self.view.fly_focus.take().is_some() {
                         changed = true;
@@ -1219,7 +1247,8 @@ impl App {
                     self.view.fly_hover = effective_fly;
                     changed = true;
                 }
-                in_flyout = effective_fly.is_some();
+                over_flyout = fly_card.is_some();
+                in_flyout = over_flyout || effective_fly.is_some();
                 let fly_target = self.view.fly_hover.or(self.view.fly_focus);
                 if self.view.fly_tooltip.set_target_at(fly_target, now, false) {
                     changed = true;
@@ -1239,17 +1268,7 @@ impl App {
                 self.view.sub_hover = effective_sub;
                 changed = true;
             }
-            let raw_sub_target = self.view.sub_hover.or(self.view.sub_focus);
-            let open_fly_row = if kind == OpenSubmenu::View {
-                self.view.open_flyout.map(OpenFlyout::view_row)
-            } else {
-                None
-            };
-            let sub_target = if raw_sub_target.is_some() && raw_sub_target == open_fly_row {
-                None
-            } else {
-                raw_sub_target
-            };
+            let sub_target = self.sub_tooltip_target();
             if self.view.sub_tooltip.set_target_at(sub_target, now, false) {
                 changed = true;
             }
@@ -1262,15 +1281,8 @@ impl App {
             if cw > 0 && ch > 0 {
                 let scale = self.scale();
                 let sub = self.submenu_layout_at(kind, cw, ch, scale);
-                let over_sub = rect::contains(sub.panel_r, self.input.mouse);
-                let over_fly = kind == OpenSubmenu::View
-                    && self.view.open_flyout.is_some_and(|f| {
-                        rect::contains(
-                            self.flyout_layout_at(f, cw, ch, scale).panel_r,
-                            self.input.mouse,
-                        )
-                    });
-                over_sub || over_fly
+                rect::contains(sub.panel_r, self.input.mouse)
+                    || over_flyout
             } else {
                 false
             }
@@ -1399,6 +1411,14 @@ impl App {
     }
 
     pub(crate) fn click_menu(&mut self) -> bool {
+        let pt = self.input.mouse;
+        if let Some(fly) = self.flyout_card_at(pt) {
+            if let Some(fly_idx) = fly.items.iter().position(|&r| rect::contains(r, pt)) {
+                self.view.fly_focus = None;
+                let _ = self.trigger_flyout_item(fly_idx);
+            }
+            return true;
+        }
         let hdr = if self.view.show_menu {
             self.menu_toggle_rect()
         } else {
@@ -1414,21 +1434,6 @@ impl App {
         if let Some(kind) = self.view.open_submenu {
             let (cw, ch) = self.view.last_size;
             let scale = self.scale();
-            if kind == OpenSubmenu::View
-                && let Some(fkind) = self.view.open_flyout
-            {
-                if let Some(fly_idx) = self.flyout_hover_at(self.input.mouse) {
-                    self.view.fly_focus = None;
-                    let _ = self.trigger_flyout_item(fly_idx);
-                    return true;
-                }
-                if cw > 0 && ch > 0 {
-                    let fly = self.flyout_layout_at(fkind, cw, ch, scale);
-                    if rect::contains(fly.panel_r, self.input.mouse) {
-                        return true;
-                    }
-                }
-            }
             if let Some(sub_idx) = self.submenu_hover_at(self.input.mouse) {
                 self.view.sub_focus = None;
                 let _ = self.trigger_submenu_item(sub_idx);

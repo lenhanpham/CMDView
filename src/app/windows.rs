@@ -936,9 +936,17 @@ impl App {
         }
 
         if self.render_win.want {
-            self.render_win
-                .win
-                .ensure_open(el, "CMDView — Settings", (520, 560));
+            if self.render_win.win.window.is_none() {
+                self.render_win
+                    .win
+                    .ensure_open(el, "CMDView — Settings", (520, 560));
+                if let Some(window) = &self.render_win.win.window {
+                    window.set_min_inner_size(Some(LogicalSize::new(
+                        1,
+                        super::render_view::SETTINGS_MIN_HEIGHT,
+                    )));
+                }
+            }
         } else {
             self.render_win.win.close();
         }
