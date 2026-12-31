@@ -542,6 +542,161 @@ mod gpu_unit_tests {
     }
 
     #[test]
+    fn esp_kernels_dx12_hlsl_avoid_warp_fxc_crash_patterns() {
+        use crate::gpu::compute::kernels::{KernelId, kernel_source};
+
+        type EspHlslCase = (KernelId, &'static str, &'static [(u32, u32)]);
+        let esp_cases: &[EspHlslCase] = &[
+            // (binding, dx12 register within its CBV/SRV/UAV class)
+            (
+                KernelId::EspMultipolePoints,
+                "cs_esp_multipole_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (5, 0)],
+            ),
+            (
+                KernelId::EspMultipoleGrid,
+                "cs_esp_multipole_grid",
+                &[(0, 0), (2, 0), (3, 1), (5, 0)],
+            ),
+            (
+                KernelId::EspTier0Points,
+                "cs_esp_tier0_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier0Grid,
+                "cs_esp_tier0_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+            (
+                KernelId::EspTier1Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier1Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+            (
+                KernelId::EspTier2Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier2Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+            (
+                KernelId::EspTier3Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+            ),
+            (
+                KernelId::EspTier3Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+            ),
+        ];
+
+        for &(id, ep_name, bindings) in esp_cases {
+            let src = kernel_source(id);
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{id:?} failed to parse:\n{}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{id:?} failed naga validation: {e:?}"));
+
+            for sm in [
+                naga::back::hlsl::ShaderModel::V5_1,
+                naga::back::hlsl::ShaderModel::V6_5,
+            ] {
+                let mut binding_map = naga::back::hlsl::BindingMap::default();
+                for &(b, reg) in bindings {
+                    binding_map.insert(
+                        naga::ResourceBinding { group: 0, binding: b },
+                        naga::back::hlsl::BindTarget {
+                            space: 0,
+                            register: reg,
+                            binding_array_size: None,
+                            dynamic_storage_buffer_offsets_index: None,
+                            restrict_indexing: false,
+                        },
+                    );
+                }
+                // Match wgpu-hal DX12 pipeline layout Naga options (`device.rs:1553-1575`).
+                let hlsl_opts = naga::back::hlsl::Options {
+                    shader_model: sm,
+                    binding_map,
+                    fake_missing_bindings: false,
+                    special_constants_binding: None,
+                    immediates_target: None,
+                    dynamic_storage_buffer_offsets_targets: Default::default(),
+                    zero_initialize_workgroup_memory: true,
+                    restrict_indexing: true,
+                    sampler_heap_target: Default::default(),
+                    sampler_buffer_binding_map: Default::default(),
+                    external_texture_binding_map: Default::default(),
+                    force_loop_bounding: true,
+                    task_dispatch_limits: None,
+                    mesh_shader_primitive_indices_clamp: true,
+                    ray_query_initialization_tracking: true,
+                };
+                let pipe_opts = naga::back::hlsl::PipelineOptions {
+                    entry_point: Some((naga::ShaderStage::Compute, ep_name.to_string())),
+                    multisampled: false,
+                };
+                let mut hlsl = String::new();
+                let mut writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts, &pipe_opts);
+                writer
+                    .write(&module, &info, None)
+                    .unwrap_or_else(|e| panic!("{id:?} ({sm:?}) failed DX12 HLSL write: {e:?}"));
+
+                assert!(
+                    !hlsl.contains("groupshared"),
+                    "{id:?} ({sm:?}) must not emit groupshared memory (avoids WARP JITBaseVariable::OptimizeCopy crash)"
+                );
+                assert!(
+                    !hlsl.contains("GroupMemoryBarrierWithGroupSync"),
+                    "{id:?} ({sm:?}) must not emit GroupMemoryBarrierWithGroupSync (avoids WARP ConstructLoadStoreSets crash)"
+                );
+                assert!(
+                    !hlsl.contains("struct Fx96"),
+                    "{id:?} ({sm:?}) must represent Fx96 as native uint4 rather than a custom struct"
+                );
+                assert!(
+                    !hlsl.contains("float buf_b[") && !hlsl.contains("float r_b["),
+                    "{id:?} ({sm:?}) must use single-buffer in-place Hermite recurrence"
+                );
+                match id {
+                    KernelId::EspMultipolePoints | KernelId::EspMultipoleGrid => {
+                        assert!(
+                            !hlsl.contains("boys_vec") && !hlsl.contains("eval_pair_tier"),
+                            "{id:?} ({sm:?}) must not include dead Boys/Hermite pair functions"
+                        );
+                    }
+                    KernelId::EspTier0Points | KernelId::EspTier0Grid => {
+                        assert!(
+                            !hlsl.contains("eval_pair_tier(") && !hlsl.contains("r_buf"),
+                            "{id:?} ({sm:?}) must remain register-only without high-L array helpers"
+                        );
+                    }
+                    _ => {
+                        assert!(
+                            !hlsl.contains("eval_pair_tier0"),
+                            "{id:?} ({sm:?}) must not include dead Tier-0 functions"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn quad_wireframe_index_extractor_skips_interior_diagonals() {
         use crate::render::gpu::buffers::build_quad_wireframe_indices;
         // One quad split into two triangles ([0,1,2], [0,2,3]) -> 4 perimeter edges = 8 indices

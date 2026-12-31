@@ -68,38 +68,147 @@ pub(crate) struct KernelCache {
     shared_pool: Option<SharedKernelMap>,
 }
 
-/// Return the WGSL source string for `id`, applying binding remaps and tier angular constants.
+/// Return the WGSL source string for `id`, pruning unused ESP kernel families and applying
+/// per-tier angular constants so DX12/FXC/WARP compiles only the active entry point's code.
 pub(crate) fn kernel_source(id: KernelId) -> String {
-    let esp_tier_src = || super::esp::ESP_WGSL.to_string();
+    fn strip_section(src: &mut String, begin_marker: &str, end_marker: &str) {
+        let start = src
+            .find(begin_marker)
+            .unwrap_or_else(|| panic!("missing WGSL section marker: {begin_marker}"));
+        let end_rel = src[start..]
+            .find(end_marker)
+            .unwrap_or_else(|| panic!("missing WGSL section marker: {end_marker}"));
+        let mut end = start + end_rel + end_marker.len();
+        if src[end..].starts_with("\r\n") {
+            end += 2;
+        } else if src[end..].starts_with('\n') {
+            end += 1;
+        }
+        src.replace_range(start..end, "");
+    }
+
+    let build_esp = |is_grid: bool, strip: &[(&str, &str)]| -> String {
+        let mut src = super::esp::ESP_WGSL.to_string();
+        if is_grid {
+            strip_section(
+                &mut src,
+                "// --- BEGIN ESP_POINTS_BINDING ---",
+                "// --- END ESP_POINTS_BINDING ---",
+            );
+            strip_section(
+                &mut src,
+                "// --- BEGIN ESP_POINTS_HELPER ---",
+                "// --- END ESP_POINTS_HELPER ---",
+            );
+        } else {
+            strip_section(
+                &mut src,
+                "// --- BEGIN ESP_GRID_HELPER ---",
+                "// --- END ESP_GRID_HELPER ---",
+            );
+        }
+        for &(b, e) in strip {
+            strip_section(&mut src, b, e);
+        }
+        src
+    };
+
     match id {
         KernelId::OrbitalGrid => super::orbitals::ORBITAL_WGSL.to_string(),
         KernelId::DensityOrbitalsGrid | KernelId::DensityMatrixGrid => {
             super::density::DENSITY_WGSL.to_string()
         }
-        KernelId::EspMultipolePoints | KernelId::EspMultipoleGrid => super::esp::ESP_WGSL
-            .replace(
-                "@group(0) @binding(3) var<storage, read> node_tier_ranges: array<vec2<u32>>;",
-                "@group(0) @binding(7) var<storage, read> node_tier_ranges: array<vec2<u32>>;",
+        KernelId::EspMultipolePoints | KernelId::EspMultipoleGrid => {
+            let is_grid = matches!(id, KernelId::EspMultipoleGrid);
+            let unused_ep = if is_grid {
+                ("// --- BEGIN ESP_MP_POINTS_EP ---", "// --- END ESP_MP_POINTS_EP ---")
+            } else {
+                ("// --- BEGIN ESP_MP_GRID_EP ---", "// --- END ESP_MP_GRID_EP ---")
+            };
+            build_esp(
+                is_grid,
+                &[
+                    ("// --- BEGIN ESP_TIER_BINDINGS ---", "// --- END ESP_TIER_BINDINGS ---"),
+                    ("// --- BEGIN ESP_BOYS_COMMON ---", "// --- END ESP_BOYS_COMMON ---"),
+                    ("// --- BEGIN ESP_TIER0_SECTION ---", "// --- END ESP_TIER0_SECTION ---"),
+                    (
+                        "// --- BEGIN ESP_TIER_HIGH_SECTION ---",
+                        "// --- END ESP_TIER_HIGH_SECTION ---",
+                    ),
+                    unused_ep,
+                ],
             )
             .replace(
                 "@group(0) @binding(7) var<storage, read> moments: array<f32>;",
                 "@group(0) @binding(3) var<storage, read> moments: array<f32>;",
-            ),
-        KernelId::EspTier0Points
-        | KernelId::EspTier0Grid
+            )
+        }
+        KernelId::EspTier0Points | KernelId::EspTier0Grid => {
+            let is_grid = matches!(id, KernelId::EspTier0Grid);
+            let unused_ep = if is_grid {
+                ("// --- BEGIN ESP_T0_POINTS_EP ---", "// --- END ESP_T0_POINTS_EP ---")
+            } else {
+                ("// --- BEGIN ESP_T0_GRID_EP ---", "// --- END ESP_T0_GRID_EP ---")
+            };
+            build_esp(
+                is_grid,
+                &[
+                    ("// --- BEGIN ESP_MP_BINDINGS ---", "// --- END ESP_MP_BINDINGS ---"),
+                    (
+                        "// --- BEGIN ESP_MULTIPOLE_SECTION ---",
+                        "// --- END ESP_MULTIPOLE_SECTION ---",
+                    ),
+                    (
+                        "// --- BEGIN ESP_TIER_HIGH_SECTION ---",
+                        "// --- END ESP_TIER_HIGH_SECTION ---",
+                    ),
+                    unused_ep,
+                ],
+            )
+        }
+        KernelId::EspTier1Points
+        | KernelId::EspTier1Grid
         | KernelId::EspTier2Points
-        | KernelId::EspTier2Grid => esp_tier_src(),
-        KernelId::EspTier1Points | KernelId::EspTier1Grid => esp_tier_src()
-            .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 4u;")
-            .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 35u;"),
-        KernelId::EspTier3Points => esp_tier_src()
-            .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 12u;")
-            .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 455u;")
-            .replace("const WG_POINTS: u32 = 64u;", "const WG_POINTS: u32 = 32u;"),
-        KernelId::EspTier3Grid => esp_tier_src()
-            .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 12u;")
-            .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 455u;")
-            .replace("const WG_GRID_Z: u32 = 4u;", "const WG_GRID_Z: u32 = 2u;"),
+        | KernelId::EspTier2Grid
+        | KernelId::EspTier3Points
+        | KernelId::EspTier3Grid => {
+            let is_grid = matches!(
+                id,
+                KernelId::EspTier1Grid | KernelId::EspTier2Grid | KernelId::EspTier3Grid
+            );
+            let unused_ep = if is_grid {
+                ("// --- BEGIN ESP_TH_POINTS_EP ---", "// --- END ESP_TH_POINTS_EP ---")
+            } else {
+                ("// --- BEGIN ESP_TH_GRID_EP ---", "// --- END ESP_TH_GRID_EP ---")
+            };
+            let src = build_esp(
+                is_grid,
+                &[
+                    ("// --- BEGIN ESP_MP_BINDINGS ---", "// --- END ESP_MP_BINDINGS ---"),
+                    (
+                        "// --- BEGIN ESP_MULTIPOLE_SECTION ---",
+                        "// --- END ESP_MULTIPOLE_SECTION ---",
+                    ),
+                    ("// --- BEGIN ESP_TIER0_SECTION ---", "// --- END ESP_TIER0_SECTION ---"),
+                    unused_ep,
+                ],
+            );
+            match id {
+                KernelId::EspTier1Points | KernelId::EspTier1Grid => src
+                    .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 4u;")
+                    .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 35u;"),
+                KernelId::EspTier2Points | KernelId::EspTier2Grid => src,
+                KernelId::EspTier3Points => src
+                    .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 12u;")
+                    .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 455u;")
+                    .replace("const WG_POINTS: u32 = 64u;", "const WG_POINTS: u32 = 32u;"),
+                KernelId::EspTier3Grid => src
+                    .replace("const MAX_L: u32 = 8u;", "const MAX_L: u32 = 12u;")
+                    .replace("const MAX_R: u32 = 165u;", "const MAX_R: u32 = 455u;")
+                    .replace("const WG_GRID_Z: u32 = 4u;", "const WG_GRID_Z: u32 = 2u;"),
+                _ => unreachable!(),
+            }
+        }
     }
 }
 
