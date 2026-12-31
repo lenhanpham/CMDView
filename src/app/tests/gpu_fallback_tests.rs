@@ -1531,6 +1531,268 @@ mod gpu_unit_tests {
             .expect("compute smoke test must pass on available adapter");
         assert!(!dev.has_failed(), "smoke test must leave device healthy");
     }
+
+    #[test]
+    fn gpu_progressive_aa_clears_previous_orbital_when_surface_changes() {
+        use crate::app::tests::load_xyz;
+        use crate::render::gpu::{create_headless_device, GpuRenderer};
+        use crate::render::material::{LightPreset, QualityPreset, RenderSettings};
+        use crate::render::mesh_raster::{MeshMaterial, OutlineSpec};
+        use crate::render::scene::SurfaceDraw;
+
+        let Some((device, queue, tier)) = create_headless_device() else {
+            eprintln!("SKIP: no headless wgpu adapter available");
+            return;
+        };
+        if tier != crate::gpu::probe::GpuTier::TierA {
+            eprintln!("SKIP: progressive HDR accumulation only active on TierA (got {tier:?})");
+            return;
+        }
+
+        let (w, h) = (160u32, 160u32);
+        let mut renderer = GpuRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            tier,
+        )
+        .expect("GpuRenderer creation failed");
+
+        // Keep atoms in the lower half so upper-left and upper-right isolate Orbital A vs Orbital B.
+        let mut app = load_xyz("2\n\nC -0.67 0.0 0.0\nC 0.67 0.0 0.0\n");
+        app.mol.atoms[0].p = [-0.67, -2.2, 0.0];
+        app.mol.atoms[1].p = [0.67, -2.2, 0.0];
+        app.view.size = 4.2;
+        app.scene_cache.revs.geometry += 1;
+        app.view.show_menu = false;
+        app.view.axes = false;
+
+        let pos_left = [
+            [-2.4f32, 0.9, 0.2],
+            [-0.5, 0.9, 0.3],
+            [-0.5, 2.8, 0.2],
+            [-2.4, 2.8, 0.1],
+        ];
+        let pos_right = [
+            [0.5f32, 0.9, 0.2],
+            [2.4, 0.9, 0.3],
+            [2.4, 2.8, 0.2],
+            [0.5, 2.8, 0.1],
+        ];
+        let nrm = [
+            [0.0f32, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let tri = [[0u32, 1, 2], [0, 2, 3]];
+        let col_blue = [0x2563ebu32];
+        let col_red = [0xdc2626u32];
+        let mat = MeshMaterial {
+            opacity: 0.85,
+            ambient: 0.32,
+            diffuse: 0.68,
+            specular: 0.35,
+            shininess: 12.0,
+            rim_strength: 0.15,
+            cel_bands: 0,
+            flat_shading: false,
+            all_layers: false,
+            mesh_overlay: false,
+            surface_id: 1,
+        };
+
+        let run_sample_range = |renderer: &mut GpuRenderer,
+                                frame: &crate::render::scene::SceneFrame<'_>,
+                                start_sample: u32,
+                                end_sample: u32|
+         -> Vec<u32> {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Test Progressive Accum Swapchain"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let unpadded_bpr = w * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Test Progressive Accum Staging"),
+                size: (padded_bpr as u64) * (h as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            for s in start_sample..end_sample {
+                let is_first = s == start_sample;
+                let is_last = s + 1 == end_sample;
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Test Progressive Accum Encoder"),
+                });
+                renderer.encode_scene_pass(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &view,
+                    w,
+                    h,
+                    frame,
+                    s,
+                    is_first,
+                    is_last,
+                );
+                if is_last {
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &staging,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(padded_bpr),
+                                rows_per_image: Some(h),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                queue.submit(std::iter::once(encoder.finish()));
+            }
+
+            let slice = staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut out = Vec::with_capacity((w * h) as usize);
+            for row in 0..h {
+                let start = (row * padded_bpr) as usize;
+                let row_bytes = &mapped[start..start + (w * 4) as usize];
+                let (pixels, _) = row_bytes.as_chunks::<4>();
+                for px in pixels {
+                    out.push(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32));
+                }
+            }
+            drop(mapped);
+            staging.unmap();
+            out
+        };
+
+        let upper_rows = (h / 2 - 12) as usize;
+        let left_x_end = (w / 2 - 10) as usize;
+        let right_x_start = (w / 2 + 10) as usize;
+
+        // Exercise both Headlight (`post_tonemap_surfaces` -> `blit_accum`) and PBR (`post_accum`)
+        // under `QualityPreset::Balanced` (16 total progressive AA samples).
+        for light_preset in [LightPreset::Headlight, LightPreset::StudioThreePoint] {
+            app.render_settings = RenderSettings {
+                quality: QualityPreset::Balanced,
+                light_preset,
+                ..RenderSettings::default()
+            };
+            app.bump_style_rev();
+
+            // 1. Initial 5-sample RGSS pass for Orbital A (left lobe).
+            app.fields.bump_surface_rev();
+            app.sync_scene_cache(false);
+            let cam = app.make_camera(w as i32, h as i32, 1.0, None);
+            let draws_a = [SurfaceDraw {
+                pos: &pos_left,
+                nrm: &nrm,
+                tri: &tri,
+                colors: &col_blue,
+                material: mat,
+                outline: OutlineSpec::default(),
+                wireframe: false,
+                dots: false,
+            }];
+            let frame_a = app.build_frame(cam, &draws_a, None);
+            let px_a = run_sample_range(&mut renderer, &frame_a, 0, 5);
+
+            let mut left_a_pixels = 0usize;
+            for y in 0..upper_rows {
+                for x in 0..left_x_end {
+                    if px_a[y * (w as usize) + x] != 0xffffff {
+                        left_a_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                left_a_pixels >= 80,
+                "{light_preset:?}: Orbital A must draw visible pixels in upper-left quadrant (got {left_a_pixels})"
+            );
+
+            // 2. Switch to Orbital B (right lobe) and continue sample indices 5..16 (Balanced target_spp = 16),
+            // reproducing a coalesced refinement redraw right after a new orbital surface is installed.
+            app.fields.bump_surface_rev();
+            app.sync_scene_cache(false);
+            let draws_b = [SurfaceDraw {
+                pos: &pos_right,
+                nrm: &nrm,
+                tri: &tri,
+                colors: &col_red,
+                material: mat,
+                outline: OutlineSpec::default(),
+                wireframe: false,
+                dots: false,
+            }];
+            let frame_b = app.build_frame(cam, &draws_b, None);
+            let px_b = run_sample_range(&mut renderer, &frame_b, 5, 16);
+
+            let mut retained_ghost_pixels = 0usize;
+            let mut sample_ghost_hex = 0xffffffu32;
+            for y in 0..upper_rows {
+                for x in 0..left_x_end {
+                    let c = px_b[y * (w as usize) + x];
+                    if c != 0xffffff {
+                        retained_ghost_pixels += 1;
+                        sample_ghost_hex = c;
+                    }
+                }
+            }
+            assert_eq!(
+                retained_ghost_pixels, 0,
+                "{light_preset:?}: previous Orbital A retained {retained_ghost_pixels} ghost pixels (e.g. #{sample_ghost_hex:06x}) in upper-left quadrant after switching to Orbital B at Balanced quality"
+            );
+
+            let mut right_b_red_pixels = 0usize;
+            for y in 0..upper_rows {
+                for x in right_x_start..(w as usize) {
+                    let c = px_b[y * (w as usize) + x];
+                    let r = ((c >> 16) & 255) as i32;
+                    let b = (c & 255) as i32;
+                    if r > b + 60 {
+                        right_b_red_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                right_b_red_pixels >= 80,
+                "{light_preset:?}: new Orbital B must appear cleanly in upper-right quadrant (got {right_b_red_pixels} red pixels)"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2335,4 +2597,86 @@ fn publication_export_modal_options_and_size_presets_work() {
     let mut canvas = Canvas { px: &mut px, buf: &mut buf, w, h };
     app.paint_export_window(&mut canvas, 1.0);
     assert!(px.iter().any(|&c| c == 0x2563eb));
+}
+
+#[test]
+fn redraw_requests_and_orbital_switches_clear_pending_gpu_refinement() {
+    use crate::app::tests::load_xyz;
+    use crate::chem::orbital_eval::GridQuality;
+    use crate::render::material::QualityPreset;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    let mut app = load_xyz("2\n\nC 0 0 0\nO 1.2 0 0\n");
+    app.render_settings.quality = QualityPreset::Balanced;
+
+    // 1. Direct redraw helpers must cancel any armed/in-flight progressive AA refinement step
+    // so coalesced OS RedrawRequested events never swallow a scene update into `is_refine_step = true`.
+    let arm_refinement = |app: &mut crate::app::App| {
+        app.view.refine_samples_done = 5;
+        app.view.refine_step_pending = true;
+        app.view.refine_due = Some(Instant::now() + Duration::from_millis(16));
+    };
+
+    arm_refinement(&mut app);
+    app.request_redraw_all();
+    assert!(!app.view.refine_step_pending, "request_redraw_all must clear refine_step_pending");
+    assert_eq!(app.view.refine_samples_done, 0, "request_redraw_all must reset refine_samples_done");
+    assert!(app.view.refine_due.is_none(), "request_redraw_all must clear refine_due");
+
+    arm_refinement(&mut app);
+    app.request_main_redraw_immediate();
+    assert!(!app.view.refine_step_pending, "request_main_redraw_immediate must clear refine_step_pending");
+    assert_eq!(app.view.refine_samples_done, 0, "request_main_redraw_immediate must reset refine_samples_done");
+    assert!(app.view.refine_due.is_none(), "request_main_redraw_immediate must clear refine_due");
+
+    arm_refinement(&mut app);
+    app.view.last_draw_start = None;
+    let _ = app.request_main_redraw_paced(Instant::now());
+    assert!(!app.view.refine_step_pending, "request_main_redraw_paced must clear refine_step_pending");
+    assert_eq!(app.view.refine_samples_done, 0, "request_main_redraw_paced must reset refine_samples_done");
+    assert!(app.view.refine_due.is_none(), "request_main_redraw_paced must clear refine_due");
+
+    // 2. Async orbital switch (`4.fch`: MO 0 -> MO 1) completing while a refinement step is pending
+    // must reset progressive AA state on both `ComputeDone` and `SurfaceBuilt` polls.
+    app.open(Path::new("tests/cube_fchk/4.fch"));
+    app.fields.grid_quality = GridQuality::Coarse;
+    assert!(app.fields.request_orbital(0, false, app.mol.origin));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.fields.has_active_work() {
+        let _ = app.poll_compute_and_surfaces();
+        assert!(Instant::now() < deadline, "timed out waiting for MO 0");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = app.poll_compute_and_surfaces();
+    let rev_mo0 = app.fields.surface_rev;
+
+    // Arm progressive AA as if MO 0 finished its initial 5-sample Balanced pass and `tick_gpu_refinement` fired.
+    arm_refinement(&mut app);
+    assert!(app.fields.request_orbital(1, false, app.mol.origin));
+    let mut redraw_polls = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.fields.has_active_work() || redraw_polls == 0 {
+        if app.poll_compute_and_surfaces() {
+            redraw_polls += 1;
+            assert!(
+                !app.view.refine_step_pending && app.view.refine_samples_done == 0 && app.view.refine_due.is_none(),
+                "poll_compute_and_surfaces redraw #{redraw_polls} must reset progressive AA refinement"
+            );
+            // If `ComputeDone` just handed mesh extraction to `SurfaceBuilder`, simulate the
+            // main window redrawing + re-arming Balanced refinement right before `SurfaceBuilt` arrives.
+            if app.fields.has_active_work() {
+                arm_refinement(&mut app);
+            }
+        }
+        if !app.fields.has_active_work() && redraw_polls > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for MO 1");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.fields.surface_rev > rev_mo0, "switching to MO 1 must bump surface_rev");
+    assert!(!app.view.refine_step_pending, "orbital switch completion must not leave refine_step_pending set");
+    assert_eq!(app.view.refine_samples_done, 0, "orbital switch completion must reset refine_samples_done to 0");
+    assert!(app.view.refine_due.is_none(), "orbital switch completion must clear refine_due");
 }

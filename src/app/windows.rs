@@ -616,6 +616,7 @@ impl App {
     pub(crate) fn request_main_redraw_immediate(&mut self) {
         self.view.pending_main_redraw = false;
         self.view.overlay_dirty = true;
+        self.reset_gpu_refinement();
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -623,6 +624,7 @@ impl App {
 
     /// Request a refresh-rate paced redraw of the main 3D window only; coalesces rapid camera events.
     pub(crate) fn request_main_redraw_paced(&mut self, now: Instant) -> bool {
+        self.reset_gpu_refinement();
         let interval = self.main_frame_interval();
         let ready = self
             .view
@@ -737,6 +739,7 @@ impl App {
             || self.vib.playing
             || self.input.drag.is_some()
             || self.view.cam_transition.is_some()
+            || self.view.pending_main_redraw
         {
             self.view.refine_due = None;
             return (false, None);
@@ -1008,6 +1011,7 @@ impl App {
         self.view.pending_main_redraw = false;
         self.view.overlay_dirty = true;
         self.cancel_dynamic_res();
+        self.reset_gpu_refinement();
         if let Some(w) = &self.window {
             w.request_redraw();
         }

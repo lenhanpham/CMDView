@@ -123,6 +123,9 @@ impl App {
         if self.fields.take_surface_redraw() {
             redraw = true;
         }
+        if redraw {
+            self.reset_gpu_refinement();
+        }
         redraw
     }
 
@@ -267,6 +270,23 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(t) = cam_wake {
             schedule(t);
         }
+        if self.poll_compute_and_surfaces() {
+            self.request_redraw_all();
+        }
+        if let Some(t) = self.job_wake_deadline() {
+            schedule(t);
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(failure) = self.fields.take_compute_failure() {
+            self.handle_compute_failure(failure);
+        }
+        #[cfg(feature = "gpu")]
+        if self.poll_compute_init() {
+            self.view.overlay_dirty = true;
+            self.request_redraw_all();
+        } else if self.compute_init_pending() {
+            schedule(now + Duration::from_millis(50));
+        }
         let (_, refine_wake) = self.tick_gpu_refinement(now);
         if let Some(t) = refine_wake {
             schedule(t);
@@ -341,23 +361,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(t) = self.color_win.win.tooltip.next_wake(now) {
             schedule(t);
         }
-        if self.poll_compute_and_surfaces() {
-            self.request_redraw_all();
-        }
-        if let Some(t) = self.job_wake_deadline() {
-            schedule(t);
-        }
-        #[cfg(feature = "gpu")]
-        if let Some(failure) = self.fields.take_compute_failure() {
-            self.handle_compute_failure(failure);
-        }
-        #[cfg(feature = "gpu")]
-        if self.poll_compute_init() {
-            self.view.overlay_dirty = true;
-            self.request_redraw_all();
-        } else if self.compute_init_pending() {
-            schedule(now + Duration::from_millis(50));
-        }
+
 
         if self.vib.playing && self.vib.mode.is_some() && self.vib.vibrations.is_some() {
             let dt = self

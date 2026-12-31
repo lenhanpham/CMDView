@@ -825,8 +825,19 @@ fn hash_surface_draws(frame: &SceneFrame<'_>) -> u64 {
         h = fnv_mix(h, sd.material.shininess.to_bits() as u64);
         h = fnv_mix(h, sd.material.rim_strength.to_bits() as u64);
         h = fnv_mix(h, sd.material.cel_bands as u64);
+        if let Some(p0) = sd.pos.first() {
+            h = fnv_mix(h, p0[0].to_bits() as u64);
+            h = fnv_mix(h, p0[1].to_bits() as u64);
+            h = fnv_mix(h, p0[2].to_bits() as u64);
+        }
+        if let Some(pl) = sd.pos.last() {
+            h = fnv_mix(h, pl[0].to_bits() as u64);
+            h = fnv_mix(h, pl[1].to_bits() as u64);
+            h = fnv_mix(h, pl[2].to_bits() as u64);
+        }
         h = fnv_mix(h, u64::from(sd.material.flat_shading));
         h = fnv_mix(h, u64::from(sd.material.all_layers));
+        h = fnv_mix(h, u64::from(sd.material.mesh_overlay));
         h = fnv_mix(h, u64::from(sd.wireframe));
         h = fnv_mix(h, u64::from(sd.dots));
         h = fnv_mix(h, u64::from(sd.outline.enabled));
@@ -834,4 +845,114 @@ fn hash_surface_draws(frame: &SceneFrame<'_>) -> u64 {
         h = fnv_mix(h, sd.outline.color as u64);
     }
     h
+}
+
+/// Fingerprint of every 3D scene input rendered into `hdr_accum_view` so progressive AA
+/// automatically resets if a non-zero `sample_index` arrives after any scene mutation.
+pub(super) fn accum_frame_signature(
+    w: u32,
+    h: u32,
+    swapchain_is_srgb: bool,
+    frame: &SceneFrame<'_>,
+) -> u64 {
+    use crate::render::camera::Projection;
+
+    let mut sig = 0xcbf29ce484222325u64;
+    sig = fnv_mix(sig, w as u64);
+    sig = fnv_mix(sig, h as u64);
+    sig = fnv_mix(sig, u64::from(swapchain_is_srgb));
+
+    sig = fnv_mix(sig, frame.revs.geometry);
+    sig = fnv_mix(sig, frame.revs.topology);
+    sig = fnv_mix(sig, frame.revs.style);
+    sig = fnv_mix(sig, frame.revs.labels);
+    sig = fnv_mix(sig, frame.revs.surfaces);
+
+    for row in frame.camera.rot {
+        for v in row {
+            sig = fnv_mix(sig, v.to_bits() as u64);
+        }
+    }
+    sig = fnv_mix(sig, frame.camera.zoom.to_bits() as u64);
+    sig = fnv_mix(sig, frame.camera.pan.0.to_bits() as u64);
+    sig = fnv_mix(sig, frame.camera.pan.1.to_bits() as u64);
+    sig = fnv_mix(sig, frame.camera.size.to_bits() as u64);
+    sig = fnv_mix(sig, frame.camera.viewport.0 as u64);
+    sig = fnv_mix(sig, frame.camera.viewport.1 as u64);
+    sig = fnv_mix(sig, frame.camera.ratio.to_bits() as u64);
+    match frame.camera.projection {
+        Projection::Orthographic => sig = fnv_mix(sig, 0),
+        Projection::Perspective { fov_y_deg } => {
+            sig = fnv_mix(sig, 1);
+            sig = fnv_mix(sig, fov_y_deg.to_bits() as u64);
+        }
+    }
+    match frame.camera.export_override {
+        None => sig = fnv_mix(sig, 0),
+        Some((k, px, py)) => {
+            sig = fnv_mix(sig, 1);
+            sig = fnv_mix(sig, k.to_bits() as u64);
+            sig = fnv_mix(sig, px.to_bits() as u64);
+            sig = fnv_mix(sig, py.to_bits() as u64);
+        }
+    }
+
+    sig = fnv_mix(sig, frame.atom_style as u64);
+    sig = fnv_mix(sig, frame.atoms.len() as u64);
+    sig = fnv_mix(sig, frame.bonds.len() as u64);
+    sig = fnv_mix(sig, frame.surfaces.len() as u64);
+    sig = fnv_mix(sig, u64::from(frame.cell_corners.is_some()));
+    sig = fnv_mix(sig, hash_cell_and_arrows(frame));
+    sig = fnv_mix(sig, u64::from(frame.labels.is_some()));
+    sig = fnv_mix(sig, frame.ui_scale.to_bits() as u64);
+    sig = fnv_mix(sig, hash_surface_draws(frame));
+
+    match &frame.iso_preview {
+        None => sig = fnv_mix(sig, 0),
+        Some(spec) => {
+            sig = fnv_mix(sig, 1);
+            sig = fnv_mix(sig, spec.grid as *const _ as usize as u64);
+            sig = fnv_mix(sig, spec.grid.dims[0] as u64);
+            sig = fnv_mix(sig, spec.grid.dims[1] as u64);
+            sig = fnv_mix(sig, spec.grid.dims[2] as u64);
+            for v in spec.mol_origin_ang {
+                sig = fnv_mix(sig, v.to_bits() as u64);
+            }
+            sig = fnv_mix(sig, spec.iso.to_bits() as u64);
+            sig = fnv_mix(sig, spec.lobe_mode as u64);
+            sig = fnv_mix(sig, spec.pos_color as u64);
+            sig = fnv_mix(sig, spec.neg_color as u64);
+            sig = fnv_mix(sig, spec.opacity.to_bits() as u64);
+            sig = fnv_mix(sig, spec.ambient.to_bits() as u64);
+            sig = fnv_mix(sig, spec.diffuse.to_bits() as u64);
+            sig = fnv_mix(sig, spec.specular.to_bits() as u64);
+            sig = fnv_mix(sig, spec.shininess.to_bits() as u64);
+            sig = fnv_mix(sig, spec.rim_strength.to_bits() as u64);
+        }
+    }
+
+    let look = frame.look;
+    sig = fnv_mix(sig, look.atom_material.index() as u64);
+    sig = fnv_mix(sig, look.bond_material.index() as u64);
+    sig = fnv_mix(sig, u64::from(look.metal_elements_auto));
+    sig = fnv_mix(sig, look.light_preset as u64);
+    sig = fnv_mix(sig, look.key_azimuth_deg.to_bits() as u64);
+    sig = fnv_mix(sig, look.key_elevation_deg.to_bits() as u64);
+    sig = fnv_mix(sig, look.key_intensity.to_bits() as u64);
+    sig = fnv_mix(sig, look.shadow_softness.to_bits() as u64);
+    sig = fnv_mix(sig, look.quality.shadow_map_size() as u64);
+    sig = fnv_mix(sig, look.background.primary_rgb() as u64);
+    sig = fnv_mix(sig, look.background.secondary_rgb() as u64);
+    sig = fnv_mix(sig, look.background.mode_code() as u64);
+    sig = fnv_mix(sig, u64::from(look.shadows));
+    sig = fnv_mix(sig, u64::from(look.ambient_occlusion));
+    sig = fnv_mix(sig, u64::from(look.outlines));
+    sig = fnv_mix(sig, look.outline_width.to_bits() as u64);
+    sig = fnv_mix(sig, look.outline_color as u64);
+    sig = fnv_mix(sig, u64::from(look.depth_cue));
+    sig = fnv_mix(sig, look.depth_cue_strength.to_bits() as u64);
+    sig = fnv_mix(sig, look.exposure.to_bits() as u64);
+    sig = fnv_mix(sig, u64::from(look.camera_fixed_lights));
+
+    sig
 }
