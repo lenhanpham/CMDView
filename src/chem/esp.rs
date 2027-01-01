@@ -2581,6 +2581,104 @@ mod tests {
     }
 
     #[test]
+    fn esp_screening_pure_nuclear_tree_includes_all_leaves_in_budget() {
+        // 128 signed unit charges (16 Group-A + 16 Group-B balanced quadrupoles centered around
+        // `x = 4.55` bohr) with zero basis shells (`n_active_approx == 1`, `nodes.len() == 128`).
+        // Quadrupole moments cancel so `V_exact([0,0,0]) ~ 0.040 Ha`, while order-8 M2M truncation
+        // errors add coherently (`~8.8e-4 Ha` at `[0,0,0]`, `> 3.6x` over ESP tolerance) if
+        // `build_cluster_tree` divides by `n_active` (= 1) instead of `n_active.max(nodes.len())`.
+        let mut atoms = Vec::with_capacity(128);
+        let mut coords = Vec::with_capacity(128);
+        let mut charges = Vec::with_capacity(128);
+        let r_center = 4.55_f64;
+        for g in 0..32usize {
+            let yg = ((g % 8) as f64 - 3.5) * 0.01;
+            let zg = ((g / 8) as f64 - 1.5) * 0.01;
+            let spec: [(f64, f64); 4] = if g % 2 == 0 {
+                [(-1.50, 1.0), (-1.20, -1.0), (1.20, -1.0), (1.50, 1.0)]
+            } else {
+                [(-1.00, -1.0), (-0.436, 1.0), (0.436, 1.0), (1.00, -1.0)]
+            };
+            for (dx, q) in spec {
+                let p = [r_center + dx, yg, zg];
+                atoms.push(Atom {
+                    s: "H".into(),
+                    p: [p[0] as f32, p[1] as f32, p[2] as f32],
+                });
+                coords.push(p);
+                charges.push(q);
+            }
+        }
+        let wf = Wavefunction {
+            atoms,
+            coords_bohr: coords,
+            nuclear_charges: charges,
+            shells: Vec::new(),
+            nbf: 0,
+            n_alpha: 0,
+            n_beta: 0,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: Vec::new(),
+            densities: Vec::new(),
+        };
+        let esp = EspEvaluator::new(&wf, &[]);
+        assert_eq!(esp.multipole.n_active_approx, 1);
+        assert_eq!(esp.multipole.nodes.len(), 128);
+
+        // Evaluate `[0, 0, 0]` both as a standalone probe ( matching single-point evaluation where
+        // `brick_radius == 0` accepts the root cluster directly without `subtree_all_m2l_within_2`
+        // descent) and inside a 64-point brick.
+        let single = [[0.0, 0.0, 0.0]];
+        let exact0 = esp.eval_point_exact(single[0]);
+        for screening in [
+            ScreeningAccuracy::Exact,
+            ScreeningAccuracy::Standard,
+            ScreeningAccuracy::Fast,
+        ] {
+            let ctrl = EvalControl {
+                screening,
+                ..Default::default()
+            };
+            let v0 = esp
+                .eval_points_in_range(&single, Some(&ctrl), (0, 1000))
+                .unwrap()[0];
+            assert!(
+                crate::chem::probes::within_tolerance(ProbeKind::Esp, f64::from(v0), exact0),
+                "single-point {screening:?}: screened={v0}, exact={exact0}"
+            );
+        }
+
+        let mut pts = Vec::with_capacity(64);
+        for bx in 0..8 {
+            for by in 0..8 {
+                pts.push([0.0, (bx as f64 - 3.5) * 0.01, (by as f64 - 3.5) * 0.01]);
+            }
+        }
+        let exacts: Vec<f64> = pts.iter().map(|&p| esp.eval_point_exact(p)).collect();
+        for screening in [
+            ScreeningAccuracy::Exact,
+            ScreeningAccuracy::Standard,
+            ScreeningAccuracy::Fast,
+        ] {
+            let ctrl = EvalControl {
+                screening,
+                ..Default::default()
+            };
+            let got = esp
+                .eval_points_in_range(&pts, Some(&ctrl), (0, 1000))
+                .unwrap();
+            for (i, (&v, &exact)) in got.iter().zip(&exacts).enumerate() {
+                assert!(
+                    crate::chem::probes::within_tolerance(ProbeKind::Esp, f64::from(v), exact),
+                    "{screening:?} pt {i} {:?}: screened={v}, exact={exact}",
+                    pts[i]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn esp_evaluator_handles_h_and_i_shell_pairs_up_to_l_sum_12() {
         // Tight pure i-shell (l = 6) with 2 electrons in i_0 (l_sum = 12) + nuclear charge +2.0:
         // Neutral system must screen to ~0 far from origin (if l_sum=12 pair were skipped, V = +2/5 = +0.4).

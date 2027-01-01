@@ -9060,3 +9060,194 @@ fn hybrid_feeder_skips_cold_compile_and_preflight_when_queue_drained() {
         "grid feeder must skip cold kernel compile and preflight once CPU workers drained the queue"
     );
 }
+
+#[test]
+fn esp_gpu_tight_f_shell_and_pure_nuclear_tree_parity() {
+    use crate::app::hybrid_esp::{eval_esp_grid_hybrid, eval_esp_points_hybrid};
+    use crate::chem::basis::{OrbitalOccupationKind, Shell, ShellConvention, Wavefunction};
+    use crate::chem::esp::EspEvaluator;
+    use crate::chem::orbital_eval::EvalControl;
+    use crate::chem::probes::{ProbeKind, within_tolerance};
+    use crate::chem::screening::{ScreeningAccuracy, screening_budget};
+    use crate::gpu::compute::esp::{eval_esp_grid_gpu, eval_esp_points_gpu};
+
+    let Some(dev) = test_device() else {
+        eprintln!("SKIP esp_gpu_tight_f_shell_and_pure_nuclear_tree_parity: no GPU");
+        return;
+    };
+
+    // 1. Tight pure f shell (alpha = 10_000) retains order-6 detraced moments on GPU & Hybrid.
+    {
+        let center = [0.0; 3];
+        let shell = Shell::new(
+            center,
+            3,
+            true,
+            ShellConvention::Fchk,
+            vec![10_000.0],
+            &[1.0],
+            true,
+            true,
+        );
+        let nbf = shell.nbf();
+        let wf = Wavefunction {
+            atoms: vec![make_atom("H", center)],
+            coords_bohr: vec![center],
+            nuclear_charges: vec![1.0],
+            shells: vec![shell],
+            nbf,
+            n_alpha: 1,
+            n_beta: 0,
+            unrestricted: false,
+            occ_kind: OrbitalOccupationKind::TotalElectron,
+            orbitals: Vec::new(),
+            densities: Vec::new(),
+        };
+        let mut dm = vec![0.0; nbf * (nbf + 1) / 2];
+        dm[0] = 1.0;
+        let eval = Arc::new(EspEvaluator::new(&wf, &dm));
+        assert_eq!(eval.multipole.nodes[0].max_ord, Some(6));
+        let pt = [0.0, 0.0, 0.049805873147651974];
+        let exact = eval.eval_point_exact(pt);
+        for screening in [
+            ScreeningAccuracy::Exact,
+            ScreeningAccuracy::Standard,
+            ScreeningAccuracy::Fast,
+        ] {
+            let ctrl = EvalControl {
+                screening,
+                ..Default::default()
+            };
+            let gpu_v = eval_esp_points_gpu(&dev, &eval, &[pt], Some(&ctrl), (0, 1000))
+                .expect("tight f GPU points")
+                .expect("not cancelled")[0];
+            assert!(
+                within_tolerance(ProbeKind::Esp, f64::from(gpu_v), exact),
+                "GPU tight f {screening:?}: got={gpu_v}, exact={exact}"
+            );
+            let hyb_v = eval_esp_points_hybrid(Some(&dev), &eval, &[pt], &ctrl, (0, 1000))
+                .expect("tight f hybrid points")[0];
+            assert!(
+                within_tolerance(ProbeKind::Esp, f64::from(hyb_v), exact),
+                "Hybrid tight f {screening:?}: got={hyb_v}, exact={exact}"
+            );
+        }
+    }
+
+    // 2. 128 signed unit charges and zero shells (`n_active_approx == 1`, `nodes.len() == 128`):
+    //    verify GPU tree metadata uses all-node budget denominator and GPU/Hybrid match exact ESP.
+    {
+        let n_charges = 128usize;
+        let mut atoms = Vec::with_capacity(n_charges);
+        let mut coords = Vec::with_capacity(n_charges);
+        let mut charges = Vec::with_capacity(n_charges);
+        let r_center = 4.55_f64;
+        for g in 0..32usize {
+            let yg = ((g % 8) as f64 - 3.5) * 0.01;
+            let zg = ((g / 8) as f64 - 1.5) * 0.01;
+            let spec: [(f64, f64); 4] = if g % 2 == 0 {
+                [(-1.50, 1.0), (-1.20, -1.0), (1.20, -1.0), (1.50, 1.0)]
+            } else {
+                [(-1.00, -1.0), (-0.436, 1.0), (0.436, 1.0), (1.00, -1.0)]
+            };
+            for (dx, q) in spec {
+                let p = [r_center + dx, yg, zg];
+                atoms.push(make_atom("H", p));
+                coords.push(p);
+                charges.push(q);
+            }
+        }
+        let wf = Wavefunction {
+            atoms,
+            coords_bohr: coords,
+            nuclear_charges: charges,
+            shells: Vec::new(),
+            nbf: 0,
+            n_alpha: 0,
+            n_beta: 0,
+            unrestricted: false,
+            occ_kind: OrbitalOccupationKind::TotalElectron,
+            orbitals: Vec::new(),
+            densities: Vec::new(),
+        };
+        let eval = Arc::new(EspEvaluator::new(&wf, &[]));
+        let plan = dev.esp_plan(&eval).expect("pure-nuclear plan");
+        let tree_bufs = plan
+            .tree_buffers(&dev, &eval, ScreeningAccuracy::Fast, true)
+            .expect("pure-nuclear tree buffers");
+        let expected_sigma =
+            (screening_budget(ScreeningAccuracy::Fast, ProbeKind::Esp) / (n_charges as f64)) as f32;
+        assert_eq!(
+            tree_bufs.sigma_bits,
+            expected_sigma.to_bits(),
+            "GPU tree_buffers sigma_bits must divide by n_active.max(nodes.len())"
+        );
+
+        let single = [[0.0, 0.0, 0.0]];
+        let exact0 = eval.eval_point_exact(single[0]);
+        for screening in [ScreeningAccuracy::Standard, ScreeningAccuracy::Fast] {
+            let ctrl = EvalControl {
+                screening,
+                ..Default::default()
+            };
+            let g0 = eval_esp_points_gpu(&dev, &eval, &single, Some(&ctrl), (0, 1000))
+                .expect("128-charge GPU single point")
+                .expect("not cancelled")[0];
+            assert!(
+                within_tolerance(ProbeKind::Esp, f64::from(g0), exact0),
+                "128-charge GPU single-point {screening:?}: got={g0}, exact={exact0}"
+            );
+        }
+
+        let mut pts = Vec::with_capacity(64);
+        for bx in 0..8 {
+            for by in 0..8 {
+                pts.push([0.0, (bx as f64 - 3.5) * 0.01, (by as f64 - 3.5) * 0.01]);
+            }
+        }
+        let exacts: Vec<f64> = pts.iter().map(|&p| eval.eval_point_exact(p)).collect();
+        for screening in [ScreeningAccuracy::Standard, ScreeningAccuracy::Fast] {
+            let ctrl = EvalControl {
+                screening,
+                ..Default::default()
+            };
+            let gpu_pts = eval_esp_points_gpu(&dev, &eval, &pts, Some(&ctrl), (0, 1000))
+                .expect("128-charge GPU points")
+                .expect("not cancelled");
+            for (i, (&got, &ex)) in gpu_pts.iter().zip(&exacts).enumerate() {
+                assert!(
+                    within_tolerance(ProbeKind::Esp, f64::from(got), ex),
+                    "128-charge GPU {screening:?} pt {i}: got={got}, exact={ex}"
+                );
+            }
+        }
+        let fast_ctrl = EvalControl {
+            screening: ScreeningAccuracy::Fast,
+            ..Default::default()
+        };
+        let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
+        let cpu_grid = eval
+            .eval_on_grid_in_range(spec, "ESP".into(), Some(&fast_ctrl), (0, 1000))
+            .expect("128-charge CPU grid");
+        let gpu_grid = eval_esp_grid_gpu(&dev, &eval, spec, "ESP".into(), Some(&fast_ctrl), (0, 1000))
+            .expect("128-charge GPU grid")
+            .expect("not cancelled");
+        let hyb_grid = eval_esp_grid_hybrid(Some(&dev), &eval, spec, "ESP".into(), &fast_ctrl, (0, 1000))
+            .expect("128-charge Hybrid grid");
+        let skip_none = vec![false; cpu_grid.data.len()];
+        assert_within(
+            ProbeKind::Esp,
+            &gpu_grid.data,
+            &cpu_grid.data,
+            &skip_none,
+            "pure_nuclear_128/gpu_grid",
+        );
+        assert_within(
+            ProbeKind::Esp,
+            &hyb_grid.data,
+            &cpu_grid.data,
+            &skip_none,
+            "pure_nuclear_128/hybrid_grid",
+        );
+    }
+}
