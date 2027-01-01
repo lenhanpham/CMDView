@@ -7374,11 +7374,11 @@ fn esp_tier3_runs_with_64_wide_workgroups() {
     };
     let k_pts = dev
         .kernels
-        .get(&dev.device, KernelId::EspTier3Points)
+        .get_checked(&dev, KernelId::EspTier3Points)
         .expect("compile EspTier3Points");
     let k_grd = dev
         .kernels
-        .get(&dev.device, KernelId::EspTier3Grid)
+        .get_checked(&dev, KernelId::EspTier3Grid)
         .expect("compile EspTier3Grid");
     assert_eq!(k_pts.wg_size, [64, 1, 1], "Tier-3 points must use 64x1x1 workgroups");
     assert_eq!(k_grd.wg_size, [4, 4, 4], "Tier-3 grid must use 4x4x4 workgroups");

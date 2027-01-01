@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 const MAX_COMPUTE_BUFFER_BYTES: u64 = 1 << 30;
 
 /// Optional hardware/driver capabilities used to specialize ESP WGSL kernels and chunk timing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub(crate) struct ShaderCaps {
     pub(crate) int64: bool,
     pub(crate) subgroup: bool,

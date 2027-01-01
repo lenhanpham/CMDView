@@ -720,6 +720,109 @@ mod gpu_unit_tests {
     }
 
     #[test]
+    fn esp_tier23_hlsl_stays_compact_for_fxc() {
+        use crate::gpu::compute::kernels::{KernelId, kernel_source};
+
+        type Tier23HlslCase = (KernelId, &'static str, &'static [(u32, u32)], usize);
+        let cases: &[Tier23HlslCase] = &[
+            (
+                KernelId::EspTier2Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (12, 5)],
+                55_000,
+            ),
+            (
+                KernelId::EspTier2Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (12, 4)],
+                55_000,
+            ),
+            (
+                KernelId::EspTier3Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (12, 5)],
+                105_000,
+            ),
+            (
+                KernelId::EspTier3Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (12, 4)],
+                105_000,
+            ),
+        ];
+
+        for &(id, ep_name, bindings, max_hlsl_bytes) in cases {
+            let src = kernel_source(id);
+            assert!(
+                src.contains("ri < n_roots"),
+                "{id:?} must use dynamic n_roots loop bound so FXC does not 7x-unroll high-l Rys contractions"
+            );
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{id:?} parse failed:\n{}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{id:?} validate failed: {e:?}"));
+
+            let mut binding_map = naga::back::hlsl::BindingMap::default();
+            for &(b, reg) in bindings {
+                binding_map.insert(
+                    naga::ResourceBinding { group: 0, binding: b },
+                    naga::back::hlsl::BindTarget {
+                        space: 0,
+                        register: reg,
+                        binding_array_size: None,
+                        dynamic_storage_buffer_offsets_index: None,
+                        restrict_indexing: false,
+                    },
+                );
+            }
+            let hlsl_opts = naga::back::hlsl::Options {
+                shader_model: naga::back::hlsl::ShaderModel::V5_1,
+                binding_map,
+                fake_missing_bindings: false,
+                zero_initialize_workgroup_memory: true,
+                restrict_indexing: true,
+                force_loop_bounding: false,
+                ..naga::back::hlsl::Options::default()
+            };
+            let pipe_opts = naga::back::hlsl::PipelineOptions {
+                entry_point: Some((naga::ShaderStage::Compute, ep_name.to_string())),
+                multisampled: false,
+            };
+            let mut hlsl = String::new();
+            let mut writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts, &pipe_opts);
+            writer
+                .write(&module, &info, None)
+                .unwrap_or_else(|e| panic!("{id:?} SM5.1 HLSL write failed: {e:?}"));
+
+            eprintln!(
+                "{id:?}: wgsl_bytes={} hlsl_bytes={} hlsl_lines={}",
+                src.len(),
+                hlsl.len(),
+                hlsl.lines().count()
+            );
+            assert_eq!(
+                hlsl.matches("eval_pair_dense(").count(),
+                2,
+                "{id:?} HLSL must have exactly 1 definition + 1 call site of eval_pair_dense (avoiding 2x FXC inline duplication)"
+            );
+            assert!(
+                !hlsl.contains("sz_"),
+                "{id:?} HLSL must not declare hundreds of mutable sz_t_u local variables"
+            );
+            assert!(
+                hlsl.len() <= max_hlsl_bytes,
+                "{id:?} SM5.1 HLSL size {} exceeds FXC-friendly budget {}",
+                hlsl.len(),
+                max_hlsl_bytes
+            );
+        }
+    }
+
+    #[test]
     fn quad_wireframe_index_extractor_skips_interior_diagonals() {
         use crate::render::gpu::buffers::build_quad_wireframe_indices;
         // One quad split into two triangles ([0,1,2], [0,2,3]) -> 4 perimeter edges = 8 indices

@@ -454,36 +454,11 @@ fn eval_tier_dense_acc(
     let flat_mode = (u_esp.flags.x & 4u) != 0u;
 
     var acc = acc_in;
-    if (flat_mode) {
-        for (var tile_start = pair_begin; tile_start < pair_end; tile_start = tile_start + PAIR_TILE) {
-            let tile_len = min(PAIR_TILE, pair_end - tile_start);
-            if (lid < tile_len) {
-                let src_p = pairs[tile_start + lid];
-                wg_pair_pg[lid] = src_p.p_gamma;
-                wg_pair_info[lid] = src_p.info;
-            }
-            workgroupBarrier();
-            let wspan = load_tile_weight_span_wg(lid, tile_len);
-            let w_base_0 = wspan.x;
-            let w_total = wspan.y;
-            for (var wi = lid; wi < w_total; wi = wi + 64u) {
-                wg_w[wi] = load_dense_weight(w_base_0 + wi);
-            }
-            workgroupBarrier();
-            if (is_active) {
-                var node_sum = 0.0;
-                for (var k = 0u; k < tile_len; k = k + 1u) {
-                    let pg = wg_pair_pg[k];
-                    var inf = wg_pair_info[k];
-                    inf.x = inf.x - w_base_0;
-                    node_sum = node_sum + eval_pair_dense(pg, inf, c);
-                }
-                acc = fx_add_f32(acc, -node_sum);
-            }
-            workgroupBarrier();
-        }
-    } else {
-        for (var win_start = node_begin; win_start < node_end; win_start = win_start + NEAR_CAP) {
+    let win_init = select(node_begin, 0u, flat_mode);
+    let win_limit = select(node_end, select(0u, 1u, pair_begin < pair_end), flat_mode);
+    for (var win_start = win_init; win_start < win_limit; win_start = win_start + NEAR_CAP) {
+        var near_cnt = 1u;
+        if (!flat_mode) {
             if (lid == 0u) {
                 atomicStore(&wg_near_count, 0u);
             }
@@ -499,8 +474,11 @@ fn eval_tier_dense_acc(
                 }
             }
             workgroupBarrier();
-            let near_cnt = load_near_count_wg(lid);
-            for (var ni_idx = 0u; ni_idx < near_cnt; ni_idx = ni_idx + 1u) {
+            near_cnt = load_near_count_wg(lid);
+        }
+        for (var ni_idx = 0u; ni_idx < near_cnt; ni_idx = ni_idx + 1u) {
+            var pr = vec2<u32>(pair_begin, pair_end);
+            if (!flat_mode) {
                 if (lid == 0u) {
                     let ni = wg_near[ni_idx];
                     let tr = node_tier_ranges[ni * 4u + tier];
@@ -508,39 +486,43 @@ fn eval_tier_dense_acc(
                     let hi = min(tr.y, pair_end) - pair_begin;
                     wg_pair_range = vec2<u32>(lo, hi);
                 }
-                let pr = workgroupUniformLoad(&wg_pair_range);
-                var node_sum = 0.0;
-                for (var tile_start = pr.x; tile_start < pr.y; tile_start = tile_start + PAIR_TILE) {
-                    let tile_len = min(PAIR_TILE, pr.y - tile_start);
-                    if (lid < tile_len) {
-                        let src_p = pairs[tile_start + lid];
-                        wg_pair_pg[lid] = src_p.p_gamma;
-                        wg_pair_info[lid] = src_p.info;
-                    }
-                    workgroupBarrier();
-                    let wspan = load_tile_weight_span_wg(lid, tile_len);
-                    let w_base_0 = wspan.x;
-                    let w_total = wspan.y;
-                    for (var wi = lid; wi < w_total; wi = wi + 64u) {
-                        wg_w[wi] = load_dense_weight(w_base_0 + wi);
-                    }
-                    workgroupBarrier();
-                    if (is_active) {
-                        for (var k = 0u; k < tile_len; k = k + 1u) {
-                            let pg = wg_pair_pg[k];
-                            var inf = wg_pair_info[k];
-                            inf.x = inf.x - w_base_0;
-                            node_sum = node_sum + eval_pair_dense(pg, inf, c);
-                        }
-                    }
-                    workgroupBarrier();
-                }
-                if (is_active) {
-                    acc = fx_add_f32(acc, -node_sum);
-                }
+                pr = workgroupUniformLoad(&wg_pair_range);
             }
-            workgroupBarrier();
+            var node_sum = 0.0;
+            for (var tile_start = pr.x; tile_start < pr.y; tile_start = tile_start + PAIR_TILE) {
+                let tile_len = min(PAIR_TILE, pr.y - tile_start);
+                if (lid < tile_len) {
+                    let src_p = pairs[tile_start + lid];
+                    wg_pair_pg[lid] = src_p.p_gamma;
+                    wg_pair_info[lid] = src_p.info;
+                }
+                workgroupBarrier();
+                let wspan = load_tile_weight_span_wg(lid, tile_len);
+                let w_base_0 = wspan.x;
+                let w_total = wspan.y;
+                for (var wi = lid; wi < w_total; wi = wi + 64u) {
+                    wg_w[wi] = load_dense_weight(w_base_0 + wi);
+                }
+                workgroupBarrier();
+                if (is_active) {
+                    for (var k = 0u; k < tile_len; k = k + 1u) {
+                        let pg = wg_pair_pg[k];
+                        var inf = wg_pair_info[k];
+                        inf.x = inf.x - w_base_0;
+                        node_sum = node_sum + eval_pair_dense(pg, inf, c);
+                    }
+                    if (flat_mode) {
+                        acc = fx_add_f32(acc, -node_sum);
+                        node_sum = 0.0;
+                    }
+                }
+                workgroupBarrier();
+            }
+            if (!flat_mode && is_active) {
+                acc = fx_add_f32(acc, -node_sum);
+            }
         }
+        workgroupBarrier();
     }
     return acc;
 }

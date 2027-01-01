@@ -261,21 +261,13 @@ pub(crate) fn gen_l2p_wgsl(p_loc: usize) -> String {
     out
 }
 
-/// Emit constant-index Rys-quadrature WGSL function `fn eval_pair_rys_l{l}` (`l in 5..=12`)
-/// reading dense zero-padded scale-invariant weights from `weight_array[w_base + i]` and cubic
-/// Hermite root/weight coefficients from `@binding(12) rys_tab: array<vec4<f32>>`.
-pub(crate) fn gen_pair_eval_rys_wgsl_from(l: usize, weight_array: &str) -> String {
+/// Write the Rys 1D polynomial preamble and root loop header up to `gx_0..gx_{l_max}`,
+/// `gy_0..gy_{l_max}`, `gz_0..gz_{l_max}` in scalar registers.
+fn write_rys_loop_head(out: &mut String, l_max: usize, dynamic_l: bool) {
     use crate::chem::rys::{
         RYS_DT_HI_F32, RYS_DT_LO_F32, RYS_GRID_LEN, RYS_GRID_STEPS, rys_channel_base,
     };
 
-    let n_roots = l / 2 + 1;
-    let ch_base = rys_channel_base(n_roots);
-    let mut out = String::with_capacity(1024 + hermite_len(l) * 48);
-    let _ = writeln!(
-        out,
-        "fn eval_pair_rys_l{l}(d: vec3<f32>, gamma: f32, w_base: u32) -> f32 {{"
-    );
     let _ = writeln!(out, "    let dist2 = dot(d, d);");
     let _ = writeln!(out, "    let dist = sqrt(dist2);");
     let _ = writeln!(out, "    let g_pos = max(gamma, 1e-37);");
@@ -310,14 +302,20 @@ pub(crate) fn gen_pair_eval_rys_wgsl_from(l: usize, weight_array: &str) -> Strin
     let _ = writeln!(out, "        s_arg = clamp(rem * 20.0, 0.0, 1.0) - 0.5;");
     let _ = writeln!(out, "        d_eff = (1.41421356 * sqrt_g) * d;");
     let _ = writeln!(out, "    }}");
+    if dynamic_l {
+        let _ = writeln!(out, "    let n_roots = (l >> 1u) + 1u;");
+        let _ = writeln!(out, "    let ch_base = (n_roots * (n_roots - 1u)) >> 1u;");
+    } else {
+        let n_roots = l_max / 2 + 1;
+        let ch_base = rys_channel_base(n_roots);
+        let _ = writeln!(out, "    let n_roots = {n_roots}u;");
+        let _ = writeln!(out, "    let ch_base = {ch_base}u;");
+    }
     let _ = writeln!(out, "    var total_sum = 0.0;");
+    let _ = writeln!(out, "    for (var ri = 0u; ri < n_roots; ri = ri + 1u) {{");
     let _ = writeln!(
         out,
-        "    for (var ri = 0u; ri < {n_roots}u; ri = ri + 1u) {{"
-    );
-    let _ = writeln!(
-        out,
-        "        let tab_idx = (({ch_base}u + ri) * {RYS_GRID_LEN}u + k_idx) * 2u;"
+        "        let tab_idx = ((ch_base + ri) * {RYS_GRID_LEN}u + k_idx) * 2u;"
     );
     let _ = writeln!(out, "        let cu = rys_tab[tab_idx];");
     let _ = writeln!(out, "        let cw = rys_tab[tab_idx + 1u];");
@@ -335,18 +333,15 @@ pub(crate) fn gen_pair_eval_rys_wgsl_from(l: usize, weight_array: &str) -> Strin
     let _ = writeln!(out, "        let gx_0 = 1.0;");
     let _ = writeln!(out, "        let gy_0 = 1.0;");
     let _ = writeln!(out, "        let gz_0 = 1.0;");
-    if l >= 1 {
+    if l_max >= 1 {
         let _ = writeln!(out, "        let gx_1 = b_vec.x;");
         let _ = writeln!(out, "        let gy_1 = b_vec.y;");
         let _ = writeln!(out, "        let gz_1 = b_vec.z;");
-        for k in 1..l {
+        for k in 1..l_max {
             let kp1 = k + 1;
             let km1 = k - 1;
             let kf = k as f64;
-            let _ = writeln!(
-                out,
-                "        let q_{k} = {kf:.1} * q;"
-            );
+            let _ = writeln!(out, "        let q_{k} = {kf:.1} * q;");
             let _ = writeln!(
                 out,
                 "        let gx_{kp1} = b_vec.x * gx_{k} + q_{k} * gx_{km1};"
@@ -361,35 +356,97 @@ pub(crate) fn gen_pair_eval_rys_wgsl_from(l: usize, weight_array: &str) -> Strin
             );
         }
     }
-    let _ = writeln!(out, "        var root_sum = 0.0;");
-    for t in 0..=l {
-        let u_max = l - t;
-        let _ = writeln!(out, "        var sy_{t} = 0.0;");
+}
+
+/// Write pure immutable `let` contractions for all terms with `t + u + v <= l_base` into `var root_sum`.
+fn write_rys_base_contraction(out: &mut String, l_base: usize, weight_array: &str) {
+    for t in 0..=l_base {
+        let u_max = l_base - t;
+        let _ = write!(out, "        let bt_{t} = ");
         for u in 0..=u_max {
+            if u > 0 {
+                let _ = write!(out, " + ");
+            }
             let v_max = u_max - u;
             let hi0 = hermite_idx(t, u, 0);
             if v_max == 0 {
-                let _ = writeln!(
-                    out,
-                    "        sy_{t} = sy_{t} + gy_{u} * {weight_array}[w_base + {hi0}u];"
-                );
+                if u == 0 {
+                    let _ = write!(out, "{weight_array}[w_base + {hi0}u]");
+                } else {
+                    let _ = write!(out, "gy_{u} * {weight_array}[w_base + {hi0}u]");
+                }
             } else {
-                let _ = writeln!(
-                    out,
-                    "        var sz_{t}_{u} = {weight_array}[w_base + {hi0}u];"
-                );
+                if u > 0 {
+                    let _ = write!(out, "gy_{u} * (");
+                } else {
+                    let _ = write!(out, "(");
+                }
+                let _ = write!(out, "{weight_array}[w_base + {hi0}u]");
                 for v in 1..=v_max {
                     let hi = hermite_idx(t, u, v);
-                    let _ = writeln!(
-                        out,
-                        "        sz_{t}_{u} = sz_{t}_{u} + {weight_array}[w_base + {hi}u] * gz_{v};"
-                    );
+                    let _ = write!(out, " + {weight_array}[w_base + {hi}u] * gz_{v}");
                 }
-                let _ = writeln!(out, "        sy_{t} = sy_{t} + gy_{u} * sz_{t}_{u};");
+                let _ = write!(out, ")");
             }
         }
-        let _ = writeln!(out, "        root_sum = root_sum + gx_{t} * sy_{t};");
+        let _ = writeln!(out, ";");
     }
+    let _ = write!(out, "        var root_sum = bt_0");
+    for t in 1..=l_base {
+        let _ = write!(out, " + gx_{t} * bt_{t}");
+    }
+    let _ = writeln!(out, ";");
+}
+
+/// Write a single homogeneous order shell (`t + u + v == ord`) inside `if (l >= {ord}u)` using
+/// immutable `let` bindings so higher `l` shares all lower-order Hermite indices (`0..hermite_len(ord-1)`).
+fn write_rys_order_shell(out: &mut String, ord: usize, weight_array: &str) {
+    let _ = writeln!(out, "        if (l >= {ord}u) {{");
+    for t in 0..=ord {
+        let rem = ord - t;
+        let _ = write!(out, "            let sh_{ord}_{t} = ");
+        for u in 0..=rem {
+            if u > 0 {
+                let _ = write!(out, " + ");
+            }
+            let v = rem - u;
+            let hi = hermite_idx(t, u, v);
+            match (u, v) {
+                (0, 0) => {
+                    let _ = write!(out, "{weight_array}[w_base + {hi}u]");
+                }
+                (0, _) => {
+                    let _ = write!(out, "{weight_array}[w_base + {hi}u] * gz_{v}");
+                }
+                (_, 0) => {
+                    let _ = write!(out, "gy_{u} * {weight_array}[w_base + {hi}u]");
+                }
+                _ => {
+                    let _ = write!(out, "(gy_{u} * gz_{v}) * {weight_array}[w_base + {hi}u]");
+                }
+            }
+        }
+        let _ = writeln!(out, ";");
+    }
+    let _ = write!(out, "            root_sum = root_sum + sh_{ord}_0");
+    for t in 1..=ord {
+        let _ = write!(out, " + gx_{t} * sh_{ord}_{t}");
+    }
+    let _ = writeln!(out, ";");
+    let _ = writeln!(out, "        }}");
+}
+
+/// Emit constant-index Rys-quadrature WGSL function `fn eval_pair_rys_l{l}` (`l in 5..=12`)
+/// reading dense zero-padded scale-invariant weights from `weight_array[w_base + i]` and cubic
+/// Hermite root/weight coefficients from `@binding(12) rys_tab: array<vec4<f32>>`.
+pub(crate) fn gen_pair_eval_rys_wgsl_from(l: usize, weight_array: &str) -> String {
+    let mut out = String::with_capacity(1024 + hermite_len(l) * 32);
+    let _ = writeln!(
+        out,
+        "fn eval_pair_rys_l{l}(d: vec3<f32>, gamma: f32, w_base: u32) -> f32 {{"
+    );
+    write_rys_loop_head(&mut out, l, false);
+    write_rys_base_contraction(&mut out, l, weight_array);
     let _ = writeln!(out, "        total_sum = total_sum + w_root * root_sum;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return total_sum;");
@@ -402,14 +459,27 @@ pub(crate) fn gen_pair_eval_rys_wgsl(l: usize) -> String {
     gen_pair_eval_rys_wgsl_from(l, "wts")
 }
 
-/// Emit the complete Rys-quadrature WGSL tier block (`eval_pair_rys_l*` + `eval_pair_dense`)
-/// for `l in l_min..=l_max` reading tiled dense weights from `wg_w`.
+/// Emit the compact graded-order Rys-quadrature WGSL tier block (`eval_pair_rys_l{l_max}` +
+/// `eval_pair_dense`) for `l in l_min..=l_max` reading tiled dense weights from `wg_w`.
+/// Exploits `hermite_idx`'s total-order grading so `ord <= l_min` is emitted once and each higher
+/// order shell `ord in (l_min + 1)..=l_max` is gated on `l >= ord`, cutting Tier-3 HLSL AST size
+/// and DX12 FXC compile time by two orders of magnitude while keeping 100% scalar-register evaluation.
 pub(crate) fn gen_rys_tier_block_wgsl(l_min: usize, l_max: usize) -> String {
-    let mut out = String::new();
-    for l in l_min..=l_max {
-        out.push_str(&gen_pair_eval_rys_wgsl_from(l, "wg_w"));
-        out.push('\n');
+    let mut out = String::with_capacity(1024 + hermite_len(l_max) * 36);
+    let _ = writeln!(
+        out,
+        "fn eval_pair_rys_l{l_max}(d: vec3<f32>, gamma: f32, w_base: u32, l: u32) -> f32 {{"
+    );
+    write_rys_loop_head(&mut out, l_max, true);
+    write_rys_base_contraction(&mut out, l_min, "wg_w");
+    for ord in (l_min + 1)..=l_max {
+        write_rys_order_shell(&mut out, ord, "wg_w");
     }
+    let _ = writeln!(out, "        total_sum = total_sum + w_root * root_sum;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    return total_sum;");
+    let _ = writeln!(out, "}}");
+    out.push('\n');
     let _ = writeln!(
         out,
         "fn eval_pair_dense(p_gamma: vec4<f32>, info: vec4<u32>, c: vec3<f32>) -> f32 {{"
@@ -417,23 +487,8 @@ pub(crate) fn gen_rys_tier_block_wgsl(l_min: usize, l_max: usize) -> String {
     let _ = writeln!(out, "    let d = p_gamma.xyz - c;");
     let _ = writeln!(out, "    let gamma = p_gamma.w;");
     let _ = writeln!(out, "    let w_base = info.x;");
-    if l_min == l_max {
-        let _ = writeln!(out, "    return eval_pair_rys_l{l_min}(d, gamma, w_base);");
-    } else {
-        let _ = writeln!(out, "    let l = clamp(info.z, {l_min}u, {l_max}u);");
-        let _ = writeln!(out, "    switch (l) {{");
-        for l in l_min..l_max {
-            let _ = writeln!(
-                out,
-                "        case {l}u: {{ return eval_pair_rys_l{l}(d, gamma, w_base); }}"
-            );
-        }
-        let _ = writeln!(
-            out,
-            "        default: {{ return eval_pair_rys_l{l_max}(d, gamma, w_base); }}"
-        );
-        let _ = writeln!(out, "    }}");
-    }
+    let _ = writeln!(out, "    let l = clamp(info.z, {l_min}u, {l_max}u);");
+    let _ = writeln!(out, "    return eval_pair_rys_l{l_max}(d, gamma, w_base, l);");
     let _ = writeln!(out, "}}");
     out
 }

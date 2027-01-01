@@ -78,12 +78,13 @@ pub(crate) struct Kernel {
     pub(crate) uniform_kind: UniformKind,
 }
 
-pub(crate) type SharedKernelMap = Arc<Mutex<HashMap<KernelId, Arc<Kernel>>>>;
+pub(crate) type SharedKernelMap =
+    Arc<Mutex<HashMap<(KernelId, super::device::ShaderCaps), Arc<Kernel>>>>;
 
 /// Per-device cache of compiled compute kernels; caches only after error-free compilation.
 #[derive(Default)]
 pub(crate) struct KernelCache {
-    entries: Mutex<HashMap<KernelId, Arc<Kernel>>>,
+    entries: Mutex<HashMap<(KernelId, super::device::ShaderCaps), Arc<Kernel>>>,
     shared_pool: Option<SharedKernelMap>,
 }
 
@@ -632,16 +633,7 @@ fn persist_pipeline_cache(cache: &wgpu::PipelineCache, path: &std::path::Path) {
     }
 }
 
-#[cfg(test)]
-fn compile_kernel(device: &wgpu::Device, id: KernelId) -> Result<Kernel, (String, bool)> {
-    compile_kernel_with_cache(
-        device,
-        id,
-        super::device::ShaderCaps::default(),
-        None,
-        None,
-    )
-}
+
 
 fn compile_kernel_with_cache(
     device: &wgpu::Device,
@@ -1001,35 +993,6 @@ impl KernelCache {
         }
     }
 
-    /// Retrieve or compile and cache the requested compute kernel on `device`.
-    #[cfg(test)]
-    pub(crate) fn get(&self, device: &wgpu::Device, id: KernelId) -> Result<Arc<Kernel>, String> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| "Kernel cache mutex poisoned".to_string())?;
-        if let Some(k) = entries.get(&id) {
-            return Ok(Arc::clone(k));
-        }
-        if let Some(pool) = &self.shared_pool {
-            let mut shared = pool
-                .lock()
-                .map_err(|_| "Shared kernel pool mutex poisoned".to_string())?;
-            if let Some(k) = shared.get(&id) {
-                let cloned = Arc::clone(k);
-                entries.insert(id, Arc::clone(&cloned));
-                return Ok(cloned);
-            }
-            let compiled = Arc::new(compile_kernel(device, id).map_err(|(msg, _)| msg)?);
-            shared.insert(id, Arc::clone(&compiled));
-            entries.insert(id, Arc::clone(&compiled));
-            return Ok(compiled);
-        }
-        let compiled = Arc::new(compile_kernel(device, id).map_err(|(msg, _)| msg)?);
-        entries.insert(id, Arc::clone(&compiled));
-        Ok(compiled)
-    }
-
     /// Retrieve or compile and cache the requested compute kernel on `dev`, marking `dev` failed
     /// if a Validation or OutOfMemory error scope triggers during compilation.
     pub(crate) fn get_checked(
@@ -1037,20 +1000,21 @@ impl KernelCache {
         dev: &super::device::ComputeDevice,
         id: KernelId,
     ) -> Result<Arc<Kernel>, String> {
+        let key = (id, dev.caps);
         let mut entries = self
             .entries
             .lock()
             .map_err(|_| "Kernel cache mutex poisoned".to_string())?;
-        if let Some(k) = entries.get(&id) {
+        if let Some(k) = entries.get(&key) {
             return Ok(Arc::clone(k));
         }
         if let Some(pool) = &self.shared_pool {
             let mut shared = pool
                 .lock()
                 .map_err(|_| "Shared kernel pool mutex poisoned".to_string())?;
-            if let Some(k) = shared.get(&id) {
+            if let Some(k) = shared.get(&key) {
                 let cloned = Arc::clone(k);
-                entries.insert(id, Arc::clone(&cloned));
+                entries.insert(key, Arc::clone(&cloned));
                 return Ok(cloned);
             }
             return match compile_kernel_with_cache(
@@ -1062,8 +1026,8 @@ impl KernelCache {
             ) {
                 Ok(kernel) => {
                     let compiled = Arc::new(kernel);
-                    shared.insert(id, Arc::clone(&compiled));
-                    entries.insert(id, Arc::clone(&compiled));
+                    shared.insert(key, Arc::clone(&compiled));
+                    entries.insert(key, Arc::clone(&compiled));
                     Ok(compiled)
                 }
                 Err((msg, is_scope_err)) => {
@@ -1075,15 +1039,15 @@ impl KernelCache {
             };
         }
         match compile_kernel_with_cache(
-                &dev.device,
-                id,
-                dev.caps,
-                dev.pipeline_cache.as_deref(),
-                dev.pipeline_cache_path.as_deref(),
-            ) {
+            &dev.device,
+            id,
+            dev.caps,
+            dev.pipeline_cache.as_deref(),
+            dev.pipeline_cache_path.as_deref(),
+        ) {
             Ok(kernel) => {
                 let compiled = Arc::new(kernel);
-                entries.insert(id, Arc::clone(&compiled));
+                entries.insert(key, Arc::clone(&compiled));
                 Ok(compiled)
             }
             Err((msg, is_scope_err)) => {
@@ -1126,11 +1090,11 @@ mod tests {
         for (i, &id) in KernelId::ALL.iter().enumerate() {
             let k1 = dev
                 .kernels
-                .get(&dev.device, id)
+                .get_checked(&dev, id)
                 .unwrap_or_else(|e| panic!("compile {id:?} failed: {e}"));
             let k2 = dev
                 .kernels
-                .get(&dev.device, id)
+                .get_checked(&dev, id)
                 .unwrap_or_else(|e| panic!("cached {id:?} failed: {e}"));
             assert!(Arc::ptr_eq(&k1, &k2));
             assert_eq!(dev.kernels.len(), i + 1);
@@ -1397,6 +1361,45 @@ mod tests {
             grid_src.contains("return workgroupUniformLoad(&wg_count_uniform);")
                 && !grid_src.contains("return subgroupBroadcastFirst(sg_cnt);"),
             "subgroup grid shader must load near_cnt via workgroupUniformLoad for WGSL barrier uniformity"
+        );
+    }
+
+    #[test]
+    fn shared_kernel_pool_isolates_distinct_shader_caps() {
+        let allow_sw = std::env::var("CMDVIEW_ALLOW_SOFTWARE_GPU")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let Ok(base) = ComputeDevice::open_headless(allow_sw) else {
+            return;
+        };
+        if !base.caps.int64 && !base.caps.subgroup {
+            eprintln!("SKIP shared_kernel_pool_isolates_distinct_shader_caps: no optional shader caps");
+            return;
+        }
+        let pool: SharedKernelMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut dev_off = ComputeDevice::open_headless(allow_sw)
+            .expect("open off wrapper")
+            .with_caps_override(super::super::device::ShaderCaps::default());
+        Arc::get_mut(&mut dev_off).expect("unique off").kernels =
+            KernelCache::with_shared_pool(Arc::clone(&pool));
+
+        let mut dev_on = ComputeDevice::open_headless(allow_sw)
+            .expect("open on wrapper")
+            .with_caps_override(base.caps);
+        Arc::get_mut(&mut dev_on).expect("unique on").kernels =
+            KernelCache::with_shared_pool(Arc::clone(&pool));
+
+        let k_off = dev_off
+            .kernels
+            .get_checked(&dev_off, KernelId::EspMultipolePoints)
+            .expect("compile off");
+        let k_on = dev_on
+            .kernels
+            .get_checked(&dev_on, KernelId::EspMultipolePoints)
+            .expect("compile on");
+        assert!(
+            !Arc::ptr_eq(&k_off, &k_on),
+            "SharedKernelMap must key compiled pipelines by (KernelId, ShaderCaps) so distinct caps never alias"
         );
     }
 }

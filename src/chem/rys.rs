@@ -143,14 +143,15 @@ fn sym_tridiag_ql_first_row(n: usize, d: &mut [f64], e: &mut [f64], z0: &mut [f6
     }
 }
 
-/// Exact `f64` `n`-point Rys quadrature roots `u_i^2 in (0, 1)` (sorted ascending) and positive
-/// weights `w_i` for `∫_0^1 P(u^2) e^{-t u^2} du`.
-/// Note: allows slightly negative `t` (`t >= -0.01`) solely for smooth central-difference
-/// derivatives at `t = 0`.
-pub(crate) fn rys_roots_weights(n: usize, t: f64, roots_u2: &mut [f64], weights: &mut [f64]) {
-    assert!((1..=RYS_MAX_ROOTS).contains(&n));
-    assert!(roots_u2.len() >= n && weights.len() >= n);
-
+/// Compute `(gamma0, alpha[0..n_max], beta[0..n_max])` of the monic Rys orthogonal polynomials
+/// on `[0, 1]` with weight `e^{-t u^2}` via 200-node Gauss-Legendre discretized Stieltjes.
+/// Because the three-term recurrence coefficients `(alpha_k, beta_k)` are independent of target
+/// order `n <= n_max`, leading slices `alpha[..n], beta[..n]` give the exact Jacobi matrix for
+/// every `1 <= n <= n_max`.
+fn stieltjes_jacobi(
+    n_max: usize,
+    t: f64,
+) -> (f64, [f64; RYS_MAX_ROOTS], [f64; RYS_MAX_ROOTS]) {
     let gl = gl_200_unit();
     let u_cut = if t > 90.25 {
         (9.5 / t.sqrt()).min(1.0)
@@ -177,7 +178,7 @@ pub(crate) fn rys_roots_weights(n: usize, t: f64, roots_u2: &mut [f64], weights:
     let mut gamma_k = gamma0;
     let mut beta2_prev = 0.0f64;
 
-    for k in 0..n {
+    for k in 0..n_max {
         let mut num = 0.0f64;
         for q in 0..GL_NODES {
             let p = pi_curr[q];
@@ -186,7 +187,7 @@ pub(crate) fn rys_roots_weights(n: usize, t: f64, roots_u2: &mut [f64], weights:
         let ak = num / gamma_k;
         alpha[k] = ak;
 
-        if k + 1 < n {
+        if k + 1 < n_max {
             let mut gamma_next = 0.0f64;
             for q in 0..GL_NODES {
                 let p_next = (x_q[q] - ak) * pi_curr[q] - beta2_prev * pi_prev[q];
@@ -200,7 +201,23 @@ pub(crate) fn rys_roots_weights(n: usize, t: f64, roots_u2: &mut [f64], weights:
             gamma_k = gamma_next;
         }
     }
+    (gamma0, alpha, beta)
+}
 
+fn solve_rys_from_jacobi(
+    n: usize,
+    gamma0: f64,
+    alpha_src: &[f64; RYS_MAX_ROOTS],
+    beta_src: &[f64; RYS_MAX_ROOTS],
+    roots_u2: &mut [f64],
+    weights: &mut [f64],
+) {
+    let mut alpha = [0.0f64; RYS_MAX_ROOTS];
+    let mut beta = [0.0f64; RYS_MAX_ROOTS];
+    alpha[..n].copy_from_slice(&alpha_src[..n]);
+    if n > 1 {
+        beta[..(n - 1)].copy_from_slice(&beta_src[..(n - 1)]);
+    }
     let mut z0 = [0.0f64; RYS_MAX_ROOTS];
     z0[0] = 1.0;
     sym_tridiag_ql_first_row(n, &mut alpha[..n], &mut beta[..n], &mut z0[..n]);
@@ -214,6 +231,17 @@ pub(crate) fn rys_roots_weights(n: usize, t: f64, roots_u2: &mut [f64], weights:
         roots_u2[i] = pairs[i].0;
         weights[i] = pairs[i].1;
     }
+}
+
+/// Exact `f64` `n`-point Rys quadrature roots `u_i^2 in (0, 1)` (sorted ascending) and positive
+/// weights `w_i` for `∫_0^1 P(u^2) e^{-t u^2} du`.
+/// Note: allows slightly negative `t` (`t >= -0.01`) solely for smooth central-difference
+/// derivatives at `t = 0`.
+pub(crate) fn rys_roots_weights(n: usize, t: f64, roots_u2: &mut [f64], weights: &mut [f64]) {
+    assert!((1..=RYS_MAX_ROOTS).contains(&n));
+    assert!(roots_u2.len() >= n && weights.len() >= n);
+    let (gamma0, alpha, beta) = stieltjes_jacobi(n, t);
+    solve_rys_from_jacobi(n, gamma0, &alpha, &beta, roots_u2, weights);
 }
 
 pub(crate) struct RysTable {
@@ -323,17 +351,22 @@ pub(crate) fn rys_table() -> &'static RysTable {
         let mut um2 = [0.0f64; RYS_MAX_ROOTS];
         let mut wm2 = [0.0f64; RYS_MAX_ROOTS];
 
+        let inv_12h = 1.0 / (12.0 * H_FD);
         #[allow(clippy::needless_range_loop)]
-        for n in 1..=RYS_MAX_ROOTS {
-            let base = rys_channel_base(n);
-            for k in 0..RYS_GRID_LEN {
-                let tk = (k as f64) * RYS_DT;
-                rys_roots_weights(n, tk, &mut u0[..n], &mut w0[..n]);
-                rys_roots_weights(n, tk + H_FD, &mut up1[..n], &mut wp1[..n]);
-                rys_roots_weights(n, tk + 2.0 * H_FD, &mut up2[..n], &mut wp2[..n]);
-                rys_roots_weights(n, tk - H_FD, &mut um1[..n], &mut wm1[..n]);
-                rys_roots_weights(n, tk - 2.0 * H_FD, &mut um2[..n], &mut wm2[..n]);
-                let inv_12h = 1.0 / (12.0 * H_FD);
+        for k in 0..RYS_GRID_LEN {
+            let tk = (k as f64) * RYS_DT;
+            let j0 = stieltjes_jacobi(RYS_MAX_ROOTS, tk);
+            let jp1 = stieltjes_jacobi(RYS_MAX_ROOTS, tk + H_FD);
+            let jp2 = stieltjes_jacobi(RYS_MAX_ROOTS, tk + 2.0 * H_FD);
+            let jm1 = stieltjes_jacobi(RYS_MAX_ROOTS, tk - H_FD);
+            let jm2 = stieltjes_jacobi(RYS_MAX_ROOTS, tk - 2.0 * H_FD);
+            for n in 1..=RYS_MAX_ROOTS {
+                let base = rys_channel_base(n);
+                solve_rys_from_jacobi(n, j0.0, &j0.1, &j0.2, &mut u0[..n], &mut w0[..n]);
+                solve_rys_from_jacobi(n, jp1.0, &jp1.1, &jp1.2, &mut up1[..n], &mut wp1[..n]);
+                solve_rys_from_jacobi(n, jp2.0, &jp2.1, &jp2.2, &mut up2[..n], &mut wp2[..n]);
+                solve_rys_from_jacobi(n, jm1.0, &jm1.1, &jm1.2, &mut um1[..n], &mut wm1[..n]);
+                solve_rys_from_jacobi(n, jm2.0, &jm2.1, &jm2.2, &mut um2[..n], &mut wm2[..n]);
                 for i in 0..n {
                     let du = (-up2[i] + 8.0 * up1[i] - 8.0 * um1[i] + um2[i]) * inv_12h;
                     let dw = (-wp2[i] + 8.0 * wp1[i] - 8.0 * wm1[i] + wm2[i]) * inv_12h;
