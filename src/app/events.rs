@@ -130,15 +130,19 @@ impl App {
     }
 
     /// Đóng hộp thoại báo lỗi modal khi người dùng nhấn Enter/Esc/Space (trả về `true` nếu modal đang mở)
-    pub(super) fn dismiss_error_on_key(&mut self, key: &Key) -> bool {
+    pub(super) fn dismiss_error_on_key(&mut self, key: &Key, repeat: bool) -> bool {
         if self.dialogs.error_prompt.is_none() {
             return false;
         }
-        if matches!(
-            key.as_ref(),
-            Key::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Space)
-        ) {
+        if !repeat
+            && self.error_modal_ready_for_dismiss(false)
+            && matches!(
+                key.as_ref(),
+                Key::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Space)
+            )
+        {
             self.dialogs.error_prompt = None;
+            self.view.overlay_dirty = true;
             self.request_redraw_all();
         }
         true

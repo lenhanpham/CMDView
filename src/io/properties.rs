@@ -1450,4 +1450,61 @@ FINAL SINGLE POINT ENERGY      -76.100000
         let p_scan = from_file(Path::new("tests/gaussian_outputs/Tetrazine-scan.log")).unwrap();
         assert_eq!(p_scan.calc_type.as_deref(), Some("Potential Surface Scan"));
     }
+
+    #[test]
+    fn molden_properties_ecp_nval_pseudo_and_atoms_zeff_net_charge() {
+        // Molpro-style Molden with ECP on Au (`_LASTNELEC = 20.0` = 19 valence on Au + 1 on H):
+        // Net charge must be `19 + 1 - 20 = 0`, NOT `79 + 1 - 20 = +60`.
+        for ecp_molden in [
+            "\
+[Molden Format]
+[Molpro variables]
+_PROGRAM= RHF-SCF
+_LASTNELEC= 20.0000000000000
+_LASTSPIN= 0.0000000000000
+[Nval]
+Au 19
+[Atoms] Angs
+Au  1  79   0.000000   0.000000   0.000000
+H   2   1   0.000000   0.000000   1.520000
+",
+            "\
+[Molden Format]
+[Molpro variables]
+_PROGRAM= RHF-SCF
+_LASTNELEC= 20.0000000000000
+_LASTSPIN= 0.0000000000000
+[Atoms] Angs
+Au  1  79   0.000000   0.000000   0.000000
+H   2   1   0.000000   0.000000   1.520000
+[Pseudo]
+Au  1  19
+",
+            "\
+[Molden Format]
+[Molpro variables]
+_PROGRAM= RHF-SCF
+_LASTNELEC= 20.0000000000000
+_LASTSPIN= 0.0000000000000
+[Atoms] Angs
+Au  1  19   0.000000   0.000000   0.000000
+H   2   1   0.000000   0.000000   1.520000
+",
+        ] {
+            let tmp = std::env::temp_dir().join(format!(
+                "cmdview_molpro_ecp_{}.molden",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, ecp_molden).unwrap();
+            let props = from_file(&tmp).expect("parse Molpro ECP properties");
+            let _ = std::fs::remove_file(&tmp);
+            assert_eq!(props.formula.as_deref(), Some("AuH"));
+            assert_eq!(
+                props.charge,
+                Some(0),
+                "ECP valence electron count must be subtracted from effective nuclear charge sum (got {:?}) for:\n{ecp_molden}",
+                props.charge
+            );
+        }
+    }
 }

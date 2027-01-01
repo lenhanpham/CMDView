@@ -272,7 +272,7 @@ impl App {
                 },
                 shortcut: if has_atoms { "Ctrl+Shift+S" } else { "" },
                 desc: if has_atoms {
-                    "Save geometry to a new XYZ, MOL, MOL2, CIF, PDB, GRO, POSCAR, or Gaussian input file."
+                    "Save to a new XYZ, MOL, MOL2, CIF, PDB, GRO, POSCAR, Gaussian input, FCHK, or Molden file."
                 } else {
                     "Open a structure file first to save coordinates."
                 },

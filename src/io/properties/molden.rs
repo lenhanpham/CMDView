@@ -12,8 +12,9 @@ use crate::chem::{
 };
 use crate::io::text::parse_f64;
 use crate::io::volumetric::molden::{
-    header_has_unit_token, parse_molden_atom_token, parse_molden_fallback_atoms_with_indices,
-    parse_molden_str,
+    apply_molden_ecp_overrides, header_has_unit_token, parse_molden_fallback_atoms_with_indices,
+    parse_molden_nval_line, parse_molden_pseudo_line, parse_molden_str,
+    resolve_molden_atom_identity,
 };
 use std::io::BufRead;
 
@@ -47,6 +48,8 @@ pub(super) fn parse_molden_properties_with_wf<R: BufRead>(
         Title,
         MolproVars,
         Atoms,
+        Nval,
+        Pseudo,
         Charge,
         Geoconv(GeoconvSub),
         Freq,
@@ -82,7 +85,10 @@ pub(super) fn parse_molden_properties_with_wf<R: BufRead>(
     let mut dmz_raw: Option<&str> = None;
     let mut dmz_scf_raw: Option<&str> = None;
 
-    let mut atoms_nuclear_z_sum = 0i32;
+    let mut atoms_elem_z: Vec<i32> = Vec::new();
+    let mut atoms_eff_charges: Vec<f64> = Vec::new();
+    let mut nval_entries: Vec<(i32, f64)> = Vec::new();
+    let mut pseudo_entries: Vec<(usize, f64)> = Vec::new();
     let mut charge_scheme_name = String::from("Mulliken");
     let mut raw_charges: Vec<f64> = Vec::new();
 
@@ -157,7 +163,15 @@ pub(super) fn parse_molden_properties_with_wf<R: BufRead>(
                 sec = Sec::None;
             } else if lower.starts_with("[atoms]") {
                 seen_molden = true;
+                atoms_elem_z.clear();
+                atoms_eff_charges.clear();
                 sec = Sec::Atoms;
+            } else if lower.starts_with("[nval]") {
+                seen_molden = true;
+                sec = Sec::Nval;
+            } else if lower.starts_with("[pseudo]") {
+                seen_molden = true;
+                sec = Sec::Pseudo;
             } else if lower.starts_with("[charge]") {
                 seen_molden = true;
                 has_openmolcas_markers = true;
@@ -258,15 +272,19 @@ pub(super) fn parse_molden_properties_with_wf<R: BufRead>(
             Sec::Atoms => {
                 let w: Vec<&str> = trimmed.split_whitespace().collect();
                 if w.len() >= 6 {
-                    if let Ok(z) = w[2].parse::<i32>() {
-                        if z > 0 {
-                            atoms_nuclear_z_sum += z;
-                        }
-                    } else if let Some(sym) = parse_molden_atom_token(w[0])
-                        && let Some(z) = atomic_number_of(&sym)
-                    {
-                        atoms_nuclear_z_sum += z as i32;
-                    }
+                    let (_, elem_z, eff_q) = resolve_molden_atom_identity(w[0], w[2]);
+                    atoms_elem_z.push(elem_z);
+                    atoms_eff_charges.push(eff_q);
+                }
+            }
+            Sec::Nval => {
+                if let Some(entry) = parse_molden_nval_line(trimmed) {
+                    nval_entries.push(entry);
+                }
+            }
+            Sec::Pseudo => {
+                if let Some(entry) = parse_molden_pseudo_line(trimmed) {
+                    pseudo_entries.push(entry);
                 }
             }
             Sec::Charge => {
@@ -494,13 +512,24 @@ pub(super) fn parse_molden_properties_with_wf<R: BufRead>(
         if m > 0.0 {
             props.mass_amu = Some(m);
         }
-        if atoms_nuclear_z_sum == 0 {
-            atoms_nuclear_z_sum = resolved_atoms
-                .iter()
-                .filter_map(|a| atomic_number_of(&a.s).map(|z| z as i32))
-                .sum();
-        }
     }
+
+    apply_molden_ecp_overrides(
+        &atoms_elem_z,
+        &nval_entries,
+        &pseudo_entries,
+        &mut atoms_eff_charges,
+    );
+    let effective_nuclear_charge_sum: f64 = if let Some(wf) = wf_ref {
+        wf.nuclear_charges.iter().sum()
+    } else if !atoms_eff_charges.is_empty() {
+        atoms_eff_charges.iter().sum()
+    } else {
+        resolved_atoms
+            .iter()
+            .filter_map(|a| atomic_number_of(&a.s).map(|z| z as f64))
+            .sum()
+    };
 
     let non_canon_prog = molpro_prog
         .as_deref()
@@ -519,8 +548,8 @@ pub(super) fn parse_molden_properties_with_wf<R: BufRead>(
     }
     if let Some(ne) = molpro_nelec {
         props.total_electrons = Some(ne);
-        if atoms_nuclear_z_sum > 0 && (ne - ne.round()).abs() < 0.05 {
-            props.charge = Some(atoms_nuclear_z_sum - ne.round() as i32);
+        if effective_nuclear_charge_sum > 0.0 && (ne - ne.round()).abs() < 0.05 {
+            props.charge = Some(effective_nuclear_charge_sum.round() as i32 - ne.round() as i32);
         }
     }
     if let Some(sp) = molpro_spin {

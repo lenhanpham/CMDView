@@ -14,26 +14,37 @@ use std::time::Instant;
 use winit::keyboard::{Key, NamedKey};
 
 impl App {
-    pub(crate) fn toggle_vibrations(&mut self) {
-        if self.vib.vibrations.is_none() {
-            let primary = self
-                .mol
-                .analysis_path
+    pub(crate) fn ensure_vibrations_loaded(&mut self) -> bool {
+        if self.vib.vibrations.is_some() {
+            return true;
+        }
+        let primary = self
+            .mol
+            .analysis_path
+            .as_deref()
+            .or(self.mol.source_path.as_deref());
+        let loaded = primary.and_then(Vibrations::from_file).or_else(|| {
+            self.props_win
+                .attached_wf_path
                 .as_deref()
-                .or(self.mol.source_path.as_deref());
-            let loaded = primary.and_then(Vibrations::from_file).or_else(|| {
-                self.props_win
-                    .attached_wf_path
-                    .as_deref()
-                    .filter(|ap| Some(*ap) != primary)
-                    .and_then(Vibrations::from_file)
-            });
-            let Some(vib) = loaded else {
-                self.message = "No vibrational frequency data found in this file".into();
-                return;
-            };
+                .filter(|ap| Some(*ap) != primary)
+                .and_then(Vibrations::from_file)
+        });
+        if let Some(vib) = loaded {
             self.vib.vibrations = Some(vib);
             self.vib_win.scroll = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn toggle_vibrations(&mut self) {
+        if self.vib.vibrations.is_none() {
+            if !self.ensure_vibrations_loaded() {
+                self.message = "No vibrational frequency data found in this file".into();
+                return;
+            }
             self.vib_win.want = true;
             return;
         }

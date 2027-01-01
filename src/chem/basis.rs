@@ -495,7 +495,7 @@ fn compute_shell_cutoff_r2(exps: &[f64], norm_coefs: &[f64], l: u8) -> f64 {
     max_r2.min(2500.0)
 }
 
-const CART_G_MOLDEN: [[u8; 3]; 15] = [
+pub(crate) const CART_G_MOLDEN: [[u8; 3]; 15] = [
     [4, 0, 0],
     [0, 4, 0],
     [0, 0, 4],

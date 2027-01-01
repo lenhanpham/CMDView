@@ -435,9 +435,18 @@ pub fn format_id(path: &Path) -> String {
     base_format_id(path)
 }
 
-/// Identify coordinate output format for Save As and trajectory-coordinate export destinations
-/// without applying import-only wavefunction aliases (preserving `*.molden.inp` as Gaussian `.inp`).
+/// Identify output format for Save As and trajectory-coordinate export destinations, routing
+/// compound `*.molden.input` and `*.molden.inp` filenames to `"molden"` while keeping plain
+/// `*.inp` as Gaussian `"inp"`.
 pub(crate) fn output_format_id(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".molden.input") || name.ends_with(".molden.inp") {
+        return "molden".to_string();
+    }
     base_format_id(path)
 }
 

@@ -12,11 +12,11 @@ use std::path::Path;
 pub(crate) fn load_fchk_structure(path: &Path) -> Option<Structure> {
     let bytes = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    let wf = parse_fchk_str(&text)?;
+    let (wf, cell) = parse_fchk_str_with_cell(&text)?;
     Some(Structure {
         atoms: wf.atoms,
         bonds: Vec::new(),
-        cell: None,
+        cell,
     })
 }
 
@@ -30,11 +30,11 @@ pub(crate) fn load_fchk_fields(path: &Path) -> Option<FieldSource> {
 pub(crate) fn load_fchk_snapshot(path: &Path) -> Result<(Structure, FieldSource), Option<String>> {
     let bytes = std::fs::read(path).map_err(|_| None)?;
     let text = String::from_utf8_lossy(&bytes);
-    let wf = parse_fchk_str(&text).ok_or(None)?;
+    let (wf, cell) = parse_fchk_str_with_cell(&text).ok_or(None)?;
     let structure = Structure {
         atoms: wf.atoms.clone(),
         bonds: Vec::new(),
-        cell: None,
+        cell,
     };
     Ok((structure, FieldSource::Wavefunction(wf)))
 }
@@ -46,6 +46,10 @@ enum FchkVal {
 }
 
 pub(crate) fn parse_fchk_str(text: &str) -> Option<Wavefunction> {
+    parse_fchk_str_with_cell(text).map(|(wf, _)| wf)
+}
+
+pub(crate) fn parse_fchk_str_with_cell(text: &str) -> Option<(Wavefunction, Option<[f64; 6]>)> {
     let mut lines = text.lines().peekable();
     // Skip 2 header lines (title + job/method/basis)
     let _title = lines.next()?;
@@ -291,19 +295,58 @@ pub(crate) fn parse_fchk_str(text: &str) -> Option<Wavefunction> {
         }
     }
 
-    Some(Wavefunction {
-        atoms,
-        coords_bohr,
-        nuclear_charges,
-        shells,
-        nbf,
-        n_alpha,
-        n_beta,
-        unrestricted,
-        occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
-        orbitals,
-        densities,
-    })
+    let has_spin_dm = densities.iter().any(|d| d.is_spin);
+    let has_tot_dm = densities.iter().any(|d| !d.is_spin);
+    let occ_kind = if n_alpha == 0 && n_beta == 0 && has_spin_dm && !has_tot_dm {
+        crate::chem::basis::OrbitalOccupationKind::SpinDensity
+    } else {
+        crate::chem::basis::OrbitalOccupationKind::TotalElectron
+    };
+
+    let cell = parse_fchk_cell(&map);
+
+    Some((
+        Wavefunction {
+            atoms,
+            coords_bohr,
+            nuclear_charges,
+            shells,
+            nbf,
+            n_alpha,
+            n_beta,
+            unrestricted,
+            occ_kind,
+            orbitals,
+            densities,
+        },
+        cell,
+    ))
+}
+
+fn parse_fchk_cell(map: &HashMap<String, FchkVal>) -> Option<[f64; 6]> {
+    let n_tv = get_int(map, "Number of translation vectors");
+    if n_tv == Some(0) {
+        return None;
+    }
+    let tv = get_real_vec(map, "Translation vectors").or_else(|| {
+        map.iter().find_map(|(k, v)| {
+            if (k.eq_ignore_ascii_case("translation vectors")
+                || k.eq_ignore_ascii_case("cartesian translation vectors"))
+                && let FchkVal::RealVec(vec) = v
+            {
+                Some(vec.as_slice())
+            } else {
+                None
+            }
+        })
+    })?;
+    if n_tv.unwrap_or(3) != 3 || tv.len() < 9 {
+        return None;
+    }
+    let va = [tv[0] * BOHR_TO_ANG, tv[1] * BOHR_TO_ANG, tv[2] * BOHR_TO_ANG];
+    let vb = [tv[3] * BOHR_TO_ANG, tv[4] * BOHR_TO_ANG, tv[5] * BOHR_TO_ANG];
+    let vc = [tv[6] * BOHR_TO_ANG, tv[7] * BOHR_TO_ANG, tv[8] * BOHR_TO_ANG];
+    crate::io::cell::cell_from_vectors(va, vb, vc)
 }
 
 fn parse_fchk_header(line: &str) -> Option<(String, char, Option<usize>, &str)> {

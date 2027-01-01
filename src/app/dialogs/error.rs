@@ -5,29 +5,66 @@ use crate::render::Canvas;
 use crate::ui::{px, widgets::wrap_text};
 
 impl App {
-    pub(crate) fn show_traj_error(&mut self, kind: &str, msg: &str) {
+    pub(crate) fn note_native_dialog_closed(&mut self) {
+        self.dialogs.native_dialog_closed_at = Some(std::time::Instant::now());
+        self.input.pressed_button = None;
+        self.input.drag = None;
+    }
+
+    fn open_error_modal(&mut self, title: String, msg: &str) {
+        let now = std::time::Instant::now();
+        let shield_until = self
+            .dialogs
+            .native_dialog_closed_at
+            .take()
+            .filter(|t| now.saturating_duration_since(*t) <= std::time::Duration::from_secs(1))
+            .map(|_| now + std::time::Duration::from_millis(300));
         self.message = msg.to_string();
         self.view.show_info = false;
         self.close_export_prompt();
         self.dialogs.traj_prompt = None;
         self.dialogs.save_warn_prompt = None;
+        self.input.pressed_button = None;
+        self.input.drag = None;
+        self.view.overlay_dirty = true;
         self.dialogs.error_prompt = Some(crate::app::ErrorPrompt {
-            title: format!("Cannot Load {kind} Trajectory"),
+            title,
             lines: wrap_text(msg, 52),
+            presented: false,
+            shield_until,
         });
-        self.plot.win.set_title(&format!("CMDView — {kind} Trajectory | {msg}"));
+    }
+
+    pub(crate) fn error_modal_ready_for_dismiss(&self, allow_ok_click: bool) -> bool {
+        let Some(prompt) = &self.dialogs.error_prompt else {
+            return false;
+        };
+        if self.window.is_some() && !prompt.presented {
+            return false;
+        }
+        if !allow_ok_click
+            && prompt
+                .shield_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn show_traj_error(&mut self, kind: &str, msg: &str) {
+        self.open_error_modal(format!("Cannot Load {kind} Trajectory"), msg);
+        self.plot
+            .win
+            .set_title(&format!("CMDView — {kind} Trajectory | {msg}"));
     }
 
     pub(crate) fn show_open_error(&mut self, msg: &str) {
-        self.message = msg.to_string();
-        self.view.show_info = false;
-        self.close_export_prompt();
-        self.dialogs.traj_prompt = None;
-        self.dialogs.save_warn_prompt = None;
-        self.dialogs.error_prompt = Some(crate::app::ErrorPrompt {
-            title: "Cannot Open File".to_string(),
-            lines: wrap_text(msg, 52),
-        });
+        self.open_error_modal("Cannot Open File".to_string(), msg);
+    }
+
+    pub(crate) fn show_save_error(&mut self, msg: &str) {
+        self.open_error_modal("Cannot Save File".to_string(), msg);
     }
 
     pub(crate) fn error_box(

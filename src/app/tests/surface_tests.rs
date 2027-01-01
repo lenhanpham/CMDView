@@ -3169,9 +3169,20 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
         (reloaded_spliced.atoms[0].p[2] - 0.3673).abs() < 1e-6,
         "in-place Save must update shifted O z-coordinate in *.molden.inp, got:\n{spliced}"
     );
+    // Calling Save As (`save_coordinates_to_new_path`) on the active Gaussian `*.molden.inp` path
+    // must NOT clobber the Gaussian input file with `[Molden Format]`!
+    app_gau.save_coordinates_to_new_path(gau_molden_inp.clone(), true);
+    let after_save_as_same = std::fs::read_to_string(&gau_molden_inp).unwrap();
+    assert!(
+        after_save_as_same.contains("%chk=opt_job.chk")
+            && !after_save_as_same.starts_with("[Molden Format]"),
+        "Save As to active Gaussian *.molden.inp must preserve Gaussian input, got:\n{after_save_as_same}"
+    );
 
     // 3. Save As and trajectory-coordinate export (`export::save_structure`) to new `*.molden.inp`
     // destinations must write Gaussian input files cleanly.
+    // 3. Save As and trajectory-coordinate export (`export::save_structure`) to new `*.molden.inp`
+    // destinations write Molden files cleanly, while plain `*.inp` remains Gaussian input.
     let mut app_xyz = App::new();
     app_xyz.open(Path::new("tests/xyz/C2H4.xyz"));
     assert_eq!(app_xyz.mol.atoms.len(), 6);
@@ -3183,9 +3194,25 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
         "Save As to *.molden.inp must succeed (msg = {})",
         app_xyz.message
     );
-    assert_eq!(app_xyz.mol.save_policy, export::SaveTargetPolicy::InPlaceSingleSet);
+    assert_eq!(app_xyz.mol.save_policy, export::SaveTargetPolicy::DirectSaveAs);
+    let molden_txt = std::fs::read_to_string(&save_as_dest).unwrap();
+    assert!(
+        molden_txt.starts_with("[Molden Format]"),
+        "new *.molden.inp must save as Molden, got:\n{molden_txt}"
+    );
     let reloaded_save_as = formats::open(&save_as_dest).expect("reload Save As *.molden.inp");
     assert_eq!(reloaded_save_as.atoms.len(), 6);
+
+    let plain_inp_dest = tmp_dir.join("saved_as.inp");
+    app_xyz.save_coordinates_to_new_path(plain_inp_dest.clone(), true);
+    assert!(plain_inp_dest.exists());
+    assert_eq!(app_xyz.mol.save_policy, export::SaveTargetPolicy::InPlaceSingleSet);
+    assert!(
+        !std::fs::read_to_string(&plain_inp_dest)
+            .unwrap()
+            .starts_with("[Molden Format]")
+    );
+    assert_eq!(formats::open(&plain_inp_dest).unwrap().atoms.len(), 6);
 
     let traj_dest = tmp_dir.join("frame1.molden.inp");
     export::save_structure(
@@ -3195,9 +3222,180 @@ fn molden_inp_supports_both_molden_import_and_gaussian_open_save_contract() {
         app_xyz.mol.origin,
         app_xyz.mol.cell,
     )
-    .expect("trajectory coordinate export to *.molden.inp must succeed as Gaussian input");
+    .expect("trajectory coordinate export to *.molden.inp must succeed as Molden");
+    assert!(std::fs::read_to_string(&traj_dest).unwrap().starts_with("[Molden Format]"));
     let reloaded_traj = formats::open(&traj_dest).expect("reload trajectory-exported *.molden.inp");
     assert_eq!(reloaded_traj.atoms.len(), 6);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn save_as_fchk_and_molden_variants_preserve_wavefunctions_vibrations_and_policies() {
+    use crate::chem::{
+        esp::EspEvaluator,
+        orbital_eval::{GridQuality, auto_grid_spec, eval_orbital_on_grid},
+    };
+    use crate::io::export::SaveTargetPolicy;
+    use std::path::Path;
+
+    let tmp_dir = std::env::temp_dir().join(format!("cmdview_save_wf_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. High-l (s..i) ORCA 7 v6z .gbw -> all 7 .fchk/.fch & .molden/.molf/.mold/.molden.input/.molden.inp extensions
+    let gbw_v6z = Path::new("tests/Orca_gbw/raman-orca_rhf-v6z.gbw");
+    let mut app_v6z = App::new();
+    app_v6z.open(gbw_v6z);
+    let wf_ref = app_v6z.fields.wavefunction.clone().expect("v6z wavefunction");
+    let spec = auto_grid_spec(&wf_ref.coords_bohr, GridQuality::Coarse);
+    let homo_ref = eval_orbital_on_grid(&wf_ref, 4, spec, "homo_ref".into(), None).unwrap();
+    let dm_ref = wf_ref.total_density_lower_tri().unwrap();
+    let esp_ref = EspEvaluator::new(&wf_ref, &dm_ref);
+    let probe_pt = [
+        wf_ref.coords_bohr[0][0] + 1.7,
+        wf_ref.coords_bohr[0][1] - 0.9,
+        wf_ref.coords_bohr[0][2] + 1.3,
+    ];
+    let v_ref = esp_ref.eval_point(probe_pt);
+
+    // Refuses overwriting the active non-coordinate source file
+    let tmp_gbw = tmp_dir.join("active.gbw");
+    std::fs::copy(gbw_v6z, &tmp_gbw).unwrap();
+    let mut app_guard = App::new();
+    app_guard.open(&tmp_gbw);
+    app_guard.save_coordinates_to_new_path(tmp_gbw.clone(), true);
+    assert!(
+        app_guard.message.contains("Refused to overwrite"),
+        "msg={}",
+        app_guard.message
+    );
+
+    for fname in [
+        "v6z_out.fchk",
+        "v6z_out.fch",
+        "v6z_out.molden",
+        "v6z_out.molf",
+        "v6z_out.mold",
+        "v6z_out.molden.input",
+        "v6z_out.molden.inp",
+    ] {
+        let dest = tmp_dir.join(fname);
+        app_v6z.save_coordinates_to_new_path(dest.clone(), false);
+        assert!(dest.exists(), "{fname} must be written (msg={})", app_v6z.message);
+
+        let mut app_re = App::new();
+        app_re.open(&dest);
+        assert_eq!(app_re.mol.atoms.len(), 3, "{fname} atoms");
+        assert_eq!(app_re.mol.save_policy, SaveTargetPolicy::DirectSaveAs, "{fname} save_policy");
+        let wf_re = app_re
+            .fields
+            .wavefunction
+            .clone()
+            .unwrap_or_else(|| panic!("{fname} must reload with full Wavefunction"));
+        assert_eq!(wf_re.nbf, 322, "{fname} nbf");
+        let homo_re = eval_orbital_on_grid(&wf_re, 4, spec, "homo_re".into(), None).unwrap();
+        let diff = homo_ref
+            .data
+            .iter()
+            .zip(&homo_re.data)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(diff < 1e-5, "{fname} HOMO grid diff = {diff}");
+        let dm_re = wf_re.total_density_lower_tri().unwrap();
+        let esp_re = EspEvaluator::new(&wf_re, &dm_re);
+        let v_re = esp_re.eval_point(probe_pt);
+        assert!((v_ref - v_re).abs() < 1e-5, "{fname} ESP {v_re} vs {v_ref}");
+    }
+
+    // 2. Legacy ORCA 4.2.1 UHF with Ir ECP (q = 17) -> .fchk & .molden.input preserve unrestricted MOs & ECP ESP
+    let mut app_ecp = App::new();
+    app_ecp.open(Path::new("tests/Orca_gbw/orca-421-uhf.gbw"));
+    for fname in ["ecp_421.fchk", "ecp_421.molden.input"] {
+        let dest = tmp_dir.join(fname);
+        app_ecp.save_coordinates_to_new_path(dest.clone(), false);
+        assert!(dest.exists(), "{fname} (msg={})", app_ecp.message);
+        let mut app_re = App::new();
+        app_re.open(&dest);
+        let wf_re = app_re.fields.wavefunction.clone().expect("reloaded ECP UHF wf");
+        assert!(wf_re.unrestricted && wf_re.has_spin_density(), "{fname}");
+        assert_eq!(wf_re.nuclear_charges, vec![29.0, 6.0, 1.0, 1.0, 17.0], "{fname}");
+        let dm_re = wf_re.total_density_lower_tri().unwrap();
+        let esp_re = EspEvaluator::new(&wf_re, &dm_re);
+        let v_far = esp_re.eval_point([10.0, 2.0, 40.0]);
+        assert!(v_far.abs() < 0.02, "{fname} neutral-ECP far ESP = {v_far}");
+    }
+
+    // 3. No wavefunction loaded (raman-orca.out with lazy vibrations): .fchk refuses, .molden
+    // lazily discovers and saves geometry + vibrations without requiring Vibrations window open.
+    let mut app_out = App::new();
+    app_out.open(Path::new("tests/Orca_outputs/raman-orca.out"));
+    assert!(app_out.fields.wavefunction.is_none());
+    assert!(
+        app_out.vib.vibrations.is_none(),
+        "vibrations load lazily on demand before Molden export"
+    );
+
+    let refused_fchk = tmp_dir.join("no_wf.fchk");
+    app_out.save_coordinates_to_new_path(refused_fchk.clone(), true);
+    assert!(!refused_fchk.exists(), ".fchk without wavefunction must not create a file");
+    assert!(
+        app_out.message.contains("no wavefunction loaded"),
+        "msg={}",
+        app_out.message
+    );
+
+    let vib_molden = tmp_dir.join("geom_vibs.molden");
+    app_out.save_coordinates_to_new_path(vib_molden.clone(), true);
+    assert!(vib_molden.exists(), "msg={}", app_out.message);
+    assert!(
+        app_out.message.contains("geometry & vibrations")
+            && app_out.message.contains("no wavefunction loaded"),
+        "Molden without wavefunction must export lazy vibrations and note status: {}",
+        app_out.message
+    );
+    assert_eq!(app_out.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+
+    let mut app_vib_re = App::new();
+    app_vib_re.open(&vib_molden);
+    assert_eq!(app_vib_re.mol.atoms.len(), app_out.mol.atoms.len());
+    assert!(app_vib_re.fields.wavefunction.is_none());
+    assert!(app_vib_re.ensure_vibrations_loaded());
+    assert_eq!(
+        app_vib_re.vib.vibrations.as_ref().map(|v| v.modes.len()),
+        app_out.vib.vibrations.as_ref().map(|v| v.modes.len())
+    );
+
+    // 4. Periodic crystal cell round-trips through App Save As to .molden.input (geometry) and .fchk/.molden (wavefunction)
+    let mut app_cif = App::new();
+    app_cif.open(Path::new("tests/CP2K/Uracil.cif"));
+    let orig_cif_cell = app_cif.mol.cell.expect("Uracil.cif periodic cell");
+    let cif_molden = tmp_dir.join("uracil_cell.molden.input");
+    app_cif.save_coordinates_to_new_path(cif_molden.clone(), false);
+    assert!(cif_molden.exists());
+    let mut app_cif_re = App::new();
+    app_cif_re.open(&cif_molden);
+    let re_cif_cell = app_cif_re.mol.cell.expect("reloaded Molden periodic cell");
+    for i in 0..6 {
+        assert!((re_cif_cell[i] - orig_cif_cell[i]).abs() < 1e-5);
+    }
+
+    let mut app_pbc_wf = App::new();
+    app_pbc_wf.open(Path::new("tests/Orca_gbw/raman-orca_rhf.gbw"));
+    let pbc_box = [10.25, 11.50, 12.75, 85.0, 95.0, 105.0];
+    app_pbc_wf.mol.cell = Some(pbc_box);
+    for fname in ["pbc_wf.fchk", "pbc_wf.molden"] {
+        let dest = tmp_dir.join(fname);
+        app_pbc_wf.save_coordinates_to_new_path(dest.clone(), false);
+        assert!(dest.exists(), "{fname}");
+        let mut app_re = App::new();
+        app_re.open(&dest);
+        let re_cell = app_re.mol.cell.unwrap_or_else(|| panic!("{fname} must preserve cell"));
+        assert!(app_re.fields.wavefunction.is_some(), "{fname} must preserve wavefunction");
+        for i in 0..6 {
+            assert!((re_cell[i] - pbc_box[i]).abs() < 1e-5, "{fname} cell[{i}]");
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -5788,4 +5986,158 @@ fn cancel_and_cache_hit_drain_background_job() {
     for h in app.fields.retiring.drain(..) {
         let _ = h.join();
     }
+}
+
+#[test]
+fn save_as_fchk_without_wavefunction_and_refused_saves_open_error_modal() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cmdview_save_err_modal_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Opening an .xyz or .cif file and choosing Save As -> .fchk pops up the visible
+    //    `Cannot Save File` modal dialog (even when an atom is currently picked).
+    for (src_rel, out_name) in [
+        ("tests/xyz/water.xyz", "water_out.fchk"),
+        ("tests/CP2K/Uracil.cif", "uracil_out.fchk"),
+    ] {
+        let mut app = App::new();
+        app.view.last_size = (640, 480);
+        app.open(Path::new(src_rel));
+        app.input.pick = vec![0]; // picked atom would hide title-bar `self.message`, modal must still appear
+        let dest_fchk = tmp_dir.join(out_name);
+        app.dialogs.test_next_save_path = Some(dest_fchk.clone());
+        app.save_coordinates_as();
+
+        assert!(!dest_fchk.exists(), "{out_name} must not be created without a wavefunction");
+        let prompt = app
+            .dialogs
+            .error_prompt
+            .as_ref()
+            .expect("Cannot Save File error modal must open when .fchk export fails");
+        assert_eq!(prompt.title, "Cannot Save File");
+        assert!(
+            prompt.lines.join(" ").contains("no wavefunction loaded"),
+            "modal body must explain missing wavefunction: {:?}",
+            prompt.lines
+        );
+
+        let px = render(&mut app, 640, 480);
+        assert!(
+            px.contains(&0xdc2626),
+            "red modal border must render on screen for {src_rel}"
+        );
+
+        // Clicking dismisses the error modal and marks overlay dirty
+        app.view.overlay_dirty = false;
+        app.click();
+        assert!(app.dialogs.error_prompt.is_none());
+        assert!(app.view.overlay_dirty);
+    }
+
+    // 2. Overwrite refusals also open the modal, and a subsequent valid Save As clears it.
+    let tmp_src = tmp_dir.join("ethene_guard.fchk");
+    std::fs::copy("tests/cube_fchk/ethene.fchk", &tmp_src).unwrap();
+    let mut app_wf = App::new();
+    app_wf.view.last_size = (640, 480);
+    app_wf.open(&tmp_src);
+    app_wf.save_coordinates_to_new_path(tmp_src.clone(), true);
+    assert_eq!(
+        app_wf.dialogs.error_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Cannot Save File")
+    );
+
+    let ok_fchk = tmp_dir.join("ethene_ok.fchk");
+    app_wf.save_coordinates_to_new_path(ok_fchk.clone(), true);
+    assert!(ok_fchk.exists());
+    assert!(
+        app_wf.dialogs.error_prompt.is_none(),
+        "successful Save As must clear any previous error modal"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn error_modal_survives_post_dialog_bleed_and_reopens_every_fchk_or_chk_attempt() {
+    use winit::event::{ElementState, MouseButton};
+    use winit::keyboard::{Key, NamedKey};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cmdview_save_err_repeat_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut app = App::new();
+    app.view.last_size = (640, 480);
+    app.open(Path::new("tests/xyz/water.xyz"));
+
+    // Repeat 3 consecutive Save As attempts (.fchk, .chk, .fchk) to ensure the modal
+    // opens every single time and survives post-dialog orphan MouseUp / Enter bleed-through.
+    for (attempt, fname, expected_substr) in [
+        (1usize, "try1.fchk", "no wavefunction loaded"),
+        (2usize, "try2.chk", ".fchk"),
+        (3usize, "try3.fchk", "no wavefunction loaded"),
+    ] {
+        let dest = tmp_dir.join(fname);
+        app.dialogs.test_next_save_path = Some(dest.clone());
+        app.dialogs.test_simulate_native_dialog_close = true;
+        app.save_coordinates_as();
+
+        assert!(!dest.exists(), "attempt {attempt}: {fname} must not exist");
+        let prompt = app
+            .dialogs
+            .error_prompt
+            .as_ref()
+            .unwrap_or_else(|| panic!("attempt {attempt}: modal must open for {fname}"));
+        assert_eq!(prompt.title, "Cannot Save File");
+        assert!(
+            prompt.lines.join(" ").contains(expected_substr),
+            "attempt {attempt}: unexpected lines {:?}",
+            prompt.lines
+        );
+
+        let (bx, by, _bw, _bh, ok_r) = app.error_box(prompt);
+
+        // (a) Orphan MouseInput::Released (e.g. double-click release falling through from Win32
+        //     GetSaveFileNameW without a prior Pressed on CMDView) must NOT dismiss the modal.
+        app.input.mouse = ((ok_r.0 + 4) as f32, (ok_r.1 + 4) as f32);
+        app.on_main_mouse_button(ElementState::Released, MouseButton::Left);
+        assert!(
+            app.dialogs.error_prompt.is_some(),
+            "attempt {attempt}: orphan MouseUp without MouseDown must not dismiss modal"
+        );
+
+        // (b) Buffered/repeated Enter key press immediately after native dialog teardown must NOT dismiss.
+        let _ = app.on_main_key_press_for_error(&Key::Named(NamedKey::Enter), true);
+        let _ = app.on_main_key_press_for_error(&Key::Named(NamedKey::Enter), false);
+        assert!(
+            app.dialogs.error_prompt.is_some(),
+            "attempt {attempt}: post-dialog Enter bleed-through must not dismiss modal"
+        );
+
+        // (c) Clicking inside the modal text area (not on OK button) must NOT dismiss.
+        app.input.mouse = ((bx + 16) as f32, (by + 18) as f32);
+        app.on_main_mouse_button(ElementState::Pressed, MouseButton::Left);
+        app.on_main_mouse_button(ElementState::Released, MouseButton::Left);
+        assert!(
+            app.dialogs.error_prompt.is_some(),
+            "attempt {attempt}: clicking inside modal body text must not dismiss modal"
+        );
+
+        // (d) Deliberate full click (Pressed + Released) on the OK button DOES dismiss the modal.
+        app.input.mouse = ((ok_r.0 + ok_r.2 / 2) as f32, (ok_r.1 + ok_r.3 / 2) as f32);
+        app.on_main_mouse_button(ElementState::Pressed, MouseButton::Left);
+        app.on_main_mouse_button(ElementState::Released, MouseButton::Left);
+        assert!(
+            app.dialogs.error_prompt.is_none(),
+            "attempt {attempt}: clicking OK must dismiss modal cleanly"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -1,7 +1,7 @@
 //! Phân tích và chuyển đổi thông số ô mạng đơn vị `[a, b, c, alpha, beta, gamma]`.
 
-/// Chuyển thông số ô mạng `[a, b, c, alpha, beta, gamma]` (Å, độ) thành 3 vector cơ sở `[va, vb, vc]`
-pub fn cell_vectors(cell: [f64; 6]) -> Option<[[f32; 3]; 3]> {
+/// Chuyển thông số ô mạng `[a, b, c, alpha, beta, gamma]` (Å, độ) thành 3 vector cơ sở `[va, vb, vc]` (`f64`).
+pub fn cell_vectors_f64(cell: [f64; 6]) -> Option<[[f64; 3]; 3]> {
     let [a, b, c, al, be, ga] = cell;
     if !cell.iter().all(|v| v.is_finite()) || a <= 0.0 || b <= 0.0 || c <= 0.0 {
         return None;
@@ -23,10 +23,15 @@ pub fn cell_vectors(cell: [f64; 6]) -> Option<[[f32; 3]; 3]> {
     }
     let cz = cz2.sqrt();
     Some([
-        [a as f32, 0.0, 0.0],
-        [(b * cg) as f32, (b * sg) as f32, 0.0],
-        [(c * cb) as f32, cy as f32, cz as f32],
+        [a, 0.0, 0.0],
+        [b * cg, b * sg, 0.0],
+        [c * cb, cy, cz],
     ])
+}
+
+/// Chuyển thông số ô mạng `[a, b, c, alpha, beta, gamma]` (Å, độ) thành 3 vector cơ sở `[va, vb, vc]`
+pub fn cell_vectors(cell: [f64; 6]) -> Option<[[f32; 3]; 3]> {
+    cell_vectors_f64(cell).map(|vs| vs.map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]))
 }
 
 /// Returns `true` for the standard 1x1x1 Å, 90x90x90° placeholder cell written by cryo-EM/NMR PDB/mmCIF files.

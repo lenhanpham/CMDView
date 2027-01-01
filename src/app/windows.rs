@@ -817,6 +817,9 @@ impl App {
             let eff_div = if self.backend.is_gpu() { 1 } else { div };
             match self.draw_window_via_backend(&window, wi, hi, scale, eff_div, sample_index, sample_count) {
                 super::render_backend::DrawOutcome::Presented(elapsed_ms) => {
+                    if let Some(prompt) = self.dialogs.error_prompt.as_mut() {
+                        prompt.presented = true;
+                    }
                     if eff_div <= 1 && !is_refine_step {
                         self.view.full_res_frame_ms = elapsed_ms;
                     }

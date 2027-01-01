@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 
-fn world_pos(a: &Atom, origin: [f32; 3]) -> [f32; 3] {
+pub(crate) fn world_pos(a: &Atom, origin: [f32; 3]) -> [f32; 3] {
     [a.p[0] + origin[0], a.p[1] + origin[1], a.p[2] + origin[2]]
 }
 
@@ -353,6 +353,12 @@ pub fn save_structure(
     if matches!(id.as_str(), "com" | "gjf" | "inp" | "gau") {
         return save_gaussian_with_template(path, atoms, origin, cell, None).map(|_| ());
     }
+    if matches!(id.as_str(), "molden" | "molf" | "mold") {
+        return super::wavefunction::save_molden(path, atoms, origin, cell, None, None).map(|_| ());
+    }
+    if matches!(id.as_str(), "fchk" | "fch") {
+        return super::wavefunction::save_fchk(path, atoms, origin, cell, None);
+    }
     let content = match id.as_str() {
         "xyz" => format_xyz(atoms, origin),
         "mol" | "sdf" => format_mol(atoms, bonds, origin),
@@ -362,9 +368,15 @@ pub fn save_structure(
         "gro" => format_gro(atoms, origin, cell),
         "poscar" | "contcar" | "vasp" => format_poscar(atoms, origin, cell),
         _ if path.extension().is_none() => format_xyz(atoms, origin),
+        "chk" => {
+            return Err(
+                "Cannot export binary checkpoint (.chk): save as Formatted Checkpoint (.fchk or .fch) instead"
+                    .into(),
+            );
+        }
         other => {
             return Err(format!(
-                "Unsupported coordinate format '.{other}' (supported: .xyz, .mol, .sdf, .mol2, .cif, .mmcif, .pdb, .ent, .gro, .vasp, POSCAR, CONTCAR, .com, .gjf, .inp, .gau)"
+                "Unsupported coordinate format '.{other}' (supported: .xyz, .mol, .sdf, .mol2, .cif, .mmcif, .pdb, .ent, .gro, .vasp, POSCAR, CONTCAR, .com, .gjf, .inp, .gau, .fchk, .fch, .molden, .molf, .mold, .molden.input, .molden.inp)"
             ));
         }
     };
