@@ -6,21 +6,31 @@
 #[cfg(test)]
 use crate::chem::basis::Shell;
 use crate::chem::basis::{Wavefunction, prim_norm_axial};
-use crate::chem::esp_multipole::{
-    EspMultipoleHierarchy, build_multipole_hierarchy, eval_multipole_node_at, morton_sort_points,
+use crate::chem::esp_local::{
+    BrickSubPartition, LocalExpansion, LocalRawAccum, certified_brick_v_lower_bound,
+    cluster_is_m2l_eligible, l2p, node_is_m2l_eligible, point_brick_center_and_radius,
+    populate_tree_v_bounds,
 };
+use crate::chem::esp_multipole::{
+    EspMultipoleHierarchy, brick_pack_points, build_multipole_hierarchy, eval_multipole_moments_at,
+    eval_multipole_node_at,
+};
+use crate::chem::esp_tree::{EspClusterTree, build_cluster_tree, for_each_far_m2l_and_near};
 use crate::chem::grid::{FieldKind, ScalarGrid};
 use crate::chem::orbital_eval::{parallel_units, EvalControl, GridSpec, voxel_bohr};
-use crate::chem::screening::{ScreeningAccuracy, aabb_min_distance};
+use crate::chem::probes::ProbeKind;
+use crate::chem::screening::{ScreeningAccuracy, aabb_min_distance, screening_budget};
 use std::f64::consts::PI;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const POINT_UNIT: usize = 256;
 const ESP_BRICK_ITEMS: usize = 64;
 const PROBE_PAIR_CHUNK: usize = 2048;
 
-const MAX_L_SUM: usize = 12; // Supports up to i-i shell pairs (6 + 6)
+pub(crate) const MAX_L_SUM: usize = 12; // Supports up to i-i shell pairs (6 + 6)
 pub(crate) const MAX_HERMITE_LEN: usize = (MAX_L_SUM + 1) * (MAX_L_SUM + 2) * (MAX_L_SUM + 3) / 6; // 455
 pub(crate) const NUM_ESP_TIERS: usize = 4;
 type CartPairKey = (u8, u8, u8, u8, u8, u8);
@@ -84,6 +94,12 @@ pub(crate) struct HermitePair {
     pub(crate) atom_idx: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoysMode {
+    Series,
+    Table,
+}
+
 #[derive(Default)]
 struct RowOut {
     lo_pairs: Vec<HermitePair>,
@@ -113,6 +129,12 @@ pub(crate) struct EspEvaluator {
     /// Tier slice boundaries inside `pairs` (`n_lo == tier_offsets[3]`).
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) tier_offsets: [usize; NUM_ESP_TIERS + 1],
+    /// Lazily built far-field cluster tree for the most recently requested `ScreeningAccuracy`.
+    pub(crate) tree_cache: Mutex<Option<(ScreeningAccuracy, Arc<EspClusterTree>)>>,
+    #[cfg(test)]
+    pub(crate) test_near_pair_evals: AtomicU64,
+    #[cfg(test)]
+    pub(crate) test_far_node_evals: AtomicU64,
 }
 
 impl EspEvaluator {
@@ -158,6 +180,11 @@ impl EspEvaluator {
                 term_weight,
                 multipole,
                 tier_offsets,
+                tree_cache: Mutex::new(None),
+                #[cfg(test)]
+                test_near_pair_evals: AtomicU64::new(0),
+                #[cfg(test)]
+                test_far_node_evals: AtomicU64::new(0),
             });
         }
 
@@ -484,6 +511,11 @@ impl EspEvaluator {
             term_weight,
             multipole,
             tier_offsets,
+            tree_cache: Mutex::new(None),
+            #[cfg(test)]
+            test_near_pair_evals: AtomicU64::new(0),
+            #[cfg(test)]
+            test_far_node_evals: AtomicU64::new(0),
         })
     }
 
@@ -511,7 +543,14 @@ impl EspEvaluator {
         let mut f_buf = [0.0f64; MAX_L_SUM + 1];
         let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
         let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
-        self.eval_pair_with_bufs(&self.pairs[k], c, &mut f_buf, &mut r_buf, &mut tmp_buf)
+        self.eval_pair_with_bufs(
+            &self.pairs[k],
+            c,
+            &mut f_buf,
+            &mut r_buf,
+            &mut tmp_buf,
+            BoysMode::Series,
+        )
     }
 
     #[inline]
@@ -522,6 +561,7 @@ impl EspEvaluator {
         f_buf: &mut [f64; MAX_L_SUM + 1],
         r_buf: &mut [f64; MAX_HERMITE_LEN],
         tmp_buf: &mut [f64; MAX_HERMITE_LEN],
+        boys_mode: BoysMode,
     ) -> f64 {
         let dx = pair.p[0] - c[0];
         let dy = pair.p[1] - c[1];
@@ -532,9 +572,16 @@ impl EspEvaluator {
         let start = pair.term_start as usize;
         let end = start + pair.term_count as usize;
         if l == 0 {
-            self.term_weight[start] * boys_f0(t_arg)
+            let f0 = match boys_mode {
+                BoysMode::Series => boys_f0(t_arg),
+                BoysMode::Table => crate::chem::boys::boys_f0_table(t_arg),
+            };
+            self.term_weight[start] * f0
         } else {
-            boys_vec(l, t_arg, &mut f_buf[..=l]);
+            match boys_mode {
+                BoysMode::Series => boys_vec(l, t_arg, &mut f_buf[..=l]),
+                BoysMode::Table => crate::chem::boys::boys_vec_table(l, t_arg, &mut f_buf[..=l]),
+            }
             hermite_coulomb_r(l, pair.gamma, dx, dy, dz, &f_buf[..=l], r_buf, tmp_buf);
             let mut acc = 0.0;
             for (&hi, &w) in self.term_index[start..end]
@@ -557,7 +604,14 @@ impl EspEvaluator {
         let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
 
         for pair in &self.pairs {
-            v_elec += self.eval_pair_with_bufs(pair, c, &mut f_buf, &mut r_buf, &mut tmp_buf);
+            v_elec += self.eval_pair_with_bufs(
+                pair,
+                c,
+                &mut f_buf,
+                &mut r_buf,
+                &mut tmp_buf,
+                BoysMode::Series,
+            );
         }
 
         v_nuc - v_elec
@@ -609,8 +663,14 @@ impl EspEvaluator {
                     return;
                 }
                 for (pt, slot) in points_bohr.iter().zip(&mut local_elec) {
-                    *slot +=
-                        self.eval_pair_with_bufs(pair, *pt, &mut f_buf, &mut r_buf, &mut tmp_buf);
+                    *slot += self.eval_pair_with_bufs(
+                        pair,
+                        *pt,
+                        &mut f_buf,
+                        &mut r_buf,
+                        &mut tmp_buf,
+                        BoysMode::Series,
+                    );
                 }
             }
             *chunk_slots[chunk_idx]
@@ -644,6 +704,693 @@ impl EspEvaluator {
         self.eval_points_in_range(points_bohr, ctrl, (0, 1000))
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_test_work_counts(&self) {
+        self.test_near_pair_evals.store(0, Ordering::Relaxed);
+        self.test_far_node_evals.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_work_counts(&self) -> (u64, u64) {
+        (
+            self.test_near_pair_evals.load(Ordering::Relaxed),
+            self.test_far_node_evals.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Return (or build and cache) the far-field `EspClusterTree` for `acc`.
+    pub(crate) fn cluster_tree(&self, acc: ScreeningAccuracy) -> Arc<EspClusterTree> {
+        {
+            let guard = self.tree_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((c_acc, tree)) = guard.as_ref()
+                && *c_acc == acc
+            {
+                return Arc::clone(tree);
+            }
+        }
+        let mut tree = build_cluster_tree(
+            &self.multipole.nodes,
+            acc,
+            self.multipole.n_active_approx,
+        );
+        populate_tree_v_bounds(
+            &mut tree,
+            &self.multipole.nodes,
+            &self.pairs,
+            &self.term_index,
+            &self.term_weight,
+            acc,
+            self.multipole.n_active_approx,
+        );
+        let built = Arc::new(tree);
+        let mut guard = self.tree_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((acc, Arc::clone(&built)));
+        built
+    }
+
+    #[inline]
+    fn screening_total_budget(&self, acc: ScreeningAccuracy) -> f64 {
+        if acc == ScreeningAccuracy::Exact {
+            0.0
+        } else {
+            screening_budget(acc, ProbeKind::Esp)
+        }
+    }
+
+    fn count_brick_screened(
+        &self,
+        brick_pts: &[[f64; 3]],
+        brick_lo: [f64; 3],
+        brick_hi: [f64; 3],
+        r_fars: &[f32],
+        tree: &EspClusterTree,
+        total_budget: f64,
+    ) -> (u64, u64, u64) {
+        let mut near_pair_evals = 0u64;
+        let mut far_cluster_evals = 0u64;
+        let mut m2l_cluster_evals = 0u64;
+        let mut m2l_sub_cluster_evals = 0u64;
+        let mut m2l_leaf_evals = 0u64;
+        let mut far_leaf_evals = 0u64;
+        let m = brick_pts.len();
+        let m_u64 = m as u64;
+        let (brick_center, brick_radius) =
+            point_brick_center_and_radius(brick_pts, brick_lo, brick_hi);
+        let eff_budget = if total_budget > 0.0 {
+            total_budget
+                * (1.0
+                    + 5.0
+                        * certified_brick_v_lower_bound(
+                            tree,
+                            &self.multipole.nodes,
+                            brick_lo,
+                            brick_hi,
+                        ))
+        } else {
+            0.0
+        };
+        let subs = BrickSubPartition::build(brick_pts, eff_budget > 0.0);
+        let mut sub_has_m2l_cl = [false; 8];
+        let mut sub_has_m2l_lf = [false; 8];
+        let mut brick_has_m2l_cl = false;
+        let mut brick_has_m2l_lf = false;
+
+        for_each_far_m2l_and_near(
+            tree,
+            brick_lo,
+            brick_hi,
+            brick_center,
+            brick_radius,
+            eff_budget,
+            |_| {
+                m2l_cluster_evals += 1;
+                brick_has_m2l_cl = true;
+            },
+            |cl| {
+                if cl.max_ord.is_some() {
+                    if subs.n_subs > 1 && cl.max_ord.is_some_and(|o| o >= 3) {
+                        for si in 0..subs.n_subs {
+                            if cluster_is_m2l_eligible(
+                                cl,
+                                subs.centers[si],
+                                subs.radii[si],
+                                eff_budget,
+                            ) {
+                                m2l_sub_cluster_evals += 1;
+                                sub_has_m2l_cl[si] = true;
+                            } else {
+                                far_cluster_evals += subs.sub_indices(si).len() as u64;
+                            }
+                        }
+                    } else {
+                        far_cluster_evals += m_u64;
+                    }
+                }
+            },
+            |nid_u32| {
+                let node_id = nid_u32 as usize;
+                let node = &self.multipole.nodes[node_id];
+                let rf = r_fars[node_id] as f64;
+                let d_min = aabb_min_distance(node.center, brick_lo, brick_hi);
+                if rf.is_finite() && d_min >= rf {
+                    if node.max_ord.is_some() {
+                        if node_is_m2l_eligible(
+                            node,
+                            &tree.node_rot_norms[node_id],
+                            m,
+                            d_min,
+                            rf,
+                            tree.node_m2l_shares[node_id],
+                            brick_center,
+                            brick_radius,
+                            eff_budget,
+                        ) {
+                            m2l_leaf_evals += 1;
+                            brick_has_m2l_lf = true;
+                        } else if subs.n_subs > 1 && node.max_ord.is_some_and(|o| o >= 3) {
+                            for si in 0..subs.n_subs {
+                                let sb_len = subs.sub_indices(si).len();
+                                if node_is_m2l_eligible(
+                                    node,
+                                    &tree.node_rot_norms[node_id],
+                                    sb_len,
+                                    d_min,
+                                    rf,
+                                    tree.node_m2l_shares[node_id],
+                                    subs.centers[si],
+                                    subs.radii[si],
+                                    eff_budget,
+                                ) {
+                                    m2l_leaf_evals += 1;
+                                    sub_has_m2l_lf[si] = true;
+                                } else {
+                                    far_leaf_evals += sb_len as u64;
+                                }
+                            }
+                        } else {
+                            far_leaf_evals += m_u64;
+                        }
+                    }
+                } else {
+                    let node_pairs: u64 = node
+                        .tier_ranges
+                        .iter()
+                        .map(|&(s, e)| e.saturating_sub(s) as u64)
+                        .sum();
+                    if node.nuc_charge != 0.0 || node_pairs > 0 {
+                        near_pair_evals += m_u64 * node_pairs;
+                    }
+                }
+            },
+        );
+        let m2l_total = m2l_cluster_evals + m2l_sub_cluster_evals + m2l_leaf_evals;
+        let mut l2p_evals = if brick_has_m2l_cl || brick_has_m2l_lf {
+            m_u64
+        } else {
+            0
+        };
+        for si in 0..subs.n_subs {
+            if sub_has_m2l_cl[si] || sub_has_m2l_lf[si] {
+                l2p_evals += subs.sub_indices(si).len() as u64;
+            }
+        }
+        (
+            near_pair_evals,
+            far_cluster_evals + far_leaf_evals + m2l_total + l2p_evals,
+            m2l_total,
+        )
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    fn count_brick_screened_flat(
+        &self,
+        m: usize,
+        brick_lo: [f64; 3],
+        brick_hi: [f64; 3],
+        r_fars: &[f32],
+    ) -> (u64, u64) {
+        let mut near_pair_evals = 0u64;
+        let mut far_node_evals = 0u64;
+        let m_u64 = m as u64;
+        for (node_id, node) in self.multipole.nodes.iter().enumerate() {
+            let rf = r_fars[node_id] as f64;
+            let d_min = aabb_min_distance(node.center, brick_lo, brick_hi);
+            if rf.is_finite() && d_min >= rf {
+                if node.max_ord.is_some() {
+                    far_node_evals += m_u64;
+                }
+            } else {
+                let node_pairs: u64 = node
+                    .tier_ranges
+                    .iter()
+                    .map(|&(s, e)| e.saturating_sub(s) as u64)
+                    .sum();
+                if node.nuc_charge == 0.0 && node_pairs == 0 {
+                    continue;
+                }
+                near_pair_evals += m_u64 * node_pairs;
+            }
+        }
+        (near_pair_evals, far_node_evals)
+    }
+
+    /// Count `(near_pair_evals, far_evals)` across packed 64-point bricks without evaluating
+    /// integrals, sharing the exact brick partitioning and cluster tree of `eval_points_in_range`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn count_brick_work(
+        &self,
+        points_bohr: &[[f64; 3]],
+        acc: ScreeningAccuracy,
+    ) -> (u64, u64) {
+        if points_bohr.is_empty() {
+            return (0, 0);
+        }
+        let r_fars: Vec<f32> = self
+            .multipole
+            .nodes
+            .iter()
+            .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+            .collect();
+        let tree = self.cluster_tree(acc);
+        let total_budget = self.screening_total_budget(acc);
+        let (packed_pts, orig_indices) = brick_pack_points(points_bohr);
+        let mut total_near = 0u64;
+        let mut total_far = 0u64;
+        for (u, unit) in packed_pts.chunks(POINT_UNIT).enumerate() {
+            let unit_start = u * POINT_UNIT;
+            for_each_point_brick(unit, |off, pts, lo, hi| {
+                let orig_slice = &orig_indices[unit_start + off..unit_start + off + pts.len()];
+                let real_len = orig_slice.iter().take_while(|&&oi| oi != u32::MAX).count();
+                if real_len > 0 {
+                    let (n_p, f_n, _) = self.count_brick_screened(
+                        &pts[..real_len],
+                        lo,
+                        hi,
+                        &r_fars,
+                        &tree,
+                        total_budget,
+                    );
+                    total_near += n_p;
+                    total_far += f_n;
+                }
+                true
+            });
+        }
+        (total_near, total_far)
+    }
+
+    /// Count per-brick M2L cluster accumulations across packed 64-point bricks for `acc`.
+    #[cfg(test)]
+    pub(crate) fn count_brick_m2l_evals(
+        &self,
+        points_bohr: &[[f64; 3]],
+        acc: ScreeningAccuracy,
+    ) -> u64 {
+        if points_bohr.is_empty() {
+            return 0;
+        }
+        let r_fars: Vec<f32> = self
+            .multipole
+            .nodes
+            .iter()
+            .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+            .collect();
+        let tree = self.cluster_tree(acc);
+        let total_budget = self.screening_total_budget(acc);
+        let (packed_pts, orig_indices) = brick_pack_points(points_bohr);
+        let mut total_m2l = 0u64;
+        for (u, unit) in packed_pts.chunks(POINT_UNIT).enumerate() {
+            let unit_start = u * POINT_UNIT;
+            for_each_point_brick(unit, |off, pts, lo, hi| {
+                let orig_slice = &orig_indices[unit_start + off..unit_start + off + pts.len()];
+                let real_len = orig_slice.iter().take_while(|&&oi| oi != u32::MAX).count();
+                if real_len > 0 {
+                    let (_, _, m2l_n) = self.count_brick_screened(
+                        &pts[..real_len],
+                        lo,
+                        hi,
+                        &r_fars,
+                        &tree,
+                        total_budget,
+                    );
+                    total_m2l += m2l_n;
+                }
+                true
+            });
+        }
+        total_m2l
+    }
+
+    /// Evaluate only the far-field multipole/tree contribution across packed 64-point bricks,
+    /// toggling per-brick M2L local expansions via `enable_m2l` for Task 1 vs Task 2 benchmarking.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn eval_far_field_points_for_bench(
+        &self,
+        points_bohr: &[[f64; 3]],
+        acc: ScreeningAccuracy,
+        enable_m2l: bool,
+    ) -> Vec<f32> {
+        let n = points_bohr.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let r_fars: Vec<f32> = self
+            .multipole
+            .nodes
+            .iter()
+            .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+            .collect();
+        let tree = self.cluster_tree(acc);
+        let total_budget = if enable_m2l {
+            self.screening_total_budget(acc)
+        } else {
+            0.0
+        };
+        let (packed_pts, orig_indices) = brick_pack_points(points_bohr);
+        let m_packed = packed_pts.len();
+        let mut sorted_out = vec![0.0f32; m_packed];
+        let n_units = m_packed.div_ceil(POINT_UNIT);
+        let slots: Vec<Mutex<&mut [f32]>> =
+            sorted_out.chunks_mut(POINT_UNIT).map(Mutex::new).collect();
+
+        let _ = parallel_units(n_units, 0, None, |u| {
+            let unit_start = u * POINT_UNIT;
+            let mut out_chunk = slots[u].lock().unwrap_or_else(|e| e.into_inner());
+            let unit_len = out_chunk.len();
+            let unit_pts = &packed_pts[unit_start..unit_start + unit_len];
+            let mut acc_buf = [0.0f64; ESP_BRICK_ITEMS];
+            let mut far_cluster_acc = [0.0f64; ESP_BRICK_ITEMS];
+            for_each_point_brick(unit_pts, |off, pts, lo, hi| {
+                let orig_slice = &orig_indices[unit_start + off..unit_start + off + pts.len()];
+                let m = orig_slice.iter().take_while(|&&oi| oi != u32::MAX).count();
+                if m > 0 {
+                    let bpts = &pts[..m];
+                    acc_buf[..m].fill(0.0);
+                    far_cluster_acc[..m].fill(0.0);
+                    let (brick_center, brick_radius) = point_brick_center_and_radius(bpts, lo, hi);
+                    let eff_budget = if total_budget > 0.0 {
+                        total_budget * (1.0 + 5.0 * certified_brick_v_lower_bound(&tree, &self.multipole.nodes, lo, hi))
+                    } else {
+                        0.0
+                    };
+                    let subs = BrickSubPartition::build(bpts, eff_budget > 0.0);
+                    let mut brick_raw_cl = LocalRawAccum::new(brick_center);
+                    let mut brick_raw_lf = LocalRawAccum::new(brick_center);
+                    let mut sub_raws_cl = subs.make_raws();
+                    let mut sub_raws_lf = subs.make_raws();
+                    let has_comp = tree.cluster_comp_moments.len() == tree.clusters.len()
+                        && tree.node_comp_moments.len() == self.multipole.nodes.len();
+                    for_each_far_m2l_and_near(
+                        &tree,
+                        lo,
+                        hi,
+                        brick_center,
+                        brick_radius,
+                        eff_budget,
+                        |cl| {
+                            if has_comp {
+                                brick_raw_cl.accumulate_compressed(
+                                    cl.center,
+                                    cl.max_ord,
+                                    &tree.cluster_comp_moments[cl.cluster_idx as usize],
+                                );
+                            }
+                        },
+                        |cl| {
+                            if cl.max_ord.is_some() {
+                                if has_comp && subs.n_subs > 1 && cl.max_ord.is_some_and(|o| o >= 3) {
+                                    for si in 0..subs.n_subs {
+                                        if cluster_is_m2l_eligible(
+                                            cl,
+                                            subs.centers[si],
+                                            subs.radii[si],
+                                            eff_budget,
+                                        ) {
+                                            sub_raws_cl[si].accumulate_compressed(
+                                                cl.center,
+                                                cl.max_ord,
+                                                &tree.cluster_comp_moments[cl.cluster_idx as usize],
+                                            );
+                                        } else {
+                                            for &pi in subs.sub_indices(si) {
+                                                let idx = pi as usize;
+                                                far_cluster_acc[idx] += eval_multipole_moments_at(
+                                                    cl.center,
+                                                    cl.max_ord,
+                                                    &cl.moments,
+                                                    bpts[idx],
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (pt, slot) in bpts.iter().zip(&mut far_cluster_acc[..m]) {
+                                        *slot += eval_multipole_moments_at(
+                                            cl.center,
+                                            cl.max_ord,
+                                            &cl.moments,
+                                            *pt,
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                        |nid_u32| {
+                            let node_id = nid_u32 as usize;
+                            let node = &self.multipole.nodes[node_id];
+                            let rf = r_fars[node_id] as f64;
+                            let d_min = aabb_min_distance(node.center, lo, hi);
+                            if rf.is_finite() && d_min >= rf && node.max_ord.is_some() {
+                                if has_comp
+                                    && node_is_m2l_eligible(
+                                        node,
+                                        &tree.node_rot_norms[node_id],
+                                        m,
+                                        d_min,
+                                        rf,
+                                        tree.node_m2l_shares[node_id],
+                                        brick_center,
+                                        brick_radius,
+                                        eff_budget,
+                                    )
+                                {
+                                    brick_raw_lf.accumulate_compressed(
+                                        node.center,
+                                        node.max_ord,
+                                        &tree.node_comp_moments[node_id],
+                                    );
+                                } else if has_comp
+                                    && subs.n_subs > 1
+                                    && node.max_ord.is_some_and(|o| o >= 3)
+                                {
+                                    for si in 0..subs.n_subs {
+                                        let idxs = subs.sub_indices(si);
+                                        if node_is_m2l_eligible(
+                                            node,
+                                            &tree.node_rot_norms[node_id],
+                                            idxs.len(),
+                                            d_min,
+                                            rf,
+                                            tree.node_m2l_shares[node_id],
+                                            subs.centers[si],
+                                            subs.radii[si],
+                                            eff_budget,
+                                        ) {
+                                            sub_raws_lf[si].accumulate_compressed(
+                                                node.center,
+                                                node.max_ord,
+                                                &tree.node_comp_moments[node_id],
+                                            );
+                                        } else {
+                                            for &pi in idxs {
+                                                let idx = pi as usize;
+                                                acc_buf[idx] +=
+                                                    eval_multipole_node_at(node, bpts[idx]);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (pt, slot) in bpts.iter().zip(&mut acc_buf[..m]) {
+                                        *slot += eval_multipole_node_at(node, *pt);
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    brick_raw_cl.merge_from(&brick_raw_lf);
+                    if brick_raw_cl.has_any {
+                        let mut local_exp = LocalExpansion::new(brick_center);
+                        brick_raw_cl.finish_into(&mut local_exp);
+                        for (pt, slot) in bpts.iter().zip(&mut far_cluster_acc[..m]) {
+                            *slot += l2p(&local_exp, *pt);
+                        }
+                    }
+                    for si in 0..subs.n_subs {
+                        sub_raws_cl[si].merge_from(&sub_raws_lf[si]);
+                        if sub_raws_cl[si].has_any {
+                            let mut sb_exp = LocalExpansion::new(subs.centers[si]);
+                            sub_raws_cl[si].finish_into(&mut sb_exp);
+                            for &pi in subs.sub_indices(si) {
+                                let idx = pi as usize;
+                                far_cluster_acc[idx] += l2p(&sb_exp, bpts[idx]);
+                            }
+                        }
+                    }
+                    for (dst, (&a, &fc)) in out_chunk[off..off + m]
+                        .iter_mut()
+                        .zip(acc_buf[..m].iter().zip(&far_cluster_acc[..m]))
+                    {
+                        *dst = (a + fc) as f32;
+                    }
+                }
+                true
+            });
+        });
+        drop(slots);
+        let mut out = vec![0.0f32; n];
+        for (sorted_idx, &orig_idx) in orig_indices.iter().enumerate() {
+            if orig_idx != u32::MAX {
+                out[orig_idx as usize] = sorted_out[sorted_idx];
+            }
+        }
+        out
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn count_brick_work_flat_for_test(
+        &self,
+        points_bohr: &[[f64; 3]],
+        acc: ScreeningAccuracy,
+    ) -> (u64, u64) {
+        if points_bohr.is_empty() {
+            return (0, 0);
+        }
+        let r_fars: Vec<f32> = self
+            .multipole
+            .nodes
+            .iter()
+            .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+            .collect();
+        let (packed_pts, orig_indices) = brick_pack_points(points_bohr);
+        let mut total_near = 0u64;
+        let mut total_far = 0u64;
+        for (u, unit) in packed_pts.chunks(POINT_UNIT).enumerate() {
+            let unit_start = u * POINT_UNIT;
+            for_each_point_brick(unit, |off, pts, lo, hi| {
+                let orig_slice = &orig_indices[unit_start + off..unit_start + off + pts.len()];
+                let real_len = orig_slice.iter().take_while(|&&oi| oi != u32::MAX).count();
+                if real_len > 0 {
+                    let (n_p, f_n) = self.count_brick_screened_flat(real_len, lo, hi, &r_fars);
+                    total_near += n_p;
+                    total_far += f_n;
+                }
+                true
+            });
+        }
+        (total_near, total_far)
+    }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn eval_points_flat_for_test(
+        &self,
+        points_bohr: &[[f64; 3]],
+        acc: ScreeningAccuracy,
+    ) -> Vec<f32> {
+        let n = points_bohr.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let r_fars: Vec<f32> = self
+            .multipole
+            .nodes
+            .iter()
+            .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+            .collect();
+        let flat_tree = EspClusterTree {
+            clusters: Vec::new(),
+            leaf_nodes: Vec::new(),
+            direct_nodes: (0..self.multipole.nodes.len() as u32).collect(),
+            node_m2l_shares: vec![0.0; self.multipole.nodes.len()],
+            node_rot_norms: Vec::new(),
+            cluster_comp_moments: Vec::new(),
+            node_comp_moments: Vec::new(),
+            cluster_v_bounds: Vec::new(),
+            node_v_bounds: Vec::new(),
+        };
+        let (packed_pts, orig_indices) = brick_pack_points(points_bohr);
+        let mut sorted_out = vec![0.0f32; packed_pts.len()];
+        let mut acc_buf = [0.0f64; ESP_BRICK_ITEMS];
+        let mut f_buf = [0.0f64; MAX_L_SUM + 1];
+        let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
+        let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
+        for_each_point_brick(&packed_pts, |off, pts, lo, hi| {
+            let orig_slice = &orig_indices[off..off + pts.len()];
+            let real_len = orig_slice.iter().take_while(|&&oi| oi != u32::MAX).count();
+            if real_len > 0 {
+                self.eval_brick_screened(
+                    &pts[..real_len],
+                    lo,
+                    hi,
+                    &r_fars,
+                    &flat_tree,
+                    0.0,
+                    &mut acc_buf,
+                    &mut f_buf,
+                    &mut r_buf,
+                    &mut tmp_buf,
+                );
+                for (dst, &val) in sorted_out[off..off + real_len]
+                    .iter_mut()
+                    .zip(&acc_buf[..real_len])
+                {
+                    *dst = val as f32;
+                }
+            }
+            true
+        });
+        let mut out = vec![0.0f32; n];
+        for (si, &oi) in orig_indices.iter().enumerate() {
+            if oi != u32::MAX {
+                out[oi as usize] = sorted_out[si];
+            }
+        }
+        out
+    }
+
+    /// Count `(near_pair_evals, far_evals)` across `4x4x4` grid bricks without evaluating
+    /// integrals, sharing the exact brick partitioning and cluster tree of `eval_on_grid_in_range`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn count_grid_brick_work(
+        &self,
+        spec: GridSpec,
+        acc: ScreeningAccuracy,
+    ) -> (u64, u64) {
+        const BRICK_DIM: usize = 4;
+        let [nx, ny, nz] = spec.dims;
+        let Some(ny_nz) = ny.checked_mul(nz) else {
+            return (0, 0);
+        };
+        if nx.checked_mul(ny_nz).unwrap_or(0) == 0 {
+            return (0, 0);
+        }
+        let r_fars: Vec<f32> = self
+            .multipole
+            .nodes
+            .iter()
+            .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+            .collect();
+        let tree = self.cluster_tree(acc);
+        let total_budget = self.screening_total_budget(acc);
+        let mut total_near = 0u64;
+        let mut total_far = 0u64;
+        let n_xbricks = nx.div_ceil(BRICK_DIM);
+        for bx in 0..n_xbricks {
+            let i0 = bx * BRICK_DIM;
+            let i1 = (i0 + BRICK_DIM).min(nx);
+            for_each_grid_brick_in_xslab(
+                &spec,
+                i0,
+                i1,
+                ny_nz,
+                |_| false,
+                |m, brick_pts, _, lo, hi| {
+                    let (n_p, f_n, _) = self.count_brick_screened(
+                        &brick_pts[..m],
+                        lo,
+                        hi,
+                        &r_fars,
+                        &tree,
+                        total_budget,
+                    );
+                    total_near += n_p;
+                    total_far += f_n;
+                    true
+                },
+            );
+        }
+        (total_near, total_far)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_brick_screened(
         &self,
@@ -651,6 +1398,8 @@ impl EspEvaluator {
         brick_lo: [f64; 3],
         brick_hi: [f64; 3],
         r_fars: &[f32],
+        tree: &EspClusterTree,
+        total_budget: f64,
         acc_buf: &mut [f64; ESP_BRICK_ITEMS],
         f_buf: &mut [f64; MAX_L_SUM + 1],
         r_buf: &mut [f64; MAX_HERMITE_LEN],
@@ -658,36 +1407,262 @@ impl EspEvaluator {
     ) {
         let m = brick_pts.len();
         acc_buf[..m].fill(0.0);
-        for (node_id, node) in self.multipole.nodes.iter().enumerate() {
-            let rf = r_fars[node_id] as f64;
-            let d_min = aabb_min_distance(node.center, brick_lo, brick_hi);
-            if rf.is_finite() && d_min >= rf {
-                for (pt, slot) in brick_pts.iter().zip(&mut acc_buf[..m]) {
-                    *slot += eval_multipole_node_at(node, *pt);
+        let mut far_cluster_acc = [0.0f64; ESP_BRICK_ITEMS];
+        let (brick_center, brick_radius) =
+            point_brick_center_and_radius(brick_pts, brick_lo, brick_hi);
+        let eff_budget = if total_budget > 0.0 {
+            total_budget * (1.0 + 5.0 * certified_brick_v_lower_bound(tree, &self.multipole.nodes, brick_lo, brick_hi))
+        } else {
+            0.0
+        };
+        let subs = BrickSubPartition::build(brick_pts, eff_budget > 0.0);
+        let mut brick_raw_cl = LocalRawAccum::new(brick_center);
+        let mut brick_raw_lf = LocalRawAccum::new(brick_center);
+        let mut sub_raws_cl = subs.make_raws();
+        let mut sub_raws_lf = subs.make_raws();
+        let has_comp = tree.cluster_comp_moments.len() == tree.clusters.len()
+            && tree.node_comp_moments.len() == self.multipole.nodes.len();
+        #[cfg(test)]
+        let mut local_near = 0u64;
+        #[cfg(test)]
+        let mut local_far_clusters = 0u64;
+        #[cfg(test)]
+        let mut local_m2l_clusters = 0u64;
+        #[cfg(test)]
+        let mut local_m2l_sub_clusters = 0u64;
+        #[cfg(test)]
+        let mut local_m2l_leaves = 0u64;
+        #[cfg(test)]
+        let mut local_far_leaves = 0u64;
+        for_each_far_m2l_and_near(
+            tree,
+            brick_lo,
+            brick_hi,
+            brick_center,
+            brick_radius,
+            eff_budget,
+            |cl| {
+                if has_comp {
+                    brick_raw_cl.accumulate_compressed(
+                        cl.center,
+                        cl.max_ord,
+                        &tree.cluster_comp_moments[cl.cluster_idx as usize],
+                    );
+                    #[cfg(test)]
+                    {
+                        local_m2l_clusters += 1;
+                    }
                 }
-            } else {
-                let has_nuc = node.nuc_charge != 0.0;
-                let has_pairs = node.tier_ranges.iter().any(|&(s, e)| s < e);
-                if !has_nuc && !has_pairs {
-                    continue;
-                }
-                for (pt, slot) in brick_pts.iter().zip(&mut acc_buf[..m]) {
-                    if has_nuc {
-                        let dx = pt[0] - node.center[0];
-                        let dy = pt[1] - node.center[1];
-                        let dz = pt[2] - node.center[2];
-                        let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                        if r > 1e-6 {
-                            *slot += node.nuc_charge / r;
+            },
+            |cl| {
+                if cl.max_ord.is_some() {
+                    if has_comp && subs.n_subs > 1 && cl.max_ord.is_some_and(|o| o >= 3) {
+                        for si in 0..subs.n_subs {
+                            if cluster_is_m2l_eligible(
+                                cl,
+                                subs.centers[si],
+                                subs.radii[si],
+                                eff_budget,
+                            ) {
+                                sub_raws_cl[si].accumulate_compressed(
+                                    cl.center,
+                                    cl.max_ord,
+                                    &tree.cluster_comp_moments[cl.cluster_idx as usize],
+                                );
+                                #[cfg(test)]
+                                {
+                                    local_m2l_sub_clusters += 1;
+                                }
+                            } else {
+                                for &pi in subs.sub_indices(si) {
+                                    #[cfg(test)]
+                                    {
+                                        local_far_clusters += 1;
+                                    }
+                                    let idx = pi as usize;
+                                    far_cluster_acc[idx] += eval_multipole_moments_at(
+                                        cl.center,
+                                        cl.max_ord,
+                                        &cl.moments,
+                                        brick_pts[idx],
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        for (pt, slot) in brick_pts.iter().zip(&mut far_cluster_acc[..m]) {
+                            #[cfg(test)]
+                            {
+                                local_far_clusters += 1;
+                            }
+                            *slot += eval_multipole_moments_at(
+                                cl.center,
+                                cl.max_ord,
+                                &cl.moments,
+                                *pt,
+                            );
                         }
                     }
-                    for &(s, e) in &node.tier_ranges {
-                        for pair in &self.pairs[s as usize..e as usize] {
-                            *slot -= self.eval_pair_with_bufs(pair, *pt, f_buf, r_buf, tmp_buf);
+                }
+            },
+            |nid_u32| {
+                let node_id = nid_u32 as usize;
+                let node = &self.multipole.nodes[node_id];
+                let rf = r_fars[node_id] as f64;
+                let d_min = aabb_min_distance(node.center, brick_lo, brick_hi);
+                if rf.is_finite() && d_min >= rf {
+                    if node.max_ord.is_some() {
+                        if has_comp
+                            && node_is_m2l_eligible(
+                                node,
+                                &tree.node_rot_norms[node_id],
+                                m,
+                                d_min,
+                                rf,
+                                tree.node_m2l_shares[node_id],
+                                brick_center,
+                                brick_radius,
+                                eff_budget,
+                            )
+                        {
+                            brick_raw_lf.accumulate_compressed(
+                                node.center,
+                                node.max_ord,
+                                &tree.node_comp_moments[node_id],
+                            );
+                            #[cfg(test)]
+                            {
+                                local_m2l_leaves += 1;
+                            }
+                        } else if has_comp
+                            && subs.n_subs > 1
+                            && node.max_ord.is_some_and(|o| o >= 3)
+                        {
+                            for si in 0..subs.n_subs {
+                                let idxs = subs.sub_indices(si);
+                                if node_is_m2l_eligible(
+                                    node,
+                                    &tree.node_rot_norms[node_id],
+                                    idxs.len(),
+                                    d_min,
+                                    rf,
+                                    tree.node_m2l_shares[node_id],
+                                    subs.centers[si],
+                                    subs.radii[si],
+                                    eff_budget,
+                                ) {
+                                    sub_raws_lf[si].accumulate_compressed(
+                                        node.center,
+                                        node.max_ord,
+                                        &tree.node_comp_moments[node_id],
+                                    );
+                                    #[cfg(test)]
+                                    {
+                                        local_m2l_leaves += 1;
+                                    }
+                                } else {
+                                    for &pi in idxs {
+                                        #[cfg(test)]
+                                        {
+                                            local_far_leaves += 1;
+                                        }
+                                        let idx = pi as usize;
+                                        acc_buf[idx] +=
+                                            eval_multipole_node_at(node, brick_pts[idx]);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (pt, slot) in brick_pts.iter().zip(&mut acc_buf[..m]) {
+                                #[cfg(test)]
+                                {
+                                    local_far_leaves += 1;
+                                }
+                                *slot += eval_multipole_node_at(node, *pt);
+                            }
                         }
                     }
+                } else {
+                    let has_nuc = node.nuc_charge != 0.0;
+                    let has_pairs = node.tier_ranges.iter().any(|&(s, e)| s < e);
+                    if has_nuc || has_pairs {
+                        for (pt, slot) in brick_pts.iter().zip(&mut acc_buf[..m]) {
+                            if has_nuc {
+                                let dx = pt[0] - node.center[0];
+                                let dy = pt[1] - node.center[1];
+                                let dz = pt[2] - node.center[2];
+                                let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                                if r > 1e-6 {
+                                    *slot += node.nuc_charge / r;
+                                }
+                            }
+                            for &(s, e) in &node.tier_ranges {
+                                for pair in &self.pairs[s as usize..e as usize] {
+                                    #[cfg(test)]
+                                    {
+                                        local_near += 1;
+                                    }
+                                    *slot -= self.eval_pair_with_bufs(
+                                        pair,
+                                        *pt,
+                                        f_buf,
+                                        r_buf,
+                                        tmp_buf,
+                                        BoysMode::Table,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        brick_raw_cl.merge_from(&brick_raw_lf);
+        #[cfg(test)]
+        let mut l2p_evals = 0u64;
+        if brick_raw_cl.has_any {
+            let mut local_exp = LocalExpansion::new(brick_center);
+            brick_raw_cl.finish_into(&mut local_exp);
+            for (pt, slot) in brick_pts.iter().zip(&mut far_cluster_acc[..m]) {
+                *slot += l2p(&local_exp, *pt);
+            }
+            #[cfg(test)]
+            {
+                l2p_evals += m as u64;
+            }
+        }
+        for si in 0..subs.n_subs {
+            sub_raws_cl[si].merge_from(&sub_raws_lf[si]);
+            if sub_raws_cl[si].has_any {
+                let mut sb_exp = LocalExpansion::new(subs.centers[si]);
+                sub_raws_cl[si].finish_into(&mut sb_exp);
+                let idxs = subs.sub_indices(si);
+                for &pi in idxs {
+                    let idx = pi as usize;
+                    far_cluster_acc[idx] += l2p(&sb_exp, brick_pts[idx]);
+                }
+                #[cfg(test)]
+                {
+                    l2p_evals += idxs.len() as u64;
                 }
             }
+        }
+        for (dst, &fc) in acc_buf[..m].iter_mut().zip(&far_cluster_acc[..m]) {
+            *dst += fc;
+        }
+        #[cfg(test)]
+        {
+            self.test_near_pair_evals
+                .fetch_add(local_near, Ordering::Relaxed);
+            self.test_far_node_evals.fetch_add(
+                local_far_clusters
+                    + local_far_leaves
+                    + local_m2l_clusters
+                    + local_m2l_sub_clusters
+                    + local_m2l_leaves
+                    + l2p_evals,
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -739,9 +1714,12 @@ impl EspEvaluator {
                 .iter()
                 .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
                 .collect();
-            let (sorted_pts, orig_indices) = morton_sort_points(points_bohr);
-            let mut sorted_out = vec![0.0f32; n];
-            let n_units = n.div_ceil(POINT_UNIT);
+            let tree = self.cluster_tree(acc);
+            let sigma = self.screening_total_budget(acc);
+            let (packed_pts, orig_indices) = brick_pack_points(points_bohr);
+            let m_packed = packed_pts.len();
+            let mut sorted_out = vec![0.0f32; m_packed];
+            let n_units = m_packed.div_ceil(POINT_UNIT);
             let done_units = AtomicUsize::new(0);
             let slots: Vec<Mutex<&mut [f32]>> =
                 sorted_out.chunks_mut(POINT_UNIT).map(Mutex::new).collect();
@@ -754,52 +1732,51 @@ impl EspEvaluator {
                 let mut f_buf = [0.0f64; MAX_L_SUM + 1];
                 let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
                 let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
-                let mut off = 0usize;
-                while off < unit_len {
+                let unit_pts = &packed_pts[unit_start..unit_start + unit_len];
+                let mut cancelled = false;
+                for_each_point_brick(unit_pts, |off, pts, lo, hi| {
                     if ctrl.is_some_and(EvalControl::is_cancelled) {
-                        return;
+                        cancelled = true;
+                        return false;
                     }
-                    let b_len = (unit_len - off).min(ESP_BRICK_ITEMS);
-                    let pts = &sorted_pts[unit_start + off..unit_start + off + b_len];
-                    let mut lo = [f64::INFINITY; 3];
-                    let mut hi = [f64::NEG_INFINITY; 3];
-                    for p in pts {
-                        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                            for a in 0..3 {
-                                lo[a] = lo[a].min(p[a]);
-                                hi[a] = hi[a].max(p[a]);
-                            }
+                    let orig_slice = &orig_indices[unit_start + off..unit_start + off + pts.len()];
+                    let real_len = orig_slice.iter().take_while(|&&oi| oi != u32::MAX).count();
+                    if real_len > 0 {
+                        self.eval_brick_screened(
+                            &pts[..real_len],
+                            lo,
+                            hi,
+                            &r_fars,
+                            &tree,
+                            sigma,
+                            &mut acc_buf,
+                            &mut f_buf,
+                            &mut r_buf,
+                            &mut tmp_buf,
+                        );
+                        for (dst, &val) in out_chunk[off..off + real_len]
+                            .iter_mut()
+                            .zip(&acc_buf[..real_len])
+                        {
+                            *dst = val as f32;
                         }
                     }
-                    if !lo[0].is_finite() {
-                        lo = [0.0; 3];
-                        hi = [0.0; 3];
-                    }
-                    self.eval_brick_screened(
-                        pts,
-                        lo,
-                        hi,
-                        &r_fars,
-                        &mut acc_buf,
-                        &mut f_buf,
-                        &mut r_buf,
-                        &mut tmp_buf,
-                    );
-                    for (dst, &val) in out_chunk[off..off + b_len].iter_mut().zip(&acc_buf[..b_len])
-                    {
-                        *dst = val as f32;
-                    }
-                    off += b_len;
+                    true
+                });
+                if cancelled {
+                    return;
                 }
                 let finished = done_units.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some(c) = ctrl {
-                    update_progress_range(c, (finished * POINT_UNIT).min(n), n, range);
+                    update_progress_range(c, (finished * POINT_UNIT).min(m_packed), m_packed, range);
                 }
             });
             drop(slots);
             if ok {
                 for (sorted_idx, &orig_idx) in orig_indices.iter().enumerate() {
-                    out[orig_idx] = sorted_out[sorted_idx];
+                    if orig_idx != u32::MAX {
+                        out[orig_idx as usize] = sorted_out[sorted_idx];
+                    }
                 }
             }
             ok
@@ -915,6 +1892,8 @@ impl EspEvaluator {
                 .iter()
                 .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
                 .collect();
+            let tree = self.cluster_tree(acc);
+            let sigma = self.screening_total_budget(acc);
             let slab_stride = BRICK_DIM.checked_mul(ny_nz)?;
             let n_xbricks = nx.div_ceil(BRICK_DIM);
             let cancel_step = (ny.div_ceil(BRICK_DIM) / 4).max(1);
@@ -930,48 +1909,33 @@ impl EspEvaluator {
                 let (slice_mut, slot_min, slot_max) = &mut *guard;
                 let mut local_min = f32::INFINITY;
                 let mut local_max = f32::NEG_INFINITY;
-                let mut brick_pts = [[0.0f64; 3]; ESP_BRICK_ITEMS];
-                let mut brick_offs = [0usize; ESP_BRICK_ITEMS];
                 let mut acc_buf = [0.0f64; ESP_BRICK_ITEMS];
                 let mut f_buf = [0.0f64; MAX_L_SUM + 1];
                 let mut r_buf = [0.0f64; MAX_HERMITE_LEN];
                 let mut tmp_buf = [0.0f64; MAX_HERMITE_LEN];
 
-                let mut j0 = 0usize;
-                while j0 < ny {
-                    if (j0 / BRICK_DIM).is_multiple_of(cancel_step)
-                        && ctrl.is_some_and(EvalControl::is_cancelled)
-                    {
-                        return;
-                    }
-                    let j1 = (j0 + BRICK_DIM).min(ny);
-                    let mut k0 = 0usize;
-                    while k0 < nz {
-                        let k1 = (k0 + BRICK_DIM).min(nz);
-                        let mut lo = [f64::INFINITY; 3];
-                        let mut hi = [f64::NEG_INFINITY; 3];
-                        let mut m = 0usize;
-                        for i in i0..i1 {
-                            let i_base = (i - i0) * ny_nz;
-                            for j in j0..j1 {
-                                let j_base = i_base + j * nz;
-                                for k in k0..k1 {
-                                    let p = voxel_bohr(&spec, i, j, k);
-                                    for a in 0..3 {
-                                        lo[a] = lo[a].min(p[a]);
-                                        hi[a] = hi[a].max(p[a]);
-                                    }
-                                    brick_pts[m] = p;
-                                    brick_offs[m] = j_base + k;
-                                    m += 1;
-                                }
-                            }
+                let mut cancelled = false;
+                for_each_grid_brick_in_xslab(
+                    &spec,
+                    i0,
+                    i1,
+                    ny_nz,
+                    |j_brick| {
+                        let c = j_brick.is_multiple_of(cancel_step)
+                            && ctrl.is_some_and(EvalControl::is_cancelled);
+                        if c {
+                            cancelled = true;
                         }
+                        c
+                    },
+                    |m, brick_pts, brick_offs, lo, hi| {
                         self.eval_brick_screened(
                             &brick_pts[..m],
                             lo,
                             hi,
                             &r_fars,
+                            &tree,
+                            sigma,
                             &mut acc_buf,
                             &mut f_buf,
                             &mut r_buf,
@@ -985,9 +1949,11 @@ impl EspEvaluator {
                                 local_max = local_max.max(v);
                             }
                         }
-                        k0 += BRICK_DIM;
-                    }
-                    j0 += BRICK_DIM;
+                        true
+                    },
+                );
+                if cancelled {
+                    return;
                 }
                 *slot_min = local_min;
                 *slot_max = local_max;
@@ -1027,6 +1993,302 @@ impl EspEvaluator {
             global_max,
         ))
     }
+
+    /// Precomputed read-only screening tables shared across CPU worker threads in hybrid brick mode.
+    #[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+    pub(crate) fn brick_cpu_ctx(&self, ctrl: &EvalControl) -> EspCpuBrickCtx {
+        let exact = ctrl.exact;
+        let acc = ctrl.screening;
+        if exact {
+            EspCpuBrickCtx {
+                exact: true,
+                r_fars: Vec::new(),
+                tree: self.cluster_tree(ScreeningAccuracy::Exact),
+                sigma: 0.0,
+            }
+        } else {
+            let r_fars = self
+                .multipole
+                .nodes
+                .iter()
+                .map(|nd| nd.r_far(acc, self.multipole.n_active_approx, false))
+                .collect();
+            let tree = self.cluster_tree(acc);
+            let sigma = self.screening_total_budget(acc);
+            EspCpuBrickCtx {
+                exact: false,
+                r_fars,
+                tree,
+                sigma,
+            }
+        }
+    }
+
+    /// Evaluate a single <= 64-point spatial brick on the CPU using `Standard` brick screening.
+    #[allow(dead_code)]
+    pub(crate) fn eval_point_brick(&self, pts: &[[f64; 3]], out: &mut [f32]) {
+        let len = pts.len().min(out.len()).min(ESP_BRICK_ITEMS);
+        if len == 0 {
+            return;
+        }
+        let ctrl = EvalControl::default();
+        let ctx = self.brick_cpu_ctx(&ctrl);
+        let mut scratch = EspBrickScratch::new();
+        self.eval_packed_point_brick(&ctx, &pts[..len], len, &mut out[..len], &mut scratch);
+    }
+
+    /// Evaluate one 64-slot packed point brick (`real_len <= brick_pts.len() <= 64`) into `out[..real_len]`.
+    #[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+    pub(crate) fn eval_packed_point_brick(
+        &self,
+        ctx: &EspCpuBrickCtx,
+        brick_pts: &[[f64; 3]],
+        real_len: usize,
+        out: &mut [f32],
+        scratch: &mut EspBrickScratch,
+    ) {
+        let n_eval = real_len.min(brick_pts.len()).min(out.len()).min(ESP_BRICK_ITEMS);
+        if n_eval == 0 {
+            return;
+        }
+        if ctx.exact {
+            for (dst, &pt) in out[..n_eval].iter_mut().zip(&brick_pts[..n_eval]) {
+                *dst = self.eval_point_exact(pt) as f32;
+            }
+            return;
+        }
+        let (lo, hi) = point_brick_aabb(brick_pts);
+        self.eval_brick_screened(
+            &brick_pts[..n_eval],
+            lo,
+            hi,
+            &ctx.r_fars,
+            &ctx.tree,
+            ctx.sigma,
+            &mut scratch.acc_buf,
+            &mut scratch.f_buf,
+            &mut scratch.r_buf,
+            &mut scratch.tmp_buf,
+        );
+        for (dst, &val) in out[..n_eval].iter_mut().zip(&scratch.acc_buf[..n_eval]) {
+            *dst = val as f32;
+        }
+    }
+
+    /// Evaluate one 4-x-slab grid unit (`bx * 4 .. ((bx + 1) * 4).min(nx)`) into `out_slice`,
+    /// returning `Some((min, max))` or `None` if cancelled via `ctrl`.
+    #[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+    pub(crate) fn eval_grid_xbrick(
+        &self,
+        ctx: &EspCpuBrickCtx,
+        spec: &GridSpec,
+        bx: usize,
+        ctrl: Option<&EvalControl>,
+        out_slice: &mut [f32],
+        scratch: &mut EspBrickScratch,
+    ) -> Option<(f32, f32)> {
+        const BRICK_DIM: usize = 4;
+        let [nx, ny, nz] = spec.dims;
+        let ny_nz = ny.checked_mul(nz)?;
+        let i0 = bx.checked_mul(BRICK_DIM)?;
+        if i0 >= nx {
+            return Some((f32::INFINITY, f32::NEG_INFINITY));
+        }
+        let i1 = (i0 + BRICK_DIM).min(nx);
+        let mut local_min = f32::INFINITY;
+        let mut local_max = f32::NEG_INFINITY;
+
+        if ctx.exact {
+            let cancel_step = (ny / 16).max(1);
+            for i in i0..i1 {
+                let slab_off = (i - i0) * ny_nz;
+                for j in 0..ny {
+                    if j % cancel_step == 0 && ctrl.is_some_and(EvalControl::is_cancelled) {
+                        return None;
+                    }
+                    let base = slab_off + j * nz;
+                    for k in 0..nz {
+                        let v = self.eval_point_exact(voxel_bohr(spec, i, j, k)) as f32;
+                        out_slice[base + k] = v;
+                        if v.is_finite() {
+                            local_min = local_min.min(v);
+                            local_max = local_max.max(v);
+                        }
+                    }
+                }
+            }
+            return Some((local_min, local_max));
+        }
+
+        let cancel_step = (ny.div_ceil(BRICK_DIM) / 4).max(1);
+        let mut cancelled = false;
+        for_each_grid_brick_in_xslab(
+            spec,
+            i0,
+            i1,
+            ny_nz,
+            |j_brick| {
+                let c = j_brick.is_multiple_of(cancel_step)
+                    && ctrl.is_some_and(EvalControl::is_cancelled);
+                if c {
+                    cancelled = true;
+                }
+                c
+            },
+            |m, brick_pts, brick_offs, lo, hi| {
+                self.eval_brick_screened(
+                    &brick_pts[..m],
+                    lo,
+                    hi,
+                    &ctx.r_fars,
+                    &ctx.tree,
+                    ctx.sigma,
+                    &mut scratch.acc_buf,
+                    &mut scratch.f_buf,
+                    &mut scratch.r_buf,
+                    &mut scratch.tmp_buf,
+                );
+                for t in 0..m {
+                    let v = scratch.acc_buf[t] as f32;
+                    out_slice[brick_offs[t]] = v;
+                    if v.is_finite() {
+                        local_min = local_min.min(v);
+                        local_max = local_max.max(v);
+                    }
+                }
+                true
+            },
+        );
+        if cancelled {
+            None
+        } else {
+            Some((local_min, local_max))
+        }
+    }
+}
+
+#[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+pub(crate) struct EspCpuBrickCtx {
+    exact: bool,
+    r_fars: Vec<f32>,
+    tree: Arc<EspClusterTree>,
+    sigma: f64,
+}
+
+#[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+pub(crate) struct EspBrickScratch {
+    acc_buf: [f64; ESP_BRICK_ITEMS],
+    f_buf: [f64; MAX_L_SUM + 1],
+    r_buf: [f64; MAX_HERMITE_LEN],
+    tmp_buf: [f64; MAX_HERMITE_LEN],
+}
+
+impl EspBrickScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            acc_buf: [0.0; ESP_BRICK_ITEMS],
+            f_buf: [0.0; MAX_L_SUM + 1],
+            r_buf: [0.0; MAX_HERMITE_LEN],
+            tmp_buf: [0.0; MAX_HERMITE_LEN],
+        }
+    }
+}
+
+#[inline]
+fn point_brick_aabb(pts: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pts {
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+    }
+    if !lo[0].is_finite() {
+        lo = [0.0; 3];
+        hi = [0.0; 3];
+    }
+    (lo, hi)
+}
+
+fn for_each_point_brick<F: FnMut(usize, &[[f64; 3]], [f64; 3], [f64; 3]) -> bool>(
+    slice_pts: &[[f64; 3]],
+    mut visit: F,
+) {
+    let mut off = 0usize;
+    while off < slice_pts.len() {
+        let b_len = (slice_pts.len() - off).min(ESP_BRICK_ITEMS);
+        let pts = &slice_pts[off..off + b_len];
+        let (lo, hi) = point_brick_aabb(pts);
+        if !visit(off, pts, lo, hi) {
+            return;
+        }
+        off += b_len;
+    }
+}
+
+fn for_each_grid_brick_in_xslab<C, F>(
+    spec: &GridSpec,
+    i0: usize,
+    i1: usize,
+    ny_nz: usize,
+    mut should_cancel_row: C,
+    mut visit: F,
+) where
+    C: FnMut(usize) -> bool,
+    F: FnMut(
+        usize,
+        &[[f64; 3]; ESP_BRICK_ITEMS],
+        &[usize; ESP_BRICK_ITEMS],
+        [f64; 3],
+        [f64; 3],
+    ) -> bool,
+{
+    const BRICK_DIM: usize = 4;
+    let [_, ny, nz] = spec.dims;
+    let mut brick_pts = [[0.0f64; 3]; ESP_BRICK_ITEMS];
+    let mut brick_offs = [0usize; ESP_BRICK_ITEMS];
+    let mut j0 = 0usize;
+    while j0 < ny {
+        if should_cancel_row(j0 / BRICK_DIM) {
+            return;
+        }
+        let j1 = (j0 + BRICK_DIM).min(ny);
+        let mut k0 = 0usize;
+        while k0 < nz {
+            let k1 = (k0 + BRICK_DIM).min(nz);
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            let mut m = 0usize;
+            for i in i0..i1 {
+                let i_base = (i - i0) * ny_nz;
+                for j in j0..j1 {
+                    let j_base = i_base + j * nz;
+                    for k in k0..k1 {
+                        let p = voxel_bohr(spec, i, j, k);
+                        for a in 0..3 {
+                            lo[a] = lo[a].min(p[a]);
+                            hi[a] = hi[a].max(p[a]);
+                        }
+                        brick_pts[m] = p;
+                        brick_offs[m] = j_base + k;
+                        m += 1;
+                    }
+                }
+            }
+            if !lo[0].is_finite() {
+                lo = [0.0; 3];
+                hi = [0.0; 3];
+            }
+            if !visit(m, &brick_pts, &brick_offs, lo, hi) {
+                return;
+            }
+            k0 += BRICK_DIM;
+        }
+        j0 += BRICK_DIM;
+    }
 }
 
 #[inline]
@@ -1063,7 +2325,7 @@ pub(crate) fn eval_single_shell_esp(shell: &Shell, c: [f64; 3]) -> f64 {
 }
 
 #[inline]
-const fn hermite_len(l: usize) -> usize {
+pub(crate) const fn hermite_len(l: usize) -> usize {
     (l + 1) * (l + 2) * (l + 3) / 6
 }
 
@@ -1111,7 +2373,7 @@ fn hermite_e(la: usize, lb: usize, pa: f64, pb: f64, gamma: f64) -> [[[f64; 13];
 }
 
 /// Build Hermite Coulomb auxiliary integrals `R_{t,u,v}^0` into `out` for all `t+u+v <= l_max`.
-fn hermite_coulomb_r(
+pub(crate) fn hermite_coulomb_r(
     l_max: usize,
     gamma: f64,
     dx: f64,
@@ -2302,5 +3564,50 @@ mod tests {
         let cancelled = EvalControl::default();
         cancelled.cancel.store(true, Ordering::Relaxed);
         assert!(eval_big.eval_probes_exact(&pts, Some(&cancelled)).is_none());
+    }
+
+    #[test]
+    fn count_brick_work_matches_instrumented_eval() {
+        let wf = make_wf_six_center_spdf();
+        let dm = wf.total_density_lower_tri().unwrap();
+        let eval = EspEvaluator::new(&wf, &dm);
+
+        let pts: Vec<[f64; 3]> = (0..300)
+            .map(|i| {
+                let t = i as f64 * 0.23;
+                let r = 0.8 + (i as f64) * 0.08;
+                [r * t.cos(), r * t.sin(), -4.0 + (i as f64) * 0.05]
+            })
+            .collect();
+
+        let ctrl = EvalControl {
+            screening: ScreeningAccuracy::Standard,
+            ..EvalControl::default()
+        };
+
+        eval.reset_test_work_counts();
+        let vals = eval
+            .eval_points_in_range(&pts, Some(&ctrl), (0, 1000))
+            .expect("screened eval_points_in_range should complete");
+        assert_eq!(vals.len(), pts.len());
+        let (inst_near, inst_far) = eval.test_work_counts();
+        let (cnt_near, cnt_far) = eval.count_brick_work(&pts, ScreeningAccuracy::Standard);
+        assert!(cnt_near > 0, "expected non-zero near pair evals");
+        assert!(cnt_far > 0, "expected non-zero far node evals");
+        assert_eq!((cnt_near, cnt_far), (inst_near, inst_far));
+
+        let spec = GridSpec {
+            origin: [-8.0, -8.0, -8.0],
+            axes: [[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
+            dims: [7, 6, 5],
+        };
+        eval.reset_test_work_counts();
+        let _grid = eval
+            .eval_on_grid_in_range(spec, "esp".into(), Some(&ctrl), (0, 1000))
+            .expect("screened eval_on_grid_in_range should complete");
+        let (g_inst_near, g_inst_far) = eval.test_work_counts();
+        let (g_cnt_near, g_cnt_far) = eval.count_grid_brick_work(spec, ScreeningAccuracy::Standard);
+        assert!(g_cnt_near > 0 && g_cnt_far > 0);
+        assert_eq!((g_cnt_near, g_cnt_far), (g_inst_near, g_inst_far));
     }
 }

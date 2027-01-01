@@ -5,7 +5,7 @@
 //! partitions.
 
 use crate::chem::esp::{EspEvaluator, NUM_ESP_TIERS};
-use crate::chem::esp_multipole::morton_sort_points;
+use crate::chem::esp_multipole::brick_pack_points;
 use crate::chem::grid::{FieldKind, ScalarGrid};
 use crate::chem::orbital_eval::{voxel_bohr, EvalControl, GridSpec};
 use crate::chem::probes::{select_grid_probes, select_point_probes, within_tolerance, ProbeKind};
@@ -13,12 +13,13 @@ use crate::chem::screening::ScreeningAccuracy;
 use crate::gpu::block_on::block_on;
 use crate::gpu::bytes::as_bytes;
 use crate::gpu::compute::device::ComputeDevice;
-use crate::gpu::compute::esp_buffers::EspGpuPlan;
+use crate::gpu::compute::esp_buffers::{EspGpuPlan, EspGpuTreeBuffers, EspTierBatch};
 use crate::gpu::compute::kernels::{Kernel, KernelId};
 use crate::gpu::compute::stream::{
     copy_df32_le_add_f64_with_stats, finalize_f64_to_f32, fits_storage,
-    run_grid_chunks_add_df32_f64, run_point_chunks_add_df32_f64, ComputeTimings, EspUniform,
-    GridJob,
+    run_grid_chunks_add_df32_f64, run_grid_passes_chunked, run_point_chunks_add_df32_f64,
+    run_point_passes_chunked, ComputeTimings, EspPassSpec, EspUniform, GridJob,
+    ESP_FLAG_ACC_LOAD, ESP_FLAG_ACC_STORE,
 };
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -28,6 +29,141 @@ use std::time::Instant;
 pub(crate) const ESP_WGSL: &str = include_str!("shaders/esp.wgsl");
 
 const ESP_FLAG_FLAT_RANGE: u32 = 4;
+
+/// Throughput measurement returned by GPU ESP pre-flight probe validation to seed `ChunkPlanner`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PreflightReport {
+    pub(crate) ns_per_item: f64,
+}
+
+#[cfg(test)]
+pub(crate) static FORCE_PASS_MAJOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn use_chunk_major(plan: &EspGpuPlan) -> bool {
+    #[cfg(test)]
+    if FORCE_PASS_MAJOR.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    !plan.is_streamed()
+}
+
+fn make_mp_bindings<'a>(
+    plan: &'a EspGpuPlan,
+    nodes_buf: &'a wgpu::Buffer,
+    tree_bufs: &'a EspGpuTreeBuffers,
+) -> [wgpu::BindGroupEntry<'a>; 4] {
+    [
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: nodes_buf.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: plan.node_bufs.moments.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 10,
+            resource: tree_bufs.clusters.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 11,
+            resource: tree_bufs.cluster_moments.as_entire_binding(),
+        },
+    ]
+}
+
+#[inline]
+fn mp_counts_meta(plan: &EspGpuPlan, tree_bufs: &EspGpuTreeBuffers) -> [u32; 4] {
+    [
+        tree_bufs.n_clusters,
+        tree_bufs.sigma_bits,
+        if tree_bufs.n_clusters > 0 {
+            tree_bufs.m2l_v_offset.max(1)
+        } else {
+            0
+        },
+        plan.node_bufs.n_nodes,
+    ]
+}
+
+struct CachedPassBindings<'a> {
+    mp: [wgpu::BindGroupEntry<'a>; 4],
+    mp_meta: [u32; 4],
+    tiers: Vec<[wgpu::BindGroupEntry<'a>; 4]>,
+}
+
+impl<'a> CachedPassBindings<'a> {
+    fn new(
+        plan: &'a EspGpuPlan,
+        nodes_buf: &'a wgpu::Buffer,
+        tree_bufs: &'a EspGpuTreeBuffers,
+        batches: &'a [EspTierBatch],
+    ) -> Self {
+        let mp = make_mp_bindings(plan, nodes_buf, tree_bufs);
+        let mp_meta = mp_counts_meta(plan, tree_bufs);
+        let tiers = batches
+            .iter()
+            .map(|batch| {
+                [
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: nodes_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: plan.node_bufs.node_tier_ranges.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: batch.pairs.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: batch.terms.as_entire_binding(),
+                    },
+                ]
+            })
+            .collect();
+        Self { mp, mp_meta, tiers }
+    }
+
+    fn specs<'b>(
+        &'b self,
+        plan: &'b EspGpuPlan,
+        kernels: &'b EspKernels,
+    ) -> Result<Vec<EspPassSpec<'b>>, String>
+    where
+        'a: 'b,
+    {
+        let mut passes =
+            Vec::with_capacity(usize::from(plan.node_bufs.n_nodes > 0) + plan.partitions.len());
+        if plan.node_bufs.n_nodes > 0 {
+            passes.push(EspPassSpec {
+                kernel: kernels.multipole_ref()?,
+                bindings: &self.mp,
+                counts_meta: self.mp_meta,
+                flags_tier: [0, 0],
+                seed_cost_per_item: multipole_seed_cost(plan),
+            });
+        }
+        for (p_idx, spec) in plan.partitions.iter().enumerate() {
+            passes.push(EspPassSpec {
+                kernel: kernels.tier_ref(spec.tier)?,
+                bindings: &self.tiers[p_idx],
+                counts_meta: [
+                    spec.node_range.start,
+                    spec.pair_range.start as u32,
+                    spec.pair_range.end as u32,
+                    spec.node_range.end,
+                ],
+                flags_tier: [0, spec.tier as u32],
+                seed_cost_per_item: spec.seed_cost,
+            });
+        }
+        Ok(passes)
+    }
+}
 
 struct EspKernels {
     multipole: Option<Arc<Kernel>>,
@@ -152,13 +288,39 @@ fn dispatch_esp_points_accum(
     eval: &EspEvaluator,
     plan: &EspGpuPlan,
     nodes_buf: &wgpu::Buffer,
+    tree_bufs: &EspGpuTreeBuffers,
     kernels: &EspKernels,
     points_bohr: &[[f64; 3]],
     accum: &mut [f64],
+    ns_per_item: Option<f64>,
     ctrl: Option<&EvalControl>,
     progress: (u32, u32),
     timings: &mut ComputeTimings,
 ) -> Result<Option<usize>, String> {
+    if use_chunk_major(plan)
+        && let Some(batches) = plan.cached_batches()
+    {
+        if ctrl.is_some_and(EvalControl::is_cancelled) {
+            return Ok(None);
+        }
+        let storage = CachedPassBindings::new(plan, nodes_buf, tree_bufs, batches);
+        let passes = storage.specs(plan, kernels)?;
+        let Some(stats) = run_point_passes_chunked(
+            dev,
+            &passes,
+            points_bohr,
+            accum,
+            ns_per_item,
+            ctrl,
+            progress,
+            timings,
+        )?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(stats.non_finite));
+    }
+
     let (mp_range, part_ranges) = esp_progress_ranges(plan, progress.0, progress.1);
     let mut non_finite = 0usize;
 
@@ -167,23 +329,14 @@ fn dispatch_esp_points_accum(
             return Ok(None);
         }
         let mp_kernel = kernels.multipole_ref()?;
-        let mp_bindings = [
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: nodes_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: plan.node_bufs.moments.as_entire_binding(),
-            },
-        ];
+        let mp_bindings = make_mp_bindings(plan, nodes_buf, tree_bufs);
         let Some(stats) = run_point_chunks_add_df32_f64(
             dev,
             mp_kernel,
             points_bohr,
             &mp_bindings,
             multipole_seed_cost(plan),
-            [0, 0, 0, plan.node_bufs.n_nodes],
+            mp_counts_meta(plan, tree_bufs),
             [0, 0],
             accum,
             ctrl,
@@ -248,19 +401,35 @@ fn dispatch_esp_points_accum(
     Ok(Some(non_finite))
 }
 
+
+fn join_cpu_probe_handle<T>(res: std::thread::Result<Option<T>>) -> Result<Option<T>, String> {
+    match res {
+        Ok(opt) => Ok(opt),
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic payload");
+            Err(format!("CPU ESP pre-flight probe thread panicked: {detail}"))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preflight_esp_points(
     dev: &ComputeDevice,
     eval: &EspEvaluator,
     plan: &EspGpuPlan,
     nodes_buf: &wgpu::Buffer,
+    tree_bufs: &EspGpuTreeBuffers,
     kernels: &EspKernels,
     sorted_pts: &[[f64; 3]],
     probe_indices: &[usize],
     ctrl: Option<&EvalControl>,
-) -> Result<Option<()>, String> {
+) -> Result<Option<PreflightReport>, String> {
     if probe_indices.is_empty() {
-        return Ok(Some(()));
+        return Ok(Some(PreflightReport::default()));
     }
     let mut probe_coords = Vec::with_capacity(probe_indices.len());
     for &idx in probe_indices {
@@ -272,9 +441,6 @@ fn preflight_esp_points(
         };
         probe_coords.push(p);
     }
-    let Some(cpu_vals) = eval.eval_probes_exact(&probe_coords, ctrl) else {
-        return Ok(None);
-    };
 
     // Pack unique enclosing canonical 64-point bricks in ascending order so any partial tail brick
     // stays last and every earlier brick has exact length 64.
@@ -289,22 +455,35 @@ fn preflight_esp_points(
     }
 
     let mut accum = vec![0.0_f64; packed_pts.len()];
-    let mut dummy_timings = ComputeTimings::default();
-    if dispatch_esp_points_accum(
-        dev,
-        eval,
-        plan,
-        nodes_buf,
-        kernels,
-        &packed_pts,
-        &mut accum,
-        ctrl,
-        (0, 0),
-        &mut dummy_timings,
-    )?
-    .is_none()
-    {
+    let mut pf_timings = ComputeTimings::default();
+    // Overlap exact CPU probe evaluation on a scoped thread with single-chunk GPU pre-flight.
+    let (cpu_join, gpu_res) = std::thread::scope(|s| {
+        let cpu_handle = s.spawn(|| eval.eval_probes_exact(&probe_coords, ctrl));
+        let gpu = dispatch_esp_points_accum(
+            dev,
+            eval,
+            plan,
+            nodes_buf,
+            tree_bufs,
+            kernels,
+            &packed_pts,
+            &mut accum,
+            Some(1.0),
+            ctrl,
+            (0, 0),
+            &mut pf_timings,
+        );
+        (cpu_handle.join(), gpu)
+    });
+    let non_finite_opt = gpu_res?;
+    let cpu_vals_opt = join_cpu_probe_handle(cpu_join)?;
+    let (Some(cpu_vals), Some(non_finite)) = (cpu_vals_opt, non_finite_opt) else {
         return Ok(None);
+    };
+    if non_finite > 0 {
+        return Err(format!(
+            "GPU ESP pre-flight produced {non_finite} non-finite values"
+        ));
     }
 
     for (k, &p_idx) in probe_indices.iter().enumerate() {
@@ -320,7 +499,57 @@ fn preflight_esp_points(
             ));
         }
     }
-    Ok(Some(()))
+    let ns_per_item =
+        pf_timings.dispatch_and_readback.as_nanos() as f64 / (packed_pts.len().max(1) as f64);
+    Ok(Some(PreflightReport { ns_per_item }))
+}
+
+fn select_packed_point_probes(
+    packed_pts: &[[f64; 3]],
+    orig_idx: &[u32],
+    nuclei_bohr: &[[f64; 3]],
+) -> Vec<usize> {
+    let mut real_pts = Vec::with_capacity(packed_pts.len());
+    let mut real_to_packed = Vec::with_capacity(packed_pts.len());
+    for (si, (&pt, &oi)) in packed_pts.iter().zip(orig_idx.iter()).enumerate() {
+        if oi != u32::MAX {
+            real_pts.push(pt);
+            real_to_packed.push(si);
+        }
+    }
+    select_point_probes(&real_pts, nuclei_bohr)
+        .into_iter()
+        .map(|ri| real_to_packed[ri])
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn preflight_report_points_for_test(
+    dev: &ComputeDevice,
+    eval: &Arc<EspEvaluator>,
+    points_bohr: &[[f64; 3]],
+) -> Result<Option<PreflightReport>, String> {
+    let (sorted_pts, orig_idx) = brick_pack_points(points_bohr);
+    let plan = dev.esp_plan(eval)?;
+    let nodes_buf = plan.nodes_buffer(dev, eval, ScreeningAccuracy::Standard, false)?;
+    let tree_bufs = plan.tree_buffers(dev, eval, ScreeningAccuracy::Standard, true)?;
+    let mut need_tiers = [false; NUM_ESP_TIERS];
+    for spec in &plan.partitions {
+        need_tiers[spec.tier] = true;
+    }
+    let kernels = compile_needed_kernels(dev, plan.node_bufs.n_nodes > 0, need_tiers, false)?;
+    let probe_indices = select_packed_point_probes(&sorted_pts, &orig_idx, &eval.nuc_coords);
+    preflight_esp_points(
+        dev,
+        eval,
+        &plan,
+        &nodes_buf,
+        &tree_bufs,
+        &kernels,
+        &sorted_pts,
+        &probe_indices,
+        None,
+    )
 }
 
 /// Evaluate ESP at arbitrary Bohr points on GPU using Morton-sorted canonical 64-point bricks,
@@ -334,7 +563,7 @@ pub(crate) fn eval_esp_points_gpu(
     ctrl: Option<&EvalControl>,
     progress: (u32, u32),
 ) -> Result<Option<Vec<f32>>, String> {
-    eval_esp_points_gpu_inner(dev, eval, points_bohr, ctrl, progress, false)
+    eval_esp_points_gpu_inner(dev, eval, points_bohr, ctrl, progress, false, true)
         .map(|res| res.map(|(v, _)| v))
 }
 
@@ -347,7 +576,21 @@ pub(crate) fn eval_esp_points_gpu_with_timings(
     ctrl: Option<&EvalControl>,
     progress: (u32, u32),
 ) -> Result<Option<(Vec<f32>, ComputeTimings)>, String> {
-    eval_esp_points_gpu_inner(dev, eval, points_bohr, ctrl, progress, false)
+    eval_esp_points_gpu_inner(dev, eval, points_bohr, ctrl, progress, false, true)
+}
+
+/// Test helper running GPU ESP points with flat per-node multipole evaluation (`n_clusters = 0`).
+#[cfg(test)]
+pub(crate) fn eval_esp_points_gpu_flat_for_test(
+    dev: &ComputeDevice,
+    eval: &Arc<EspEvaluator>,
+    points_bohr: &[[f64; 3]],
+    ctrl: Option<&EvalControl>,
+) -> Result<Option<Vec<f32>>, String> {
+    Ok(
+        eval_esp_points_gpu_inner(dev, eval, points_bohr, ctrl, (0, 1000), false, false)?
+            .map(|(out, _)| out),
+    )
 }
 
 /// Test helper forcing `r_far = +inf` on every multipole node to exercise uncollapsed near-field kernels.
@@ -361,7 +604,7 @@ pub(crate) fn eval_esp_points_gpu_force_direct(
     progress: (u32, u32),
 ) -> Result<Option<Vec<f32>>, String> {
     Ok(
-        eval_esp_points_gpu_inner(dev, eval, points_bohr, ctrl, progress, true)?
+        eval_esp_points_gpu_inner(dev, eval, points_bohr, ctrl, progress, true, false)?
             .map(|(v, _)| v),
     )
 }
@@ -373,6 +616,7 @@ fn eval_esp_points_gpu_inner(
     ctrl: Option<&EvalControl>,
     progress: (u32, u32),
     force_direct_all: bool,
+    use_tree: bool,
 ) -> Result<Option<(Vec<f32>, ComputeTimings)>, String> {
     let n = points_bohr.len();
     if n == 0 {
@@ -385,12 +629,13 @@ fn eval_esp_points_gpu_inner(
     let total_start = Instant::now();
     let mut timings = ComputeTimings::default();
 
-    let (sorted_pts, orig_idx) = morton_sort_points(points_bohr);
+    let (sorted_pts, orig_idx) = brick_pack_points(points_bohr);
 
     let upload_start = Instant::now();
     let plan = dev.esp_plan(eval)?;
     let acc = effective_screening(ctrl);
     let nodes_buf = plan.nodes_buffer(dev, eval, acc, force_direct_all)?;
+    let tree_bufs = plan.tree_buffers(dev, eval, acc, use_tree && !force_direct_all)?;
     timings.upload += upload_start.elapsed();
 
     let mut need_tiers = [false; NUM_ESP_TIERS];
@@ -403,32 +648,39 @@ fn eval_esp_points_gpu_inner(
     timings.kernel_compile = compile_start.elapsed();
 
     let val_start = Instant::now();
-    let probe_indices = select_point_probes(&sorted_pts, &eval.nuc_coords);
-    if preflight_esp_points(
+    let probe_indices = select_packed_point_probes(&sorted_pts, &orig_idx, &eval.nuc_coords);
+    let Some(pf_report) = preflight_esp_points(
         dev,
         eval,
         &plan,
         &nodes_buf,
+        &tree_bufs,
         &kernels,
         &sorted_pts,
         &probe_indices,
         ctrl,
     )?
-    .is_none()
-    {
+    else {
         return Ok(None);
-    }
-    timings.cpu_validation = val_start.elapsed();
+    };
+    let val_dur = val_start.elapsed();
+    timings.cpu_validation = val_dur;
+    timings.preflight = val_dur;
+    #[cfg(test)]
+    plan.reset_test_partition_uploads();
 
-    let mut accum = vec![0.0_f64; n];
+    let ns_seed = (pf_report.ns_per_item > 0.0).then_some(pf_report.ns_per_item);
+    let mut accum = vec![0.0_f64; sorted_pts.len()];
     let Some(batch_non_finite) = dispatch_esp_points_accum(
         dev,
         eval,
         &plan,
         &nodes_buf,
+        &tree_bufs,
         &kernels,
         &sorted_pts,
         &mut accum,
+        ns_seed,
         ctrl,
         progress,
         &mut timings,
@@ -447,11 +699,13 @@ fn eval_esp_points_gpu_inner(
 
     let mut out = vec![0.0f32; n];
     for (si, &oi) in orig_idx.iter().enumerate() {
-        out[oi] = sorted_out[si];
+        if oi != u32::MAX {
+            out[oi as usize] = sorted_out[si];
+        }
     }
 
     timings.total = total_start.elapsed();
-    timings.trace("esp_points");
+    timings.trace(dev, "esp_points");
 
     Ok(Some((out, timings)))
 }
@@ -462,13 +716,14 @@ fn preflight_esp_grid(
     eval: &EspEvaluator,
     plan: &EspGpuPlan,
     nodes_buf: &wgpu::Buffer,
+    tree_bufs: &EspGpuTreeBuffers,
     kernels: &EspKernels,
     spec: GridSpec,
     probes: &[[usize; 3]],
     ctrl: Option<&EvalControl>,
-) -> Result<Option<()>, String> {
+) -> Result<Option<PreflightReport>, String> {
     if probes.is_empty() {
-        return Ok(Some(()));
+        return Ok(Some(PreflightReport::default()));
     }
     let [nx, ny, nz] = spec.dims;
     let mut probe_coords = Vec::with_capacity(probes.len());
@@ -481,12 +736,9 @@ fn preflight_esp_grid(
         }
         probe_coords.push(voxel_bohr(&spec, pi, pj, pk));
     }
-    let Some(cpu_vals) = eval.eval_probes_exact(&probe_coords, ctrl) else {
-        return Ok(None);
-    };
 
     // Deduplicate enclosing canonical 4x4x4 bricks so pre-flight validates the exact split used by
-    // full grid dispatch and executes all bricks for each pass in a single submit + readback.
+    // full grid dispatch.
     let mut bricks: Vec<[usize; 3]> = probes
         .iter()
         .map(|&[pi, pj, pk]| [(pi / 4) * 4, (pj / 4) * 4, (pk / 4) * 4])
@@ -507,9 +759,11 @@ fn preflight_esp_grid(
         .iter()
         .map(|bs| vec![0.0_f64; bs.dims[0] * bs.dims[1] * bs.dims[2]])
         .collect();
+    let total_preflight_vox: usize = brick_accums.iter().map(Vec::len).sum();
     let brick_bytes: Vec<u64> = brick_accums.iter().map(|v| (v.len() * 8) as u64).collect();
 
     const BRICK_SLOT_BYTES: u64 = 64 * 8;
+    const BRICK_ACC_BYTES: u64 = 64 * 16;
     fits_storage(BRICK_SLOT_BYTES, dev.storage_budget())?;
     let staging_bytes = (b_count as u64)
         .checked_mul(BRICK_SLOT_BYTES)
@@ -523,260 +777,563 @@ fn preflight_esp_grid(
     let u_size = std::mem::size_of::<EspUniform>() as u64;
     let u_align = (dev.device.limits().min_uniform_buffer_offset_alignment as u64).max(256);
     let u_stride = u_size.div_ceil(u_align) * u_align;
-    let u_total_bytes = (b_count as u64)
-        .checked_mul(u_stride)
-        .ok_or("GPU ESP grid pre-flight uniform size overflow")?;
 
-    let val_scope = dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let oom_scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-
-    let uniform_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("CMDView ESP Preflight Uniforms"),
-        size: u_total_bytes,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let out_bufs: Vec<wgpu::Buffer> = (0..b_count)
-        .map(|_| {
-            dev.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("CMDView ESP Preflight Out"),
-                size: BRICK_SLOT_BYTES,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        })
-        .collect();
-    let staging_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("CMDView ESP Preflight Staging"),
-        size: staging_bytes,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
-    let run_pass = |kernel: &Kernel,
-                    extra_bindings: &[wgpu::BindGroupEntry<'_>],
-                    meta: [u32; 4],
-                    tier: u32,
-                    brick_accums: &mut [Vec<f64>]|
-     -> Result<Option<usize>, String> {
-        if ctrl.is_some_and(EvalControl::is_cancelled) {
-            return Ok(None);
-        }
-        let mut enc = dev
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("CMDView ESP Preflight Encoder"),
-            });
-        for (b, bs) in brick_specs.iter().enumerate() {
-            let [bx, by, bz] = bs.dims;
-            let u = EspUniform {
-                counts: [(bx * by * bz) as u32, meta[0], meta[1], meta[2]],
-                flags: [0, meta[3], tier, 0],
-                origin_slab: [
-                    bs.origin[0] as f32,
-                    bs.origin[1] as f32,
-                    bs.origin[2] as f32,
-                    0.0,
-                ],
-                ax0: [
-                    bs.axes[0][0] as f32,
-                    bs.axes[0][1] as f32,
-                    bs.axes[0][2] as f32,
-                    0.0,
-                ],
-                ax1: [
-                    bs.axes[1][0] as f32,
-                    bs.axes[1][1] as f32,
-                    bs.axes[1][2] as f32,
-                    0.0,
-                ],
-                ax2: [
-                    bs.axes[2][0] as f32,
-                    bs.axes[2][1] as f32,
-                    bs.axes[2][2] as f32,
-                    0.0,
-                ],
-                dims: [bx as u32, by as u32, bz as u32, 0],
-            };
-            let u_off = b as u64 * u_stride;
-            dev.queue.write_buffer(&uniform_buf, u_off, as_bytes(&u));
-
-            let mut entries = Vec::with_capacity(2 + extra_bindings.len());
-            entries.push(wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform_buf,
-                    offset: u_off,
-                    size: NonZeroU64::new(u_size),
-                }),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: kernel.out_binding,
-                resource: out_bufs[b].as_entire_binding(),
-            });
-            entries.extend_from_slice(extra_bindings);
-
-            let bind_group = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("CMDView ESP Preflight BG"),
-                layout: &kernel.bgl,
-                entries: &entries,
-            });
-            {
-                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("CMDView ESP Preflight Pass"),
-                    timestamp_writes: None,
-                });
-                cp.set_pipeline(&kernel.pipeline);
-                cp.set_bind_group(0, &bind_group, &[]);
-                cp.dispatch_workgroups(
-                    (bx as u32).div_ceil(kernel.wg_size[0].max(1)),
-                    (by as u32).div_ceil(kernel.wg_size[1].max(1)),
-                    (bz as u32).div_ceil(kernel.wg_size[2].max(1)),
-                );
-            }
-            enc.copy_buffer_to_buffer(
-                &out_bufs[b],
-                0,
-                &staging_buf,
-                b as u64 * BRICK_SLOT_BYTES,
-                brick_bytes[b],
-            );
-        }
-
-        let submission = dev.queue.submit(std::iter::once(enc.finish()));
-        let (tx, rx) = mpsc::channel();
-        staging_buf
-            .slice(..staging_bytes)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        let poll_res = dev.device.poll(wgpu::PollType::Wait {
-            submission_index: submission,
-            timeout: None,
-        });
-        if let Err(e) = poll_res {
-            let msg = format!("GPU ESP pre-flight poll failed: {e}");
-            dev.mark_failed(msg.clone());
-            return Err(msg);
-        }
-        rx.recv()
-            .map_err(|e| {
-                let msg = format!("GPU ESP pre-flight readback channel failed: {e}");
-                dev.mark_failed(msg.clone());
-                msg
-            })?
-            .map_err(|e| {
-                let msg = format!("GPU ESP pre-flight buffer map failed: {e}");
-                dev.mark_failed(msg.clone());
-                msg
-            })?;
-        let slice = staging_buf.slice(..staging_bytes);
-        let mapped = slice.get_mapped_range().map_err(|e| {
-            let msg = format!("GPU ESP pre-flight get_mapped_range failed: {e}");
-            dev.mark_failed(msg.clone());
-            msg
-        })?;
-        let mut non_finite = 0usize;
-        for (b, acc_buf) in brick_accums.iter_mut().enumerate() {
-            let start = b * BRICK_SLOT_BYTES as usize;
-            let end = start + brick_bytes[b] as usize;
-            let stats = copy_df32_le_add_f64_with_stats(&mapped[start..end], acc_buf);
-            non_finite += stats.non_finite;
-        }
-        drop(mapped);
-        staging_buf.unmap();
-        if dev.has_failed() {
-            let detail = dev
-                .last_error
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_else(|| "Compute GPU device error or lost".into());
-            return Err(detail);
-        }
-        Ok(Some(non_finite))
+    let need_boys = kernels
+        .tiers
+        .iter()
+        .flatten()
+        .any(|k| k.boys_binding.is_some());
+    let need_rys = kernels
+        .tiers
+        .iter()
+        .flatten()
+        .any(|k| k.rys_binding.is_some());
+    let boys_buf = if need_boys {
+        Some(dev.boys_table_buffer()?)
+    } else {
+        None
     };
+    let rys_buf = if need_rys {
+        Some(dev.rys_table_buffer()?)
+    } else {
+        None
+    };
+    let run_gpu_preflight = |brick_accums: &mut [Vec<f64>]| -> Result<Option<(usize, std::time::Duration)>, String> {
+        let can_single_submit = use_chunk_major(plan)
+            && plan.cached_batches().is_some()
+            && BRICK_ACC_BYTES <= dev.storage_budget();
 
-    let run_res = (|| -> Result<Option<usize>, String> {
-        let mut non_finite = 0usize;
-        if plan.node_bufs.n_nodes > 0 {
-            let mp_kernel = kernels.multipole_ref()?;
-            let mp_bindings = [
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: nodes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: plan.node_bufs.moments.as_entire_binding(),
-                },
-            ];
-            let Some(nf) = run_pass(
-                mp_kernel,
-                &mp_bindings,
-                [0, 0, 0, plan.node_bufs.n_nodes],
-                0,
-                &mut brick_accums,
-            )?
-            else {
-                return Ok(None);
-            };
-            non_finite += nf;
+        if can_single_submit
+            && let Some(batches) = plan.cached_batches()
+        {
+            let storage = CachedPassBindings::new(plan, nodes_buf, tree_bufs, batches);
+            let passes = storage.specs(plan, kernels)?;
+            let n_passes = passes.len();
+            if n_passes == 0 {
+                return Ok(Some((0, std::time::Duration::ZERO)));
+            }
+            let total_uniforms = (b_count as u64)
+                .checked_mul(n_passes as u64)
+                .and_then(|c| c.checked_mul(u_stride))
+                .ok_or("GPU ESP grid pre-flight uniform size overflow")?;
+            if total_uniforms <= dev.device.limits().max_buffer_size {
+                if ctrl.is_some_and(EvalControl::is_cancelled) {
+                    return Ok(None);
+                }
+                let val_scope = dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let oom_scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+
+                let uniform_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("CMDView ESP Preflight Chunked Uniforms"),
+                    size: total_uniforms.max(u_size),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let acc_bufs: Vec<wgpu::Buffer> = (0..b_count)
+                    .map(|_| {
+                        dev.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("CMDView ESP Preflight Fx96 Acc"),
+                            size: BRICK_ACC_BYTES,
+                            usage: wgpu::BufferUsages::STORAGE,
+                            mapped_at_creation: false,
+                        })
+                    })
+                    .collect();
+                let out_bufs: Vec<wgpu::Buffer> = (0..b_count)
+                    .map(|_| {
+                        dev.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("CMDView ESP Preflight Out"),
+                            size: BRICK_SLOT_BYTES,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                            mapped_at_creation: false,
+                        })
+                    })
+                    .collect();
+                let staging_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("CMDView ESP Preflight Staging"),
+                    size: staging_bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+
+                let single_res = (|| -> Result<(usize, std::time::Duration), String> {
+                    let mut u_bytes = vec![0u8; total_uniforms.max(u_size) as usize];
+                    for (p_idx, pass) in passes.iter().enumerate() {
+                        let mut flag0 = pass.flags_tier[0]
+                            & !(2u32 | ESP_FLAG_ACC_LOAD | ESP_FLAG_ACC_STORE);
+                        if p_idx > 0 {
+                            flag0 |= ESP_FLAG_ACC_LOAD;
+                        }
+                        if p_idx + 1 < n_passes {
+                            flag0 |= ESP_FLAG_ACC_STORE;
+                        }
+                        for (b, bs) in brick_specs.iter().enumerate() {
+                            let [bx, by, bz] = bs.dims;
+                            let u = EspUniform {
+                                counts: [
+                                    (bx * by * bz) as u32,
+                                    pass.counts_meta[0],
+                                    pass.counts_meta[1],
+                                    pass.counts_meta[2],
+                                ],
+                                flags: [flag0, pass.counts_meta[3], pass.flags_tier[1], 0],
+                                origin_slab: [
+                                    bs.origin[0] as f32,
+                                    bs.origin[1] as f32,
+                                    bs.origin[2] as f32,
+                                    0.0,
+                                ],
+                                ax0: [
+                                    bs.axes[0][0] as f32,
+                                    bs.axes[0][1] as f32,
+                                    bs.axes[0][2] as f32,
+                                    0.0,
+                                ],
+                                ax1: [
+                                    bs.axes[1][0] as f32,
+                                    bs.axes[1][1] as f32,
+                                    bs.axes[1][2] as f32,
+                                    0.0,
+                                ],
+                                ax2: [
+                                    bs.axes[2][0] as f32,
+                                    bs.axes[2][1] as f32,
+                                    bs.axes[2][2] as f32,
+                                    0.0,
+                                ],
+                                dims: [bx as u32, by as u32, bz as u32, 0],
+                            };
+                            let off = (p_idx * b_count + b) * (u_stride as usize);
+                            u_bytes[off..off + (u_size as usize)].copy_from_slice(as_bytes(&u));
+                        }
+                    }
+                    dev.queue.write_buffer(&uniform_buf, 0, &u_bytes);
+
+                    let mut enc =
+                        dev.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("CMDView ESP Preflight Single Encoder"),
+                            });
+                    for (p_idx, pass) in passes.iter().enumerate() {
+                        let acc_binding = pass.kernel.acc_binding.unwrap_or(8);
+                        for (b, bs) in brick_specs.iter().enumerate() {
+                            let [bx, by, bz] = bs.dims;
+                            let u_off = ((p_idx * b_count + b) as u64) * u_stride;
+                            let mut entries = Vec::with_capacity(4 + pass.bindings.len());
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &uniform_buf,
+                                    offset: u_off,
+                                    size: NonZeroU64::new(u_size),
+                                }),
+                            });
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: pass.kernel.out_binding,
+                                resource: out_bufs[b].as_entire_binding(),
+                            });
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: acc_binding,
+                                resource: acc_bufs[b].as_entire_binding(),
+                            });
+                            if let (Some(boys_b), Some(buf)) =
+                                (pass.kernel.boys_binding, boys_buf.as_ref())
+                            {
+                                entries.push(wgpu::BindGroupEntry {
+                                    binding: boys_b,
+                                    resource: buf.as_entire_binding(),
+                                });
+                            }
+                            if let (Some(rys_b), Some(buf)) =
+                                (pass.kernel.rys_binding, rys_buf.as_ref())
+                            {
+                                entries.push(wgpu::BindGroupEntry {
+                                    binding: rys_b,
+                                    resource: buf.as_entire_binding(),
+                                });
+                            }
+                            entries.extend_from_slice(pass.bindings);
+
+                            let bind_group =
+                                dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("CMDView ESP Preflight Single BG"),
+                                    layout: &pass.kernel.bgl,
+                                    entries: &entries,
+                                });
+                            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("CMDView ESP Preflight Single Pass"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&pass.kernel.pipeline);
+                            cp.set_bind_group(0, &bind_group, &[]);
+                            cp.dispatch_workgroups(
+                                (bx as u32).div_ceil(pass.kernel.wg_size[0].max(1)),
+                                (by as u32).div_ceil(pass.kernel.wg_size[1].max(1)),
+                                (bz as u32).div_ceil(pass.kernel.wg_size[2].max(1)),
+                            );
+                        }
+                    }
+                    for b in 0..b_count {
+                        enc.copy_buffer_to_buffer(
+                            &out_bufs[b],
+                            0,
+                            &staging_buf,
+                            b as u64 * BRICK_SLOT_BYTES,
+                            brick_bytes[b],
+                        );
+                    }
+
+                    let submit_at = Instant::now();
+                    let submission = dev.queue.submit(std::iter::once(enc.finish()));
+                    let (tx, rx) = mpsc::channel();
+                    staging_buf
+                        .slice(..staging_bytes)
+                        .map_async(wgpu::MapMode::Read, move |res| {
+                            let _ = tx.send(res);
+                        });
+                    dev.device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: submission,
+                            timeout: None,
+                        })
+                        .map_err(|e| {
+                            let msg = format!("GPU ESP pre-flight poll failed: {e}");
+                            dev.mark_failed(msg.clone());
+                            msg
+                        })?;
+                    rx.recv()
+                        .map_err(|e| {
+                            let msg = format!("GPU ESP pre-flight readback channel failed: {e}");
+                            dev.mark_failed(msg.clone());
+                            msg
+                        })?
+                        .map_err(|e| {
+                            let msg = format!("GPU ESP pre-flight buffer map failed: {e}");
+                            dev.mark_failed(msg.clone());
+                            msg
+                        })?;
+                    let gpu_exec = submit_at.elapsed();
+                    let slice = staging_buf.slice(..staging_bytes);
+                    let mapped = slice.get_mapped_range().map_err(|e| {
+                        let msg = format!("GPU ESP pre-flight get_mapped_range failed: {e}");
+                        dev.mark_failed(msg.clone());
+                        msg
+                    })?;
+                    let mut non_finite = 0usize;
+                    for (b, acc_buf) in brick_accums.iter_mut().enumerate() {
+                        let start = b * BRICK_SLOT_BYTES as usize;
+                        let end = start + brick_bytes[b] as usize;
+                        let stats = copy_df32_le_add_f64_with_stats(&mapped[start..end], acc_buf);
+                        non_finite += stats.non_finite;
+                    }
+                    drop(mapped);
+                    staging_buf.unmap();
+                    if dev.has_failed() {
+                        let detail = dev
+                            .last_error
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .unwrap_or_else(|| "Compute GPU device error or lost".into());
+                        return Err(detail);
+                    }
+                    Ok((non_finite, gpu_exec))
+                })();
+
+                let oom_err = block_on(oom_scope.pop());
+                let val_err = block_on(val_scope.pop());
+                if let Some(err) = val_err.or(oom_err) {
+                    let msg = format!("GPU ESP grid pre-flight error: {err}");
+                    dev.mark_failed(msg.clone());
+                    return Err(msg);
+                }
+                return single_res.map(Some);
+            }
         }
 
-        for (p_idx, pspec) in plan.partitions.iter().enumerate() {
+        let u_total_bytes = (b_count as u64)
+            .checked_mul(u_stride)
+            .ok_or("GPU ESP grid pre-flight uniform size overflow")?;
+        let val_scope = dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+
+        let uniform_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("CMDView ESP Preflight Uniforms"),
+            size: u_total_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let out_bufs: Vec<wgpu::Buffer> = (0..b_count)
+            .map(|_| {
+                dev.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("CMDView ESP Preflight Out"),
+                    size: BRICK_SLOT_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let staging_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("CMDView ESP Preflight Staging"),
+            size: staging_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let dummy_acc_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("CMDView ESP Preflight Dummy Acc"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let run_pass = |kernel: &Kernel,
+                        extra_bindings: &[wgpu::BindGroupEntry<'_>],
+                        meta: [u32; 4],
+                        tier: u32,
+                        brick_accums: &mut [Vec<f64>]|
+         -> Result<Option<(usize, std::time::Duration)>, String> {
             if ctrl.is_some_and(EvalControl::is_cancelled) {
                 return Ok(None);
             }
-            let batch = plan.batch_for(dev, eval, p_idx)?;
-            let kernel = kernels.tier_ref(pspec.tier)?;
-            let bindings = [
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: nodes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: plan.node_bufs.node_tier_ranges.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: batch.pairs.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: batch.terms.as_entire_binding(),
-                },
-            ];
-            let Some(nf) = run_pass(
-                kernel,
-                &bindings,
-                [
-                    pspec.node_range.start,
-                    pspec.pair_range.start as u32,
-                    pspec.pair_range.end as u32,
-                    pspec.node_range.end,
-                ],
-                pspec.tier as u32,
-                &mut brick_accums,
-            )?
-            else {
-                return Ok(None);
-            };
-            non_finite += nf;
-            drop(batch);
-        }
-        Ok(Some(non_finite))
-    })();
+            let mut enc = dev
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("CMDView ESP Preflight Encoder"),
+                });
+            for (b, bs) in brick_specs.iter().enumerate() {
+                let [bx, by, bz] = bs.dims;
+                let u = EspUniform {
+                    counts: [(bx * by * bz) as u32, meta[0], meta[1], meta[2]],
+                    flags: [0, meta[3], tier, 0],
+                    origin_slab: [
+                        bs.origin[0] as f32,
+                        bs.origin[1] as f32,
+                        bs.origin[2] as f32,
+                        0.0,
+                    ],
+                    ax0: [
+                        bs.axes[0][0] as f32,
+                        bs.axes[0][1] as f32,
+                        bs.axes[0][2] as f32,
+                        0.0,
+                    ],
+                    ax1: [
+                        bs.axes[1][0] as f32,
+                        bs.axes[1][1] as f32,
+                        bs.axes[1][2] as f32,
+                        0.0,
+                    ],
+                    ax2: [
+                        bs.axes[2][0] as f32,
+                        bs.axes[2][1] as f32,
+                        bs.axes[2][2] as f32,
+                        0.0,
+                    ],
+                    dims: [bx as u32, by as u32, bz as u32, 0],
+                };
+                let u_off = b as u64 * u_stride;
+                dev.queue.write_buffer(&uniform_buf, u_off, as_bytes(&u));
 
-    let oom_err = block_on(oom_scope.pop());
-    let val_err = block_on(val_scope.pop());
-    if let Some(err) = val_err.or(oom_err) {
-        let msg = format!("GPU ESP grid pre-flight error: {err}");
-        dev.mark_failed(msg.clone());
-        return Err(msg);
-    }
-    let Some(non_finite) = run_res? else {
+                let mut entries = Vec::with_capacity(3 + extra_bindings.len());
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform_buf,
+                        offset: u_off,
+                        size: NonZeroU64::new(u_size),
+                    }),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: kernel.out_binding,
+                    resource: out_bufs[b].as_entire_binding(),
+                });
+                if let Some(acc_b) = kernel.acc_binding {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: acc_b,
+                        resource: dummy_acc_buf.as_entire_binding(),
+                    });
+                }
+                if let (Some(boys_b), Some(buf)) = (kernel.boys_binding, boys_buf.as_ref()) {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: boys_b,
+                        resource: buf.as_entire_binding(),
+                    });
+                }
+                if let (Some(rys_b), Some(buf)) = (kernel.rys_binding, rys_buf.as_ref()) {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: rys_b,
+                        resource: buf.as_entire_binding(),
+                    });
+                }
+                entries.extend_from_slice(extra_bindings);
+
+                let bind_group = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("CMDView ESP Preflight BG"),
+                    layout: &kernel.bgl,
+                    entries: &entries,
+                });
+                {
+                    let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("CMDView ESP Preflight Pass"),
+                        timestamp_writes: None,
+                    });
+                    cp.set_pipeline(&kernel.pipeline);
+                    cp.set_bind_group(0, &bind_group, &[]);
+                    cp.dispatch_workgroups(
+                        (bx as u32).div_ceil(kernel.wg_size[0].max(1)),
+                        (by as u32).div_ceil(kernel.wg_size[1].max(1)),
+                        (bz as u32).div_ceil(kernel.wg_size[2].max(1)),
+                    );
+                }
+                enc.copy_buffer_to_buffer(
+                    &out_bufs[b],
+                    0,
+                    &staging_buf,
+                    b as u64 * BRICK_SLOT_BYTES,
+                    brick_bytes[b],
+                );
+            }
+
+            let submit_at = Instant::now();
+            let submission = dev.queue.submit(std::iter::once(enc.finish()));
+            let (tx, rx) = mpsc::channel();
+            staging_buf
+                .slice(..staging_bytes)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+            let poll_res = dev.device.poll(wgpu::PollType::Wait {
+                submission_index: submission,
+                timeout: None,
+            });
+            if let Err(e) = poll_res {
+                let msg = format!("GPU ESP pre-flight poll failed: {e}");
+                dev.mark_failed(msg.clone());
+                return Err(msg);
+            }
+            rx.recv()
+                .map_err(|e| {
+                    let msg = format!("GPU ESP pre-flight readback channel failed: {e}");
+                    dev.mark_failed(msg.clone());
+                    msg
+                })?
+                .map_err(|e| {
+                    let msg = format!("GPU ESP pre-flight buffer map failed: {e}");
+                    dev.mark_failed(msg.clone());
+                    msg
+                })?;
+            let pass_exec = submit_at.elapsed();
+            let slice = staging_buf.slice(..staging_bytes);
+            let mapped = slice.get_mapped_range().map_err(|e| {
+                let msg = format!("GPU ESP pre-flight get_mapped_range failed: {e}");
+                dev.mark_failed(msg.clone());
+                msg
+            })?;
+            let mut non_finite = 0usize;
+            for (b, acc_buf) in brick_accums.iter_mut().enumerate() {
+                let start = b * BRICK_SLOT_BYTES as usize;
+                let end = start + brick_bytes[b] as usize;
+                let stats = copy_df32_le_add_f64_with_stats(&mapped[start..end], acc_buf);
+                non_finite += stats.non_finite;
+            }
+            drop(mapped);
+            staging_buf.unmap();
+            if dev.has_failed() {
+                let detail = dev
+                    .last_error
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "Compute GPU device error or lost".into());
+                return Err(detail);
+            }
+            Ok(Some((non_finite, pass_exec)))
+        };
+
+        let run_res = (|| -> Result<Option<(usize, std::time::Duration)>, String> {
+            let mut non_finite = 0usize;
+            let mut total_exec = std::time::Duration::ZERO;
+            if plan.node_bufs.n_nodes > 0 {
+                let mp_kernel = kernels.multipole_ref()?;
+                let mp_bindings = make_mp_bindings(plan, nodes_buf, tree_bufs);
+                let Some((nf, dt)) = run_pass(
+                    mp_kernel,
+                    &mp_bindings,
+                    mp_counts_meta(plan, tree_bufs),
+                    0,
+                    brick_accums,
+                )?
+                else {
+                    return Ok(None);
+                };
+                non_finite += nf;
+                total_exec += dt;
+            }
+
+            for (p_idx, pspec) in plan.partitions.iter().enumerate() {
+                if ctrl.is_some_and(EvalControl::is_cancelled) {
+                    return Ok(None);
+                }
+                let batch = plan.batch_for(dev, eval, p_idx)?;
+                let kernel = kernels.tier_ref(pspec.tier)?;
+                let bindings = [
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: nodes_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: plan.node_bufs.node_tier_ranges.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: batch.pairs.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: batch.terms.as_entire_binding(),
+                    },
+                ];
+                let Some((nf, dt)) = run_pass(
+                    kernel,
+                    &bindings,
+                    [
+                        pspec.node_range.start,
+                        pspec.pair_range.start as u32,
+                        pspec.pair_range.end as u32,
+                        pspec.node_range.end,
+                    ],
+                    pspec.tier as u32,
+                    brick_accums,
+                )?
+                else {
+                    return Ok(None);
+                };
+                non_finite += nf;
+                total_exec += dt;
+                drop(batch);
+            }
+            Ok(Some((non_finite, total_exec)))
+        })();
+
+        let oom_err = block_on(oom_scope.pop());
+        let val_err = block_on(val_scope.pop());
+        if let Some(err) = val_err.or(oom_err) {
+            let msg = format!("GPU ESP grid pre-flight error: {err}");
+            dev.mark_failed(msg.clone());
+            return Err(msg);
+        }
+        run_res
+    };
+
+    let (cpu_join, gpu_res) = std::thread::scope(|s| {
+        let cpu_handle = s.spawn(|| eval.eval_probes_exact(&probe_coords, ctrl));
+        let gpu = run_gpu_preflight(&mut brick_accums);
+        (cpu_handle.join(), gpu)
+    });
+    let gpu_opt = gpu_res?;
+    let cpu_vals_opt = join_cpu_probe_handle(cpu_join)?;
+    let (Some(cpu_vals), Some((non_finite, gpu_exec))) = (cpu_vals_opt, gpu_opt) else {
         return Ok(None);
     };
     if non_finite > 0 {
@@ -787,9 +1344,9 @@ fn preflight_esp_grid(
 
     for (k, &[pi, pj, pk]) in probes.iter().enumerate() {
         let key = [(pi / 4) * 4, (pj / 4) * 4, (pk / 4) * 4];
-        let b_idx = bricks
-            .binary_search(&key)
-            .map_err(|_| format!("GPU ESP grid pre-flight brick lookup failed for ({pi},{pj},{pk})"))?;
+        let b_idx = bricks.binary_search(&key).map_err(|_| {
+            format!("GPU ESP grid pre-flight brick lookup failed for ({pi},{pj},{pk})")
+        })?;
         let bs = brick_specs[b_idx];
         let li = pi - key[0];
         let lj = pj - key[1];
@@ -803,7 +1360,8 @@ fn preflight_esp_grid(
             ));
         }
     }
-    Ok(Some(()))
+    let ns_per_item = gpu_exec.as_nanos() as f64 / (total_preflight_vox.max(1) as f64);
+    Ok(Some(PreflightReport { ns_per_item }))
 }
 
 /// Evaluate ESP on a coordinate-free 3D Bohr grid using canonical `4x4x4` bricks,
@@ -873,6 +1431,7 @@ fn eval_esp_grid_gpu_inner(
     let plan = dev.esp_plan(eval)?;
     let acc = effective_screening(ctrl);
     let nodes_buf = plan.nodes_buffer(dev, eval, acc, false)?;
+    let tree_bufs = plan.tree_buffers(dev, eval, acc, true)?;
     timings.upload += upload_start.elapsed();
 
     let mut need_tiers = [false; NUM_ESP_TIERS];
@@ -886,48 +1445,72 @@ fn eval_esp_grid_gpu_inner(
 
     let val_start = Instant::now();
     let probes = select_grid_probes(&spec, &eval.nuc_coords, &|_| 0.0, ProbeKind::Esp);
-    if preflight_esp_grid(
+    let Some(pf_report) = preflight_esp_grid(
         dev,
         eval,
         &plan,
         &nodes_buf,
+        &tree_bufs,
         &kernels,
         spec,
         &probes,
         ctrl,
     )?
-    .is_none()
-    {
+    else {
         return Ok(None);
-    }
-    timings.cpu_validation = val_start.elapsed();
+    };
+    let val_dur = val_start.elapsed();
+    timings.cpu_validation = val_dur;
+    timings.preflight = val_dur;
+    #[cfg(test)]
+    plan.reset_test_partition_uploads();
 
-    let (mp_range, part_ranges) = esp_progress_ranges(&plan, progress.0, progress.1);
+    let ns_seed = (pf_report.ns_per_item > 0.0).then_some(pf_report.ns_per_item);
     let mut accum = vec![0.0_f64; total_vox];
     let mut batch_non_finite = 0usize;
+
+    let chunk_major_fits_slab = (slab_vox as u64)
+        .checked_mul(16)
+        .is_some_and(|b| b.max(16) <= dev.storage_budget());
+    if use_chunk_major(&plan)
+        && chunk_major_fits_slab
+        && let Some(batches) = plan.cached_batches()
+    {
+        if ctrl.is_some_and(EvalControl::is_cancelled) {
+            return Ok(None);
+        }
+        let storage = CachedPassBindings::new(&plan, &nodes_buf, &tree_bufs, batches);
+        let passes = storage.specs(&plan, &kernels)?;
+        let Some(stats) = run_grid_passes_chunked(
+            dev,
+            &passes,
+            spec,
+            &mut accum,
+            ns_seed,
+            ctrl,
+            progress,
+            &mut timings,
+        )?
+        else {
+            return Ok(None);
+        };
+        batch_non_finite += stats.non_finite;
+    } else {
+        let (mp_range, part_ranges) = esp_progress_ranges(&plan, progress.0, progress.1);
 
     if plan.node_bufs.n_nodes > 0 {
         if ctrl.is_some_and(EvalControl::is_cancelled) {
             return Ok(None);
         }
         let mp_kernel = kernels.multipole_ref()?;
-        let mp_bindings = [
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: nodes_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: plan.node_bufs.moments.as_entire_binding(),
-            },
-        ];
+        let mp_bindings = make_mp_bindings(&plan, &nodes_buf, &tree_bufs);
         let mut job = GridJob {
             dev,
             kernel: mp_kernel,
             spec,
             bindings: &mp_bindings,
             seed_cost_per_voxel: multipole_seed_cost(&plan),
-            meta: [0, 0, 0, plan.node_bufs.n_nodes],
+            meta: mp_counts_meta(&plan, &tree_bufs),
             meta_flags: 0,
             max_slab_nx: None,
             accumulate: false,
@@ -995,6 +1578,7 @@ fn eval_esp_grid_gpu_inner(
         batch_non_finite += stats.non_finite;
         drop(batch);
     }
+    }
 
     let (data, fin_stats) = finalize_f64_to_f32(&accum);
     let non_finite = batch_non_finite + fin_stats.non_finite;
@@ -1005,7 +1589,7 @@ fn eval_esp_grid_gpu_inner(
     }
 
     timings.total = total_start.elapsed();
-    timings.trace("esp_grid");
+    timings.trace(dev, "esp_grid");
 
     Ok(Some((
         ScalarGrid::with_range(
@@ -1023,6 +1607,184 @@ fn eval_esp_grid_gpu_inner(
     )))
 }
 
+/// Run GPU pre-flight on `sorted_pts` and then feed queue-supplied 64-point brick ranges through
+/// `run_point_passes_on_range`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_hybrid_esp_points_gpu_feeder(
+    dev: &ComputeDevice,
+    eval: &Arc<EspEvaluator>,
+    sorted_pts: &[[f64; 3]],
+    orig_idx: &[u32],
+    ctrl: Option<&EvalControl>,
+    next_brick_range: impl FnMut(usize) -> Option<std::ops::Range<usize>>,
+    on_retired_chunk: impl FnMut(std::ops::Range<usize>, &[f32]),
+    on_aborted_range: impl FnMut(std::ops::Range<usize>),
+) -> Result<bool, String> {
+    if sorted_pts.is_empty() {
+        return Ok(true);
+    }
+    if ctrl.is_some_and(EvalControl::is_cancelled) {
+        return Ok(false);
+    }
+    let total_start = Instant::now();
+    let mut timings = ComputeTimings::default();
+
+    let upload_start = Instant::now();
+    let plan = dev.esp_plan(eval)?;
+    if !use_chunk_major(&plan) {
+        return Err("Streamed ESP plan uses non-chunked fallback".into());
+    }
+    let acc = effective_screening(ctrl);
+    let nodes_buf = plan.nodes_buffer(dev, eval, acc, false)?;
+    let tree_bufs = plan.tree_buffers(dev, eval, acc, true)?;
+    timings.upload += upload_start.elapsed();
+
+    let mut need_tiers = [false; NUM_ESP_TIERS];
+    for spec in &plan.partitions {
+        need_tiers[spec.tier] = true;
+    }
+
+    let compile_start = Instant::now();
+    let kernels = compile_needed_kernels(dev, plan.node_bufs.n_nodes > 0, need_tiers, false)?;
+    timings.kernel_compile = compile_start.elapsed();
+
+    let val_start = Instant::now();
+    let probe_indices = select_packed_point_probes(sorted_pts, orig_idx, &eval.nuc_coords);
+    let Some(pf_report) = preflight_esp_points(
+        dev,
+        eval,
+        &plan,
+        &nodes_buf,
+        &tree_bufs,
+        &kernels,
+        sorted_pts,
+        &probe_indices,
+        ctrl,
+    )?
+    else {
+        return Ok(false);
+    };
+    let val_dur = val_start.elapsed();
+    timings.cpu_validation = val_dur;
+    timings.preflight = val_dur;
+
+    let Some(batches) = plan.cached_batches() else {
+        return Err("ESP plan missing cached batches for hybrid chunked execution".into());
+    };
+    let storage = CachedPassBindings::new(&plan, &nodes_buf, &tree_bufs, batches);
+    let passes = storage.specs(&plan, &kernels)?;
+    let ns_seed = (pf_report.ns_per_item > 0.0).then_some(pf_report.ns_per_item);
+
+    let ok = super::stream::run_point_passes_on_range(
+        dev,
+        &passes,
+        sorted_pts,
+        ns_seed,
+        ctrl,
+        &mut timings,
+        next_brick_range,
+        on_retired_chunk,
+        on_aborted_range,
+    )?;
+    timings.total = total_start.elapsed();
+    timings.trace(dev, "esp_points_hybrid");
+    Ok(ok)
+}
+
+/// Run GPU pre-flight on `spec` and then feed queue-supplied 4-x-slab brick ranges through
+/// `run_grid_passes_on_range`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_hybrid_esp_grid_gpu_feeder(
+    dev: &ComputeDevice,
+    eval: &Arc<EspEvaluator>,
+    spec: GridSpec,
+    ctrl: Option<&EvalControl>,
+    next_xbrick_range: impl FnMut(usize) -> Option<std::ops::Range<usize>>,
+    on_retired_chunk: impl FnMut(std::ops::Range<usize>, &[f32]),
+    on_aborted_range: impl FnMut(std::ops::Range<usize>),
+) -> Result<bool, String> {
+    let [nx, ny, nz] = spec.dims;
+    let slab_vox = ny.checked_mul(nz).ok_or("Grid slab size overflow")?;
+    let total_vox = nx.checked_mul(slab_vox).ok_or("Grid size overflow")?;
+    if total_vox == 0 {
+        return Ok(true);
+    }
+    if ctrl.is_some_and(EvalControl::is_cancelled) {
+        return Ok(false);
+    }
+    let min_xbrick_slabs = 4usize.min(nx);
+    let fits_xbrick = ((min_xbrick_slabs * slab_vox) as u64)
+        .checked_mul(16)
+        .is_some_and(|b| b.max(16) <= dev.storage_budget());
+    if !fits_xbrick {
+        return Err("Grid 4-x-slab brick exceeds GPU storage budget".into());
+    }
+
+    let total_start = Instant::now();
+    let mut timings = ComputeTimings::default();
+
+    let upload_start = Instant::now();
+    let plan = dev.esp_plan(eval)?;
+    if !use_chunk_major(&plan) {
+        return Err("Streamed ESP plan uses non-chunked fallback".into());
+    }
+    let acc = effective_screening(ctrl);
+    let nodes_buf = plan.nodes_buffer(dev, eval, acc, false)?;
+    let tree_bufs = plan.tree_buffers(dev, eval, acc, true)?;
+    timings.upload += upload_start.elapsed();
+
+    let mut need_tiers = [false; NUM_ESP_TIERS];
+    for pspec in &plan.partitions {
+        need_tiers[pspec.tier] = true;
+    }
+
+    let compile_start = Instant::now();
+    let kernels = compile_needed_kernels(dev, plan.node_bufs.n_nodes > 0, need_tiers, true)?;
+    timings.kernel_compile = compile_start.elapsed();
+
+    let val_start = Instant::now();
+    let probes = select_grid_probes(&spec, &eval.nuc_coords, &|_| 0.0, ProbeKind::Esp);
+    let Some(pf_report) = preflight_esp_grid(
+        dev,
+        eval,
+        &plan,
+        &nodes_buf,
+        &tree_bufs,
+        &kernels,
+        spec,
+        &probes,
+        ctrl,
+    )?
+    else {
+        return Ok(false);
+    };
+    let val_dur = val_start.elapsed();
+    timings.cpu_validation = val_dur;
+    timings.preflight = val_dur;
+
+    let Some(batches) = plan.cached_batches() else {
+        return Err("ESP plan missing cached batches for hybrid chunked execution".into());
+    };
+    let storage = CachedPassBindings::new(&plan, &nodes_buf, &tree_bufs, batches);
+    let passes = storage.specs(&plan, &kernels)?;
+    let ns_seed = (pf_report.ns_per_item > 0.0).then_some(pf_report.ns_per_item);
+
+    let ok = super::stream::run_grid_passes_on_range(
+        dev,
+        &passes,
+        spec,
+        ns_seed,
+        ctrl,
+        &mut timings,
+        next_xbrick_range,
+        on_retired_chunk,
+        on_aborted_range,
+    )?;
+    timings.total = total_start.elapsed();
+    timings.trace(dev, "esp_grid_hybrid");
+    Ok(ok)
+}
+
 /// Benchmark helper dispatching `EspMultipolePoints` on `points_bohr` without pre-flight validation.
 #[cfg(test)]
 pub(crate) fn bench_esp_multipole_points(
@@ -1031,20 +1793,12 @@ pub(crate) fn bench_esp_multipole_points(
     points_bohr: &[[f64; 3]],
     acc: ScreeningAccuracy,
 ) -> Result<(usize, ComputeTimings), String> {
-    let (sorted_pts, _) = morton_sort_points(points_bohr);
+    let (sorted_pts, _) = brick_pack_points(points_bohr);
     let plan = dev.esp_plan(eval)?;
     let nodes_buf = plan.nodes_buffer(dev, eval, acc, false)?;
+    let tree_bufs = plan.tree_buffers(dev, eval, acc, true)?;
     let kernel = dev.kernels.get_checked(dev, KernelId::EspMultipolePoints)?;
-    let mp_bindings = [
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: nodes_buf.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: plan.node_bufs.moments.as_entire_binding(),
-        },
-    ];
+    let mp_bindings = make_mp_bindings(&plan, &nodes_buf, &tree_bufs);
     let mut timings = ComputeTimings::default();
     let mut accum = vec![0.0_f64; sorted_pts.len()];
     run_point_chunks_add_df32_f64(
@@ -1053,7 +1807,7 @@ pub(crate) fn bench_esp_multipole_points(
         &sorted_pts,
         &mp_bindings,
         multipole_seed_cost(&plan),
-        [0, 0, 0, plan.node_bufs.n_nodes],
+        mp_counts_meta(&plan, &tree_bufs),
         [0, 0],
         &mut accum,
         None,
@@ -1074,17 +1828,9 @@ pub(crate) fn bench_esp_multipole_grid(
 ) -> Result<(usize, ComputeTimings), String> {
     let plan = dev.esp_plan(eval)?;
     let nodes_buf = plan.nodes_buffer(dev, eval, acc, false)?;
+    let tree_bufs = plan.tree_buffers(dev, eval, acc, true)?;
     let kernel = dev.kernels.get_checked(dev, KernelId::EspMultipoleGrid)?;
-    let mp_bindings = [
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: nodes_buf.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: plan.node_bufs.moments.as_entire_binding(),
-        },
-    ];
+    let mp_bindings = make_mp_bindings(&plan, &nodes_buf, &tree_bufs);
     let total_vox = spec.dims[0] * spec.dims[1] * spec.dims[2];
     let mut timings = ComputeTimings::default();
     let mut accum = vec![0.0_f64; total_vox];
@@ -1094,7 +1840,7 @@ pub(crate) fn bench_esp_multipole_grid(
         spec,
         bindings: &mp_bindings,
         seed_cost_per_voxel: multipole_seed_cost(&plan),
-        meta: [0, 0, 0, plan.node_bufs.n_nodes],
+        meta: mp_counts_meta(&plan, &tree_bufs),
         meta_flags: 0,
         max_slab_nx: None,
         accumulate: false,
@@ -1450,6 +2196,11 @@ mod tests {
         moments[0] = 10.0;
         let nodes_buf = upload_storage(&dev, slice_as_bytes(&node), "Tail Test Node").unwrap();
         let moments_buf = upload_storage(&dev, slice_as_bytes(&moments), "Tail Test Moments").unwrap();
+        let dummy_tree = dev
+            .esp_plan(&eval)
+            .unwrap()
+            .tree_buffers(&dev, &eval, ScreeningAccuracy::Exact, false)
+            .unwrap();
         let bindings = [
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -1458,6 +2209,14 @@ mod tests {
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: moments_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: dummy_tree.clusters.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: dummy_tree.cluster_moments.as_entire_binding(),
             },
         ];
         let mut accum = vec![0.0f64; 65];
@@ -1743,5 +2502,19 @@ mod tests {
             .expect("cancelled call must return Ok(None)");
         assert!(cancelled.is_none());
         assert!(!dev.has_failed(), "cancellation must not mark device failed");
+    }
+
+    #[test]
+    fn join_cpu_probe_thread_propagates_panic_as_err() {
+        let panic_res = std::thread::spawn(|| -> Option<Vec<f64>> {
+            panic!("synthetic probe failure");
+        })
+        .join();
+        let err = super::join_cpu_probe_handle(panic_res)
+            .expect_err("panicked CPU probe thread must return Err rather than Ok(None)");
+        assert!(
+            err.contains("panicked") && err.contains("synthetic probe failure"),
+            "unexpected panic error string: {err}"
+        );
     }
 }

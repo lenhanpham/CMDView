@@ -197,6 +197,7 @@ pub(crate) struct FieldState {
     pub(crate) max_active_pools: Arc<AtomicUsize>,
     pub(crate) surface_rev: u64,
     pub(crate) compute: super::compute_slot::ComputeSlot,
+    pub(crate) compute_pref: super::settings::ComputePreference,
     pub(crate) cpu_threads: u16,
     pub(crate) screening: crate::chem::screening::ScreeningAccuracy,
     #[cfg(feature = "gpu")]
@@ -246,6 +247,7 @@ impl Default for FieldState {
             max_active_pools: Arc::new(AtomicUsize::new(0)),
             surface_rev: 1,
             compute: super::compute_slot::ComputeSlot::new_unavailable(init_reason),
+            compute_pref: super::settings::ComputePreference::Auto,
             cpu_threads: 0,
             screening: crate::chem::screening::ScreeningAccuracy::Standard,
             #[cfg(feature = "gpu")]
@@ -1244,6 +1246,8 @@ impl FieldState {
         let eval_builds = Arc::clone(&self.esp_eval_builds);
 
         let quality = self.grid_quality;
+        #[cfg(feature = "gpu")]
+        let compute_pref = self.compute_pref;
         let retiring = std::mem::take(&mut self.retiring);
         let ctrl = self.make_eval_control();
         let ctrl_bg = ctrl.clone();
@@ -1310,31 +1314,50 @@ impl FieldState {
                     } else {
                         #[cfg(feature = "gpu")]
                         let vals_opt = if let Some(ref dev) = active_gpu {
-                            match crate::gpu::compute::esp::eval_esp_points_gpu(
-                                dev,
-                                &eval,
-                                &points_bohr,
-                                Some(&ctrl_bg),
-                                (150, pts_end),
-                            ) {
-                                Ok(opt) => {
-                                    record_if_device_failed(dev, &failure_slot, None);
-                                    opt
-                                }
-                                Err(err) => {
-                                    record_if_device_failed(dev, &failure_slot, Some(&err));
-                                    if std::env::var("CMDVIEW_COMPUTE_TRACE")
-                                        .ok()
-                                        .is_some_and(|v| v == "1")
-                                    {
-                                        eprintln!("[compute trace] ESP GPU->CPU fallback: {err}");
+                            if compute_pref == super::settings::ComputePreference::Auto {
+                                let end = if also_grid { 575 } else { 1000 };
+                                let opt = super::hybrid_esp::eval_esp_points_hybrid(
+                                    Some(dev),
+                                    &eval,
+                                    &points_bohr,
+                                    &ctrl_bg,
+                                    (150, end),
+                                );
+                                record_if_device_failed(dev, &failure_slot, None);
+                                opt
+                            } else {
+                                match crate::gpu::compute::esp::eval_esp_points_gpu(
+                                    dev,
+                                    &eval,
+                                    &points_bohr,
+                                    Some(&ctrl_bg),
+                                    (150, pts_end),
+                                ) {
+                                    Ok(opt) => {
+                                        record_if_device_failed(dev, &failure_slot, None);
+                                        opt
                                     }
-                                    crate::platform::log_error(&format!(
-                                        "GPU ESP compute fallback to CPU: {err}"
-                                    ));
-                                    let cur = ctrl_bg.progress.load(Ordering::Relaxed).max(150);
-                                    let end = if also_grid { 575.max(cur) } else { 1000 };
-                                    eval.eval_points_in_range(&points_bohr, Some(&ctrl_bg), (cur, end))
+                                    Err(err) => {
+                                        record_if_device_failed(dev, &failure_slot, Some(&err));
+                                        if std::env::var("CMDVIEW_COMPUTE_TRACE")
+                                            .ok()
+                                            .is_some_and(|v| v == "1")
+                                        {
+                                            eprintln!(
+                                                "[compute trace] ESP GPU->CPU fallback: {err}"
+                                            );
+                                        }
+                                        crate::platform::log_error(&format!(
+                                            "GPU ESP compute fallback to CPU: {err}"
+                                        ));
+                                        let cur = ctrl_bg.progress.load(Ordering::Relaxed).max(150);
+                                        let end = if also_grid { 575.max(cur) } else { 1000 };
+                                        eval.eval_points_in_range(
+                                            &points_bohr,
+                                            Some(&ctrl_bg),
+                                            (cur, end),
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -1366,6 +1389,18 @@ impl FieldState {
                         {
                             if ctrl_bg.is_cancelled() {
                                 None
+                            } else if compute_pref == super::settings::ComputePreference::Auto {
+                                let cur = ctrl_bg.progress.load(Ordering::Relaxed).max(grid_start);
+                                let opt = super::hybrid_esp::eval_esp_grid_hybrid(
+                                    Some(dev),
+                                    &eval,
+                                    spec,
+                                    "Computed ESP".into(),
+                                    &ctrl_bg,
+                                    (cur, 1000),
+                                );
+                                record_if_device_failed(dev, &failure_slot, None);
+                                opt
                             } else {
                                 match crate::gpu::compute::esp::eval_esp_grid_gpu(
                                     dev,
@@ -1392,7 +1427,8 @@ impl FieldState {
                                         crate::platform::log_error(&format!(
                                             "GPU ESP grid compute fallback to CPU: {err}"
                                         ));
-                                        let cur = ctrl_bg.progress.load(Ordering::Relaxed).max(grid_start);
+                                        let cur =
+                                            ctrl_bg.progress.load(Ordering::Relaxed).max(grid_start);
                                         eval.eval_on_grid_in_range(
                                             spec,
                                             "Computed ESP".into(),

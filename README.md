@@ -9,8 +9,8 @@
   <a href="https://www.rust-lang.org/">
     <img src="https://img.shields.io/badge/Rust-1.85+-orange.svg" alt="Rust">
   </a>
-  <a href="https://github.com/lenhanpham/CMDView/actions/workflows/build.yml">
-    <img src="https://github.com/lenhanpham/CMDView/actions/workflows/build.yml/badge.svg" alt="Build Status">
+  <a href="https://github.com/lenhanpham/CMDView/actions/workflows/buildandtest.yml">
+    <img src="https://github.com/lenhanpham/CMDView/actions/workflows/buildandtest.yml/badge.svg" alt="Build Status">
   </a>
 </p>
 

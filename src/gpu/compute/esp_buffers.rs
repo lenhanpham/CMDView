@@ -1,10 +1,13 @@
 //! Cached, storage-budget-partitioned GPU buffers for McMurchie-Davidson ESP evaluation.
 
 use crate::chem::esp::{
-    EspEvaluator, NUM_ESP_TIERS, angular_tier, hermite_ord_u16, pack_term_index_ord,
+    EspEvaluator, NUM_ESP_TIERS, angular_tier, hermite_len, hermite_ord_u16, pack_term_index_ord,
 };
+use crate::chem::esp_local::cluster_gpu_m2l_meta;
 use crate::chem::esp_multipole::MULTIPOLE_LEN;
-use crate::chem::screening::ScreeningAccuracy;
+use crate::chem::esp_tree::TREE_LEAF_MAX;
+use crate::chem::probes::ProbeKind;
+use crate::chem::screening::{ScreeningAccuracy, screening_budget};
 use crate::gpu::bytes::{slice_as_bytes, PodBytes};
 use crate::gpu::compute::device::ComputeDevice;
 use crate::gpu::compute::stream::{fits_storage, upload_storage};
@@ -33,6 +36,27 @@ pub(crate) struct GpuMultipoleNode {
 }
 
 unsafe impl PodBytes for GpuMultipoleNode {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GpuCluster {
+    pub(crate) center_rfar: [f32; 4],
+    pub(crate) escape_leaf: [u32; 4],
+    pub(crate) moment_leaves: [u32; 4],
+    pub(crate) m2l_a: [f32; 4],
+    pub(crate) m2l_b: [f32; 4],
+}
+
+unsafe impl PodBytes for GpuCluster {}
+
+/// Accuracy-dependent GPU cluster-tree buffers (`@binding(10)` and `@binding(11)`).
+pub(crate) struct EspGpuTreeBuffers {
+    pub(crate) clusters: wgpu::Buffer,
+    pub(crate) cluster_moments: wgpu::Buffer,
+    pub(crate) n_clusters: u32,
+    pub(crate) sigma_bits: u32,
+    pub(crate) m2l_v_offset: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -100,6 +124,7 @@ pub(crate) struct EspGpuNodeBuffers {
     pub(crate) node_tier_ranges: wgpu::Buffer,
     pub(crate) n_nodes: u32,
     cached_nodes: Mutex<Option<(ScreeningAccuracy, bool, Arc<wgpu::Buffer>)>>,
+    cached_trees: Mutex<Vec<(ScreeningAccuracy, bool, Arc<EspGpuTreeBuffers>)>>,
 }
 
 /// Bounded-VRAM GPU plan for multipole + angular-tiered near-field ESP evaluation.
@@ -111,6 +136,8 @@ pub(crate) struct EspGpuPlan {
     cached_batches: Option<Vec<EspTierBatch>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) total_bytes: u64,
+    #[cfg(test)]
+    test_partition_uploads: std::sync::atomic::AtomicUsize,
 }
 
 fn compute_node_range(eval: &EspEvaluator, tier: usize, pair_range: &Range<usize>) -> Range<u32> {
@@ -134,6 +161,11 @@ fn compute_node_range(eval: &EspEvaluator, tier: usize, pair_range: &Range<usize
     }
 }
 
+#[inline]
+pub(crate) const fn is_dense_esp_tier(tier: usize) -> bool {
+    tier < NUM_ESP_TIERS
+}
+
 fn pack_and_upload_partition(
     dev: &ComputeDevice,
     eval: &EspEvaluator,
@@ -141,56 +173,101 @@ fn pack_and_upload_partition(
 ) -> Result<EspTierBatch, String> {
     let n_pairs = spec.pair_range.len();
     let mut pairs = Vec::with_capacity(n_pairs.max(1));
-    let mut terms = Vec::new();
-    for pair_idx in spec.pair_range.clone() {
-        let pr = &eval.pairs[pair_idx];
-        let t_count = pr.term_count as usize;
-        let sqrt_2g = (2.0 * pr.gamma).sqrt();
-        let mut pow_s2g = [1.0f64; MAX_GPU_L_SUM + 1];
-        for ord in 1..=pr.l_sum {
-            pow_s2g[ord] = pow_s2g[ord - 1] * sqrt_2g;
-        }
-        let t_start = u32::try_from(terms.len())
-            .map_err(|_| "ESP partition term count exceeds u32::MAX".to_string())?;
-        let s = pr.term_start as usize;
-        let e = s + t_count;
-        for (&idx, &w) in eval.term_index[s..e].iter().zip(&eval.term_weight[s..e]) {
-            let ord = hermite_ord_u16(idx);
-            terms.push(GpuHermiteTerm {
-                index_ord: pack_term_index_ord(idx, ord),
-                weight: (w * pow_s2g[ord as usize]) as f32,
+    let terms_buf = if is_dense_esp_tier(spec.tier) {
+        let mut weights: Vec<f32> = Vec::new();
+        for pair_idx in spec.pair_range.clone() {
+            let pr = &eval.pairs[pair_idx];
+            let dense_len = hermite_len(pr.l_sum);
+            let t_count = pr.term_count as usize;
+            let sqrt_2g = (2.0 * pr.gamma).sqrt();
+            let mut pow_s2g = [1.0f64; MAX_GPU_L_SUM + 1];
+            for ord in 1..=pr.l_sum {
+                pow_s2g[ord] = pow_s2g[ord - 1] * sqrt_2g;
+            }
+            let w_start = u32::try_from(weights.len())
+                .map_err(|_| "ESP partition dense weight count exceeds u32::MAX".to_string())?;
+            let base = weights.len();
+            weights.resize(base + dense_len, 0.0f32);
+            let s = pr.term_start as usize;
+            let e = s + t_count;
+            for (&idx, &w) in eval.term_index[s..e].iter().zip(&eval.term_weight[s..e]) {
+                let hi = idx as usize;
+                debug_assert!(hi < dense_len);
+                let ord = hermite_ord_u16(idx) as usize;
+                weights[base + hi] = (w * pow_s2g[ord]) as f32;
+            }
+            let asymp_f0_pref = (0.5 * (PI / pr.gamma).sqrt()) as f32;
+            pairs.push(GpuHermitePair {
+                p_gamma: [
+                    pr.p[0] as f32,
+                    pr.p[1] as f32,
+                    pr.p[2] as f32,
+                    pr.gamma as f32,
+                ],
+                meta: [
+                    w_start,
+                    dense_len as u32,
+                    pr.l_sum as u32,
+                    asymp_f0_pref.to_bits(),
+                ],
             });
         }
-        let asymp_f0_pref = (0.5 * (PI / pr.gamma).sqrt()) as f32;
-        pairs.push(GpuHermitePair {
-            p_gamma: [
-                pr.p[0] as f32,
-                pr.p[1] as f32,
-                pr.p[2] as f32,
-                pr.gamma as f32,
-            ],
-            meta: [
-                t_start,
-                pr.term_count,
-                pr.l_sum as u32,
-                asymp_f0_pref.to_bits(),
-            ],
-        });
-    }
+        if weights.is_empty() {
+            weights.push(0.0);
+        }
+        upload_storage(dev, slice_as_bytes(&weights), "ESP Tier Dense Weights")?
+    } else {
+        let mut terms = Vec::new();
+        for pair_idx in spec.pair_range.clone() {
+            let pr = &eval.pairs[pair_idx];
+            let t_count = pr.term_count as usize;
+            let sqrt_2g = (2.0 * pr.gamma).sqrt();
+            let mut pow_s2g = [1.0f64; MAX_GPU_L_SUM + 1];
+            for ord in 1..=pr.l_sum {
+                pow_s2g[ord] = pow_s2g[ord - 1] * sqrt_2g;
+            }
+            let t_start = u32::try_from(terms.len())
+                .map_err(|_| "ESP partition term count exceeds u32::MAX".to_string())?;
+            let s = pr.term_start as usize;
+            let e = s + t_count;
+            for (&idx, &w) in eval.term_index[s..e].iter().zip(&eval.term_weight[s..e]) {
+                let ord = hermite_ord_u16(idx);
+                terms.push(GpuHermiteTerm {
+                    index_ord: pack_term_index_ord(idx, ord),
+                    weight: (w * pow_s2g[ord as usize]) as f32,
+                });
+            }
+            let asymp_f0_pref = (0.5 * (PI / pr.gamma).sqrt()) as f32;
+            pairs.push(GpuHermitePair {
+                p_gamma: [
+                    pr.p[0] as f32,
+                    pr.p[1] as f32,
+                    pr.p[2] as f32,
+                    pr.gamma as f32,
+                ],
+                meta: [
+                    t_start,
+                    pr.term_count,
+                    pr.l_sum as u32,
+                    asymp_f0_pref.to_bits(),
+                ],
+            });
+        }
+        if terms.is_empty() {
+            terms.push(GpuHermiteTerm {
+                index_ord: 0,
+                weight: 0.0,
+            });
+        }
+        upload_storage(dev, slice_as_bytes(&terms), "ESP Tier Terms")?
+    };
     if pairs.is_empty() {
         pairs.push(GpuHermitePair {
             p_gamma: [0.0; 4],
             meta: [0; 4],
         });
     }
-    if terms.is_empty() {
-        terms.push(GpuHermiteTerm {
-            index_ord: 0,
-            weight: 0.0,
-        });
-    }
     let pairs_buf = upload_storage(dev, slice_as_bytes(&pairs), "ESP Tier Pairs")?;
-    let terms_buf = upload_storage(dev, slice_as_bytes(&terms), "ESP Tier Terms")?;
     Ok(EspTierBatch {
         spec: spec.clone(),
         pairs: pairs_buf,
@@ -278,6 +355,12 @@ impl EspGpuPlan {
             if seg.is_empty() {
                 continue;
             }
+            let dense_tier = is_dense_esp_tier(tier);
+            let elem_stride = if dense_tier {
+                std::mem::size_of::<f32>() as u64
+            } else {
+                term_stride
+            };
             let ns_pair_l2 = ESP_TIER_SEED_NS_PER_PAIR_L2[tier];
             let ns_term = ESP_TIER_SEED_NS_PER_TERM[tier];
 
@@ -301,9 +384,13 @@ impl EspGpuPlan {
                     ));
                 }
                 fits_storage(single_pair_bytes, budget)?;
-                let t_count = pr.term_count as usize;
-                let single_term_bytes = (pr.term_count as u64)
-                    .checked_mul(term_stride)
+                let elem_count = if dense_tier {
+                    hermite_len(pr.l_sum)
+                } else {
+                    pr.term_count as usize
+                };
+                let single_term_bytes = (elem_count as u64)
+                    .checked_mul(elem_stride)
                     .ok_or("ESP term buffer byte size overflow")?
                     .max(16);
                 fits_storage(single_term_bytes, budget)?;
@@ -312,8 +399,8 @@ impl EspGpuPlan {
                     .checked_mul(pair_stride)
                     .ok_or("ESP pair buffer byte size overflow")?
                     .max(16);
-                let next_term_bytes = ((part_terms + t_count) as u64)
-                    .checked_mul(term_stride)
+                let next_term_bytes = ((part_terms + elem_count) as u64)
+                    .checked_mul(elem_stride)
                     .ok_or("ESP term buffer byte size overflow")?
                     .max(16);
 
@@ -325,7 +412,7 @@ impl EspGpuPlan {
                 {
                     let pair_range = part_start..pair_idx;
                     let pair_bytes = (part_pairs as u64 * pair_stride).max(16);
-                    let term_bytes = (part_terms as u64 * term_stride).max(16);
+                    let term_bytes = (part_terms as u64 * elem_stride).max(16);
                     partitions.push(EspPartitionSpec {
                         tier,
                         node_range: compute_node_range(eval, tier, &pair_range),
@@ -341,15 +428,15 @@ impl EspGpuPlan {
                 }
 
                 part_pairs += 1;
-                part_terms += t_count;
+                part_terms += elem_count;
                 let lp1 = (pr.l_sum + 1) as f64;
-                part_cost += ns_pair_l2 * lp1 * lp1 + t_count as f64 * ns_term;
+                part_cost += ns_pair_l2 * lp1 * lp1 + (pr.term_count as f64) * ns_term;
             }
 
             if part_pairs > 0 {
                 let pair_range = part_start..seg.end;
                 let pair_bytes = (part_pairs as u64 * pair_stride).max(16);
-                let term_bytes = (part_terms as u64 * term_stride).max(16);
+                let term_bytes = (part_terms as u64 * elem_stride).max(16);
                 partitions.push(EspPartitionSpec {
                     tier,
                     node_range: compute_node_range(eval, tier, &pair_range),
@@ -393,10 +480,13 @@ impl EspGpuPlan {
                 node_tier_ranges,
                 n_nodes,
                 cached_nodes: Mutex::new(None),
+                cached_trees: Mutex::new(Vec::new()),
             },
             partitions,
             cached_batches,
             total_bytes,
+            #[cfg(test)]
+            test_partition_uploads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -471,6 +561,203 @@ impl EspGpuPlan {
         Ok(buf)
     }
 
+    /// Return cached GPU cluster-tree buffers (`@binding(10)` & `@binding(11)`) for `(acc, enable_tree)`.
+    /// When `!enable_tree`, `Exact`, empty, or exceeding `storage_budget`, `n_clusters == 0` selects
+    /// the flat per-node multipole scan without failing budget-clamped plans.
+    pub(crate) fn tree_buffers(
+        &self,
+        dev: &ComputeDevice,
+        eval: &EspEvaluator,
+        acc: ScreeningAccuracy,
+        enable_tree: bool,
+    ) -> Result<Arc<EspGpuTreeBuffers>, String> {
+        let eff_enable =
+            enable_tree && acc != ScreeningAccuracy::Exact && !eval.multipole.nodes.is_empty();
+        {
+            let guard = self
+                .node_bufs
+                .cached_trees
+                .lock()
+                .map_err(|_| "ESP tree cache mutex poisoned".to_string())?;
+            if let Some((_, _, bufs)) = guard
+                .iter()
+                .find(|(c_acc, c_en, _)| *c_acc == acc && *c_en == eff_enable)
+            {
+                return Ok(Arc::clone(bufs));
+            }
+        }
+
+        let make_dummy = || -> Result<EspGpuTreeBuffers, String> {
+            let dummy_cl = [GpuCluster {
+                center_rfar: [0.0; 4],
+                escape_leaf: [1, 0, 0, 1 | (255 << 8)],
+                moment_leaves: [0; 4],
+                m2l_a: [f32::INFINITY, f32::INFINITY, 0.0, 0.0],
+                m2l_b: [0.0; 4],
+            }];
+            let dummy_mom = [0.0f32; MULTIPOLE_LEN];
+            let clusters = upload_storage(dev, slice_as_bytes(&dummy_cl), "ESP Clusters Dummy")?;
+            let cluster_moments =
+                upload_storage(dev, slice_as_bytes(&dummy_mom), "ESP Cluster Moments Dummy")?;
+            Ok(EspGpuTreeBuffers {
+                clusters,
+                cluster_moments,
+                n_clusters: 0,
+                sigma_bits: 0,
+                m2l_v_offset: 0,
+            })
+        };
+
+        let built = if !eff_enable {
+            make_dummy()?
+        } else {
+            let tree = eval.cluster_tree(acc);
+            let n_cl = tree.clusters.len();
+            let n_sentinels = tree.direct_nodes.len().div_ceil(TREE_LEAF_MAX);
+            let total_cl = n_cl + n_sentinels;
+            if total_cl == 0 {
+                make_dummy()?
+            } else {
+                let cl_bytes = (total_cl * std::mem::size_of::<GpuCluster>()) as u64;
+                let mom_elems = (n_cl.max(1)) * MULTIPOLE_LEN;
+                let mom_bytes = (mom_elems * std::mem::size_of::<f32>()) as u64;
+                let budget = dev.storage_budget();
+                if fits_storage(cl_bytes, budget).is_err()
+                    || fits_storage(mom_bytes, budget).is_err()
+                {
+                    make_dummy()?
+                } else {
+                    let total_budget = screening_budget(acc, ProbeKind::Esp);
+                    let sigma = total_budget / (eval.multipole.n_active_approx.max(1) as f64);
+                    let mut gpu_clusters = Vec::with_capacity(total_cl);
+                    let mut gpu_moments = Vec::with_capacity(mom_elems);
+                    for (ci, cl) in tree.clusters.iter().enumerate() {
+                        let (leaf0, leaf1, leaf2, leaf3) = if cl.is_leaf {
+                            let s = cl.first_leaf as usize;
+                            let e = s + cl.leaf_count as usize;
+                            let ls = &tree.leaf_nodes[s..e];
+                            (
+                                ls.first().copied().unwrap_or(0),
+                                ls.get(1).copied().unwrap_or(0),
+                                ls.get(2).copied().unwrap_or(0),
+                                ls.get(3).copied().unwrap_or(0),
+                            )
+                        } else {
+                            (cl.first_leaf, 0, 0, 0)
+                        };
+                        let max_ord_u32 = cl.max_ord.map_or(255u32, u32::from);
+                        let flags = u32::from(cl.is_leaf) | (max_ord_u32 << 8);
+                        let (m2l_a, m2l_b) = cluster_gpu_m2l_meta(cl, total_budget);
+                        gpu_clusters.push(GpuCluster {
+                            center_rfar: [
+                                cl.center[0] as f32,
+                                cl.center[1] as f32,
+                                cl.center[2] as f32,
+                                cl.r_far,
+                            ],
+                            escape_leaf: [cl.escape, leaf0, cl.leaf_count, flags],
+                            moment_leaves: [(ci * MULTIPOLE_LEN) as u32, leaf1, leaf2, leaf3],
+                            m2l_a,
+                            m2l_b,
+                        });
+                        gpu_moments.extend(cl.moments.iter().map(|&v| v as f32));
+                    }
+                    if gpu_moments.is_empty() {
+                        gpu_moments.resize(MULTIPOLE_LEN, 0.0);
+                    }
+                    for chunk in tree.direct_nodes.chunks(TREE_LEAF_MAX) {
+                        let idx = gpu_clusters.len() as u32;
+                        gpu_clusters.push(GpuCluster {
+                            center_rfar: [0.0, 0.0, 0.0, f32::INFINITY],
+                            escape_leaf: [
+                                idx + 1,
+                                chunk[0],
+                                chunk.len() as u32,
+                                1u32 | (255u32 << 8),
+                            ],
+                            moment_leaves: [
+                                0,
+                                chunk.get(1).copied().unwrap_or(0),
+                                chunk.get(2).copied().unwrap_or(0),
+                                chunk.get(3).copied().unwrap_or(0),
+                            ],
+                            m2l_a: [f32::INFINITY, f32::INFINITY, 0.0, 0.0],
+                            m2l_b: [0.0; 4],
+                        });
+                    }
+                    let v_base_elems = gpu_moments.len();
+                    let extra_v_elems =
+                        gpu_clusters.len() * 2 + eval.multipole.nodes.len() * 8;
+                    let total_mom_bytes =
+                        ((v_base_elems + extra_v_elems) * std::mem::size_of::<f32>()) as u64;
+                    let m2l_v_offset = if tree.cluster_v_bounds.len() == n_cl
+                        && tree.node_v_bounds.len() == eval.multipole.nodes.len()
+                        && v_base_elems >= 2
+                        && fits_storage(total_mom_bytes, budget).is_ok()
+                    {
+                        gpu_moments.reserve(extra_v_elems);
+                        for ci in 0..gpu_clusters.len() {
+                            let cb = tree.cluster_v_bounds.get(ci).copied().unwrap_or([0.0, 0.0]);
+                            gpu_moments.extend_from_slice(&cb);
+                        }
+                        for nb in &tree.node_v_bounds {
+                            gpu_moments.extend_from_slice(nb);
+                        }
+                        v_base_elems as u32
+                    } else {
+                        1
+                    };
+                    let clusters =
+                        upload_storage(dev, slice_as_bytes(&gpu_clusters), "ESP Clusters")?;
+                    let cluster_moments = upload_storage(
+                        dev,
+                        slice_as_bytes(&gpu_moments),
+                        "ESP Cluster Moments",
+                    )?;
+                    EspGpuTreeBuffers {
+                        clusters,
+                        cluster_moments,
+                        n_clusters: gpu_clusters.len() as u32,
+                        sigma_bits: (sigma as f32).to_bits(),
+                        m2l_v_offset,
+                    }
+                }
+            }
+        };
+
+        let arc = Arc::new(built);
+        let mut guard = self
+            .node_bufs
+            .cached_trees
+            .lock()
+            .map_err(|_| "ESP tree cache mutex poisoned".to_string())?;
+        if let Some((_, _, existing)) = guard
+            .iter()
+            .find(|(c_acc, c_en, _)| *c_acc == acc && *c_en == eff_enable)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        guard.push((acc, eff_enable, Arc::clone(&arc)));
+        Ok(arc)
+    }
+
+    /// Borrow the resident cached tier batches when `!self.is_streamed()`.
+    pub(crate) fn cached_batches(&self) -> Option<&[EspTierBatch]> {
+        self.cached_batches.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_test_partition_uploads(&self) {
+        self.test_partition_uploads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_partition_uploads(&self) -> usize {
+        self.test_partition_uploads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Borrow cached partition `idx` when resident, or pack and upload it on demand when streamed.
     pub(crate) fn batch_for(
         &self,
@@ -487,6 +774,9 @@ impl EspGpuPlan {
         if let Some(batches) = &self.cached_batches {
             Ok(CowBatch::Borrowed(&batches[idx]))
         } else {
+            #[cfg(test)]
+            self.test_partition_uploads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(CowBatch::Owned(pack_and_upload_partition(dev, eval, spec)?))
         }
     }

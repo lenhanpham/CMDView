@@ -201,7 +201,7 @@ fn eval_orbital_on_grid_gpu_inner(
     }
 
     timings.total = total_start.elapsed();
-    timings.trace("orbital");
+    timings.trace(dev, "orbital");
 
     Ok(Some((
         ScalarGrid::with_range(

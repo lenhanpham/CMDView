@@ -6,6 +6,7 @@ pub(crate) mod density;
 pub(crate) mod device;
 pub(crate) mod esp;
 pub(crate) mod esp_buffers;
+pub(crate) mod esp_codegen;
 pub(crate) mod kernels;
 pub(crate) mod orbitals;
 pub(crate) mod stream;

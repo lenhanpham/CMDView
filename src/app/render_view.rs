@@ -315,7 +315,7 @@ impl App {
                 let bw3 = (avail_w - gap * 2) / 3;
                 let cs = compute_section_geometry(pad, avail_w, gap, bh, content_y, scale);
                 let compute_modes: [(ComputePreference, &str, bool); 3] = [
-                    (ComputePreference::Auto, "Auto", true),
+                    (ComputePreference::Auto, "Auto (CPU + GPU)", true),
                     (ComputePreference::Gpu, "GPU", gpu_compiled),
                     (ComputePreference::Cpu, "CPU", true),
                 ];

@@ -3649,6 +3649,10 @@ fn render_window_compute_section_controls() {
                 .find(|c| c.action == action)
                 .unwrap_or_else(|| panic!("missing control {action:?}"))
         };
+        assert_eq!(
+            find(RenderAction::SetCompute(ComputePreference::Auto)).label,
+            "Auto (CPU + GPU)"
+        );
         for pref in [ComputePreference::Auto, ComputePreference::Gpu, ComputePreference::Cpu] {
             let c = find(RenderAction::SetCompute(pref));
             assert_eq!(c.tooltip.title, "Compute device");

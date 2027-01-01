@@ -18,6 +18,7 @@ pub(crate) struct GpuContext {
     pub(crate) config: wgpu::SurfaceConfiguration,
     pub(crate) tier: GpuTier,
     pub(crate) adapter: AdapterSummary,
+    pub(crate) adapter_info: wgpu::AdapterInfo,
     uncaptured_error: Arc<AtomicBool>,
     device_lost: Arc<AtomicBool>,
     last_error_msg: Arc<Mutex<Option<String>>>,
@@ -93,6 +94,7 @@ impl GpuContext {
         }))
         .map_err(|e| format!("No surface-compatible GPU adapter: {e}"))?;
 
+        let adapter_info = adapter.get_info();
         let adapter_limits = adapter.limits();
         let mut required_limits = match tier {
             GpuTier::TierA => crate::gpu::compute::device::compute_required_limits(&adapter_limits),
@@ -102,10 +104,22 @@ impl GpuContext {
         };
         required_limits.max_texture_dimension_2d =
             required_limits.max_texture_dimension_2d.min(adapter_limits.max_texture_dimension_2d);
+        let dx12_comp = (adapter_info.backend == wgpu::Backend::Dx12)
+            .then(crate::gpu::resolve_dx12_compiler);
+        let required_features = if tier == GpuTier::TierA {
+            crate::gpu::compute::device::compute_optional_features(
+                adapter.features(),
+                adapter_info.backend,
+                dx12_comp,
+            )
+            .0
+        } else {
+            wgpu::Features::empty()
+        };
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("CMDView GPU Device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits,
             ..Default::default()
         }))
@@ -184,6 +198,7 @@ impl GpuContext {
             config,
             tier,
             adapter: expected.clone(),
+            adapter_info,
             uncaptured_error,
             device_lost,
             last_error_msg,

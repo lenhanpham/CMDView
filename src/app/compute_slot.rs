@@ -221,12 +221,11 @@ impl ComputeSlot {
             Some(ComputeStatus::Ready(dev)) => {
                 #[cfg(feature = "gpu")]
                 {
-                    let mode = if dev.shared_with_renderer {
-                        "shared"
-                    } else {
-                        "headless"
-                    };
-                    format!("{} (GPU, {mode})", dev.adapter_name)
+                    format_ready_compute_status(
+                        &dev.adapter_name,
+                        dev.backend_label(),
+                        dev.shared_with_renderer,
+                    )
                 }
                 #[cfg(not(feature = "gpu"))]
                 {
@@ -238,6 +237,20 @@ impl ComputeSlot {
             None => "CPU (compute status lock poisoned)".into(),
         }
     }
+}
+
+#[cfg_attr(not(any(feature = "gpu", test)), allow(dead_code))]
+pub(crate) fn format_ready_compute_status(
+    adapter_name: &str,
+    backend_label: &str,
+    shared_with_renderer: bool,
+) -> String {
+    let mode = if shared_with_renderer {
+        "shared"
+    } else {
+        "headless"
+    };
+    format!("{adapter_name} (GPU, {backend_label}, {mode})")
 }
 
 #[cfg(test)]
@@ -343,6 +356,37 @@ mod tests {
                 assert!(s.current_device().is_none());
                 assert!(s.set_ready_if_gen(g2, dev));
                 assert!(s.current_device().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn info_compute_line_includes_backend() {
+        let vk_line = format!("Compute: {}", format_ready_compute_status("Radeon Vega 8", "Vulkan", true));
+        assert!(vk_line.contains("Compute: Radeon Vega 8"));
+        assert!(vk_line.contains("Vulkan"));
+        assert!(vk_line.contains("shared"));
+
+        let dx_fxc = format!("Compute: {}", format_ready_compute_status("Adapter X", "DX12/FXC", false));
+        assert!(dx_fxc.contains("DX12/FXC"));
+        assert!(dx_fxc.contains("headless"));
+
+        let dx_dxc = format!("Compute: {}", format_ready_compute_status("Adapter X", "DX12/DXC", true));
+        assert!(dx_dxc.contains("DX12/DXC"));
+        assert!(dx_dxc.contains("shared"));
+
+        #[cfg(feature = "gpu")]
+        {
+            let allow_sw = crate::app::settings::env_allow_software_gpu();
+            if let Ok(dev) = ComputeDevice::open_headless(allow_sw) {
+                let slot = ComputeSlot::new_unavailable("init");
+                slot.set_ready(Arc::clone(&dev));
+                let status = slot.status_text();
+                assert!(
+                    status.contains(dev.backend_label()),
+                    "ComputeSlot::status_text() `{status}` must include backend `{}`",
+                    dev.backend_label()
+                );
             }
         }
     }

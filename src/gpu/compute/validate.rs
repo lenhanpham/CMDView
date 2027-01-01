@@ -381,6 +381,9 @@ mod tests {
         let esp_nodes = esp_plan
             .nodes_buffer(&dev, &esp_eval, ScreeningAccuracy::Standard, false)
             .expect("esp nodes buffer");
+        let esp_tree = esp_plan
+            .tree_buffers(&dev, &esp_eval, ScreeningAccuracy::Standard, true)
+            .expect("esp tree buffers");
         let esp_kernel = dev
             .kernels
             .get_checked(&dev, KernelId::EspMultipolePoints)
@@ -394,6 +397,14 @@ mod tests {
                 binding: 3,
                 resource: esp_plan.node_bufs.moments.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: esp_tree.clusters.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: esp_tree.cluster_moments.as_entire_binding(),
+            },
         ];
         // Both points lie strictly beyond r_far (~5.13 bohr) so EspMultipolePoints evaluates full net ESP.
         let pts = vec![[6.0, 0.5, 0.0], [7.2, 0.4, 0.8]];
@@ -406,7 +417,12 @@ mod tests {
             &pts,
             &pt_probes,
             &esp_bindings,
-            [0, 0, 0, esp_plan.node_bufs.n_nodes],
+            [
+                esp_tree.n_clusters,
+                esp_tree.sigma_bits,
+                0,
+                esp_plan.node_bufs.n_nodes,
+            ],
             &esp_cpu,
             ProbeKind::Esp,
         )

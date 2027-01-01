@@ -7,6 +7,7 @@ pub(crate) mod dialogs;
 pub(crate) mod events;
 mod export_actions;
 pub(crate) mod fields;
+pub(crate) mod hybrid_esp;
 mod input;
 mod loading;
 mod menu;
@@ -550,6 +551,7 @@ impl App {
             "Probing GPU...".to_string()
         };
         let mut fields = fields::FieldState::default();
+        fields.compute_pref = compute_pref;
         fields.sync_compute_settings(saved.cpu_threads, saved.screening);
         let mut a = App {
             window: None,
