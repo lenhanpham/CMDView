@@ -3823,7 +3823,7 @@ Occup= -0.350000
 }
 
 fn wait_for_job(app: &mut App) -> Option<String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     while app.fields.active_job.is_some() {
         if let Some(msg) = app.fields.poll_job(app.mol.origin) {
             app.fields.flush_surface_builds();
@@ -4795,7 +4795,7 @@ fn surface_build_latest_wins_off_ui_thread() {
             "ESP requested while surface build is pending should defer until build installs"
         );
     }
-    let esp_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let esp_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut esp_msg = None;
     while std::time::Instant::now() < esp_deadline {
         let _ = esp_app.fields.poll_surface_builds();

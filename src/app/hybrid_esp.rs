@@ -74,6 +74,12 @@ impl BrickQueue {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.reclaim.extend(range);
     }
+
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn has_remaining(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.front < guard.back || !guard.reclaim.is_empty()
+    }
 }
 
 #[inline]
@@ -179,6 +185,7 @@ pub(crate) fn eval_esp_points_hybrid(
                 &packed_pts,
                 &orig_indices,
                 Some(ctrl),
+                || queue.has_remaining(),
                 |want_bricks| queue.take_front(want_bricks),
                 |brick_range, chunk_vals| {
                     for (local_b, b) in brick_range.clone().enumerate() {
@@ -334,6 +341,7 @@ pub(crate) fn eval_esp_grid_hybrid(
                 eval,
                 spec,
                 Some(ctrl),
+                || queue.has_remaining(),
                 |want_xbricks| queue.take_front(want_xbricks),
                 |xbrick_range, chunk_vals| {
                     let mut off = 0usize;

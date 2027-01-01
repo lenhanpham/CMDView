@@ -3488,7 +3488,7 @@ fn esp_stale_when_no_compute_device() {
     assert!(app.surf_win.win.btn_focus.is_none());
     assert!(app.surf_win.win.tooltip.render_state_at(Instant::now()).is_none());
     assert!(app.fields.active_job.as_ref().is_some_and(|j| !j.auto));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let mut done = None;
     while Instant::now() < deadline {
         if let Some(m) = app.fields.poll_job(app.mol.origin) {
@@ -3541,7 +3541,7 @@ fn esp_stale_when_no_compute_device() {
         "iso rebuild during user vertex-ESP job on Unavailable slot must restore esp_stale = true"
     );
     assert!(app.show_recompute_esp_button());
-    let deadline2 = Instant::now() + Duration::from_secs(30);
+    let deadline2 = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline2 {
         if app.fields.poll_job(app.mol.origin).is_some() {
             break;

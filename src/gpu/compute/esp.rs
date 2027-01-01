@@ -204,7 +204,23 @@ fn compile_needed_kernels(
     need_tiers: [bool; NUM_ESP_TIERS],
     grid: bool,
 ) -> Result<EspKernels, String> {
+    Ok(
+        compile_needed_kernels_while(dev, need_multipole, need_tiers, grid, || true)?
+            .expect("unconditional compile_needed_kernels_while must return Some"),
+    )
+}
+
+fn compile_needed_kernels_while(
+    dev: &ComputeDevice,
+    need_multipole: bool,
+    need_tiers: [bool; NUM_ESP_TIERS],
+    grid: bool,
+    keep_going: impl Fn() -> bool,
+) -> Result<Option<EspKernels>, String> {
     let multipole = if need_multipole {
+        if !keep_going() {
+            return Ok(None);
+        }
         let id = if grid {
             KernelId::EspMultipoleGrid
         } else {
@@ -217,10 +233,13 @@ fn compile_needed_kernels(
     let mut tiers: [Option<Arc<Kernel>>; NUM_ESP_TIERS] = [None, None, None, None];
     for (tier, needed) in need_tiers.into_iter().enumerate() {
         if needed {
+            if !keep_going() {
+                return Ok(None);
+            }
             tiers[tier] = Some(dev.kernels.get_checked(dev, tier_kernel_id(tier, grid))?);
         }
     }
-    Ok(EspKernels { multipole, tiers })
+    Ok(Some(EspKernels { multipole, tiers }))
 }
 
 fn effective_screening(ctrl: Option<&EvalControl>) -> ScreeningAccuracy {
@@ -1608,7 +1627,8 @@ fn eval_esp_grid_gpu_inner(
 }
 
 /// Run GPU pre-flight on `sorted_pts` and then feed queue-supplied 64-point brick ranges through
-/// `run_point_passes_on_range`.
+/// `run_point_passes_on_range`. Exits early without compiling cold shaders or running pre-flight
+/// whenever `has_remaining_work()` becomes `false` (CPU workers already drained `BrickQueue`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_hybrid_esp_points_gpu_feeder(
     dev: &ComputeDevice,
@@ -1616,6 +1636,7 @@ pub(crate) fn run_hybrid_esp_points_gpu_feeder(
     sorted_pts: &[[f64; 3]],
     orig_idx: &[u32],
     ctrl: Option<&EvalControl>,
+    has_remaining_work: impl Fn() -> bool,
     next_brick_range: impl FnMut(usize) -> Option<std::ops::Range<usize>>,
     on_retired_chunk: impl FnMut(std::ops::Range<usize>, &[f32]),
     on_aborted_range: impl FnMut(std::ops::Range<usize>),
@@ -1634,6 +1655,9 @@ pub(crate) fn run_hybrid_esp_points_gpu_feeder(
     if !use_chunk_major(&plan) {
         return Err("Streamed ESP plan uses non-chunked fallback".into());
     }
+    if !has_remaining_work() {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    }
     let acc = effective_screening(ctrl);
     let nodes_buf = plan.nodes_buffer(dev, eval, acc, false)?;
     let tree_bufs = plan.tree_buffers(dev, eval, acc, true)?;
@@ -1645,8 +1669,20 @@ pub(crate) fn run_hybrid_esp_points_gpu_feeder(
     }
 
     let compile_start = Instant::now();
-    let kernels = compile_needed_kernels(dev, plan.node_bufs.n_nodes > 0, need_tiers, false)?;
+    let Some(kernels) = compile_needed_kernels_while(
+        dev,
+        plan.node_bufs.n_nodes > 0,
+        need_tiers,
+        false,
+        &has_remaining_work,
+    )?
+    else {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    };
     timings.kernel_compile = compile_start.elapsed();
+    if !has_remaining_work() {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    }
 
     let val_start = Instant::now();
     let probe_indices = select_packed_point_probes(sorted_pts, orig_idx, &eval.nuc_coords);
@@ -1667,6 +1703,9 @@ pub(crate) fn run_hybrid_esp_points_gpu_feeder(
     let val_dur = val_start.elapsed();
     timings.cpu_validation = val_dur;
     timings.preflight = val_dur;
+    if !has_remaining_work() {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    }
 
     let Some(batches) = plan.cached_batches() else {
         return Err("ESP plan missing cached batches for hybrid chunked execution".into());
@@ -1692,13 +1731,15 @@ pub(crate) fn run_hybrid_esp_points_gpu_feeder(
 }
 
 /// Run GPU pre-flight on `spec` and then feed queue-supplied 4-x-slab brick ranges through
-/// `run_grid_passes_on_range`.
+/// `run_grid_passes_on_range`. Exits early without compiling cold shaders or running pre-flight
+/// whenever `has_remaining_work()` becomes `false` (CPU workers already drained `BrickQueue`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_hybrid_esp_grid_gpu_feeder(
     dev: &ComputeDevice,
     eval: &Arc<EspEvaluator>,
     spec: GridSpec,
     ctrl: Option<&EvalControl>,
+    has_remaining_work: impl Fn() -> bool,
     next_xbrick_range: impl FnMut(usize) -> Option<std::ops::Range<usize>>,
     on_retired_chunk: impl FnMut(std::ops::Range<usize>, &[f32]),
     on_aborted_range: impl FnMut(std::ops::Range<usize>),
@@ -1728,6 +1769,9 @@ pub(crate) fn run_hybrid_esp_grid_gpu_feeder(
     if !use_chunk_major(&plan) {
         return Err("Streamed ESP plan uses non-chunked fallback".into());
     }
+    if !has_remaining_work() {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    }
     let acc = effective_screening(ctrl);
     let nodes_buf = plan.nodes_buffer(dev, eval, acc, false)?;
     let tree_bufs = plan.tree_buffers(dev, eval, acc, true)?;
@@ -1739,8 +1783,20 @@ pub(crate) fn run_hybrid_esp_grid_gpu_feeder(
     }
 
     let compile_start = Instant::now();
-    let kernels = compile_needed_kernels(dev, plan.node_bufs.n_nodes > 0, need_tiers, true)?;
+    let Some(kernels) = compile_needed_kernels_while(
+        dev,
+        plan.node_bufs.n_nodes > 0,
+        need_tiers,
+        true,
+        &has_remaining_work,
+    )?
+    else {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    };
     timings.kernel_compile = compile_start.elapsed();
+    if !has_remaining_work() {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    }
 
     let val_start = Instant::now();
     let probes = select_grid_probes(&spec, &eval.nuc_coords, &|_| 0.0, ProbeKind::Esp);
@@ -1761,6 +1817,9 @@ pub(crate) fn run_hybrid_esp_grid_gpu_feeder(
     let val_dur = val_start.elapsed();
     timings.cpu_validation = val_dur;
     timings.preflight = val_dur;
+    if !has_remaining_work() {
+        return Ok(!ctrl.is_some_and(EvalControl::is_cancelled));
+    }
 
     let Some(batches) = plan.cached_batches() else {
         return Err("ESP plan missing cached batches for hybrid chunked execution".into());

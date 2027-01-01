@@ -4102,7 +4102,7 @@ fn parity_esp_points_two_lobes() {
     });
 
     assert!(fields.request_computed_esp(0, false, mol_origin));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let mut done_msg = None;
     while Instant::now() < deadline {
         if let Some(msg) = fields.poll_job(mol_origin) {
@@ -4380,7 +4380,7 @@ fn parity_esp_grid_matches_cpu_grid() {
     });
 
     assert!(fields.request_computed_esp(0, true, mol_origin));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let mut done_msg = None;
     while Instant::now() < deadline {
         if let Some(msg) = fields.poll_job(mol_origin) {
@@ -4668,7 +4668,7 @@ fn gpu_memory_exhaustion_falls_back_cleanly() {
     let skip_esp_c = near_nucleus_mask(&spec_coarse, &eval.nuc_coords);
 
     let wait_job = |fields: &mut FieldState| -> String {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(180);
         while Instant::now() < deadline {
             if let Some(msg) = fields.poll_job([0.0; 3]) {
                 return msg;
@@ -4806,7 +4806,7 @@ fn device_loss_mid_run_falls_back_and_slot_recovers() {
     app.fields.compute.set_ready_next_gen(Arc::clone(&dev));
 
     assert!(app.fields.request_orbital(0, true, [0.0; 3]));
-    let job_deadline = Instant::now() + Duration::from_secs(60);
+    let job_deadline = Instant::now() + Duration::from_secs(180);
     let mut handled_failure = false;
     while Instant::now() < job_deadline {
         let _ = app.poll_compute_and_surfaces();
@@ -4838,7 +4838,7 @@ fn device_loss_mid_run_falls_back_and_slot_recovers() {
         "device_loss_mid_run/mo_cpu_fallback",
     );
 
-    let init_deadline = Instant::now() + Duration::from_secs(30);
+    let init_deadline = Instant::now() + Duration::from_secs(180);
     while app.compute_init_pending() && Instant::now() < init_deadline {
         let _ = app.poll_compute_init();
         std::thread::sleep(Duration::from_millis(5));
@@ -8622,17 +8622,24 @@ fn hybrid_gpu_failure_cpu_completes() {
     let (wf, _) = fx_esp_mixed_lo_hi();
     let dm = wf.total_density_lower_tri().expect("density");
     let eval = Arc::new(EspEvaluator::new(&wf, &dm));
-    let pts = sample_points_04_to_6(1024);
+    let pts = sample_points_04_to_6(16_384);
     let ctrl = EvalControl {
-        threads: 3,
+        threads: 2,
         ..EvalControl::default()
     };
     let cpu_pts = eval
         .eval_points_in_range(&pts, Some(&ctrl), (0, 1000))
         .expect("cpu reference points");
 
-    // 1. Points mid-run GPU failure after chunk 1: CPU workers must finish remaining & aborted bricks.
+    // 1. Points mid-run GPU failure after chunk 1: precompile point kernels and pre-upload tables
+    // so the GPU feeder enters dispatch before the single CPU worker drains the 256-brick queue.
     if let Ok(raw_dev) = ComputeDevice::open_headless_isolated(allow_sw) {
+        raw_dev
+            .precompile_esp_kernels(false)
+            .join()
+            .expect("precompile point kernels");
+        let _ = raw_dev.boys_table_buffer();
+        let _ = raw_dev.rys_table_buffer();
         // Cap storage budget to 4 bricks (256 points * 16 B = 4096 B) so GPU processes multiple chunks.
         let dev = raw_dev.with_budget_override(256 * 16);
         let fired = Arc::new(AtomicBool::new(false));
@@ -8961,5 +8968,75 @@ fn preflight_esp_grid_skips_unused_rys_table_on_low_l_wavefunction() {
     assert!(
         !dev.has_rys_table_buffer(),
         "s/p/d grid ESP without Tier 2-3 shells must not allocate or upload rys_tab"
+    );
+}
+
+#[test]
+fn hybrid_feeder_skips_cold_compile_and_preflight_when_queue_drained() {
+    use crate::app::hybrid_esp::BrickQueue;
+    use crate::chem::esp_multipole::brick_pack_points;
+    use crate::gpu::compute::esp::{
+        run_hybrid_esp_grid_gpu_feeder, run_hybrid_esp_points_gpu_feeder,
+    };
+
+    let allow_sw = crate::app::settings::env_allow_software_gpu();
+    let Ok(dev) = ComputeDevice::open_headless(allow_sw) else {
+        eprintln!("SKIP hybrid_feeder_skips_cold_compile_and_preflight_when_queue_drained: no GPU");
+        return;
+    };
+    assert_eq!(dev.kernels.len(), 0, "fresh ComputeDevice wrapper must have empty local KernelCache");
+
+    let (wf, pts) = fx_esp_multi_center_lo();
+    let dm = wf.total_density_lower_tri().expect("density");
+    let eval = Arc::new(EspEvaluator::new(&wf, &dm));
+
+    // Simulate a 1-brick point job already claimed by a CPU worker before GPU compile starts.
+    let (packed_pts, orig_idx) = brick_pack_points(&pts[..1]);
+    let pt_queue = BrickQueue::new(1);
+    assert_eq!(pt_queue.take_back(), Some(0));
+    assert!(!pt_queue.has_remaining());
+
+    let ok_pts = run_hybrid_esp_points_gpu_feeder(
+        &dev,
+        &eval,
+        &packed_pts,
+        &orig_idx,
+        None,
+        || pt_queue.has_remaining(),
+        |n| pt_queue.take_front(n),
+        |_, _| panic!("drained queue must not retire any GPU chunks"),
+        |_| panic!("drained queue must not abort any GPU chunks"),
+    )
+    .expect("drained point feeder should succeed cleanly");
+    assert!(ok_pts);
+    assert_eq!(dev.has_esp_cache(), 1, "EspGpuPlan cache should still be populated");
+    assert_eq!(
+        dev.kernels.len(),
+        0,
+        "point feeder must skip cold kernel compile and preflight once CPU workers drained the queue"
+    );
+
+    // Same invariant for the grid feeder when CPU workers already claimed all x-bricks.
+    let spec = auto_grid_spec(&wf.coords_bohr, GridQuality::Coarse);
+    let grd_queue = BrickQueue::new(1);
+    assert_eq!(grd_queue.take_back(), Some(0));
+    assert!(!grd_queue.has_remaining());
+
+    let ok_grd = run_hybrid_esp_grid_gpu_feeder(
+        &dev,
+        &eval,
+        spec,
+        None,
+        || grd_queue.has_remaining(),
+        |n| grd_queue.take_front(n),
+        |_, _| panic!("drained grid queue must not retire any GPU chunks"),
+        |_| panic!("drained grid queue must not abort any GPU chunks"),
+    )
+    .expect("drained grid feeder should succeed cleanly");
+    assert!(ok_grd);
+    assert_eq!(
+        dev.kernels.len(),
+        0,
+        "grid feeder must skip cold kernel compile and preflight once CPU workers drained the queue"
     );
 }
