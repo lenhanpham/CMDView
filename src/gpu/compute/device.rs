@@ -84,6 +84,10 @@ pub(crate) struct ComputeDevice {
     hw_error: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<Mutex<Option<String>>>)>,
     #[cfg(test)]
     after_chunk_hook: Mutex<Option<(usize, AfterChunkHook)>>,
+    #[cfg(test)]
+    pub(crate) force_esp_pass_major: bool,
+    #[cfg(test)]
+    pub(crate) hybrid_after_first_chunk: Mutex<Option<AfterChunkHook>>,
 }
 
 #[cfg(test)]
@@ -219,6 +223,10 @@ impl ComputeDevice {
             hw_error: None,
             #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
+            #[cfg(test)]
+            force_esp_pass_major: false,
+            #[cfg(test)]
+            hybrid_after_first_chunk: Mutex::new(None),
         })
     }
 
@@ -264,6 +272,10 @@ impl ComputeDevice {
             hw_error: None,
             #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
+            #[cfg(test)]
+            force_esp_pass_major: false,
+            #[cfg(test)]
+            hybrid_after_first_chunk: Mutex::new(None),
         });
         dev.maybe_trace_open();
         dev
@@ -335,6 +347,10 @@ impl ComputeDevice {
             hw_error: None,
             #[cfg(test)]
             after_chunk_hook: Mutex::new(None),
+            #[cfg(test)]
+            force_esp_pass_major: false,
+            #[cfg(test)]
+            hybrid_after_first_chunk: Mutex::new(None),
         });
         dev.maybe_trace_open();
         Ok((dev, info, has_compute))
@@ -430,6 +446,10 @@ impl ComputeDevice {
                 Arc::clone(&p.hw_last_error),
             )),
             after_chunk_hook: Mutex::new(None),
+            #[cfg(test)]
+            force_esp_pass_major: false,
+            #[cfg(test)]
+            hybrid_after_first_chunk: Mutex::new(None),
         }))
     }
 

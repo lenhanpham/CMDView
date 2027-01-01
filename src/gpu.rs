@@ -133,7 +133,19 @@ pub(crate) fn request_headless_adapter() -> Option<wgpu::Adapter> {
             })
             .collect()
     });
-    instances.iter().find_map(request_adapter_on)
+    let mut software = None;
+    for adapter in instances.iter().filter_map(request_adapter_on) {
+        let info = adapter.get_info();
+        let is_software = matches!(
+            info.device_type,
+            wgpu::DeviceType::Cpu | wgpu::DeviceType::VirtualGpu
+        ) || probe::is_software_adapter_name(&info.name, &info.driver);
+        if !is_software {
+            return Some(adapter);
+        }
+        software.get_or_insert(adapter);
+    }
+    software
 }
 
 #[cfg(test)]

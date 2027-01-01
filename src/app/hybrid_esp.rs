@@ -82,16 +82,39 @@ impl BrickQueue {
     }
 }
 
-#[inline]
-fn advance_permille(ctrl: &EvalControl, done: usize, total: usize, range: (u32, u32)) {
-    if total == 0 {
-        return;
+struct BrickProgress {
+    counted: Vec<AtomicBool>,
+    done: AtomicUsize,
+}
+
+impl BrickProgress {
+    fn new(total: usize) -> Self {
+        Self {
+            counted: (0..total).map(|_| AtomicBool::new(false)).collect(),
+            done: AtomicUsize::new(0),
+        }
     }
-    let s = range.0.min(1000);
-    let e = range.1.max(s).min(1000);
-    let span = (e - s) as u64;
-    let pm = s + (((done.min(total) as u64) * span) / (total as u64)).min(span) as u32;
-    ctrl.advance_progress(pm);
+
+    fn record(&self, bricks: Range<usize>, ctrl: &EvalControl, range: (u32, u32)) {
+        // A late GPU error can return retired bricks for CPU recomputation.
+        let newly_counted = self.counted[bricks]
+            .iter()
+            .filter(|b| !b.swap(true, Ordering::Relaxed))
+            .count();
+        if newly_counted == 0 {
+            return;
+        }
+        let done = self.done.fetch_add(newly_counted, Ordering::Relaxed) + newly_counted;
+        let start = range.0.min(1000);
+        let end = range.1.max(start).min(1000);
+        // The caller publishes the endpoint after validation and CPU recovery.
+        let span = u64::from(end - start);
+        if span == 0 {
+            return;
+        }
+        let elapsed = (done as u64 * span / self.counted.len() as u64).min(span - 1);
+        ctrl.advance_progress(start + elapsed as u32);
+    }
 }
 
 /// Evaluate ESP on `points_bohr` cooperatively across `dev` (when `Some` and `!ctrl.exact`) and
@@ -124,7 +147,7 @@ pub(crate) fn eval_esp_points_hybrid(
 
     let queue = BrickQueue::new(n_bricks);
     let cpu_ctx = eval.brick_cpu_ctx(ctrl);
-    let done_bricks = AtomicUsize::new(0);
+    let brick_progress = BrickProgress::new(n_bricks);
     let cancelled = AtomicBool::new(false);
 
     #[cfg(feature = "gpu")]
@@ -167,15 +190,27 @@ pub(crate) fn eval_esp_points_hybrid(
                     &mut scratch,
                 );
             }
-            let done = done_bricks.fetch_add(1, Ordering::Relaxed) + 1;
-            advance_permille(ctrl, done, n_bricks, progress);
+            brick_progress.record(b..b + 1, ctrl, progress);
         }
     };
 
     std::thread::scope(|s| {
-        for _ in 0..n_cpu_workers {
-            s.spawn(drain_cpu);
+        let start_cpu = || {
+            for _ in 0..n_cpu_workers {
+                s.spawn(drain_cpu);
+            }
+        };
+        // Recovery tests give the feeder the first claim. There is no wait if preflight fails.
+        #[cfg(all(test, feature = "gpu"))]
+        let defer_cpu = std::cell::Cell::new(
+            use_gpu.is_some_and(|dev| dev.hybrid_after_first_chunk.lock().unwrap().is_some()),
+        );
+        #[cfg(all(test, feature = "gpu"))]
+        if !defer_cpu.get() {
+            start_cpu();
         }
+        #[cfg(not(all(test, feature = "gpu")))]
+        start_cpu();
 
         #[cfg(feature = "gpu")]
         if let Some(gpu_dev) = use_gpu {
@@ -186,7 +221,14 @@ pub(crate) fn eval_esp_points_hybrid(
                 &orig_indices,
                 Some(ctrl),
                 || queue.has_remaining(),
-                |want_bricks| queue.take_front(want_bricks),
+                |want_bricks| {
+                    let claimed = queue.take_front(want_bricks);
+                    #[cfg(test)]
+                    if claimed.is_some() && defer_cpu.replace(false) {
+                        start_cpu();
+                    }
+                    claimed
+                },
                 |brick_range, chunk_vals| {
                     for (local_b, b) in brick_range.clone().enumerate() {
                         let c_off = local_b * HYBRID_CPU_BRICK;
@@ -197,14 +239,16 @@ pub(crate) fn eval_esp_points_hybrid(
                             slot[..copy_len].copy_from_slice(&chunk_vals[c_off..c_off + copy_len]);
                         }
                     }
-                    let done =
-                        done_bricks.fetch_add(brick_range.len(), Ordering::Relaxed) + brick_range.len();
-                    advance_permille(ctrl, done, n_bricks, progress);
+                    brick_progress.record(brick_range, ctrl, progress);
                 },
                 |aborted_range| {
                     queue.return_uncompleted(aborted_range);
                 },
             );
+            #[cfg(test)]
+            if defer_cpu.replace(false) {
+                start_cpu();
+            }
             match gpu_res {
                 Ok(true) => {}
                 Ok(false) => {
@@ -283,7 +327,7 @@ pub(crate) fn eval_esp_grid_hybrid(
 
     let queue = BrickQueue::new(n_xbricks);
     let cpu_ctx = eval.brick_cpu_ctx(ctrl);
-    let done_xbricks = AtomicUsize::new(0);
+    let brick_progress = BrickProgress::new(n_xbricks);
     let cancelled = AtomicBool::new(false);
 
     #[cfg(feature = "gpu")]
@@ -324,15 +368,27 @@ pub(crate) fn eval_esp_grid_hybrid(
                 }
             }
             drop(guard);
-            let done = done_xbricks.fetch_add(1, Ordering::Relaxed) + 1;
-            advance_permille(ctrl, done, n_xbricks, progress);
+            brick_progress.record(bx..bx + 1, ctrl, progress);
         }
     };
 
     std::thread::scope(|s| {
-        for _ in 0..n_cpu_workers {
-            s.spawn(drain_cpu);
+        let start_cpu = || {
+            for _ in 0..n_cpu_workers {
+                s.spawn(drain_cpu);
+            }
+        };
+        // Recovery tests give the feeder the first claim. There is no wait if preflight fails.
+        #[cfg(all(test, feature = "gpu"))]
+        let defer_cpu = std::cell::Cell::new(
+            use_gpu.is_some_and(|dev| dev.hybrid_after_first_chunk.lock().unwrap().is_some()),
+        );
+        #[cfg(all(test, feature = "gpu"))]
+        if !defer_cpu.get() {
+            start_cpu();
         }
+        #[cfg(not(all(test, feature = "gpu")))]
+        start_cpu();
 
         #[cfg(feature = "gpu")]
         if let Some(gpu_dev) = use_gpu {
@@ -342,7 +398,14 @@ pub(crate) fn eval_esp_grid_hybrid(
                 spec,
                 Some(ctrl),
                 || queue.has_remaining(),
-                |want_xbricks| queue.take_front(want_xbricks),
+                |want_xbricks| {
+                    let claimed = queue.take_front(want_xbricks);
+                    #[cfg(test)]
+                    if claimed.is_some() && defer_cpu.replace(false) {
+                        start_cpu();
+                    }
+                    claimed
+                },
                 |xbrick_range, chunk_vals| {
                     let mut off = 0usize;
                     for bx in xbrick_range.clone() {
@@ -363,14 +426,16 @@ pub(crate) fn eval_esp_grid_hybrid(
                         *slot_max = lmax;
                         off += len;
                     }
-                    let done = done_xbricks.fetch_add(xbrick_range.len(), Ordering::Relaxed)
-                        + xbrick_range.len();
-                    advance_permille(ctrl, done, n_xbricks, progress);
+                    brick_progress.record(xbrick_range, ctrl, progress);
                 },
                 |aborted_range| {
                     queue.return_uncompleted(aborted_range);
                 },
             );
+            #[cfg(test)]
+            if defer_cpu.replace(false) {
+                start_cpu();
+            }
             match gpu_res {
                 Ok(true) => {}
                 Ok(false) => {
@@ -430,6 +495,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn hybrid_progress_ignores_recomputed_bricks_and_reserves_endpoint() {
+        let ctrl = EvalControl::default();
+        let progress = BrickProgress::new(4);
+        progress.record(0..2, &ctrl, (200, 800));
+        progress.record(0..1, &ctrl, (200, 800));
+        assert_eq!(ctrl.progress.load(Ordering::Relaxed), 500);
+        progress.record(2..4, &ctrl, (200, 800));
+        assert_eq!(ctrl.progress.load(Ordering::Relaxed), 799);
+    }
 
     #[test]
     fn hybrid_queue_covers_each_brick_exactly_once() {

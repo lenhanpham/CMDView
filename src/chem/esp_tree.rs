@@ -97,7 +97,7 @@ pub(crate) fn detrace_multipole_moments(moments: &mut [f64; MULTIPOLE_LEN]) {
         let scale = moments[lo..hi]
             .iter()
             .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        let eps = 1.0e-14 * scale.max(1.0);
+        let eps = 1.0e-14 * scale;
         for v in &mut moments[lo..hi] {
             if v.abs() <= eps {
                 *v = 0.0;
@@ -781,13 +781,12 @@ pub(crate) fn build_cluster_tree(
         };
     }
 
-    let inv_n_active = 1.0 / (n_active.max(nodes.len()).max(1) as f64);
     let node_weights = vec![1.0f64; nodes.len()];
     let total_weight = n_active.max(nodes.len()).max(1) as f64;
-    let node_m2l_shares = vec![inv_n_active; nodes.len()];
+    let node_m2l_shares = vec![1.0 / total_weight; nodes.len()];
 
     let degenerate_single_leaf = far_capable.len() <= TREE_LEAF_MAX;
-    let sigma = screening_budget(acc, ProbeKind::Esp) / (n_active.max(1) as f64);
+    let sigma = screening_budget(acc, ProbeKind::Esp) / total_weight;
     let ctx = BuildCtx {
         nodes,
         detraced_moments: &detraced_moments,

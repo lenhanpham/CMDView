@@ -2527,6 +2527,60 @@ mod tests {
     };
 
     #[test]
+    fn esp_screening_retains_small_moments_of_tight_f_shell() {
+        let center = [0.0; 3];
+        let shell = Shell::new(
+            center,
+            3,
+            true,
+            ShellConvention::Fchk,
+            vec![10_000.0],
+            &[1.0],
+            true,
+            true,
+        );
+        let nbf = shell.nbf();
+        let wf = Wavefunction {
+            atoms: vec![Atom {
+                s: "H".into(),
+                p: [0.0; 3],
+            }],
+            coords_bohr: vec![center],
+            nuclear_charges: vec![1.0],
+            shells: vec![shell],
+            nbf,
+            n_alpha: 1,
+            n_beta: 0,
+            unrestricted: false,
+            occ_kind: crate::chem::basis::OrbitalOccupationKind::TotalElectron,
+            orbitals: Vec::new(),
+            densities: Vec::new(),
+        };
+        let mut dm = vec![0.0; nbf * (nbf + 1) / 2];
+        dm[0] = 1.0;
+        let esp = EspEvaluator::new(&wf, &dm);
+        let point = [0.0, 0.0, 0.049805873147651974];
+        let exact = esp.eval_point_exact(point);
+        for screening in [
+            ScreeningAccuracy::Exact,
+            ScreeningAccuracy::Standard,
+            ScreeningAccuracy::Fast,
+        ] {
+            let ctrl = EvalControl {
+                screening,
+                ..Default::default()
+            };
+            let got = esp
+                .eval_points_in_range(&[point], Some(&ctrl), (0, 1000))
+                .unwrap()[0];
+            assert!(
+                crate::chem::probes::within_tolerance(ProbeKind::Esp, f64::from(got), exact),
+                "{screening:?}: screened={got}, exact={exact}"
+            );
+        }
+    }
+
+    #[test]
     fn esp_evaluator_handles_h_and_i_shell_pairs_up_to_l_sum_12() {
         // Tight pure i-shell (l = 6) with 2 electrons in i_0 (l_sum = 12) + nuclear charge +2.0:
         // Neutral system must screen to ~0 far from origin (if l_sum=12 pair were skipped, V = +2/5 = +0.4).

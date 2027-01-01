@@ -488,7 +488,6 @@ fn eval_tier_dense_acc(
                 }
                 pr = workgroupUniformLoad(&wg_pair_range);
             }
-            var node_sum = 0.0;
             for (var tile_start = pr.x; tile_start < pr.y; tile_start = tile_start + PAIR_TILE) {
                 let tile_len = min(PAIR_TILE, pr.y - tile_start);
                 if (lid < tile_len) {
@@ -509,17 +508,10 @@ fn eval_tier_dense_acc(
                         let pg = wg_pair_pg[k];
                         var inf = wg_pair_info[k];
                         inf.x = inf.x - w_base_0;
-                        node_sum = node_sum + eval_pair_dense(pg, inf, c);
-                    }
-                    if (flat_mode) {
-                        acc = fx_add_f32(acc, -node_sum);
-                        node_sum = 0.0;
+                        acc = fx_add_f32(acc, -eval_pair_dense(pg, inf, c));
                     }
                 }
                 workgroupBarrier();
-            }
-            if (!flat_mode && is_active) {
-                acc = fx_add_f32(acc, -node_sum);
             }
         }
         workgroupBarrier();
@@ -753,6 +745,14 @@ fn eval_cluster_multipole(
 const M2L_CAP: u32 = 128u;
 var<workgroup> wg_t0: array<f32, 455>;
 var<workgroup> wg_t1: array<f32, 455>;
+
+// The other buffer is being written by this recurrence step.
+fn load_m2l_source(idx: u32, from_t0: bool) -> f32 {
+    if (from_t0) {
+        return wg_t0[idx];
+    }
+    return wg_t1[idx];
+}
 var<workgroup> wg_local: array<f32, 84>;
 var<workgroup> wg_m2l: array<u32, M2L_CAP>;
 var<workgroup> wg_rad: array<f32, 64>;
@@ -1207,24 +1207,24 @@ fn eval_multipole_acc(
                         var val = 0.0;
                         if (ti > 0u) {
                             let i1 = hermite_idx(ti - 1u, ui, vi);
-                            val = u_vec.x * select(wg_t1[i1], wg_t0[i1], from_t0);
+                            val = u_vec.x * load_m2l_source(i1, from_t0);
                             if (ti > 1u) {
                                 let i2 = hermite_idx(ti - 2u, ui, vi);
-                                val = val + f32(ti - 1u) * select(wg_t1[i2], wg_t0[i2], from_t0);
+                                val = val + f32(ti - 1u) * load_m2l_source(i2, from_t0);
                             }
                         } else if (ui > 0u) {
                             let i1 = hermite_idx(0u, ui - 1u, vi);
-                            val = u_vec.y * select(wg_t1[i1], wg_t0[i1], from_t0);
+                            val = u_vec.y * load_m2l_source(i1, from_t0);
                             if (ui > 1u) {
                                 let i2 = hermite_idx(0u, ui - 2u, vi);
-                                val = val + f32(ui - 1u) * select(wg_t1[i2], wg_t0[i2], from_t0);
+                                val = val + f32(ui - 1u) * load_m2l_source(i2, from_t0);
                             }
                         } else {
                             let i1 = hermite_idx(0u, 0u, vi - 1u);
-                            val = u_vec.z * select(wg_t1[i1], wg_t0[i1], from_t0);
+                            val = u_vec.z * load_m2l_source(i1, from_t0);
                             if (vi > 1u) {
                                 let i2 = hermite_idx(0u, 0u, vi - 2u);
-                                val = val + f32(vi - 1u) * select(wg_t1[i2], wg_t0[i2], from_t0);
+                                val = val + f32(vi - 1u) * load_m2l_source(i2, from_t0);
                             }
                         }
                         if (n_lv == 0u) {

@@ -2477,8 +2477,6 @@ pub(crate) fn run_point_passes_on_range(
         let mut prev: Option<QueueInFlight> = None;
         let mut prev_done_at: Option<Instant> = None;
         let mut slot_idx = 0usize;
-        #[cfg(test)]
-        let mut chunk_idx = 0usize;
 
         loop {
             if ctrl.is_some_and(EvalControl::is_cancelled) {
@@ -2672,11 +2670,8 @@ pub(crate) fn run_point_passes_on_range(
             });
             slot_idx ^= 1;
             #[cfg(test)]
-            {
-                chunk_idx += 1;
-                if let Some(hook) = dev.take_after_chunk_hook(chunk_idx) {
-                    hook(&dev.device);
-                }
+            if let Some(hook) = dev.hybrid_after_first_chunk.lock().unwrap().take() {
+                hook(&dev.device);
             }
         }
 
@@ -2845,8 +2840,6 @@ pub(crate) fn run_grid_passes_on_range(
         let mut prev: Option<QueueInFlight> = None;
         let mut prev_done_at: Option<Instant> = None;
         let mut slot_idx = 0usize;
-        #[cfg(test)]
-        let mut chunk_idx = 0usize;
 
         let ax0 = [
             spec.axes[0][0] as f32,
@@ -3054,11 +3047,8 @@ pub(crate) fn run_grid_passes_on_range(
             });
             slot_idx ^= 1;
             #[cfg(test)]
-            {
-                chunk_idx += 1;
-                if let Some(hook) = dev.take_after_chunk_hook(chunk_idx) {
-                    hook(&dev.device);
-                }
+            if let Some(hook) = dev.hybrid_after_first_chunk.lock().unwrap().take() {
+                hook(&dev.device);
             }
         }
 

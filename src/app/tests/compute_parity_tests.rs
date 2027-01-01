@@ -5619,33 +5619,9 @@ fn measure_mo_brick_stats(
     )
 }
 
-/// Serialize tests that toggle `crate::gpu::compute::esp::FORCE_PASS_MAJOR` so parallel test
-/// threads never observe each other's override.
-static FORCE_PASS_MAJOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct ForcePassMajorGuard;
-
-impl ForcePassMajorGuard {
-    fn enable() -> Self {
-        crate::gpu::compute::esp::FORCE_PASS_MAJOR
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for ForcePassMajorGuard {
-    fn drop(&mut self) {
-        crate::gpu::compute::esp::FORCE_PASS_MAJOR
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 #[test]
 fn chunk_major_points_bitwise_equals_pass_major() {
-    let _serial = FORCE_PASS_MAJOR_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(dev) = test_device() else {
+    let Some(mut dev) = test_device() else {
         eprintln!("SKIP chunk_major_points_bitwise_equals_pass_major: no GPU");
         return;
     };
@@ -5658,7 +5634,9 @@ fn chunk_major_points_bitwise_equals_pass_major() {
         .expect("chunk-major points ok")
         .expect("not cancelled");
     let pass_out = {
-        let _g = ForcePassMajorGuard::enable();
+        Arc::get_mut(&mut dev)
+            .expect("test device wrapper is unshared")
+            .force_esp_pass_major = true;
         eval_esp_points_gpu(&dev, &eval, &pts, None, (0, 1000))
             .expect("pass-major points ok")
             .expect("not cancelled")
@@ -5677,10 +5655,7 @@ fn chunk_major_points_bitwise_equals_pass_major() {
 
 #[test]
 fn chunk_major_grid_bitwise_equals_pass_major() {
-    let _serial = FORCE_PASS_MAJOR_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(dev) = test_device() else {
+    let Some(mut dev) = test_device() else {
         eprintln!("SKIP chunk_major_grid_bitwise_equals_pass_major: no GPU");
         return;
     };
@@ -5699,7 +5674,9 @@ fn chunk_major_grid_bitwise_equals_pass_major() {
         .expect("chunk-major grid ok")
         .expect("not cancelled");
     let pass_grid = {
-        let _g = ForcePassMajorGuard::enable();
+        Arc::get_mut(&mut dev)
+            .expect("test device wrapper is unshared")
+            .force_esp_pass_major = true;
         eval_esp_grid_gpu(&dev, &eval, spec, "pm".into(), None, (0, 1000))
             .expect("pass-major grid ok")
             .expect("not cancelled")
@@ -5718,10 +5695,7 @@ fn chunk_major_grid_bitwise_equals_pass_major() {
 
 #[test]
 fn chunk_major_partial_tail_matches_pass_major() {
-    let _serial = FORCE_PASS_MAJOR_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(dev) = test_device() else {
+    let Some(mut dev) = test_device() else {
         eprintln!("SKIP chunk_major_partial_tail_matches_pass_major: no GPU");
         return;
     };
@@ -5736,7 +5710,9 @@ fn chunk_major_partial_tail_matches_pass_major() {
         .expect("chunk-major partial tail ok")
         .expect("not cancelled");
     let pass_out = {
-        let _g = ForcePassMajorGuard::enable();
+        Arc::get_mut(&mut dev)
+            .expect("test device wrapper is unshared")
+            .force_esp_pass_major = true;
         eval_esp_points_gpu(&dev, &eval, &pts, None, (0, 1000))
             .expect("pass-major partial tail ok")
             .expect("not cancelled")
@@ -5925,9 +5901,54 @@ fn esp_points_first_main_chunk_at_least_floor_on_fast_device() {
 }
 
 #[test]
-fn esp_per_node_f32_sum_heavy_core_within_tolerance() {
+fn esp_dense_direct_pairs_preserve_cancellation() {
     let Some(dev) = test_device() else {
-        eprintln!("SKIP esp_per_node_f32_sum_heavy_core_within_tolerance: no GPU");
+        eprintln!("SKIP esp_dense_direct_pairs_preserve_cancellation: no GPU");
+        return;
+    };
+    let center = [0.0; 3];
+    let wf = Wavefunction {
+        atoms: vec![make_atom("He", center)],
+        coords_bohr: vec![center],
+        nuclear_charges: vec![2.0],
+        shells: vec![Shell::new(
+            center,
+            0,
+            true,
+            ShellConvention::Fchk,
+            vec![900.0; 50],
+            &[0.02; 50],
+            true,
+            true,
+        )],
+        nbf: 1,
+        n_alpha: 1,
+        n_beta: 1,
+        unrestricted: false,
+        occ_kind: OrbitalOccupationKind::TotalElectron,
+        orbitals: Vec::new(),
+        densities: Vec::new(),
+    };
+    let eval = Arc::new(EspEvaluator::new(&wf, &[2.0]));
+    let point = [(40.0_f64 / 1800.0).sqrt(), 0.0, 0.0];
+    let exact = eval.eval_point_exact(point);
+    let ctrl = EvalControl {
+        screening: ScreeningAccuracy::Exact,
+        ..Default::default()
+    };
+    let gpu = eval_esp_points_gpu(&dev, &eval, &[point], Some(&ctrl), (0, 1000))
+        .expect("direct GPU ESP")
+        .expect("not cancelled")[0];
+    assert!(
+        within_tolerance(ProbeKind::Esp, f64::from(gpu), exact),
+        "GPU={gpu}, exact={exact}"
+    );
+}
+
+#[test]
+fn esp_heavy_core_within_tolerance() {
+    let Some(dev) = test_device() else {
+        eprintln!("SKIP esp_heavy_core_within_tolerance: no GPU");
         return;
     };
 
@@ -6046,7 +6067,7 @@ fn esp_per_node_f32_sum_heavy_core_within_tolerance() {
             "Z=54 point {i} exceeded ESP tolerance: gpu={g:.6e} cpu={cpu_exact:.6e} |diff|={diff:.3e}"
         );
     }
-    println!("esp_per_node_f32_sum_heavy_core_within_tolerance: max_abs_diff={max_abs_diff:.3e} Ha");
+    println!("esp_heavy_core_within_tolerance: max_abs_diff={max_abs_diff:.3e} Ha");
 }
 
 #[test]
@@ -8631,8 +8652,8 @@ fn hybrid_gpu_failure_cpu_completes() {
         .eval_points_in_range(&pts, Some(&ctrl), (0, 1000))
         .expect("cpu reference points");
 
-    // 1. Points mid-run GPU failure after chunk 1: precompile point kernels and pre-upload tables
-    // so the GPU feeder enters dispatch before the single CPU worker drains the 256-brick queue.
+    // 1. Points: the feeder-only hook leaves preflight intact and destroys the device
+    // after it submits a claimed range.
     if let Ok(raw_dev) = ComputeDevice::open_headless_isolated(allow_sw) {
         raw_dev
             .precompile_esp_kernels(false)
@@ -8644,15 +8665,15 @@ fn hybrid_gpu_failure_cpu_completes() {
         let dev = raw_dev.with_budget_override(256 * 16);
         let fired = Arc::new(AtomicBool::new(false));
         let fired_cb = Arc::clone(&fired);
-        dev.set_after_chunk_hook(1, move |device| {
+        *dev.hybrid_after_first_chunk.lock().unwrap() = Some(Box::new(move |device| {
             fired_cb.store(true, Ordering::Release);
             device.destroy();
-        });
+        }));
         let out_pts = eval_esp_points_hybrid(Some(&dev), &eval, &pts, &ctrl, (0, 1000))
             .expect("hybrid points must succeed on CPU when GPU fails mid-run");
         assert!(
             fired.load(Ordering::Acquire),
-            "after_chunk_hook(1) must fire during hybrid point GPU dispatch"
+            "feeder hook must fire during hybrid point GPU dispatch"
         );
         assert!(dev.has_failed(), "destroyed GPU device must report failed");
         assert_eq!(out_pts.len(), cpu_pts.len());
@@ -8669,8 +8690,7 @@ fn hybrid_gpu_failure_cpu_completes() {
         return;
     }
 
-    // 2. Grid mid-run GPU failure after chunk 1: precompile grid kernels so the GPU feeder enters
-    // chunk dispatch before CPU workers finish the queue, then verify CPU finishes all slabs.
+    // 2. Grid: exercise the same recovery path for claimed x-slabs.
     if let Ok(raw_dev) = ComputeDevice::open_headless_isolated(allow_sw) {
         raw_dev
             .precompile_esp_kernels(true)
@@ -8696,16 +8716,16 @@ fn hybrid_gpu_failure_cpu_completes() {
         let dev = dev.with_budget_override((4 * 24 * 24 * 16) as u64);
         let fired = Arc::new(AtomicBool::new(false));
         let fired_cb = Arc::clone(&fired);
-        dev.set_after_chunk_hook(1, move |device| {
+        *dev.hybrid_after_first_chunk.lock().unwrap() = Some(Box::new(move |device| {
             fired_cb.store(true, Ordering::Release);
             device.destroy();
-        });
+        }));
         let out_grid =
             eval_esp_grid_hybrid(Some(&dev), &eval, spec, "ESP".into(), &grid_ctrl, (0, 1000))
                 .expect("hybrid grid must succeed on CPU when GPU fails mid-run");
         assert!(
             fired.load(Ordering::Acquire),
-            "after_chunk_hook(1) must fire during hybrid grid GPU dispatch"
+            "feeder hook must fire during hybrid grid GPU dispatch"
         );
         assert!(dev.has_failed(), "destroyed GPU device must report failed");
         assert_eq!(out_grid.data.len(), cpu_grid.data.len());

@@ -36,13 +36,9 @@ pub(crate) struct PreflightReport {
     pub(crate) ns_per_item: f64,
 }
 
-#[cfg(test)]
-pub(crate) static FORCE_PASS_MAJOR: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn use_chunk_major(plan: &EspGpuPlan) -> bool {
+fn use_chunk_major(_dev: &ComputeDevice, plan: &EspGpuPlan) -> bool {
     #[cfg(test)]
-    if FORCE_PASS_MAJOR.load(std::sync::atomic::Ordering::Acquire) {
+    if _dev.force_esp_pass_major {
         return false;
     }
     !plan.is_streamed()
@@ -316,7 +312,7 @@ fn dispatch_esp_points_accum(
     progress: (u32, u32),
     timings: &mut ComputeTimings,
 ) -> Result<Option<usize>, String> {
-    if use_chunk_major(plan)
+    if use_chunk_major(dev, plan)
         && let Some(batches) = plan.cached_batches()
     {
         if ctrl.is_some_and(EvalControl::is_cancelled) {
@@ -818,7 +814,7 @@ fn preflight_esp_grid(
         None
     };
     let run_gpu_preflight = |brick_accums: &mut [Vec<f64>]| -> Result<Option<(usize, std::time::Duration)>, String> {
-        let can_single_submit = use_chunk_major(plan)
+        let can_single_submit = use_chunk_major(dev, plan)
             && plan.cached_batches().is_some()
             && BRICK_ACC_BYTES <= dev.storage_budget();
 
@@ -1491,7 +1487,7 @@ fn eval_esp_grid_gpu_inner(
     let chunk_major_fits_slab = (slab_vox as u64)
         .checked_mul(16)
         .is_some_and(|b| b.max(16) <= dev.storage_budget());
-    if use_chunk_major(&plan)
+    if use_chunk_major(dev, &plan)
         && chunk_major_fits_slab
         && let Some(batches) = plan.cached_batches()
     {
@@ -1652,7 +1648,7 @@ pub(crate) fn run_hybrid_esp_points_gpu_feeder(
 
     let upload_start = Instant::now();
     let plan = dev.esp_plan(eval)?;
-    if !use_chunk_major(&plan) {
+    if !use_chunk_major(dev, &plan) {
         return Err("Streamed ESP plan uses non-chunked fallback".into());
     }
     if !has_remaining_work() {
@@ -1766,7 +1762,7 @@ pub(crate) fn run_hybrid_esp_grid_gpu_feeder(
 
     let upload_start = Instant::now();
     let plan = dev.esp_plan(eval)?;
-    if !use_chunk_major(&plan) {
+    if !use_chunk_major(dev, &plan) {
         return Err("Streamed ESP plan uses non-chunked fallback".into());
     }
     if !has_remaining_work() {
