@@ -18,10 +18,12 @@ use super::FieldSource;
 
 const GBW_MAGIC: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const ATOM_RECORD_BYTES_V2: usize = 56;
+const ATOM_RECORD_BYTES_LEGACY: usize = 68;
 const SHELL_MAX_SLOTS: usize = 37;
-const SHELL_RECORD_BYTES: usize = 16 + SHELL_MAX_SLOTS * 8 * 2;
+const SHELL_SLOTS_COMPACT: usize = 32;
 const PREFIXED_HEADER_BYTES: usize = 24;
 const MAX_SUPPORTED_L: u32 = 6;
+const MAX_HEADER_PROBE_L: i32 = 10;
 const MAX_ATOMIC_NUMBER: i32 = 118;
 
 const MAX_GBW_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -53,7 +55,7 @@ impl fmt::Display for GbwError {
             Self::InvalidMagic => write!(f, "not a valid ORCA .gbw binary checkpoint"),
             Self::UnsupportedVersion(ver) => write!(
                 f,
-                "unsupported .gbw format version 0x{ver:X} (ORCA 6+ checkpoints are supported; convert older files to .molden.input)"
+                "unsupported .gbw format version 0x{ver:X} (ORCA 4.2–7+ checkpoints are supported; convert unrecognized files to .molden.input)"
             ),
             Self::UnsupportedAngularMomentum { l } => {
                 let sym = match l {
@@ -341,36 +343,174 @@ fn check_calibration_work_budget(
     Ok(())
 }
 
+/// Probe an unversioned pre-6.1 `.gbw` pointer header (`[name_off, geom_off, basis_off, mo_off]`
+/// at `0x00..0x20`) and cross-check block counts so arbitrary non-GBW files remain `InvalidMagic`.
+fn probe_unversioned_header(r: &BinSlice<'_>) -> Option<(usize, usize, usize)> {
+    let len = r.buf.len();
+    if len < 0x28 {
+        return None;
+    }
+    let name_off = usize::try_from(r.u64_at(0x00).ok()?).ok()?;
+    let geom_off = usize::try_from(r.u64_at(0x08).ok()?).ok()?;
+    let basis_off = usize::try_from(r.u64_at(0x10).ok()?).ok()?;
+    let mo_off = usize::try_from(r.u64_at(0x18).ok()?).ok()?;
+
+    if !(0x20..=4096).contains(&name_off) || name_off >= len {
+        return None;
+    }
+    let name_window = &r.buf[name_off..len.min(name_off + 4096)];
+    let nul_pos = name_window.iter().position(|&b| b == 0)?;
+    let stem = std::str::from_utf8(&name_window[..nul_pos]).ok()?;
+    if stem.is_empty()
+        || stem.as_bytes()[0].is_ascii_whitespace()
+        || stem.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+
+    if geom_off <= 0x20
+        || basis_off <= 0x20
+        || mo_off <= 0x20
+        || geom_off >= len
+        || basis_off >= len
+        || mo_off >= len
+        || geom_off == basis_off
+        || geom_off == mo_off
+        || basis_off == mo_off
+    {
+        return None;
+    }
+
+    let n_atoms = r.i32_at(geom_off).ok()?;
+    if !(1..=1_000_000).contains(&n_atoms) {
+        return None;
+    }
+    let basis_atoms = basis_off.checked_add(4).and_then(|o| r.i32_at(o).ok())?;
+    if basis_atoms != n_atoms {
+        return None;
+    }
+    let n_spin = r.i32_at(mo_off).ok()?;
+    let n_mo = mo_off.checked_add(4).and_then(|o| r.i32_at(o).ok())?;
+    if !(1..=8).contains(&n_spin) || n_mo <= 0 {
+        return None;
+    }
+    Some((geom_off, basis_off, mo_off))
+}
+
+/// Auto-detect primitive slot capacity per shell record (`37` slots = 608 B in ORCA 5.0+,
+/// `32` slots = 528 B in ORCA 4.2) by validating cumulative spherical first-AO indices and
+/// non-zero contraction coefficients across all atoms.
+fn detect_shell_slots(r: &BinSlice<'_>, basis_offset: usize, n_atoms: usize) -> usize {
+    'candidate: for slots in [SHELL_MAX_SLOTS, SHELL_SLOTS_COMPACT] {
+        let stride = 16 + slots * 16;
+        let Some(mut cursor) = basis_offset.checked_add(8) else {
+            continue;
+        };
+        let mut expected_first_ao = 0usize;
+        let mut total_shells = 0usize;
+        for _ in 0..n_atoms {
+            let (Ok(atom_idx_i), Some(Ok(n_shells_i))) =
+                (r.i32_at(cursor), cursor.checked_add(4).map(|o| r.i32_at(o)))
+            else {
+                continue 'candidate;
+            };
+            if atom_idx_i < 0 || (atom_idx_i as usize) >= n_atoms || n_shells_i < 0 {
+                continue 'candidate;
+            }
+            let n_shells = n_shells_i as usize;
+            total_shells = total_shells.saturating_add(n_shells);
+            if total_shells > MAX_GBW_SHELLS {
+                continue 'candidate;
+            }
+            let Some(after_hdr) = cursor.checked_add(8) else {
+                continue 'candidate;
+            };
+            cursor = after_hdr;
+            if r.check_span(cursor, n_shells, stride).is_err() {
+                continue 'candidate;
+            }
+            for _ in 0..n_shells {
+                let (Ok(l_i), Ok(first_ao_i), Ok(n_prim_i)) = (
+                    r.i32_at(cursor),
+                    r.i32_at(cursor + 4),
+                    r.i32_at(cursor + 8),
+                ) else {
+                    continue 'candidate;
+                };
+                if !(0..=MAX_HEADER_PROBE_L).contains(&l_i)
+                    || first_ao_i < 0
+                    || (first_ao_i as usize) != expected_first_ao
+                    || n_prim_i <= 0
+                    || (n_prim_i as usize) > slots
+                {
+                    continue 'candidate;
+                }
+                let n_prim = n_prim_i as usize;
+                let (Ok(exps), Ok(coefs)) = (
+                    r.f64_vec(cursor + 16, n_prim),
+                    r.f64_vec(cursor + 16 + slots * 8, n_prim),
+                ) else {
+                    continue 'candidate;
+                };
+                if exps.iter().any(|&e| e <= 0.0) || coefs.iter().all(|&c| c == 0.0) {
+                    continue 'candidate;
+                }
+                expected_first_ao += 2 * (l_i as usize) + 1;
+                cursor += stride;
+            }
+        }
+        if expected_first_ao > 0 {
+            return slots;
+        }
+    }
+    SHELL_MAX_SLOTS
+}
+
 fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GbwLayout {
+        /// Unversioned pointer table (`0x00..0x20`), 68-byte AoS atoms, 8-byte MO header.
+        UnversionedLegacy,
+        /// Magic header (`major == 2`), 56-byte AoS atoms, 12-byte MO header.
+        MagicRawV2,
+        /// Magic header (`major >= 3`), 24-byte prefixed SoA/MO arrays, 12-byte MO header.
+        MagicPrefixedV3,
+    }
+
     if bytes.len() < 8 {
         return Err(GbwError::InvalidMagic);
     }
     let r = BinSlice { buf: bytes };
-    if r.u64_at(0x00)? != GBW_MAGIC {
+    let (layout, geom_offset, basis_offset, mo_offset) = if r.u64_at(0x00)? == GBW_MAGIC {
+        let format_version = r.u64_at(0x08)?;
+        let major = format_version >> 16;
+        let layout = match major {
+            2 => GbwLayout::MagicRawV2,
+            3.. => GbwLayout::MagicPrefixedV3,
+            _ => return Err(GbwError::UnsupportedVersion(format_version)),
+        };
+        let to_off = |raw: u64, label: &str| -> Result<usize, GbwError> {
+            let off = usize::try_from(raw)
+                .map_err(|_| GbwError::Corrupt(format!("{label} pointer overflow")))?;
+            if off == 0 || off >= bytes.len() {
+                return Err(GbwError::Corrupt(format!(
+                    "missing or out-of-range {label} pointer 0x{raw:X}"
+                )));
+            }
+            Ok(off)
+        };
+        (
+            layout,
+            to_off(r.u64_at(0x20)?, "geometry")?,
+            to_off(r.u64_at(0x28)?, "basis")?,
+            to_off(r.u64_at(0x30)?, "orbital")?,
+        )
+    } else if let Some((g, b, m)) = probe_unversioned_header(&r) {
+        (GbwLayout::UnversionedLegacy, g, b, m)
+    } else {
         return Err(GbwError::InvalidMagic);
-    }
-
-    let format_version = r.u64_at(0x08)?;
-    let major = format_version >> 16;
-    let prefixed = match major {
-        2 => false,
-        3.. => true,
-        _ => return Err(GbwError::UnsupportedVersion(format_version)),
     };
-
-    let to_off = |raw: u64, label: &str| -> Result<usize, GbwError> {
-        let off = usize::try_from(raw)
-            .map_err(|_| GbwError::Corrupt(format!("{label} pointer overflow")))?;
-        if off == 0 || off >= bytes.len() {
-            return Err(GbwError::Corrupt(format!(
-                "missing or out-of-range {label} pointer 0x{raw:X}"
-            )));
-        }
-        Ok(off)
-    };
-    let geom_offset = to_off(r.u64_at(0x20)?, "geometry")?;
-    let basis_offset = to_off(r.u64_at(0x28)?, "basis")?;
-    let mo_offset = to_off(r.u64_at(0x30)?, "orbital")?;
+    let prefixed = layout == GbwLayout::MagicPrefixedV3;
 
     // 1. Geometry section
     let n_atoms_i = r.i32_at(geom_offset)?;
@@ -426,11 +566,16 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
             })
             .collect()
     } else {
+        let atom_stride = if layout == GbwLayout::UnversionedLegacy {
+            ATOM_RECORD_BYTES_LEGACY
+        } else {
+            ATOM_RECORD_BYTES_V2
+        };
         let start = geom_offset + 4;
-        r.check_span(start, n_atoms, ATOM_RECORD_BYTES_V2)?;
+        r.check_span(start, n_atoms, atom_stride)?;
         let mut list = Vec::with_capacity(n_atoms);
         for i in 0..n_atoms {
-            let base = start + i * ATOM_RECORD_BYTES_V2;
+            let base = start + i * atom_stride;
             let xyz = r.f64_vec(base, 3)?;
             let charge = r.f64_at(base + 24)?;
             if !charge.is_finite() {
@@ -453,6 +598,9 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
             "basis atom count ({basis_n_atoms_i}) != geometry atom count ({n_atoms_i})"
         )));
     }
+    let shell_slots = detect_shell_slots(&r, basis_offset, n_atoms);
+    let shell_record_bytes = 16 + shell_slots * 16;
+
     let mut shells_per_raw_atom = vec![0usize; n_atoms];
     let mut raw_shells: Vec<(usize, u8, Vec<f64>, Vec<f64>)> = Vec::new();
     let mut expected_first_ao = 0usize;
@@ -468,7 +616,7 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
         }
         let atom_idx = atom_idx_i as usize;
         let n_shells = n_shells_i as usize;
-        r.check_span(cursor, n_shells, SHELL_RECORD_BYTES)?;
+        r.check_span(cursor, n_shells, shell_record_bytes)?;
         if raw_shells.len().saturating_add(n_shells) > MAX_GBW_SHELLS {
             return Err(GbwError::LimitExceeded(format!(
                 "shell count exceeds maximum ({MAX_GBW_SHELLS})"
@@ -496,9 +644,9 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
                 )));
             }
             let n_prim_i = r.i32_at(cursor + 8)?;
-            if n_prim_i <= 0 || (n_prim_i as usize) > SHELL_MAX_SLOTS {
+            if n_prim_i <= 0 || (n_prim_i as usize) > shell_slots {
                 return Err(GbwError::Corrupt(format!(
-                    "invalid shell contraction length {n_prim_i} (max {SHELL_MAX_SLOTS})"
+                    "invalid shell contraction length {n_prim_i} (max {shell_slots})"
                 )));
             }
             let n_prim = n_prim_i as usize;
@@ -508,11 +656,11 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
                     "non-positive Gaussian primitive exponent".into(),
                 ));
             }
-            let coefs = r.f64_vec(cursor + 16 + SHELL_MAX_SLOTS * 8, n_prim)?;
+            let coefs = r.f64_vec(cursor + 16 + shell_slots * 8, n_prim)?;
             shells_per_raw_atom[atom_idx] += 1;
             raw_shells.push((atom_idx, l_u as u8, exps, coefs));
             expected_first_ao += dim;
-            cursor += SHELL_RECORD_BYTES;
+            cursor += shell_record_bytes;
         }
     }
     if raw_shells.is_empty() {
@@ -574,7 +722,12 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
     }
 
     // 3. Molecular orbitals header & span/memory bounds
-    let mo_cursor = r.check_span(mo_offset, 12, 1)?;
+    let mo_hdr_len = if layout == GbwLayout::UnversionedLegacy {
+        8
+    } else {
+        12
+    };
+    let mo_cursor = r.check_span(mo_offset, mo_hdr_len, 1)?;
     let n_spin_i = r.i32_at(mo_offset)?;
     let n_mo_i = r.i32_at(mo_offset + 4)?;
     if !(1..=2).contains(&n_spin_i) || n_mo_i <= 0 {
@@ -1927,5 +2080,474 @@ mod tests {
             ),
             "geometry-only decoder must also enforce orbital record bounds"
         );
+    }
+
+    fn encode_synthetic_legacy_gbw(
+        shell_slots: usize,
+        basename: &[u8],
+        atoms: &[TestAtomSpec],
+        shells: &[TestShellSpec],
+        spins: &[TestSpinSpec],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; 40];
+        let name_off = buf.len() as u64;
+        buf.extend_from_slice(basename);
+        buf.push(0);
+        while buf.len() < 104 {
+            buf.push(0);
+        }
+
+        // Basis block (32 slots = 528 B for ORCA 4.2, 37 slots = 608 B for ORCA 5.0 / 6.0)
+        let basis_off = buf.len() as u64;
+        let basis_tag: i32 = if shell_slots == 32 { 5 } else { 6 };
+        buf.extend_from_slice(&basis_tag.to_le_bytes());
+        buf.extend_from_slice(&(atoms.len() as i32).to_le_bytes());
+        let mut first_ao = 0_i32;
+        for atom_idx in 0..atoms.len() {
+            let atom_shells: Vec<&TestShellSpec> =
+                shells.iter().filter(|s| s.atom_idx == atom_idx).collect();
+            buf.extend_from_slice(&(atom_idx as i32).to_le_bytes());
+            buf.extend_from_slice(&(atom_shells.len() as i32).to_le_bytes());
+            for sh in atom_shells {
+                let n_prim = sh.exps.len();
+                buf.extend_from_slice(&(sh.l as i32).to_le_bytes());
+                buf.extend_from_slice(&first_ao.to_le_bytes());
+                buf.extend_from_slice(&(n_prim as i32).to_le_bytes());
+                buf.extend_from_slice(&0_i32.to_le_bytes());
+                first_ao += (2 * sh.l + 1) as i32;
+
+                for p in 0..shell_slots {
+                    let e = sh.exps.get(p).copied().unwrap_or(0.0);
+                    buf.extend_from_slice(&e.to_le_bytes());
+                }
+                let scale_df = double_factorial(2 * sh.l as i32 - 1).sqrt();
+                for p in 0..shell_slots {
+                    let c = if p < n_prim {
+                        let l_u8 = (sh.l as u8).min(6);
+                        sh.raw_unnorm_coefs[p] * prim_norm_axial(sh.exps[p], l_u8) * scale_df
+                    } else {
+                        0.0
+                    };
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+
+        // Geometry block: i32 n_atoms + 68-byte legacy AoS records (56-byte core + 12 trailing bytes)
+        let geom_off = buf.len() as u64;
+        buf.extend_from_slice(&(atoms.len() as i32).to_le_bytes());
+        for a in atoms {
+            for &c in &a.xyz_bohr {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            buf.extend_from_slice(&a.nuclear_charge.to_le_bytes());
+            buf.extend_from_slice(&0.0_f64.to_le_bytes());
+            buf.extend_from_slice(&a.mass.to_le_bytes());
+            buf.extend_from_slice(&a.z.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 16]);
+        }
+
+        // MO block: 8-byte header [n_spin: i32, n_mo: i32] (no trailing i32 pad)
+        let mo_off = buf.len() as u64;
+        let n_spin = spins.len() as i32;
+        let n_mo = spins.first().map_or(0, |s| s.coefs_cmd.len());
+        let n_ao: usize = shells.iter().map(|s| (2 * s.l + 1) as usize).sum();
+        buf.extend_from_slice(&n_spin.to_le_bytes());
+        buf.extend_from_slice(&(n_mo as i32).to_le_bytes());
+
+        for sp in spins {
+            assert_eq!(sp.coefs_cmd.len(), n_mo);
+            let mut flat = vec![0.0_f64; n_ao * n_mo];
+            for (mo_idx, mo_cmd) in sp.coefs_cmd.iter().enumerate() {
+                assert_eq!(mo_cmd.len(), n_ao);
+                let mut ao_base = 0usize;
+                for sh in shells {
+                    let dim = (2 * sh.l + 1) as usize;
+                    if sh.l == 1 {
+                        flat[ao_base * n_mo + mo_idx] = mo_cmd[ao_base + 2];
+                        flat[(ao_base + 1) * n_mo + mo_idx] = mo_cmd[ao_base];
+                        flat[(ao_base + 2) * n_mo + mo_idx] = mo_cmd[ao_base + 1];
+                    } else {
+                        for k in 0..dim {
+                            flat[(ao_base + k) * n_mo + mo_idx] = mo_cmd[ao_base + k];
+                        }
+                    }
+                    ao_base += dim;
+                }
+            }
+            for &v in &flat {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &sp.occ {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &sp.ene {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for i in 0..n_mo as i32 {
+                buf.extend_from_slice(&(i % 3).to_le_bytes());
+            }
+            for i in 1..=n_mo as i32 {
+                buf.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+
+        buf[0x00..0x08].copy_from_slice(&name_off.to_le_bytes());
+        buf[0x08..0x10].copy_from_slice(&geom_off.to_le_bytes());
+        buf[0x10..0x18].copy_from_slice(&basis_off.to_le_bytes());
+        buf[0x18..0x20].copy_from_slice(&mo_off.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn legacy_no_magic_32_and_37_slot_rhf_uhf_single_shell_and_guards() {
+        let atoms = vec![
+            TestAtomSpec {
+                z: 8,
+                nuclear_charge: 8.0,
+                mass: 15.999,
+                xyz_bohr: [0.15, -0.25, 0.10],
+            },
+            TestAtomSpec {
+                z: 1,
+                nuclear_charge: 1.0,
+                mass: 1.008,
+                xyz_bohr: [1.45, -1.07, 1.02],
+            },
+        ];
+        let shell_specs = vec![
+            TestShellSpec {
+                atom_idx: 0,
+                l: 0,
+                exps: vec![18.0, 2.8],
+                raw_unnorm_coefs: vec![0.35, 0.78],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 1,
+                exps: vec![4.2, 0.9],
+                raw_unnorm_coefs: vec![0.45, 0.68],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 2,
+                exps: vec![1.5],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 3,
+                exps: vec![1.2],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 0,
+                l: 4,
+                exps: vec![0.95],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 1,
+                l: 0,
+                exps: vec![3.4, 0.55],
+                raw_unnorm_coefs: vec![0.40, 0.72],
+            },
+        ];
+        let ref_shells: Vec<Shell> = shell_specs
+            .iter()
+            .map(|s| {
+                Shell::new(
+                    atoms[s.atom_idx].xyz_bohr,
+                    s.l as u8,
+                    s.l >= 2,
+                    ShellConvention::MoldenFlipFg,
+                    s.exps.clone(),
+                    &s.raw_unnorm_coefs,
+                    true,
+                    true,
+                )
+            })
+            .collect();
+        let alpha_mos = orthonormal_mos_from_shells(&ref_shells);
+        let nbf = alpha_mos.len();
+        let mut beta_mos = alpha_mos.clone();
+        beta_mos.reverse();
+
+        let mut rhf_occ = vec![0.0; nbf];
+        for o in rhf_occ.iter_mut().take(5) {
+            *o = 2.0;
+        }
+        let rhf_ene: Vec<f64> = (0..nbf).map(|i| -20.0 + i as f64 * 0.75).collect();
+        let mut uhf_a_occ = vec![0.0; nbf];
+        for o in uhf_a_occ.iter_mut().take(5) {
+            *o = 1.0;
+        }
+        let mut uhf_b_occ = vec![0.0; nbf];
+        for o in uhf_b_occ.iter_mut().take(4) {
+            *o = 1.0;
+        }
+
+        for slots in [32usize, 37usize] {
+            let rhf_bytes = encode_synthetic_legacy_gbw(
+                slots,
+                b"_legacy-job",
+                &atoms,
+                &shell_specs,
+                &[TestSpinSpec {
+                    coefs_cmd: alpha_mos.clone(),
+                    occ: rhf_occ.clone(),
+                    ene: rhf_ene.clone(),
+                }],
+            );
+            let wf_r = parse_gbw_bytes(&rhf_bytes).expect("parse legacy RHF .gbw");
+            assert_eq!(wf_r.atoms.len(), 2);
+            assert_eq!(wf_r.nbf, nbf);
+            assert!(!wf_r.unrestricted);
+            assert_eq!((wf_r.n_alpha, wf_r.n_beta), (5, 5));
+            let err_r = max_orthonormality_error(&wf_r.shells, &wf_r.orbitals, Spin::Alpha, nbf);
+            assert!(err_r < 1e-10, "slots={slots} legacy RHF C^T S C error = {err_r}");
+
+            let uhf_bytes = encode_synthetic_legacy_gbw(
+                slots,
+                b"/tmp/legacy_uhf",
+                &atoms,
+                &shell_specs,
+                &[
+                    TestSpinSpec {
+                        coefs_cmd: alpha_mos.clone(),
+                        occ: uhf_a_occ.clone(),
+                        ene: rhf_ene.clone(),
+                    },
+                    TestSpinSpec {
+                        coefs_cmd: beta_mos.clone(),
+                        occ: uhf_b_occ.clone(),
+                        ene: rhf_ene.clone(),
+                    },
+                ],
+            );
+            let wf_u = parse_gbw_bytes(&uhf_bytes).expect("parse legacy UHF .gbw");
+            assert!(wf_u.unrestricted);
+            assert_eq!((wf_u.n_alpha, wf_u.n_beta), (5, 4));
+            assert_eq!(wf_u.orbitals.len(), 2 * nbf);
+            let err_ua = max_orthonormality_error(&wf_u.shells, &wf_u.orbitals, Spin::Alpha, nbf);
+            let err_ub = max_orthonormality_error(&wf_u.shells, &wf_u.orbitals, Spin::Beta, nbf);
+            assert!(err_ua < 1e-10, "slots={slots} legacy UHF Alpha error = {err_ua}");
+            assert!(err_ub < 1e-10, "slots={slots} legacy UHF Beta error = {err_ub}");
+        }
+
+        // Single-atom, single-shell 32-slot (528-byte) record with n_prim = 3 (STO-3G H):
+        // stride detection must pick 528 B rather than reading all-zero coefficients at 608 B offset.
+        let h_atom = [TestAtomSpec {
+            z: 1,
+            nuclear_charge: 1.0,
+            mass: 1.008,
+            xyz_bohr: [0.0, 0.0, 0.0],
+        }];
+        let h_shell = [TestShellSpec {
+            atom_idx: 0,
+            l: 0,
+            exps: vec![3.42525091, 0.62391373, 0.16885540],
+            raw_unnorm_coefs: vec![0.15432897, 0.53532814, 0.44463454],
+        }];
+        let h_ref = Shell::new(
+            [0.0, 0.0, 0.0],
+            0,
+            false,
+            ShellConvention::MoldenStandard,
+            h_shell[0].exps.clone(),
+            &h_shell[0].raw_unnorm_coefs,
+            true,
+            true,
+        );
+        let h_mos = orthonormal_mos_from_shells(&[h_ref]);
+        let h_32_bytes = encode_synthetic_legacy_gbw(
+            32,
+            b"h_sto3g_421",
+            &h_atom,
+            &h_shell,
+            &[TestSpinSpec {
+                coefs_cmd: h_mos,
+                occ: vec![1.0],
+                ene: vec![-0.4666],
+            }],
+        );
+        let wf_h = parse_gbw_bytes(&h_32_bytes).expect("parse 1-shell 32-slot legacy .gbw");
+        assert!(
+            wf_h.shells[0].norm_coefs.iter().all(|&c| c.abs() > 1e-4),
+            "1-shell 32-slot coefficients must not read zero-padded slots: {:?}",
+            wf_h.shells[0].norm_coefs
+        );
+        let err_h = max_orthonormality_error(&wf_h.shells, &wf_h.orbitals, Spin::Alpha, 1);
+        assert!(err_h < 1e-12, "1-shell 32-slot C^T S C error = {err_h}");
+
+        // Legacy 32-slot file containing unsupported l = 7 (k shell) must report UnsupportedAngularMomentum
+        let k_shell = [TestShellSpec {
+            atom_idx: 0,
+            l: 7,
+            exps: vec![1.0],
+            raw_unnorm_coefs: vec![1.0],
+        }];
+        let k_mo = [TestSpinSpec {
+            coefs_cmd: vec![vec![0.0; 15]; 15],
+            occ: vec![0.0; 15],
+            ene: vec![0.0; 15],
+        }];
+        let k_32_bytes = encode_synthetic_legacy_gbw(32, b"high_l_421", &h_atom, &k_shell, &k_mo);
+        assert_eq!(
+            parse_gbw_bytes(&k_32_bytes).unwrap_err(),
+            GbwError::UnsupportedAngularMomentum { l: 7 }
+        );
+
+        // Adversarial n_mo = i32::MAX in legacy MO header must fail bounds check without OOM
+        let mut huge_legacy_mo = h_32_bytes.clone();
+        let mo_off = u64::from_le_bytes(huge_legacy_mo[0x18..0x20].try_into().unwrap()) as usize;
+        huge_legacy_mo[mo_off + 4..mo_off + 8].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(matches!(
+            parse_gbw_bytes(&huge_legacy_mo),
+            Err(GbwError::Corrupt(_))
+        ));
+
+        // Legacy 32-slot layout with UTF-8 stem, 0-shell dummy (Z = 119), ECP atom, and Bq ghost
+        let mixed_atoms = [
+            TestAtomSpec {
+                z: 119,
+                nuclear_charge: 0.0,
+                mass: 0.0,
+                xyz_bohr: [8.0, 8.0, 8.0],
+            },
+            TestAtomSpec {
+                z: 46,
+                nuclear_charge: 18.0,
+                mass: 106.42,
+                xyz_bohr: [0.0, 0.0, 0.0],
+            },
+            TestAtomSpec {
+                z: 0,
+                nuclear_charge: 0.0,
+                mass: 0.0,
+                xyz_bohr: [0.0, 0.0, 3.5],
+            },
+        ];
+        let mixed_shells = [
+            TestShellSpec {
+                atom_idx: 1,
+                l: 0,
+                exps: vec![1.6],
+                raw_unnorm_coefs: vec![1.0],
+            },
+            TestShellSpec {
+                atom_idx: 2,
+                l: 0,
+                exps: vec![0.7],
+                raw_unnorm_coefs: vec![1.0],
+            },
+        ];
+        let mixed_ref: Vec<Shell> = mixed_shells
+            .iter()
+            .map(|s| {
+                Shell::new(
+                    mixed_atoms[s.atom_idx].xyz_bohr,
+                    0,
+                    false,
+                    ShellConvention::MoldenStandard,
+                    s.exps.clone(),
+                    &s.raw_unnorm_coefs,
+                    true,
+                    true,
+                )
+            })
+            .collect();
+        let mixed_mos = orthonormal_mos_from_shells(&mixed_ref);
+        let mixed_bytes = encode_synthetic_legacy_gbw(
+            32,
+            "mẫu_thử/orca_421".as_bytes(),
+            &mixed_atoms,
+            &mixed_shells,
+            &[TestSpinSpec {
+                coefs_cmd: mixed_mos,
+                occ: vec![2.0, 0.0],
+                ene: vec![-1.5, 0.4],
+            }],
+        );
+        let wf_mixed = parse_gbw_bytes(&mixed_bytes).expect("parse UTF-8 dummy/ECP/ghost legacy .gbw");
+        assert_eq!(wf_mixed.atoms.len(), 2);
+        assert_eq!(wf_mixed.atoms[0].s, "Pd");
+        assert_eq!(wf_mixed.atoms[1].s, "Bq");
+        assert_eq!(wf_mixed.nuclear_charges, vec![18.0, 0.0]);
+
+        // Arbitrary binary / non-GBW payload without magic or valid legacy table must stay InvalidMagic
+        assert_eq!(
+            parse_gbw_bytes(&[0x28, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]).unwrap_err(),
+            GbwError::InvalidMagic
+        );
+    }
+
+    #[test]
+    fn real_orca_4_5_6_7_gbw_fixtures_parse_with_orthonormal_mos_and_ecp_charges() {
+        // 1. ORCA 6.0.1 NH3 STO-3G legacy no-magic fixture (`Orca-6.gbw`)
+        let wf_nh3 = parse_gbw_file(Path::new("tests/Orca_gbw/Orca-6.gbw"))
+            .expect("parse ORCA 6.0.1 NH3 legacy .gbw");
+        assert_eq!(wf_nh3.atoms.len(), 4);
+        assert_eq!(wf_nh3.atoms[0].s, "N");
+        assert!(wf_nh3.atoms[1..].iter().all(|a| a.s == "H"));
+        assert_eq!(wf_nh3.shells.len(), 6);
+        assert_eq!(wf_nh3.nbf, 8);
+        assert_eq!(wf_nh3.orbitals.len(), 8);
+        assert!(!wf_nh3.unrestricted);
+        assert_eq!((wf_nh3.n_alpha, wf_nh3.n_beta), (5, 5));
+        let err_nh3 = max_orthonormality_error(&wf_nh3.shells, &wf_nh3.orbitals, Spin::Alpha, 8);
+        assert!(err_nh3 < 1e-6, "Orca-6.gbw C^T S C error = {err_nh3}");
+
+        // 2. Cross-version RHF series (4.2.1 528-byte shells, 5.0.0..5.0.4 & 6.0.0 608-byte legacy,
+        //    6.1.1 magic v2, 7.0.0 magic v3) on 5-atom Cu-C-H-H-Ir(ECP Z=77, q=17) complex (273 AOs)
+        let ref_coords = parse_gbw_file(Path::new("tests/Orca_gbw/orca-700-rhf.gbw"))
+            .expect("parse orca-700-rhf.gbw")
+            .coords_bohr;
+        for ver in ["421", "500", "501", "502", "504", "600", "601", "700"] {
+            let path = format!("tests/Orca_gbw/orca-{ver}-rhf.gbw");
+            let wf = parse_gbw_file(Path::new(&path))
+                .unwrap_or_else(|e| panic!("failed to parse {path}: {e}"));
+            assert_eq!(wf.atoms.len(), 5, "{path} atom count");
+            let syms: Vec<&str> = wf.atoms.iter().map(|a| a.s.as_str()).collect();
+            assert_eq!(syms, vec!["Cu", "C", "H", "H", "Ir"], "{path} symbols");
+            assert_eq!(
+                wf.nuclear_charges,
+                vec![29.0, 6.0, 1.0, 1.0, 17.0],
+                "{path} ECP effective nuclear charges"
+            );
+            for (a, b) in wf.coords_bohr.iter().zip(&ref_coords) {
+                for axis in 0..3 {
+                    assert!(
+                        (a[axis] - b[axis]).abs() < 1e-5,
+                        "{path} coord mismatch: {a:?} vs {b:?}"
+                    );
+                }
+            }
+            assert_eq!(wf.shells.len(), 83, "{path} shell count");
+            assert_eq!(wf.nbf, 273, "{path} AO count");
+            assert_eq!(wf.orbitals.len(), 273, "{path} MO count");
+            assert!(!wf.unrestricted, "{path} must be restricted");
+            assert_eq!((wf.n_alpha, wf.n_beta), (27, 27), "{path} electron counts");
+            let err = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Alpha, 273);
+            assert!(err < 1e-5, "{path} full 273-MO C^T S C error = {err}");
+        }
+
+        // 3. Cross-version UHF series (4.2.1 through 7.0.0, including 5.0.3)
+        for ver in ["421", "500", "501", "502", "503", "504", "600", "601", "700"] {
+            let path = format!("tests/Orca_gbw/orca-{ver}-uhf.gbw");
+            let wf = parse_gbw_file(Path::new(&path))
+                .unwrap_or_else(|e| panic!("failed to parse {path}: {e}"));
+            assert_eq!(wf.atoms.len(), 5, "{path} atom count");
+            assert_eq!(wf.nuclear_charges, vec![29.0, 6.0, 1.0, 1.0, 17.0]);
+            assert_eq!(wf.shells.len(), 83, "{path} shell count");
+            assert_eq!(wf.nbf, 273, "{path} AO count");
+            assert_eq!(wf.orbitals.len(), 546, "{path} UHF MO count");
+            assert!(wf.unrestricted, "{path} must be unrestricted");
+            assert_eq!((wf.n_alpha, wf.n_beta), (27, 27), "{path} electron counts");
+            let err_a = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Alpha, 273);
+            let err_b = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Beta, 273);
+            assert!(err_a < 1e-5, "{path} full Alpha C^T S C error = {err_a}");
+            assert!(err_b < 1e-5, "{path} full Beta C^T S C error = {err_b}");
+        }
     }
 }

@@ -2871,6 +2871,81 @@ fn gbw_open_uses_single_decoded_snapshot_for_attach_and_scene_replace() {
 }
 
 #[test]
+fn legacy_orca_4_5_60_gbw_app_open_density_esp_and_attach() {
+    use crate::chem::{
+        esp::EspEvaluator,
+        orbital_eval::{GridQuality, auto_grid_spec, eval_density_from_orbitals_on_grid, eval_orbital_on_grid},
+    };
+    use crate::io::{export::SaveTargetPolicy, volumetric::gbw::with_test_gbw_read_hook};
+    use std::path::Path;
+
+    // 1. Open ORCA 6.0.1 NH3 legacy .gbw via App::open in a single bounded read and evaluate HOMO + density
+    let nh3_path = Path::new("tests/Orca_gbw/Orca-6.gbw");
+    let read_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let read_count_hook = std::rc::Rc::clone(&read_count);
+    let mut app_nh3 = App::new();
+    with_test_gbw_read_hook(
+        move |_| {
+            read_count_hook.set(read_count_hook.get() + 1);
+        },
+        || {
+            app_nh3.open(nh3_path);
+        },
+    );
+    assert_eq!(
+        read_count.get(),
+        1,
+        "legacy .gbw open must decode from a single read"
+    );
+    assert_eq!(app_nh3.mol.atoms.len(), 4);
+    assert_eq!(app_nh3.surf_win.selected_mo, Some(4), "NH3 HOMO (#5, 0-based 4) must be selected");
+    assert_eq!(app_nh3.mol.save_policy, SaveTargetPolicy::DirectSaveAs);
+    let wf_nh3 = app_nh3.fields.wavefunction.clone().expect("Orca-6.gbw wavefunction");
+    let spec_nh3 = auto_grid_spec(&wf_nh3.coords_bohr, GridQuality::Medium);
+    let homo_nh3 = eval_orbital_on_grid(&wf_nh3, 4, spec_nh3, "homo".into(), None).unwrap();
+    let homo_norm = homo_nh3
+        .data
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        * homo_nh3.voxel_volume();
+    assert!((homo_norm - 1.0).abs() < 0.02, "Orca-6.gbw HOMO norm = {homo_norm}");
+    let rho_nh3 = eval_density_from_orbitals_on_grid(&wf_nh3, false, spec_nh3, "rho".into(), None).unwrap();
+    assert!((rho_nh3.integrate() - 10.0).abs() < 0.2, "Orca-6.gbw density integral = {}", rho_nh3.integrate());
+
+    // 2. Open legacy ORCA 4.2.1 (528-byte shells), 5.0.4, and 6.0.0 RHF + UHF .gbw via App::open
+    for ver in ["421", "504", "600"] {
+        let rhf_path = format!("tests/Orca_gbw/orca-{ver}-rhf.gbw");
+        let mut app_r = App::new();
+        app_r.open(Path::new(&rhf_path));
+        assert_eq!(app_r.mol.atoms.len(), 5, "{rhf_path}");
+        assert_eq!(app_r.surf_win.selected_mo, Some(26), "{rhf_path} HOMO (#27, 0-based 26)");
+        let wf_r = app_r.fields.wavefunction.clone().expect("legacy RHF wavefunction");
+        let dm_r = wf_r.total_density_lower_tri().expect("total density matrix");
+        let esp = EspEvaluator::new(&wf_r, &dm_r);
+        // Net charge of neutral Cu-CH2-Ir(ECP q=17) with 54 valence electrons is 0 -> far-field monopole vanishes.
+        let v_far = esp.eval_point([10.0, 2.0, 40.0]);
+        assert!(
+            v_far.abs() < 0.02,
+            "{rhf_path} far-field neutral-ECP ESP = {v_far} Ha (expected ~0)"
+        );
+
+        let uhf_path = format!("tests/Orca_gbw/orca-{ver}-uhf.gbw");
+        let mut app_u = App::new();
+        app_u.open(Path::new(&uhf_path));
+        assert_eq!(app_u.mol.atoms.len(), 5, "{uhf_path}");
+        let wf_u = app_u.fields.wavefunction.clone().expect("legacy UHF wavefunction");
+        assert!(wf_u.unrestricted && wf_u.has_spin_density(), "{uhf_path}");
+        let dens_opts = app_u.fields.density_options();
+        assert!(
+            dens_opts.iter().any(|(_, l)| l.contains("Total Electron Density"))
+                && dens_opts.iter().any(|(_, l)| l.contains("Spin Density")),
+            "{uhf_path} density options = {dens_opts:?}"
+        );
+    }
+}
+
+#[test]
 fn attaching_new_wavefunction_retires_stale_jobs_cache_and_guards_cube_export() {
     use crate::chem::orbital_eval::GridQuality;
     use std::path::Path;
