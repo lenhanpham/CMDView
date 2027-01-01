@@ -439,34 +439,42 @@ mod gpu_unit_tests {
                     assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier1Points => {
-                    assert!(src.contains("const MAX_L: u32 = 4u;"));
-                    assert!(src.contains("const MAX_R: u32 = 35u;"));
+                    assert!(src.contains("const WMAX: u32 = 35u;"));
+                    assert!(src.contains("fn eval_pair_l4("));
                     assert!(src.contains("const WG_POINTS: u32 = 64u;"));
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier1Grid => {
-                    assert!(src.contains("const MAX_L: u32 = 4u;"));
-                    assert!(src.contains("const MAX_R: u32 = 35u;"));
+                    assert!(src.contains("const WMAX: u32 = 35u;"));
+                    assert!(src.contains("fn eval_pair_l4("));
                     assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier2Points => {
-                    assert!(src.contains("const MAX_L: u32 = 8u;"));
-                    assert!(src.contains("const MAX_R: u32 = 165u;"));
+                    assert!(src.contains("const WMAX: u32 = 165u;"));
+                    assert!(src.contains("const PAIR_TILE: u32 = 16u;"));
+                    assert!(src.contains("fn eval_pair_rys_l8("));
+                    assert!(!src.contains("r_buf"));
                     assert!(src.contains("const WG_POINTS: u32 = 64u;"));
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier2Grid => {
-                    assert!(src.contains("const MAX_L: u32 = 8u;"));
-                    assert!(src.contains("const MAX_R: u32 = 165u;"));
+                    assert!(src.contains("const WMAX: u32 = 165u;"));
+                    assert!(src.contains("const PAIR_TILE: u32 = 16u;"));
+                    assert!(src.contains("fn eval_pair_rys_l8("));
+                    assert!(!src.contains("r_buf"));
                     assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier3Points => {
-                    assert!(src.contains("const MAX_L: u32 = 12u;"));
-                    assert!(src.contains("const MAX_R: u32 = 455u;"));
-                    assert!(src.contains("const WG_POINTS: u32 = 32u;"));
+                    assert!(src.contains("const WMAX: u32 = 455u;"));
+                    assert!(src.contains("const PAIR_TILE: u32 = 4u;"));
+                    assert!(src.contains("fn eval_pair_rys_l12("));
+                    assert!(!src.contains("r_buf"));
+                    assert!(src.contains("const WG_POINTS: u32 = 64u;"));
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier3Grid => {
-                    assert!(src.contains("const MAX_L: u32 = 12u;"));
-                    assert!(src.contains("const MAX_R: u32 = 455u;"));
-                    assert!(src.contains("const WG_GRID_Z: u32 = 2u;"));
+                    assert!(src.contains("const WMAX: u32 = 455u;"));
+                    assert!(src.contains("const PAIR_TILE: u32 = 4u;"));
+                    assert!(src.contains("fn eval_pair_rys_l12("));
+                    assert!(!src.contains("r_buf"));
+                    assert!(src.contains("const WG_GRID_Z: u32 = 4u;"));
                 }
                 _ => {}
             }
@@ -488,26 +496,30 @@ mod gpu_unit_tests {
                     ("cs_density_matrix", &[0, 1, 2, 3, 4, 5, 6, 7])
                 }
                 crate::gpu::compute::kernels::KernelId::EspMultipolePoints => {
-                    ("cs_esp_multipole_points", &[0, 1, 2, 3, 5])
+                    ("cs_esp_multipole_points", &[0, 1, 2, 3, 5, 8, 10, 11])
                 }
                 crate::gpu::compute::kernels::KernelId::EspMultipoleGrid => {
-                    ("cs_esp_multipole_grid", &[0, 2, 3, 5])
+                    ("cs_esp_multipole_grid", &[0, 2, 3, 5, 8, 10, 11])
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier0Points => {
-                    ("cs_esp_tier0_points", &[0, 1, 2, 3, 4, 5, 6])
+                    ("cs_esp_tier0_points", &[0, 1, 2, 3, 4, 5, 6, 8, 9])
                 }
-                crate::gpu::compute::kernels::KernelId::EspTier1Points
-                | crate::gpu::compute::kernels::KernelId::EspTier2Points
+                crate::gpu::compute::kernels::KernelId::EspTier1Points => {
+                    ("cs_esp_tier_points", &[0, 1, 2, 3, 4, 5, 6, 8, 9])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier2Points
                 | crate::gpu::compute::kernels::KernelId::EspTier3Points => {
-                    ("cs_esp_tier_points", &[0, 1, 2, 3, 4, 5, 6])
+                    ("cs_esp_tier_points", &[0, 1, 2, 3, 4, 5, 6, 8, 12])
                 }
                 crate::gpu::compute::kernels::KernelId::EspTier0Grid => {
-                    ("cs_esp_tier0_grid", &[0, 2, 3, 4, 5, 6])
+                    ("cs_esp_tier0_grid", &[0, 2, 3, 4, 5, 6, 8, 9])
                 }
-                crate::gpu::compute::kernels::KernelId::EspTier1Grid
-                | crate::gpu::compute::kernels::KernelId::EspTier2Grid
+                crate::gpu::compute::kernels::KernelId::EspTier1Grid => {
+                    ("cs_esp_tier_grid", &[0, 2, 3, 4, 5, 6, 8, 9])
+                }
+                crate::gpu::compute::kernels::KernelId::EspTier2Grid
                 | crate::gpu::compute::kernels::KernelId::EspTier3Grid => {
-                    ("cs_esp_tier_grid", &[0, 2, 3, 4, 5, 6])
+                    ("cs_esp_tier_grid", &[0, 2, 3, 4, 5, 6, 8, 12])
                 }
             };
             let mut binding_map = naga::back::hlsl::BindingMap::default();
@@ -551,52 +563,52 @@ mod gpu_unit_tests {
             (
                 KernelId::EspMultipolePoints,
                 "cs_esp_multipole_points",
-                &[(0, 0), (1, 0), (2, 1), (3, 2), (5, 0)],
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (5, 0), (8, 1), (10, 3), (11, 4)],
             ),
             (
                 KernelId::EspMultipoleGrid,
                 "cs_esp_multipole_grid",
-                &[(0, 0), (2, 0), (3, 1), (5, 0)],
+                &[(0, 0), (2, 0), (3, 1), (5, 0), (8, 1), (10, 2), (11, 3)],
             ),
             (
                 KernelId::EspTier0Points,
                 "cs_esp_tier0_points",
-                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (9, 5)],
             ),
             (
                 KernelId::EspTier0Grid,
                 "cs_esp_tier0_grid",
-                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (9, 4)],
             ),
             (
                 KernelId::EspTier1Points,
                 "cs_esp_tier_points",
-                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (9, 5)],
             ),
             (
                 KernelId::EspTier1Grid,
                 "cs_esp_tier_grid",
-                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (9, 4)],
             ),
             (
                 KernelId::EspTier2Points,
                 "cs_esp_tier_points",
-                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (12, 5)],
             ),
             (
                 KernelId::EspTier2Grid,
                 "cs_esp_tier_grid",
-                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (12, 4)],
             ),
             (
                 KernelId::EspTier3Points,
                 "cs_esp_tier_points",
-                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4)],
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (12, 5)],
             ),
             (
                 KernelId::EspTier3Grid,
                 "cs_esp_tier_grid",
-                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3)],
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (12, 4)],
             ),
         ];
 
@@ -657,12 +669,10 @@ mod gpu_unit_tests {
                     .unwrap_or_else(|e| panic!("{id:?} ({sm:?}) failed DX12 HLSL write: {e:?}"));
 
                 assert!(
-                    !hlsl.contains("groupshared"),
-                    "{id:?} ({sm:?}) must not emit groupshared memory (avoids WARP JITBaseVariable::OptimizeCopy crash)"
-                );
-                assert!(
-                    !hlsl.contains("GroupMemoryBarrierWithGroupSync"),
-                    "{id:?} ({sm:?}) must not emit GroupMemoryBarrierWithGroupSync (avoids WARP ConstructLoadStoreSets crash)"
+                    !hlsl.contains("groupshared GpuHermitePair")
+                        && !hlsl.contains("groupshared GpuMultipoleNode")
+                        && !hlsl.contains("groupshared GpuCluster"),
+                    "{id:?} ({sm:?}) must keep groupshared memory free of custom structs (avoids WARP JITBaseVariable::OptimizeCopy crash)"
                 );
                 assert!(
                     !hlsl.contains("struct Fx96"),
@@ -675,24 +685,140 @@ mod gpu_unit_tests {
                 match id {
                     KernelId::EspMultipolePoints | KernelId::EspMultipoleGrid => {
                         assert!(
-                            !hlsl.contains("boys_vec") && !hlsl.contains("eval_pair_tier"),
+                            !hlsl.contains("boys_table") && !hlsl.contains("eval_pair"),
                             "{id:?} ({sm:?}) must not include dead Boys/Hermite pair functions"
                         );
                     }
-                    KernelId::EspTier0Points | KernelId::EspTier0Grid => {
+                    KernelId::EspTier0Points
+                    | KernelId::EspTier0Grid
+                    | KernelId::EspTier1Points
+                    | KernelId::EspTier1Grid => {
                         assert!(
                             !hlsl.contains("eval_pair_tier(") && !hlsl.contains("r_buf"),
                             "{id:?} ({sm:?}) must remain register-only without high-L array helpers"
                         );
                     }
                     _ => {
+                        let expected_rys_reg = if matches!(
+                            id,
+                            KernelId::EspTier2Points | KernelId::EspTier3Points
+                        ) {
+                            "register(t5)"
+                        } else {
+                            "register(t4)"
+                        };
                         assert!(
-                            !hlsl.contains("eval_pair_tier0"),
-                            "{id:?} ({sm:?}) must not include dead Tier-0 functions"
+                            hlsl.contains("rys_tab")
+                                && hlsl.contains(expected_rys_reg)
+                                && !hlsl.contains("register(t12)"),
+                            "{id:?} ({sm:?}) must bind rys_tab (@binding(12)) to compact DX12 SRV {expected_rys_reg}"
                         );
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn esp_tier23_hlsl_stays_compact_for_fxc() {
+        use crate::gpu::compute::kernels::{KernelId, kernel_source};
+
+        type Tier23HlslCase = (KernelId, &'static str, &'static [(u32, u32)], usize);
+        let cases: &[Tier23HlslCase] = &[
+            (
+                KernelId::EspTier2Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (12, 5)],
+                55_000,
+            ),
+            (
+                KernelId::EspTier2Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (12, 4)],
+                55_000,
+            ),
+            (
+                KernelId::EspTier3Points,
+                "cs_esp_tier_points",
+                &[(0, 0), (1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 4), (8, 1), (12, 5)],
+                105_000,
+            ),
+            (
+                KernelId::EspTier3Grid,
+                "cs_esp_tier_grid",
+                &[(0, 0), (2, 0), (3, 1), (4, 2), (5, 0), (6, 3), (8, 1), (12, 4)],
+                105_000,
+            ),
+        ];
+
+        for &(id, ep_name, bindings, max_hlsl_bytes) in cases {
+            let src = kernel_source(id);
+            assert!(
+                src.contains("ri < n_roots"),
+                "{id:?} must use dynamic n_roots loop bound so FXC does not 7x-unroll high-l Rys contractions"
+            );
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{id:?} parse failed:\n{}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{id:?} validate failed: {e:?}"));
+
+            let mut binding_map = naga::back::hlsl::BindingMap::default();
+            for &(b, reg) in bindings {
+                binding_map.insert(
+                    naga::ResourceBinding { group: 0, binding: b },
+                    naga::back::hlsl::BindTarget {
+                        space: 0,
+                        register: reg,
+                        binding_array_size: None,
+                        dynamic_storage_buffer_offsets_index: None,
+                        restrict_indexing: false,
+                    },
+                );
+            }
+            let hlsl_opts = naga::back::hlsl::Options {
+                shader_model: naga::back::hlsl::ShaderModel::V5_1,
+                binding_map,
+                fake_missing_bindings: false,
+                zero_initialize_workgroup_memory: true,
+                restrict_indexing: true,
+                force_loop_bounding: false,
+                ..naga::back::hlsl::Options::default()
+            };
+            let pipe_opts = naga::back::hlsl::PipelineOptions {
+                entry_point: Some((naga::ShaderStage::Compute, ep_name.to_string())),
+                multisampled: false,
+            };
+            let mut hlsl = String::new();
+            let mut writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts, &pipe_opts);
+            writer
+                .write(&module, &info, None)
+                .unwrap_or_else(|e| panic!("{id:?} SM5.1 HLSL write failed: {e:?}"));
+
+            eprintln!(
+                "{id:?}: wgsl_bytes={} hlsl_bytes={} hlsl_lines={}",
+                src.len(),
+                hlsl.len(),
+                hlsl.lines().count()
+            );
+            assert_eq!(
+                hlsl.matches("eval_pair_dense(").count(),
+                2,
+                "{id:?} HLSL must have exactly 1 definition + 1 call site of eval_pair_dense (avoiding 2x FXC inline duplication)"
+            );
+            assert!(
+                !hlsl.contains("sz_"),
+                "{id:?} HLSL must not declare hundreds of mutable sz_t_u local variables"
+            );
+            assert!(
+                hlsl.len() <= max_hlsl_bytes,
+                "{id:?} SM5.1 HLSL size {} exceeds FXC-friendly budget {}",
+                hlsl.len(),
+                max_hlsl_bytes
+            );
         }
     }
 

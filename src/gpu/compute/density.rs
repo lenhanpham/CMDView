@@ -365,7 +365,7 @@ fn eval_density_from_orbitals_sum_gpu(
     }
 
     timings.total = total_start.elapsed();
-    timings.trace("density_orbitals");
+    timings.trace(dev, "density_orbitals");
 
     Ok(Some((
         ScalarGrid::with_range(
@@ -1019,7 +1019,7 @@ fn eval_density_matrix_gpu_inner(
     let raw_stats = [0; 4];
 
     timings.total = total_start.elapsed();
-    timings.trace("density_matrix");
+    timings.trace(dev, "density_matrix");
 
     Ok(Some((
         ScalarGrid::with_range(

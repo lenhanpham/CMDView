@@ -378,6 +378,7 @@ impl App {
     pub(crate) fn refresh_compute_source(&mut self) {
         use super::compute_slot::{decide_compute_source, ComputeSource};
 
+        self.fields.compute_pref = self.compute_pref;
         self.fields
             .sync_compute_settings(self.settings.cpu_threads, self.settings.screening);
 
@@ -401,12 +402,15 @@ impl App {
             ComputeSource::SharedRenderer => {
                 #[cfg(feature = "gpu")]
                 {
-                    if self
+                    if let Some(dev) = self
                         .fields
                         .compute
                         .current_device()
-                        .is_some_and(|d| d.shared_with_renderer && !d.has_failed())
+                        .filter(|d| d.shared_with_renderer && !d.has_failed())
                     {
+                        if self.fields.wavefunction.is_some() {
+                            dev.maybe_precompile_esp_kernels(true);
+                        }
                         return;
                     }
                     let shared = match &self.backend {
@@ -429,6 +433,9 @@ impl App {
                         drop(probe_guard);
                         match res {
                             Ok(()) => {
+                                if self.fields.wavefunction.is_some() {
+                                    dev.maybe_precompile_esp_kernels(true);
+                                }
                                 self.fields.compute.set_ready_next_gen(dev);
                             }
                             Err(err) if dev.has_failed() => {
@@ -457,12 +464,15 @@ impl App {
                     if self.compute_headless_disabled {
                         return;
                     }
-                    if self
+                    if let Some(dev) = self
                         .fields
                         .compute
                         .current_device()
-                        .is_some_and(|d| !d.shared_with_renderer && !d.has_failed())
+                        .filter(|d| !d.shared_with_renderer && !d.has_failed())
                     {
+                        if self.fields.wavefunction.is_some() {
+                            dev.maybe_precompile_esp_kernels(true);
+                        }
                         return;
                     }
                     if self.fields.wavefunction.is_none() {
@@ -508,7 +518,9 @@ impl App {
             drop(probe_guard);
             match res {
                 Ok(dev) => {
-                    let _ = slot.set_ready_if_gen(gen_id, dev);
+                    if slot.set_ready_if_gen(gen_id, std::sync::Arc::clone(&dev)) {
+                        dev.maybe_precompile_esp_kernels(true);
+                    }
                 }
                 Err(err) => {
                     if slot.set_unavailable_if_gen(gen_id, err.clone()) {
