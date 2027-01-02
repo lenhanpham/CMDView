@@ -388,6 +388,7 @@ impl App {
         let camera = self.make_camera(w, h, 1.0, None);
         self.view.last_k = camera.ortho_params().0;
         self.view.last_size = (w, h);
+        self.sync_error_modal_wrap();
         let show_surfaces = self
             .fields
             .surfaces
@@ -397,6 +398,7 @@ impl App {
         // On GPU, axes triad & letters are rendered by GPU Pass 4, so rotating never dirties the CPU UI overlay.
         let overlay_dirty = self.view.overlay_dirty;
         let draw_axes_in_overlay = !self.backend.is_gpu();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         let outcome = {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -406,6 +408,7 @@ impl App {
             })
         };
         self.backend = backend;
+        self.view.active_renderer_status = None;
         if matches!(outcome, super::render_backend::DrawOutcome::Presented(_)) {
             self.view.overlay_dirty = false;
         }
@@ -430,6 +433,7 @@ impl App {
             .iter()
             .any(|s| s.visible && !s.meshes.is_empty())
             && !self.surfaces_hidden_by_motion();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         let px = {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -439,6 +443,7 @@ impl App {
             })
         };
         self.backend = backend;
+        self.view.active_renderer_status = None;
         px
     }
 
@@ -456,12 +461,14 @@ impl App {
         let camera = self.make_camera(canvas.w, canvas.h, 1.0, None);
         self.view.last_k = camera.ortho_params().0;
         self.view.last_size = (canvas.w, canvas.h);
+        self.sync_error_modal_wrap();
         let show_surfaces = self
             .fields
             .surfaces
             .iter()
             .any(|s| s.visible && !s.meshes.is_empty())
             && !self.surfaces_hidden_by_motion();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -471,6 +478,7 @@ impl App {
             });
         }
         self.backend = backend;
+        self.view.active_renderer_status = None;
     }
 
     #[cfg(all(test, feature = "gpu"))]
@@ -540,6 +548,7 @@ impl App {
         if !for_export {
             self.view.last_k = camera.ortho_params().0;
             self.view.last_size = (canvas.w, canvas.h);
+            self.sync_error_modal_wrap();
         }
         let show_surfaces = self
             .fields
@@ -547,6 +556,7 @@ impl App {
             .iter()
             .any(|s| s.visible && !s.meshes.is_empty())
             && !self.surfaces_hidden_by_motion();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -556,6 +566,7 @@ impl App {
             });
         }
         self.backend = backend;
+        self.view.active_renderer_status = None;
         #[cfg(test)]
         if !for_export {
             self.ensure_projected();
@@ -923,8 +934,13 @@ impl App {
             }
             if let Some(prompt) = &self.dialogs.error_prompt {
                 let (bx, by, box_w, box_h, ok_r) = self.error_box(prompt);
-                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0xdc2626, 1.0);
-                canvas.text(bx + px(14, scale), by + px(12, scale), &prompt.title, 0xb91c1c, scale);
+                let (border_c, title_c) = if prompt.is_error {
+                    (0xdc2626, 0xb91c1c)
+                } else {
+                    (0x2563eb, 0x1e40af)
+                };
+                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, border_c, 1.0);
+                canvas.text(bx + px(14, scale), by + px(12, scale), &prompt.title, title_c, scale);
                 for (i, line) in prompt.lines.iter().enumerate() {
                     canvas.text(bx + px(14, scale), by + px(34, scale) + i as i32 * px(15, scale), line, 0x1e293b, scale);
                 }

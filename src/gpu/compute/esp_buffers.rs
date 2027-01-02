@@ -628,7 +628,12 @@ impl EspGpuPlan {
                     make_dummy()?
                 } else {
                     let total_budget = screening_budget(acc, ProbeKind::Esp);
-                    let sigma = total_budget / (eval.multipole.n_active_approx.max(1) as f64);
+                    let total_weight = eval
+                        .multipole
+                        .n_active_approx
+                        .max(eval.multipole.nodes.len())
+                        .max(1) as f64;
+                    let sigma = total_budget / total_weight;
                     let mut gpu_clusters = Vec::with_capacity(total_cl);
                     let mut gpu_moments = Vec::with_capacity(mom_elems);
                     for (ci, cl) in tree.clusters.iter().enumerate() {

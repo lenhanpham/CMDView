@@ -924,7 +924,8 @@ pub(crate) fn populate_tree_v_bounds(
         g_half[k] = 0.5 * ((k - 1) as f64) * g_half[k - 2];
     }
 
-    let sigma = screening_budget(acc, ProbeKind::Esp) / (n_active.max(1) as f64);
+    let sigma =
+        screening_budget(acc, ProbeKind::Esp) / (n_active.max(nodes.len()).max(1) as f64);
 
     tree.cluster_v_bounds.clear();
     tree.cluster_v_bounds.reserve(tree.clusters.len());
@@ -1609,6 +1610,68 @@ mod tests {
         assert!(
             saw_positive,
             "expected positive certified v_lb on net-charged far bricks"
+        );
+    }
+
+    #[test]
+    fn pure_nuclear_tree_v_bounds_use_all_node_budget_denominator() {
+        let n_charges = 128usize;
+        let mut atoms = Vec::with_capacity(n_charges);
+        let mut coords = Vec::with_capacity(n_charges);
+        let mut charges = Vec::with_capacity(n_charges);
+        for i in 0..n_charges {
+            let p = [
+                (i % 4) as f64 * 0.25,
+                ((i / 4) % 4) as f64 * 0.25,
+                (i / 16) as f64 * 0.25,
+            ];
+            atoms.push(Atom {
+                s: "H".into(),
+                p: [p[0] as f32, p[1] as f32, p[2] as f32],
+            });
+            coords.push(p);
+            charges.push(0.002);
+        }
+        let wf = Wavefunction {
+            atoms,
+            coords_bohr: coords,
+            nuclear_charges: charges,
+            shells: Vec::new(),
+            nbf: 0,
+            n_alpha: 0,
+            n_beta: 0,
+            unrestricted: false,
+            occ_kind: OrbitalOccupationKind::TotalElectron,
+            orbitals: Vec::new(),
+            densities: Vec::new(),
+        };
+        let eval = EspEvaluator::new(&wf, &[]);
+        assert_eq!(eval.multipole.n_active_approx, 1);
+        assert_eq!(eval.multipole.nodes.len(), n_charges);
+
+        let tree = eval.cluster_tree(ScreeningAccuracy::Fast);
+        let lo = [20.0, 0.0, 0.0];
+        let hi = [20.5, 0.5, 0.5];
+        let v_lb = certified_brick_v_lower_bound(&tree, &eval.multipole.nodes, lo, hi);
+        for ix in 0..=1 {
+            for iy in 0..=1 {
+                for iz in 0..=1 {
+                    let p = [
+                        lo[0] + 0.5 * (ix as f64),
+                        lo[1] + 0.5 * (iy as f64),
+                        lo[2] + 0.5 * (iz as f64),
+                    ];
+                    let v_ex = eval.eval_point_exact(p).abs();
+                    assert!(
+                        v_lb <= v_ex + 1.0e-5,
+                        "certified v_lb={v_lb:.6e} exceeded |V_exact|={v_ex:.6e} at {p:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            v_lb > 0.010,
+            "pure-nuclear cluster v_lb must divide sigma by all-node count (got v_lb={v_lb:.6e})"
         );
     }
 }

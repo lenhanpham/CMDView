@@ -236,7 +236,10 @@ impl App {
     }
 
     pub(crate) fn renderer_status_line(&self) -> String {
-        self.backend.status_line(&self.renderer_reason)
+        self.view
+            .active_renderer_status
+            .clone()
+            .unwrap_or_else(|| self.backend.status_line(&self.renderer_reason))
     }
 
     /// Spawn the non-blocking background GPU probe if configured (`Auto` or `Gpu`).
@@ -817,6 +820,7 @@ impl App {
             let eff_div = if self.backend.is_gpu() { 1 } else { div };
             match self.draw_window_via_backend(&window, wi, hi, scale, eff_div, sample_index, sample_count) {
                 super::render_backend::DrawOutcome::Presented(elapsed_ms) => {
+                    self.note_error_modal_presented();
                     if eff_div <= 1 && !is_refine_step {
                         self.view.full_res_frame_ms = elapsed_ms;
                     }
@@ -865,7 +869,9 @@ impl App {
                         }
                     }
                 }
-                super::render_backend::DrawOutcome::Skipped => {}
+                super::render_backend::DrawOutcome::Skipped => {
+                    self.note_error_modal_draw_skipped(Instant::now());
+                }
                 #[cfg(feature = "gpu")]
                 super::render_backend::DrawOutcome::Fallback(reason) => {
                     self.handle_gpu_runtime_fallback(reason);

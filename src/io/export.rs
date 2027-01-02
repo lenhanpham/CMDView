@@ -9,6 +9,7 @@ pub(crate) mod plot_export;
 pub(crate) mod png;
 pub(crate) mod save_dialog;
 pub(crate) mod vector;
+pub(crate) mod wavefunction;
 
 pub(crate) use coords::{is_gaussian_input_path, save_gaussian_with_template, save_structure};
 pub(crate) use inplace::{
@@ -23,6 +24,7 @@ pub(crate) use csv::{PropsCsvTab, save_properties_csv, save_trajectory_csv, save
 #[cfg(test)]
 pub(crate) use cube::format_cube;
 pub(crate) use cube::save_cube;
+pub(crate) use wavefunction::{MoldenExportOutcome, save_fchk, save_molden};
 #[cfg(test)]
 pub(crate) use glb::encode_glb;
 pub(crate) use glb::save_glb;

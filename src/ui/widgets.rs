@@ -234,22 +234,33 @@ pub(crate) struct TooltipSpec<'a> {
     pub(crate) desc: &'a str,
 }
 
-/// Ngắt dòng theo chiều rộng pixel thực tế tại cỡ chữ `font_px`.
+/// Ngắt dòng theo chiều rộng pixel thực tế tại cỡ chữ `font_px` (tự tách chuỗi dài không khoảng trắng).
 pub(crate) fn wrap_text_ui(msg: &str, max_width: i32, font_px: f32, bold: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in msg.split('\n') {
         let mut cur = String::new();
         for word in paragraph.split_whitespace() {
-            let candidate = if cur.is_empty() {
-                word.to_string()
-            } else {
-                format!("{cur} {word}")
-            };
-            if !cur.is_empty() && Canvas::measure_text_ui(&candidate, font_px, bold) > max_width {
+            if !cur.is_empty() {
+                let candidate = format!("{cur} {word}");
+                if Canvas::measure_text_ui(&candidate, font_px, bold) <= max_width {
+                    cur = candidate;
+                    continue;
+                }
                 lines.push(std::mem::take(&mut cur));
+            }
+            if Canvas::measure_text_ui(word, font_px, bold) <= max_width {
                 cur.push_str(word);
             } else {
-                cur = candidate;
+                for ch in word.chars() {
+                    cur.push(ch);
+                    if cur.chars().count() > 1
+                        && Canvas::measure_text_ui(&cur, font_px, bold) > max_width
+                    {
+                        cur.pop();
+                        lines.push(std::mem::take(&mut cur));
+                        cur.push(ch);
+                    }
+                }
             }
         }
         if !cur.is_empty() {
@@ -444,22 +455,3 @@ pub(crate) fn draw_tooltip_box(
     }
 }
 
-pub(crate) fn wrap_text(msg: &str, max_chars: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in msg.split('\n') {
-        let mut cur = String::new();
-        for word in paragraph.split_whitespace() {
-            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > max_chars {
-                lines.push(std::mem::take(&mut cur));
-            }
-            if !cur.is_empty() {
-                cur.push(' ');
-            }
-            cur.push_str(word);
-        }
-        if !cur.is_empty() {
-            lines.push(cur);
-        }
-    }
-    lines
-}

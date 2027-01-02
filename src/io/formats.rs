@@ -294,7 +294,12 @@ pub(crate) const LOADERS: &[Loader] = &[
     },
     Loader {
         label: "gbw",
-        matches: |id| matches!(id, "gbw" | "uno" | "unso" | "qro" | "loc" | "uco"),
+        matches: |id| {
+            matches!(
+                id,
+                "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" | "mp2nat" | "nat" | "nto"
+            )
+        },
         load: load_gbw_path,
         range_trajectory: None,
         field_source: Some(volumetric::gbw::load_gbw_fields),
@@ -402,6 +407,9 @@ fn base_format_id(path: &Path) -> String {
                 | "qro"
                 | "loc"
                 | "uco"
+                | "mp2nat"
+                | "nat"
+                | "nto"
         ) {
             return e.clone();
         }
@@ -435,9 +443,18 @@ pub fn format_id(path: &Path) -> String {
     base_format_id(path)
 }
 
-/// Identify coordinate output format for Save As and trajectory-coordinate export destinations
-/// without applying import-only wavefunction aliases (preserving `*.molden.inp` as Gaussian `.inp`).
+/// Identify output format for Save As and trajectory-coordinate export destinations, routing
+/// compound `*.molden.input` and `*.molden.inp` filenames to `"molden"` while keeping plain
+/// `*.inp` as Gaussian `"inp"`.
 pub(crate) fn output_format_id(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".molden.input") || name.ends_with(".molden.inp") {
+        return "molden".to_string();
+    }
     base_format_id(path)
 }
 
@@ -457,7 +474,17 @@ pub fn open(path: &Path) -> Option<Structure> {
 /// Return a format-specific failure explanation when opening `path` fails.
 pub(crate) fn diagnose_open_error(path: &Path) -> Option<String> {
     match format_id(path).as_str() {
-        "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" => volumetric::gbw::diagnose_gbw_error(path),
+        "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" | "mp2nat" | "nat" | "nto" => {
+            volumetric::gbw::diagnose_gbw_error(path)
+        }
+        "densities" | "densitiesinfo" => Some(
+            "ORCA .densities companion archive does not contain molecular geometry or basis shells; open the corresponding .gbw file instead"
+                .to_string(),
+        ),
+        "chk" => Some(
+            "binary .chk checkpoint is not directly readable; convert it to .fchk first"
+                .to_string(),
+        ),
         _ => None,
     }
 }

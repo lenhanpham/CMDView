@@ -175,7 +175,7 @@ pub(crate) fn upsert_charge_scheme(sets: &mut Vec<ChargeScheme>, scheme: ChargeS
 pub fn is_non_canonical_wf_ext(ext_or_id: &str) -> bool {
     matches!(
         ext_or_id.to_ascii_lowercase().as_str(),
-        "loc" | "uno" | "unso" | "uco"
+        "loc" | "uno" | "unso" | "uco" | "mp2nat" | "nat" | "nto"
     )
 }
 
@@ -268,7 +268,7 @@ pub fn has_metadata_fast(path: Option<&Path>, has_wavefunction: bool) -> bool {
     };
     match format_id(p).as_str() {
         "molden" | "molf" | "mold" | "fchk" | "fch" | "gbw" | "uno" | "unso" | "qro" | "loc"
-        | "uco" => std::fs::metadata(p).is_ok_and(|m| m.len() > 0),
+        | "uco" | "mp2nat" | "nat" | "nto" => std::fs::metadata(p).is_ok_and(|m| m.len() > 0),
         "log" | "out" => {
             let Ok(file) = File::open(p) else {
                 return false;
@@ -378,7 +378,9 @@ impl MolecularProperties {
                 && let Some(fid) = wf_format_id
             {
                 self.program = Some(match fid {
-                    "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" => "ORCA Wavefunction".into(),
+                    "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" | "mp2nat" | "nat" | "nto" => {
+                        "ORCA Wavefunction".into()
+                    }
                     "fchk" | "fch" => "Formatted Checkpoint".into(),
                     "molden" | "molf" | "mold" => "Molden Wavefunction".into(),
                     _ => "Wavefunction".into(),
@@ -1449,5 +1451,62 @@ FINAL SINGLE POINT ENERGY      -76.100000
         // 6. Gaussian relaxed ModRedundant scan Tetrazine-scan.log (`on scan point`) must report Potential Surface Scan
         let p_scan = from_file(Path::new("tests/gaussian_outputs/Tetrazine-scan.log")).unwrap();
         assert_eq!(p_scan.calc_type.as_deref(), Some("Potential Surface Scan"));
+    }
+
+    #[test]
+    fn molden_properties_ecp_nval_pseudo_and_atoms_zeff_net_charge() {
+        // Molpro-style Molden with ECP on Au (`_LASTNELEC = 20.0` = 19 valence on Au + 1 on H):
+        // Net charge must be `19 + 1 - 20 = 0`, NOT `79 + 1 - 20 = +60`.
+        for ecp_molden in [
+            "\
+[Molden Format]
+[Molpro variables]
+_PROGRAM= RHF-SCF
+_LASTNELEC= 20.0000000000000
+_LASTSPIN= 0.0000000000000
+[Nval]
+Au 19
+[Atoms] Angs
+Au  1  79   0.000000   0.000000   0.000000
+H   2   1   0.000000   0.000000   1.520000
+",
+            "\
+[Molden Format]
+[Molpro variables]
+_PROGRAM= RHF-SCF
+_LASTNELEC= 20.0000000000000
+_LASTSPIN= 0.0000000000000
+[Atoms] Angs
+Au  1  79   0.000000   0.000000   0.000000
+H   2   1   0.000000   0.000000   1.520000
+[Pseudo]
+Au  1  19
+",
+            "\
+[Molden Format]
+[Molpro variables]
+_PROGRAM= RHF-SCF
+_LASTNELEC= 20.0000000000000
+_LASTSPIN= 0.0000000000000
+[Atoms] Angs
+Au  1  19   0.000000   0.000000   0.000000
+H   2   1   0.000000   0.000000   1.520000
+",
+        ] {
+            let tmp = std::env::temp_dir().join(format!(
+                "cmdview_molpro_ecp_{}.molden",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, ecp_molden).unwrap();
+            let props = from_file(&tmp).expect("parse Molpro ECP properties");
+            let _ = std::fs::remove_file(&tmp);
+            assert_eq!(props.formula.as_deref(), Some("AuH"));
+            assert_eq!(
+                props.charge,
+                Some(0),
+                "ECP valence electron count must be subtracted from effective nuclear charge sum (got {:?}) for:\n{ecp_molden}",
+                props.charge
+            );
+        }
     }
 }

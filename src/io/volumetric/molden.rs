@@ -12,13 +12,10 @@ use crate::io::volumetric::FieldSource;
 use std::path::Path;
 
 pub(crate) fn header_has_unit_token(header_line: &str, targets: &[&str]) -> bool {
-    let after_bracket = match header_line.find(']') {
-        Some(idx) => &header_line[idx + 1..],
-        None => header_line,
-    };
-    after_bracket
+    header_line
         .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '[' | ']'))
         .filter(|tok| !tok.is_empty())
+        .skip(1)
         .any(|tok| targets.iter().any(|t| tok.eq_ignore_ascii_case(t)))
 }
 
@@ -42,6 +39,127 @@ pub(crate) fn is_molden_dummy_token(tok: &str) -> bool {
     }
     let sym = crate::chem::symbol(tok);
     !sym.is_empty() && matches!(sym.to_ascii_lowercase().as_str(), "bq" | "x" | "xx" | "da")
+}
+
+pub(crate) fn element_from_molden_token(tok: &str) -> Option<(&'static str, i32)> {
+    if let Ok(z) = tok.parse::<i32>() {
+        if z >= 1 && (z as usize) <= elements::TABLE.len() {
+            return Some((elements::TABLE[(z - 1) as usize].0, z));
+        }
+        return None;
+    }
+    if is_molden_dummy_token(tok) {
+        return None;
+    }
+    let sym = crate::chem::symbol(tok);
+    elements::TABLE
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.0 == sym)
+        .map(|(i, e)| (e.0, (i + 1) as i32))
+}
+
+/// Resolve an `[Atoms]` row's `<label>` (column 1) and `<number_or_zeff>` (column 3) into
+/// `(symbol, true_atomic_number, effective_nuclear_charge)`.
+pub(crate) fn resolve_molden_atom_identity(
+    label_tok: &str,
+    col3_tok: &str,
+) -> (Option<String>, i32, f64) {
+    let raw_q = parse_f64_molden(col3_tok);
+    let eff_q = raw_q.unwrap_or(0.0).max(0.0);
+    let lbl_elem = element_from_molden_token(label_tok);
+    if raw_q.is_some_and(|q| q <= 0.0) {
+        return match lbl_elem {
+            Some((s, z)) => (Some(s.to_string()), z, 0.0),
+            None => (Some(crate::chem::symbol(label_tok)), 0, 0.0),
+        };
+    }
+
+    let col3_elem = raw_q.and_then(|q| {
+        let zr = q.round();
+        ((q - zr).abs() < 1e-6 && (1.0..=(elements::TABLE.len() as f64)).contains(&zr)).then(|| {
+            let zi = zr as i32;
+            (elements::TABLE[(zi - 1) as usize].0, zi)
+        })
+    });
+
+    if let Some((el_sym, z_el)) = lbl_elem {
+        let alpha_prefix: String = label_tok
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        if alpha_prefix.len() >= 2
+            && alpha_prefix.chars().all(|c| c.is_ascii_uppercase())
+            && let Some((c3_sym, c3_z)) = col3_elem
+            && c3_z < z_el
+            && element_from_molden_token(&alpha_prefix[..1]).is_some_and(|(_, z1)| z1 == c3_z)
+            && !matches!(
+                z_el - c3_z,
+                2 | 10 | 18 | 28 | 36 | 46 | 54 | 60 | 68 | 78 | 86 | 92
+            )
+        {
+            return (Some(c3_sym.to_string()), c3_z, eff_q);
+        }
+        if raw_q.is_none_or(|q| q <= z_el as f64 + 1e-6) {
+            return (
+                Some(el_sym.to_string()),
+                z_el,
+                raw_q.unwrap_or(z_el as f64).max(0.0),
+            );
+        }
+        if let Some((c3_sym, c3_z)) = col3_elem {
+            return (Some(c3_sym.to_string()), c3_z, eff_q);
+        }
+        return (Some(el_sym.to_string()), z_el, eff_q);
+    }
+
+    if let Some((c3_sym, c3_z)) = col3_elem {
+        (Some(c3_sym.to_string()), c3_z, eff_q)
+    } else {
+        (parse_molden_atom_token(label_tok), 0, eff_q)
+    }
+}
+
+pub(crate) fn parse_molden_nval_line(line: &str) -> Option<(i32, f64)> {
+    let mut toks = line
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | ':'))
+        .filter(|s| !s.is_empty());
+    let elem_tok = toks.next()?;
+    let val_tok = toks.next()?;
+    let (_, z) = element_from_molden_token(elem_tok)?;
+    let eff_q = parse_f64_molden(val_tok)?.max(0.0);
+    Some((z, eff_q))
+}
+
+pub(crate) fn parse_molden_pseudo_line(line: &str) -> Option<(usize, f64)> {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    if w.len() >= 3 {
+        Some((w[1].parse::<usize>().ok()?, parse_f64_molden(w[2])?.max(0.0)))
+    } else if w.len() == 2 {
+        Some((w[0].parse::<usize>().ok()?, parse_f64_molden(w[1])?.max(0.0)))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn apply_molden_ecp_overrides(
+    atom_elem_z: &[i32],
+    nval_entries: &[(i32, f64)],
+    pseudo_entries: &[(usize, f64)],
+    nuclear_charges: &mut [f64],
+) {
+    for &(target_z, eff_q) in nval_entries {
+        for (&z, q) in atom_elem_z.iter().zip(nuclear_charges.iter_mut()) {
+            if z == target_z && *q > 0.0 {
+                *q = eff_q;
+            }
+        }
+    }
+    for &(idx1, eff_q) in pseudo_entries {
+        if idx1 >= 1 && idx1 <= nuclear_charges.len() {
+            nuclear_charges[idx1 - 1] = eff_q;
+        }
+    }
 }
 
 pub(crate) fn parse_molden_fallback_atoms(text: &str) -> Option<Vec<Atom>> {
@@ -129,12 +247,11 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
                         }
                         let raw_idx = atoms_raw_rows;
                         atoms_raw_rows += 1;
-                        if w[2].parse::<i32>().is_ok_and(|z| z <= 0) {
+                        if parse_f64_molden(w[2]).is_some_and(|q| q <= 0.0) {
                             continue;
                         }
-                        if let Some(s) = parse_molden_atom_token(w[2])
-                            .or_else(|| parse_molden_atom_token(w[0]))
-                        {
+                        let (sym_opt, _, _) = resolve_molden_atom_identity(w[0], w[2]);
+                        if let Some(s) = sym_opt.filter(|s| !is_molden_dummy_token(s)) {
                             atoms_sec.push(Atom { s, p });
                             atoms_keep.push(raw_idx);
                         }
@@ -258,9 +375,120 @@ pub(crate) fn parse_molden_fallback_atoms_with_indices(
     }
 }
 
+pub(crate) fn parse_molden_cell(text: &str) -> Option<[f64; 6]> {
+    let mut default_atoms_au = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("[atoms]"))
+        {
+            default_atoms_au = header_has_unit_token(trimmed, &["au", "bohr"]);
+            break;
+        }
+    }
+
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut li = 0usize;
+    while li < lines.len() {
+        let hdr = lines[li];
+        li += 1;
+        if !hdr.starts_with('[') {
+            continue;
+        }
+        let lower = hdr.to_ascii_lowercase();
+        let is_cell_axes = lower.starts_with("[cellaxes]");
+        let is_cell = !is_cell_axes
+            && lower.starts_with("[cell")
+            && lower[5..].starts_with([']', ' ', '\t', '(']);
+        if !is_cell && !is_cell_axes {
+            continue;
+        }
+
+        let mut explicit_scale = if is_cell_axes || header_has_unit_token(hdr, &["au", "bohr"]) {
+            Some(BOHR_TO_ANG)
+        } else if header_has_unit_token(hdr, &["angs", "angstrom", "angstroms"]) {
+            Some(1.0)
+        } else {
+            None
+        };
+
+        let mut body: Vec<&str> = Vec::new();
+        while li < lines.len() && !lines[li].starts_with('[') {
+            if !lines[li].is_empty() {
+                body.push(lines[li]);
+            }
+            li += 1;
+        }
+        if body.is_empty() {
+            continue;
+        }
+
+        let first_tok = body[0]
+            .trim_matches(|c: char| c == '(' || c == ')' || c.is_ascii_whitespace())
+            .to_ascii_lowercase();
+        let rows = match first_tok.as_str() {
+            "au" | "bohr" => {
+                explicit_scale = Some(BOHR_TO_ANG);
+                &body[1..]
+            }
+            "angs" | "angstrom" | "angstroms" => {
+                explicit_scale = Some(1.0);
+                &body[1..]
+            }
+            _ => &body[..],
+        };
+        if rows.is_empty() {
+            continue;
+        }
+
+        let first_nums: Vec<f64> = rows[0]
+            .split_whitespace()
+            .filter_map(parse_f64_molden)
+            .collect();
+        if first_nums.len() >= 6 {
+            let s = explicit_scale.unwrap_or(1.0);
+            let vals = [
+                first_nums[0] * s,
+                first_nums[1] * s,
+                first_nums[2] * s,
+                first_nums[3],
+                first_nums[4],
+                first_nums[5],
+            ];
+            if !crate::io::cell::is_placeholder_unit_cell(vals)
+                && crate::io::cell::cell_vectors(vals).is_some()
+            {
+                return Some(vals);
+            }
+        }
+        if rows.len() >= 3 {
+            let mut vecs = [[0.0f64; 3]; 3];
+            let mut ok = true;
+            for (r_idx, row_str) in rows.iter().take(3).enumerate() {
+                let nums: Vec<f64> = row_str
+                    .split_whitespace()
+                    .filter_map(parse_f64_molden)
+                    .collect();
+                if nums.len() < 3 {
+                    ok = false;
+                    break;
+                }
+                let s = explicit_scale.unwrap_or(if default_atoms_au { BOHR_TO_ANG } else { 1.0 });
+                vecs[r_idx] = [nums[0] * s, nums[1] * s, nums[2] * s];
+            }
+            if ok && let Some(cell) = crate::io::cell::cell_from_vectors(vecs[0], vecs[1], vecs[2]) {
+                return Some(cell);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn load_molden_structure(path: &Path) -> Option<Structure> {
     let bytes = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
+    let cell = parse_molden_cell(&text);
     let atoms = match parse_molden_str(&text) {
         Some(wf) => wf.atoms,
         None => parse_molden_fallback_atoms(&text)?,
@@ -268,7 +496,7 @@ pub(crate) fn load_molden_structure(path: &Path) -> Option<Structure> {
     Some(Structure {
         atoms,
         bonds: Vec::new(),
-        cell: None,
+        cell,
     })
 }
 
@@ -284,11 +512,12 @@ pub(crate) fn load_molden_snapshot(
 ) -> Result<(Structure, Option<FieldSource>), Option<String>> {
     let bytes = std::fs::read(path).map_err(|_| None)?;
     let text = String::from_utf8_lossy(&bytes);
+    let cell = parse_molden_cell(&text);
     if let Some(wf) = parse_molden_str(&text) {
         let structure = Structure {
             atoms: wf.atoms.clone(),
             bonds: Vec::new(),
-            cell: None,
+            cell,
         };
         return Ok((structure, Some(FieldSource::Wavefunction(wf))));
     }
@@ -297,7 +526,7 @@ pub(crate) fn load_molden_snapshot(
         Structure {
             atoms,
             bonds: Vec::new(),
-            cell: None,
+            cell,
         },
         None,
     ))
@@ -314,12 +543,16 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Sec {
         None,
+        Title,
         Atoms,
+        Nval,
+        Pseudo,
         Gto,
         Mo,
     }
 
     let mut sec = Sec::None;
+    let mut title_marks_spin_density = false;
     let mut atoms_au = false;
     let mut pure_d = false;
     let mut pure_f = false;
@@ -330,8 +563,11 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
     let mut explicit_cart_f = false;
 
     let mut atoms: Vec<Atom> = Vec::new();
+    let mut atom_elem_z: Vec<i32> = Vec::new();
     let mut coords_bohr: Vec<[f64; 3]> = Vec::new();
     let mut nuclear_charges: Vec<f64> = Vec::new();
+    let mut nval_entries: Vec<(i32, f64)> = Vec::new();
+    let mut pseudo_entries: Vec<(usize, f64)> = Vec::new();
 
     let mut raw_shells: Vec<RawShell> = Vec::new();
     let mut cur_gto_atom: Option<usize> = None;
@@ -362,9 +598,15 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                 }
             }
             let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("[atoms]") {
+            if lower.starts_with("[title]") {
+                sec = Sec::Title;
+            } else if lower.starts_with("[atoms]") {
                 sec = Sec::Atoms;
                 atoms_au = header_has_unit_token(trimmed, &["au", "bohr"]);
+            } else if lower.starts_with("[nval]") {
+                sec = Sec::Nval;
+            } else if lower.starts_with("[pseudo]") {
+                sec = Sec::Pseudo;
             } else if lower.starts_with("[gto]") {
                 sec = Sec::Gto;
                 cur_gto_atom = None;
@@ -414,15 +656,19 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
         }
 
         match sec {
+            Sec::Title => {
+                if trimmed
+                    .to_ascii_lowercase()
+                    .contains("unrestricted natural spin-orbitals")
+                {
+                    title_marks_spin_density = true;
+                }
+            }
             Sec::Atoms => {
                 let w: Vec<&str> = trimmed.split_whitespace().collect();
                 if w.len() >= 6 {
-                    let z: i32 = w[2].parse().unwrap_or(0);
-                    let sym = if z >= 1 && (z as usize) <= elements::TABLE.len() {
-                        elements::TABLE[(z - 1) as usize].0.to_string()
-                    } else {
-                        crate::chem::symbol(w[0])
-                    };
+                    let (sym_opt, elem_z, eff_q) = resolve_molden_atom_identity(w[0], w[2]);
+                    let sym = sym_opt.unwrap_or_else(|| crate::chem::symbol(w[0]));
                     let (Some(x), Some(y), Some(zc)) =
                         (parse_f64_molden(w[3]), parse_f64_molden(w[4]), parse_f64_molden(w[5]))
                     else {
@@ -453,8 +699,19 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
                         return None;
                     }
                     atoms.push(Atom { s: sym, p: ang });
+                    atom_elem_z.push(elem_z);
                     coords_bohr.push(bohr);
-                    nuclear_charges.push(z.max(0) as f64);
+                    nuclear_charges.push(eff_q);
+                }
+            }
+            Sec::Nval => {
+                if let Some(entry) = parse_molden_nval_line(trimmed) {
+                    nval_entries.push(entry);
+                }
+            }
+            Sec::Pseudo => {
+                if let Some(entry) = parse_molden_pseudo_line(trimmed) {
+                    pseudo_entries.push(entry);
                 }
             }
             Sec::Gto => {
@@ -605,6 +862,12 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
     if atoms.is_empty() || raw_shells.is_empty() {
         return None;
     }
+    apply_molden_ecp_overrides(
+        &atom_elem_z,
+        &nval_entries,
+        &pseudo_entries,
+        &mut nuclear_charges,
+    );
 
     let inherited_high_pure = pure_g.or(pure_f_explicit).unwrap_or(pure_d);
     let is_pure = |l: u8| match l {
@@ -704,7 +967,7 @@ pub(crate) fn parse_molden_str(text: &str) -> Option<Wavefunction> {
     }
 
     // Classify signed spin-density occupations (e.g., UNSO exported to Molden) consistently with GBW
-    let occ_kind = if orbitals.iter().any(|o| o.occ < -1e-3) {
+    let occ_kind = if title_marks_spin_density || orbitals.iter().any(|o| o.occ < -1e-3) {
         crate::chem::basis::OrbitalOccupationKind::SpinDensity
     } else {
         crate::chem::basis::OrbitalOccupationKind::TotalElectron
@@ -991,6 +1254,160 @@ H   6   1   0.000000  -0.757000   0.586000
                 "load_molden_snapshot must reject f32-overflowing coordinates"
             );
         }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn molden_pseudopotential_nval_pseudo_and_atoms_zeff_support() {
+        // 1. `[Nval]` element-by-element block (symbol & integer Z) + counterpoise ghost `Au 3 0`
+        let nval_molden = "\
+[Molden Format]
+[Nval]
+Au  19
+17   7
+[Atoms] Angs
+Au  1  79   0.000000   0.000000   0.000000
+Cl  2  17   0.000000   0.000000   2.300000
+Au  3   0   0.000000   0.000000  -2.300000
+[GTO]
+1 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+2 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+3 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+[MO]
+ Sym= 1a
+ Ene= -0.50
+ Spin= Alpha
+ Occup= 2.000000
+   1  1.0000000
+";
+        let wf_nval = parse_molden_str(nval_molden).expect("parse [Nval] Molden");
+        assert_eq!(
+            wf_nval.atoms.iter().map(|a| a.s.as_str()).collect::<Vec<_>>(),
+            vec!["Au", "Cl", "Au"]
+        );
+        assert_eq!(
+            wf_nval.nuclear_charges,
+            vec![19.0, 7.0, 0.0],
+            "[Nval] must apply element-by-element valence charges without resurrecting Z=0 ghost centers"
+        );
+
+        // 2. `[Pseudo]` appearing before `[Atoms]` overrides `[Nval]` for specific atom indices
+        let prec_molden = "\
+[Molden Format]
+[Pseudo]
+Fe  2   8
+[Nval]
+Fe 16
+[Atoms] Angs
+Fe  1  26   0.000000   0.000000   0.000000
+Fe  2  26   0.000000   0.000000   2.100000
+[GTO]
+1 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+2 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+[MO]
+ Sym= 1a
+ Ene= -0.40
+ Spin= Alpha
+ Occup= 2.000000
+   1  1.0000000
+";
+        let wf_prec = parse_molden_str(prec_molden).expect("parse [Pseudo] + [Nval] Molden");
+        assert_eq!(wf_prec.nuclear_charges, vec![16.0, 8.0]);
+
+        // 3. `[Atoms]` column 3 carrying Z_eff directly (`Au 1 19`, `O 2 6`, `AU 3 19`) + PDB label (`CA 4 6`)
+        let zeff_atoms_molden = "\
+[Molden Format]
+[Atoms] Angs
+Au   1  19   0.000000   0.000000   0.000000
+O    2   6   0.000000   0.000000   2.000000
+AU1  3  19   0.000000   2.000000   0.000000
+CA   4   6   2.000000   0.000000   0.000000
+[GTO]
+1 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+2 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+3 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+4 0
+s 1 1.00
+ 1.0000000 1.0000000
+
+[MO]
+ Sym= 1a
+ Ene= -0.50
+ Spin= Alpha
+ Occup= 2.000000
+   1  1.0000000
+";
+        let wf_zeff = parse_molden_str(zeff_atoms_molden).expect("parse Z_eff-in-[Atoms] Molden");
+        assert_eq!(
+            wf_zeff.atoms.iter().map(|a| a.s.as_str()).collect::<Vec<_>>(),
+            vec!["Au", "O", "Au", "C"],
+            "element symbols must stay Au/O/Au/C rather than turning into K(19) or C(6) for O"
+        );
+        assert_eq!(wf_zeff.nuclear_charges, vec![19.0, 6.0, 19.0, 6.0]);
+
+        // Fallback geometry-only `[Atoms]` with Z_eff in column 3 must also preserve true elements
+        let geo_only = "\
+[Molden Format]
+[Atoms] Angs
+Au   1  19   0.000000   0.000000   0.000000
+O    2   6   0.000000   0.000000   2.000000
+CA   3   6   2.000000   0.000000   0.000000
+";
+        let fallback_atoms = parse_molden_fallback_atoms(geo_only).expect("fallback Z_eff atoms");
+        assert_eq!(
+            fallback_atoms.iter().map(|a| a.s.as_str()).collect::<Vec<_>>(),
+            vec!["Au", "O", "C"]
+        );
+    }
+
+    #[test]
+    fn molden_utf8_title_at_byte_7_does_not_panic_in_cell_or_structure_loader() {
+        let utf8_molden = "\
+[Molden Format]
+[Title]
+abcdefé title straddling byte 7
+[Atoms] AU
+H   1   1   0.000000   0.000000   0.000000
+[Cell]
+  6.0  0.0  0.0
+  0.0  6.0  0.0
+  0.0  0.0  6.0
+";
+        let tmp = std::env::temp_dir().join(format!(
+            "cmdview_molden_utf8_b7_{}.molden",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, utf8_molden).unwrap();
+        let st = load_molden_structure(&tmp).expect("load_molden_structure with UTF-8 title");
+        assert_eq!(st.atoms.len(), 1);
+        let cell = st.cell.expect("cell inheriting [Atoms] AU");
+        assert!((cell[0] - 6.0 * BOHR_TO_ANG).abs() < 1e-5);
+        let (snap_st, _) = load_molden_snapshot(&tmp).expect("load_molden_snapshot with UTF-8 title");
+        assert_eq!(snap_st.atoms.len(), 1);
         let _ = std::fs::remove_file(&tmp);
     }
 }

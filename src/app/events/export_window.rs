@@ -66,7 +66,7 @@ impl App {
                 return;
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if self.dismiss_error_on_key(&event.logical_key) {
+                if self.dismiss_error_on_key(&event.logical_key, event.repeat) {
                     return;
                 }
                 if !self.handle_export_prompt_key(&event.logical_key) {

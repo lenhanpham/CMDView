@@ -130,15 +130,29 @@ impl App {
     }
 
     /// Đóng hộp thoại báo lỗi modal khi người dùng nhấn Enter/Esc/Space (trả về `true` nếu modal đang mở)
-    pub(super) fn dismiss_error_on_key(&mut self, key: &Key) -> bool {
+    pub(super) fn dismiss_error_on_key(&mut self, key: &Key, repeat: bool) -> bool {
         if self.dialogs.error_prompt.is_none() {
             return false;
         }
-        if matches!(
-            key.as_ref(),
-            Key::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Space)
-        ) {
+        if self.window.is_some()
+            && self
+                .dialogs
+                .error_prompt
+                .as_ref()
+                .is_some_and(|p| !p.presented)
+        {
+            self.note_error_modal_draw_skipped(Instant::now());
+            return true;
+        }
+        if !repeat
+            && self.error_modal_ready_for_dismiss(false)
+            && matches!(
+                key.as_ref(),
+                Key::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Space)
+            )
+        {
             self.dialogs.error_prompt = None;
+            self.view.overlay_dirty = true;
             self.request_redraw_all();
         }
         true
@@ -255,6 +269,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let (_, pacer_wake) = self.tick_main_redraw_pacer(now);
         if let Some(t) = pacer_wake {
+            schedule(t);
+        }
+        let (_, modal_wake) = self.tick_unpresented_error_modal(now);
+        if let Some(t) = modal_wake {
             schedule(t);
         }
         let (_, restore_wake) = self.tick_full_res_restore(now);

@@ -495,7 +495,7 @@ fn compute_shell_cutoff_r2(exps: &[f64], norm_coefs: &[f64], l: u8) -> f64 {
     max_r2.min(2500.0)
 }
 
-const CART_G_MOLDEN: [[u8; 3]; 15] = [
+pub(crate) const CART_G_MOLDEN: [[u8; 3]; 15] = [
     [4, 0, 0],
     [0, 4, 0],
     [0, 0, 4],
@@ -1356,7 +1356,11 @@ pub(crate) fn max_orthonormality_error(
     let nbf: usize = shells.iter().map(Shell::nbf).sum();
     let all_spin_mos: Vec<&Orbital> = orbitals
         .iter()
-        .filter(|o| o.spin == spin && o.coefs.len() == nbf)
+        .filter(|o| {
+            o.spin == spin
+                && o.coefs.len() == nbf
+                && o.coefs.iter().any(|&c| c.abs() > 1e-12)
+        })
         .collect();
     if all_spin_mos.is_empty() || nbf == 0 {
         return f64::INFINITY;

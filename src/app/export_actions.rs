@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 impl App {
     pub(crate) fn open_file_dialog(&mut self) {
-        let Some(path) = export::pick_open_file_path(self.mol.source_path.as_deref()) else {
+        let picked = export::pick_open_file_path(self.mol.source_path.as_deref());
+        self.note_native_dialog_closed();
+        let Some(path) = picked else {
             return;
         };
         self.open(&path);
@@ -715,17 +717,23 @@ impl App {
         #[cfg(test)]
         {
             let _ = (kind, source_hint);
-            self.dialogs.test_next_save_path.take()
+            let res = self.dialogs.test_next_save_path.take();
+            if std::mem::take(&mut self.dialogs.test_simulate_native_dialog_close) {
+                self.note_native_dialog_closed();
+            }
+            res
         }
         #[cfg(not(test))]
         {
-            export::pick_save_path(kind, source_hint)
+            let res = export::pick_save_path(kind, source_hint);
+            self.note_native_dialog_closed();
+            res
         }
     }
 
     pub(crate) fn save_coordinates(&mut self) {
         if self.mol.atoms.is_empty() {
-            self.message = "No structure loaded to save".into();
+            self.show_save_error("No structure loaded to save");
             return;
         }
         match self.save_target_policy() {
@@ -752,7 +760,7 @@ impl App {
                         if export::is_gaussian_input_path(&path) {
                             self.mol.gaussian_template = Some(written);
                         }
-                        self.message = format!("Saved coordinates: {}", path.display());
+                        self.show_inplace_save_notice(&path);
                     }
                     Ok(export::SpliceOutcome::FallbackSaveAs) => {
                         self.save_coordinates_as();
@@ -761,7 +769,7 @@ impl App {
                         self.open_external_change_warn_prompt();
                     }
                     Err(e) => {
-                        self.message = e;
+                        self.show_save_error(&e);
                     }
                 }
             }
@@ -777,8 +785,9 @@ impl App {
             .as_deref()
             .is_some_and(|src| paths_refer_to_same_file(src, &path))
         {
-            self.message =
-                "Refused to overwrite multi-frame file; choose a different filename".into();
+            self.show_save_error(
+                "Refused to overwrite multi-frame file; choose a different filename",
+            );
             return;
         }
         self.save_coordinates_to_new_path(path, false);
@@ -793,9 +802,9 @@ impl App {
             .as_deref()
             .is_some_and(|src| paths_refer_to_same_file(src, &path))
         {
-            self.message =
-                "Refused to overwrite externally modified file; choose a different filename"
-                    .into();
+            self.show_save_error(
+                "Refused to overwrite externally modified file; choose a different filename",
+            );
             return;
         }
         let update_source = self.traj.trajectory.is_none();
@@ -804,7 +813,7 @@ impl App {
 
     pub(crate) fn save_coordinates_as(&mut self) {
         if self.mol.atoms.is_empty() {
-            self.message = "No structure loaded to save".into();
+            self.show_save_error("No structure loaded to save");
             return;
         }
         let hint = self.mol.source_path.clone();
@@ -825,12 +834,12 @@ impl App {
                 .as_deref()
                 .is_some_and(|src| paths_refer_to_same_file(src, &path))
         {
-            self.message = if policy == export::SaveTargetPolicy::MultiSetWarnSaveAs {
-                "Refused to overwrite multi-frame file; choose a different filename".into()
+            let msg = if policy == export::SaveTargetPolicy::MultiSetWarnSaveAs {
+                "Refused to overwrite multi-frame file; choose a different filename"
             } else {
                 "Refused to overwrite non-coordinate source file; choose a different filename"
-                    .into()
             };
+            self.show_save_error(msg);
             return;
         }
         if let Some(ap) = self.mol.analysis_path.as_deref()
@@ -838,11 +847,119 @@ impl App {
         {
             let ap_policy = export::classify_source_file(ap, self.mol.atoms.len());
             if ap_policy != export::SaveTargetPolicy::InPlaceSingleSet {
-                self.message =
-                    "Refused to overwrite original analysis file; choose a different filename"
-                        .into();
+                self.show_save_error(
+                    "Refused to overwrite original analysis file; choose a different filename",
+                );
                 return;
             }
+        }
+        if let Some(wf_path) = self.props_win.attached_wf_path.as_deref()
+            && paths_refer_to_same_file(wf_path, &path)
+        {
+            let wf_policy = export::classify_source_file(wf_path, self.mol.atoms.len());
+            if wf_policy != export::SaveTargetPolicy::InPlaceSingleSet {
+                self.show_save_error(
+                    "Refused to overwrite attached wavefunction file; choose a different filename",
+                );
+                return;
+            }
+        }
+        let out_id = crate::io::formats::output_format_id(&path);
+        let matches_protected_gau = self
+            .mol
+            .source_path
+            .as_deref()
+            .is_some_and(|src| paths_refer_to_same_file(src, &path))
+            || self
+                .mol
+                .analysis_path
+                .as_deref()
+                .is_some_and(|ap| paths_refer_to_same_file(ap, &path));
+        if matches_protected_gau
+            && crate::io::formats::format_id(&path) == "inp"
+            && out_id == "molden"
+        {
+            self.show_save_error(
+                "Refused to overwrite Gaussian input source file with Molden format; choose a different filename",
+            );
+            return;
+        }
+        if matches!(out_id.as_str(), "fchk" | "fch") {
+            match export::save_fchk(
+                &path,
+                &self.mol.atoms,
+                self.mol.origin,
+                self.mol.cell,
+                self.fields.wavefunction.as_deref(),
+            ) {
+                Ok(()) => {
+                    self.dialogs.error_prompt = None;
+                    self.view.overlay_dirty = true;
+                    if update_source {
+                        self.mol.source_fingerprint = None;
+                        self.mol.source_path = Some(path.clone());
+                        self.mol.source_record_count = 1;
+                        self.mol.save_policy = export::SaveTargetPolicy::DirectSaveAs;
+                        self.mol.gaussian_template = None;
+                    }
+                    self.message = format!("Saved Formatted Checkpoint: {}", path.display());
+                }
+                Err(e) => {
+                    self.show_save_error(&e);
+                }
+            }
+            return;
+        }
+        if matches!(out_id.as_str(), "molden" | "molf" | "mold") {
+            let _ = self.ensure_vibrations_loaded();
+            match export::save_molden(
+                &path,
+                &self.mol.atoms,
+                self.mol.origin,
+                self.mol.cell,
+                self.fields.wavefunction.as_deref(),
+                self.vib.vibrations.as_ref(),
+            ) {
+                Ok(outcome) => {
+                    self.dialogs.error_prompt = None;
+                    self.view.overlay_dirty = true;
+                    if update_source {
+                        self.mol.source_fingerprint = None;
+                        self.mol.source_path = Some(path.clone());
+                        self.mol.source_record_count = 1;
+                        self.mol.save_policy = export::SaveTargetPolicy::DirectSaveAs;
+                        self.mol.gaussian_template = None;
+                    }
+                    self.message = match outcome {
+                        export::MoldenExportOutcome::Wavefunction {
+                            with_vibrations: true,
+                        } => format!("Saved Molden wavefunction & vibrations: {}", path.display()),
+                        export::MoldenExportOutcome::Wavefunction {
+                            with_vibrations: false,
+                        } => format!("Saved Molden wavefunction: {}", path.display()),
+                        export::MoldenExportOutcome::GeometryAndVibrations => format!(
+                            "Saved Molden geometry & vibrations: {} (no wavefunction loaded)",
+                            path.display()
+                        ),
+                        export::MoldenExportOutcome::GeometryOnly {
+                            topology_changed: true,
+                        } => format!(
+                            "Saved Molden geometry: {} (scene atoms changed since wavefunction load)",
+                            path.display()
+                        ),
+                        export::MoldenExportOutcome::GeometryOnly {
+                            topology_changed: false,
+                        } => format!(
+                            "Saved Molden geometry: {} (no wavefunction loaded)",
+                            path.display()
+                        ),
+                    };
+                }
+                Err(e) => {
+                    self.show_save_error(&e);
+                }
+            }
+            return;
         }
         if export::is_gaussian_input_path(&path) {
             match export::save_gaussian_with_template(
@@ -853,6 +970,8 @@ impl App {
                 self.mol.gaussian_template.as_deref(),
             ) {
                 Ok(written) => {
+                    self.dialogs.error_prompt = None;
+                    self.view.overlay_dirty = true;
                     if update_source {
                         self.mol.source_fingerprint =
                             Some(export::fingerprint_bytes(written.as_bytes()));
@@ -864,7 +983,7 @@ impl App {
                     self.message = format!("Saved coordinates: {}", path.display());
                 }
                 Err(e) => {
-                    self.message = e;
+                    self.show_save_error(&e);
                 }
             }
             return;
@@ -877,6 +996,8 @@ impl App {
             self.mol.cell,
         ) {
             Ok(()) => {
+                self.dialogs.error_prompt = None;
+                self.view.overlay_dirty = true;
                 if update_source {
                     let new_policy = export::classify_source_file(&path, self.mol.atoms.len());
                     self.mol.source_fingerprint = (new_policy
@@ -891,14 +1012,14 @@ impl App {
                 self.message = format!("Saved coordinates: {}", path.display());
             }
             Err(e) => {
-                self.message = e;
+                self.show_save_error(&e);
             }
         }
     }
 
     pub(crate) fn export_vibrations_coordinates(&mut self) {
         if self.mol.atoms.is_empty() {
-            self.message = "No structure loaded to save".into();
+            self.show_save_error("No structure loaded to save");
             return;
         }
         let hint = self.mol.source_path.clone();

@@ -6,9 +6,17 @@ use std::time::{Duration, Instant};
 
 impl App {
     pub(crate) fn click(&mut self) {
-        if self.dialogs.error_prompt.is_some() {
+        if let Some(prompt) = &self.dialogs.error_prompt {
             self.input.last_bond_click = None;
-            self.dialogs.error_prompt = None;
+            let (bx, by, box_w, box_h, ok_r) = self.error_box(prompt);
+            let on_ok = rect::contains(ok_r, self.input.mouse);
+            let outside_box = !rect::contains((bx, by, box_w, box_h), self.input.mouse);
+            if (on_ok && self.error_modal_ready_for_dismiss(true))
+                || (outside_box && self.error_modal_ready_for_dismiss(false))
+            {
+                self.dialogs.error_prompt = None;
+                self.view.overlay_dirty = true;
+            }
             return;
         }
         if self.dialogs.save_warn_prompt.is_some() {
@@ -106,8 +114,14 @@ impl App {
     }
 
     pub(crate) fn right_click(&mut self) {
-        if self.dialogs.error_prompt.is_some() {
-            self.dialogs.error_prompt = None;
+        if let Some(prompt) = &self.dialogs.error_prompt {
+            let (bx, by, box_w, box_h, _) = self.error_box(prompt);
+            if !rect::contains((bx, by, box_w, box_h), self.input.mouse)
+                && self.error_modal_ready_for_dismiss(false)
+            {
+                self.dialogs.error_prompt = None;
+                self.view.overlay_dirty = true;
+            }
             return;
         }
         if self.dialogs.save_warn_prompt.is_some() {

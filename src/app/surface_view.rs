@@ -621,7 +621,9 @@ impl App {
                 true
             }
             3 => {
-                if let Some(path) = export::pick_open_field_path(self.mol.source_path.as_deref()) {
+                let picked = export::pick_open_field_path(self.mol.source_path.as_deref());
+                self.note_native_dialog_closed();
+                if let Some(path) = picked {
                     self.open(&path);
                     if self.fields.has_any() {
                         self.surf_win.want = true;

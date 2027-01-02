@@ -158,6 +158,18 @@ const STRUCTURE_FILTERS: &[SaveFilter] = &[
         unix_pat: "*.com *.gjf *.inp *.gau",
         ext: Some("com"),
     },
+    SaveFilter {
+        desc: "Formatted Checkpoint (*.fchk, *.fch)",
+        win_pat: "*.fchk;*.fch",
+        unix_pat: "*.fchk *.fch",
+        ext: Some("fchk"),
+    },
+    SaveFilter {
+        desc: "Molden (*.molden, *.molf, *.mold, *.molden.input, *.molden.inp)",
+        win_pat: "*.molden;*.molf;*.mold;*.molden.input;*.molden.inp",
+        unix_pat: "*.molden *.molf *.mold *.molden.input *.molden.inp",
+        ext: Some("molden"),
+    },
 ];
 
 const CSV_FILTERS: &[SaveFilter] = &[
@@ -321,6 +333,27 @@ pub(crate) fn resolve_save_path(
     if let Some(ext) = chosen_ext
         && raw_path.file_name().and_then(|n| n.to_str()) == Some(default_name)
     {
+        let lower_def = default_name.to_ascii_lowercase();
+        let compound_len = if lower_def.ends_with(".molden.input") {
+            Some(".molden.input".len())
+        } else if lower_def.ends_with(".molden.inp") {
+            Some(".molden.inp".len())
+        } else {
+            None
+        };
+        if let Some(strip_len) = compound_len {
+            if ext == "molden" {
+                return raw_path;
+            }
+            let base = &default_name[..default_name.len() - strip_len];
+            if !base.is_empty() {
+                let new_name = format!("{base}.{ext}");
+                return match raw_path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.join(new_name),
+                    _ => PathBuf::from(new_name),
+                };
+            }
+        }
         raw_path.set_extension(ext);
     }
     raw_path
@@ -360,8 +393,22 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let stem = source_path
-        .and_then(|p| p.file_stem())
+        .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
+        .map(|name| {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".molden.input") {
+                &name[..name.len() - ".molden.input".len()]
+            } else if lower.ends_with(".molden.inp") {
+                &name[..name.len() - ".molden.inp".len()]
+            } else {
+                Path::new(name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("structure")
+            }
+        })
+        .filter(|s| !s.is_empty())
         .unwrap_or("structure");
     let default_name = match kind {
         SaveDialog::Png | SaveDialog::VisualExport => format!("{stem}.png"),
@@ -395,12 +442,12 @@ pub fn pick_open_file_path(source_path: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Shared open-file glob lists (semicolon-separated for Win32; space-converted for Unix dialogs)
-/// so platform filters and tests stay in lockstep.
+/// kept strictly below Win32 `MAX_PATH` (`< 260` UTF-16 code units) for `PathMatchSpecW`.
 pub(crate) const OPEN_WAVEFUNC_FILTER_PATTERNS: &str =
-    "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
+    "*.cub*;*.fch*;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;*.mp2nat;*.nat;*.nto;*CAR*;*CHG*;LOCPOT*";
 
 pub(crate) const OPEN_ALL_SUPPORTED_FILTER_PATTERNS: &str =
-    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;POSCAR*;CONTCAR*;XDATCAR*;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
+    "*.xyz;*.pdb;*.ent;*.gro;*.mol*;*.sdf;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cub*;*.fch*;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;*.mp2nat;*.nat;*.nto;*CAR*;*CHG*;LOCPOT*";
 
 /// Native open-file dialog for loading volumetric cube / field files.
 pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {
@@ -411,6 +458,15 @@ pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     pick_open_file_platform(&dir, true)
+}
+
+#[cfg(windows)]
+fn active_owner_hwnd() -> *mut std::ffi::c_void {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> *mut std::ffi::c_void;
+    }
+    unsafe { GetActiveWindow() }
 }
 
 #[cfg(windows)]
@@ -465,7 +521,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
     let flags = 0x0000_0002 | 0x0000_0008 | 0x0000_0800 | 0x0008_0000;
     let mut ofn = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: std::ptr::null_mut(),
+        hwnd_owner: active_owner_hwnd(),
         h_instance: std::ptr::null_mut(),
         lpstr_filter: filter.as_ptr(),
         lpstr_custom_filter: std::ptr::null_mut(),
@@ -530,7 +586,7 @@ fn confirm_overwrite(path: &Path, title: &str) -> bool {
     let cap = wide(title);
     // MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) => IDYES == 6
     let res = unsafe {
-        MessageBoxW(std::ptr::null_mut(), msg.as_ptr(), cap.as_ptr(), 0x0000_0134)
+        MessageBoxW(active_owner_hwnd(), msg.as_ptr(), cap.as_ptr(), 0x0000_0134)
     };
     res == 6
 }
@@ -621,7 +677,7 @@ fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
     let flags = 0x0000_1000 | 0x0000_0800 | 0x0000_0008 | 0x0008_0000;
     let mut ofn = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: std::ptr::null_mut(),
+        hwnd_owner: active_owner_hwnd(),
         h_instance: std::ptr::null_mut(),
         lpstr_filter: filter.as_ptr(),
         lpstr_custom_filter: std::ptr::null_mut(),
@@ -658,7 +714,7 @@ pub(crate) fn macos_save_prompt(kind: SaveDialog) -> &'static str {
         SaveDialog::Png => "Render Publication Image (.png)",
         SaveDialog::VisualExport => "Export Visualization (.png, .svg, .eps, .glb)",
         SaveDialog::Structure | SaveDialog::TrajectoryFrame(_) => {
-            "Save Coordinates (.xyz, .mol, .sdf, .mol2, .cif, .pdb, .gro, .vasp, POSCAR, .com, .gjf, .inp, .gau)"
+            "Save Structure / Wavefunction (.xyz, .mol, .sdf, .mol2, .cif, .pdb, .gro, .vasp, POSCAR, .com, .gjf, .inp, .gau, .fchk, .fch, .molden, .molf, .mold, .molden.input, .molden.inp)"
         }
         SaveDialog::Csv => "Export Energy CSV (.csv)",
         SaveDialog::VibCsv => "Export Vibrations CSV (.csv)",
@@ -945,6 +1001,8 @@ mod tests {
                 Some("gro"),
                 Some("vasp"),
                 Some("com"),
+                Some("fchk"),
+                Some("molden"),
             ]
         );
 
@@ -1032,6 +1090,37 @@ mod tests {
             ),
             PathBuf::from("/tmp/bare_mol.xyz")
         );
+        for wf_name in [
+            "/tmp/out.fchk",
+            "/tmp/out.fch",
+            "/tmp/out.molden",
+            "/tmp/out.molf",
+            "/tmp/out.mold",
+            "/tmp/out.molden.input",
+            "/tmp/out.molden.inp",
+        ] {
+            assert_eq!(
+                resolve_save_path(
+                    SaveDialog::Structure,
+                    PathBuf::from(wf_name),
+                    Some(1),
+                    def_coord,
+                ),
+                PathBuf::from(wf_name)
+            );
+        }
+        assert_eq!(
+            crate::io::formats::output_format_id(Path::new("job.molden.inp")),
+            "molden"
+        );
+        assert_eq!(
+            crate::io::formats::output_format_id(Path::new("job.molden.input")),
+            "molden"
+        );
+        assert_eq!(
+            crate::io::formats::output_format_id(Path::new("job.inp")),
+            "inp"
+        );
         assert_eq!(
             resolve_save_path(
                 SaveDialog::VisualExport,
@@ -1082,6 +1171,62 @@ mod tests {
                 def_coord,
             ),
             PathBuf::from("/tmp/protein.ent")
+        );
+        // Index 10 is Formatted Checkpoint (*.fchk, *.fch), index 11 is Molden
+        assert_eq!(
+            resolve_save_path(
+                SaveDialog::Structure,
+                PathBuf::from("/tmp/c2h4_export.xyz"),
+                Some(10),
+                def_coord,
+            ),
+            PathBuf::from("/tmp/c2h4_export.fchk")
+        );
+        assert_eq!(
+            resolve_save_path(
+                SaveDialog::Structure,
+                PathBuf::from("/tmp/c2h4_export.xyz"),
+                Some(11),
+                def_coord,
+            ),
+            PathBuf::from("/tmp/c2h4_export.molden")
+        );
+        assert_eq!(
+            resolve_save_path(
+                SaveDialog::Structure,
+                PathBuf::from("/tmp/job.molden.input"),
+                Some(11),
+                def_coord,
+            ),
+            PathBuf::from("/tmp/job.molden.input")
+        );
+        // Compound default_name ending in `.molden.input` / `.molden.inp` strips full compound suffix
+        assert_eq!(
+            resolve_save_path(
+                SaveDialog::Structure,
+                PathBuf::from("/tmp/job.molden.input"),
+                Some(10),
+                "job.molden.input",
+            ),
+            PathBuf::from("/tmp/job.fchk")
+        );
+        assert_eq!(
+            resolve_save_path(
+                SaveDialog::Structure,
+                PathBuf::from("/tmp/job.molden.inp"),
+                Some(10),
+                "job.molden.inp",
+            ),
+            PathBuf::from("/tmp/job.fchk")
+        );
+        assert_eq!(
+            resolve_save_path(
+                SaveDialog::Structure,
+                PathBuf::from("/tmp/job.molden.input"),
+                Some(11),
+                "job.molden.input",
+            ),
+            PathBuf::from("/tmp/job.molden.input")
         );
         // Index 3 in VisualExport filters is SVG (*.svg)
         assert_eq!(

@@ -135,6 +135,7 @@ struct ViewState {
     interactive_div: i32,
     full_res_due: Option<Instant>,
     overlay_dirty: bool,
+    active_renderer_status: Option<String>,
 }
 
 /// Cached world-space instance buffers and revision counters feeding `SceneFrame`.
@@ -430,7 +431,13 @@ pub(crate) enum PubExportJob {
 
 pub(crate) struct ErrorPrompt {
     pub(crate) title: String,
+    pub(crate) raw_msg: String,
     pub(crate) lines: Vec<String>,
+    pub(crate) wrapped_key: (i32, i32),
+    pub(crate) is_error: bool,
+    pub(crate) presented: bool,
+    pub(crate) shield_until: Option<Instant>,
+    pub(crate) retry_redraw_due: Option<Instant>,
 }
 
 struct Dialogs {
@@ -445,12 +452,16 @@ struct Dialogs {
     traj_prompt: Option<TrajPrompt>,
     error_prompt: Option<ErrorPrompt>,
     save_warn_prompt: Option<SaveWarnPrompt>,
+    native_dialog_closed_at: Option<Instant>,
     #[cfg(test)]
     pub(crate) test_next_save_path: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) test_simulate_native_dialog_close: bool,
 }
 
 struct InputState {
     mouse: (f32, f32),
+    pressed_button: Option<MouseButton>,
     drag: Option<MouseButton>,
     moved: f32,
     mods: ModifiersState,
@@ -645,6 +656,7 @@ impl App {
                 interactive_div: 1,
                 full_res_due: None,
                 overlay_dirty: true,
+                active_renderer_status: None,
             },
             traj: TrajState {
                 trajectory: None,
@@ -783,11 +795,15 @@ impl App {
                 traj_prompt: None,
                 error_prompt: None,
                 save_warn_prompt: None,
+                native_dialog_closed_at: None,
                 #[cfg(test)]
                 test_next_save_path: None,
+                #[cfg(test)]
+                test_simulate_native_dialog_close: false,
             },
             input: InputState {
                 mouse: (0.0, 0.0),
+                pressed_button: None,
                 drag: None,
                 moved: 0.0,
                 mods: ModifiersState::empty(),
