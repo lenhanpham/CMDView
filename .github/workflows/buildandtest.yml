@@ -10,38 +10,116 @@ on:
       - '**/*.txt'
       - 'LICENSE*'
       - 'docs/**'
+      - 'resources/**'
       - '.gitignore'
   pull_request:
     branches:
       - main
       - dev
-    paths-ignore:
-      - '**/*.md'
-      - '**/*.txt'
-      - 'LICENSE*'
-      - 'docs/**'
-      - '.gitignore'
   workflow_dispatch:
     inputs:
-      os:
-        description: 'Select OS to run'
+      test_level:
+        description: 'Testing level (automatic detects from changed files)'
         required: true
-        default: 'all'
+        default: 'automatic'
         type: choice
         options:
+          - automatic
+          - selective
+          - pr
+          - full
+      os:
+        description: 'Target OS override (auto = Linux for selective/PR, all 3 OSes for full)'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
           - all
           - ubuntu-latest
           - windows-latest
           - macos-latest
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
+  validate:
+    name: Code Validation & Test Plan
+    runs-on: ubuntu-latest
+    outputs:
+      effective_level: ${{ steps.plan.outputs.effective_level }}
+      should_skip: ${{ steps.plan.outputs.should_skip }}
+      build_release: ${{ steps.plan.outputs.build_release }}
+      os_matrix: ${{ steps.plan.outputs.os_matrix }}
+      selected_groups: ${{ steps.plan.outputs.selected_groups }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Self-test CI selection engine & repo coverage
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s ci -p "test_*.py" -v
+
+      - name: Compute dependency-aware test plan
+        id: plan
+        env:
+          TEST_LEVEL: ${{ inputs.test_level || 'automatic' }}
+          OS_OVERRIDE: ${{ inputs.os || 'auto' }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          WORKFLOW_FILE: buildandtest.yml
+        run: python3 ci/run-tests.py --plan-only --github-output "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain (rustfmt + clippy)
+        if: steps.plan.outputs.should_skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust validation artifacts
+        if: steps.plan.outputs.should_skip != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: validate
+
+      - name: Run Layer 1 static validation (fmt + check + clippy across GPU & CPU)
+        if: steps.plan.outputs.should_skip != 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          WORKFLOW_FILE: buildandtest.yml
+        run: bash ci/validate.sh
+
   build:
     name: Build GPU+CPU (${{ matrix.os }})
+    needs: validate
+    if: needs.validate.outputs.should_skip != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        os: ${{ fromJson(needs.validate.outputs.os_matrix) }}
 
     steps:
       - name: Checkout code
@@ -63,29 +141,42 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: gpu-cpu
 
-      - name: Run tests (GPU + CPU fallback + WGSL validation)
+      - name: Run selected tests (GPU + CPU fallback + WGSL validation)
+        shell: bash
         env:
           CMDVIEW_ALLOW_SOFTWARE_GPU: "1"
-        run: cargo nextest run --no-fail-fast --verbose
+          EFFECTIVE_LEVEL: ${{ needs.validate.outputs.effective_level }}
+          SELECTED_GROUPS: ${{ needs.validate.outputs.selected_groups }}
+        run: |
+          if python3 -c "import tomllib" >/dev/null 2>&1; then
+            python3 ci/run-tests.py --level "$EFFECTIVE_LEVEL" --groups "$SELECTED_GROUPS" --backend gpu
+          else
+            python ci/run-tests.py --level "$EFFECTIVE_LEVEL" --groups "$SELECTED_GROUPS" --backend gpu
+          fi
 
       - name: Build release (GPU+CPU)
+        if: needs.validate.outputs.build_release == 'true'
         run: cargo build --release --verbose
 
       - name: Report release binary size (Unix)
-        if: runner.os != 'Windows'
+        if: needs.validate.outputs.build_release == 'true' && runner.os != 'Windows'
         run: ls -lh target/release/CMDView
 
       - name: Report release binary size (Windows)
-        if: runner.os == 'Windows'
+        if: needs.validate.outputs.build_release == 'true' && runner.os == 'Windows'
         shell: pwsh
         run: Get-Item target/release/CMDView.exe | Select-Object Name, Length
 
       - name: Rename binary for artifact
+        if: needs.validate.outputs.build_release == 'true'
         shell: pwsh
         run: Rename-Item -Path "target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}" -NewName "CMDView-dev${{ runner.os == 'Windows' && '.exe' || '' }}"
 
       - name: Upload GPU+CPU binary
+        if: needs.validate.outputs.build_release == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: CMDView-GPU-CPU-${{ matrix.os }}
@@ -95,11 +186,13 @@ jobs:
 
   build-cpu-only:
     name: Build CPU-Only (${{ matrix.os }})
+    needs: validate
+    if: needs.validate.outputs.should_skip != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        os: ${{ fromJson(needs.validate.outputs.os_matrix) }}
 
     steps:
       - name: Checkout code
@@ -115,27 +208,41 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-only
 
-      - name: Run tests (CPU-only)
-        run: cargo nextest run --no-default-features --no-fail-fast --verbose
+      - name: Run selected tests (CPU-only --no-default-features)
+        shell: bash
+        env:
+          EFFECTIVE_LEVEL: ${{ needs.validate.outputs.effective_level }}
+          SELECTED_GROUPS: ${{ needs.validate.outputs.selected_groups }}
+        run: |
+          if python3 -c "import tomllib" >/dev/null 2>&1; then
+            python3 ci/run-tests.py --level "$EFFECTIVE_LEVEL" --groups "$SELECTED_GROUPS" --backend cpu
+          else
+            python ci/run-tests.py --level "$EFFECTIVE_LEVEL" --groups "$SELECTED_GROUPS" --backend cpu
+          fi
 
       - name: Build release (CPU-only)
+        if: needs.validate.outputs.build_release == 'true'
         run: cargo build --release --no-default-features --verbose
 
       - name: Report CPU-only binary size (Unix)
-        if: runner.os != 'Windows'
+        if: needs.validate.outputs.build_release == 'true' && runner.os != 'Windows'
         run: ls -lh target/release/CMDView
 
       - name: Report CPU-only binary size (Windows)
-        if: runner.os == 'Windows'
+        if: needs.validate.outputs.build_release == 'true' && runner.os == 'Windows'
         shell: pwsh
         run: Get-Item target/release/CMDView.exe | Select-Object Name, Length
 
       - name: Rename binary for artifact
+        if: needs.validate.outputs.build_release == 'true'
         shell: pwsh
         run: Rename-Item -Path "target/release/CMDView${{ runner.os == 'Windows' && '.exe' || '' }}" -NewName "CMDView-dev${{ runner.os == 'Windows' && '.exe' || '' }}"
 
       - name: Upload CPU-only binary
+        if: needs.validate.outputs.build_release == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: CMDView-CPU-only-${{ matrix.os }}
@@ -147,15 +254,32 @@ jobs:
   build-and-test:
     name: build-and-test
     runs-on: ubuntu-latest
-    needs: [build, build-cpu-only]
+    needs: [validate, build, build-cpu-only]
     if: always()
     steps:
       - name: Verify all CI jobs succeeded
+        env:
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          SHOULD_SKIP: ${{ needs.validate.outputs.should_skip }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          BUILD_CPU_RESULT: ${{ needs.build-cpu-only.result }}
         run: |
-          echo "build:          ${{ needs.build.result }}"
-          echo "build-cpu-only: ${{ needs.build-cpu-only.result }}"
-          if [ "${{ needs.build.result }}" != "success" ] || \
-             [ "${{ needs.build-cpu-only.result }}" != "success" ]; then
-            echo "One or more CI jobs failed."
+          echo "validate:       ${VALIDATE_RESULT}"
+          echo "should_skip:    ${SHOULD_SKIP}"
+          echo "build:          ${BUILD_RESULT}"
+          echo "build-cpu-only: ${BUILD_CPU_RESULT}"
+          if [ "${VALIDATE_RESULT}" != "success" ]; then
+            echo "Validation job failed."
+            exit 1
+          fi
+          if [ "${SHOULD_SKIP}" = "true" ] && \
+             [ "${BUILD_RESULT}" = "skipped" ] && \
+             [ "${BUILD_CPU_RESULT}" = "skipped" ]; then
+            echo "Non-code changes only; test jobs skipped safely."
+            exit 0
+          fi
+          if [ "${BUILD_RESULT}" != "success" ] || \
+             [ "${BUILD_CPU_RESULT}" != "success" ]; then
+            echo "One or more CI test/build jobs failed."
             exit 1
           fi

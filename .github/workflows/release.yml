@@ -29,8 +29,65 @@ permissions:
   contents: write
 
 jobs:
+  validate-release:
+    name: Release Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - windows-latest
+          - macos-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install Mesa lavapipe (Linux GPU CI)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Cache Rust validation & test dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-gate-${{ matrix.os }}
+
+      - name: Run CI selector self-tests & static validation (Linux)
+        if: runner.os == 'Linux'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m unittest discover -s ci -p "test_*.py" -v
+          bash ci/validate.sh
+
+      - name: Run complete GPU+CPU and pure-CPU test suites
+        shell: bash
+        env:
+          CMDVIEW_ALLOW_SOFTWARE_GPU: "1"
+        run: |
+          if python3 -c "import tomllib" >/dev/null 2>&1; then
+            python3 ci/run-tests.py --level full --backend all
+          else
+            python ci/run-tests.py --level full --backend all
+          fi
+
   build:
     name: Build ${{ matrix.target }}
+    needs: validate-release
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

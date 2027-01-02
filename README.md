@@ -30,6 +30,28 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 - **UV-Vis & ECD Spectra (`O`)**: Excited-state analysis and optical spectrum plotting from **Gaussian**, **ORCA** (5 & 6), and **VASP** (`vasprun.xml`).
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
 
+## Screenshots
+
+<table align="center">
+  <tr>
+    <td align="center" valign="middle">
+      <img src="resources/screenshots/Orca-orbital-1.png" alt="Orbital 1" height="260">
+    </td>
+    <td align="center" valign="middle">
+      <img src="resources/screenshots/Orca-orbital-2.png" alt="Orbital 2" height="260">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <img src="resources/screenshots/Orca-ESP.png" alt="Electrostatic Potential" height="260">
+    </td>
+    <td align="center" valign="middle">
+      <img src="resources/screenshots/175k-atoms.jpg" alt="175k atoms" height="260">
+    </td>
+  </tr>
+</table>
+
+
 ## Quick Start
 
 ```bash

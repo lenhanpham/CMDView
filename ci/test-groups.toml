@@ -1,0 +1,116 @@
+# CMDView Test Group Definitions
+#
+# Single source of truth mapping logical test groups to module-path filters
+# inside `--bin CMDView` and target feature backends:
+#   - "gpu": default features (`--features gpu`) with `CMDVIEW_ALLOW_SOFTWARE_GPU=1`
+#   - "cpu": pure-CPU build (`--no-default-features`)
+#
+# `ci/run-tests.py` unions all selected group filters per backend into a single
+# `cargo nextest` (or `cargo test` fallback) invocation so Cargo links once and
+# never runs duplicate tests.
+
+[groups.chem_core]
+description = "Core wavefunction, basis harmonics, Boys/Rys quadrature, grids, probes, and screening"
+backends = ["gpu", "cpu"]
+filters = [
+    "chem::basis::",
+    "chem::boys::",
+    "chem::grid::",
+    "chem::orbital_eval::",
+    "chem::probes::",
+    "chem::rys::",
+    "chem::screening::",
+]
+
+[groups.esp_core]
+description = "CPU & hybrid ESP evaluators, multipole hierarchy, cluster tree, local Taylor, and compute slot"
+backends = ["gpu", "cpu"]
+filters = [
+    "chem::esp::",
+    "chem::esp_local::",
+    "chem::esp_multipole::",
+    "chem::esp_tree::",
+    "app::compute_slot::",
+    "app::hybrid_esp::",
+]
+
+[groups.gpu_compute_unit]
+description = "GPU compute device, kernels, PipelineCache, codegen, chunk streaming, and buffers"
+backends = ["gpu"]
+filters = [
+    "gpu::",
+]
+
+[groups.gpu_compute_parity]
+description = "GPU vs exact-f64 MO/density/ESP parity, multipole/Rys tiers, VRAM streaming, and device-loss recovery"
+backends = ["gpu"]
+filters = [
+    "app::tests::compute_parity_tests::",
+]
+
+[groups.gpu_fallback]
+description = "GPU adapter/remote-session fallback policy and offline Naga WGSL/HLSL validation of all shaders"
+backends = ["gpu", "cpu"]
+filters = [
+    "app::tests::gpu_fallback_tests::",
+]
+
+[groups.io_formats]
+description = "Coordinate, QM output, volumetric (.cube/.fchk/.gbw/.molden), property parsers, and structure/wavefunction save & in-place splicing"
+backends = ["gpu", "cpu"]
+filters = [
+    "io::formats::",
+    "io::volumetric::",
+    "io::properties::",
+    "io::export::coords::",
+    "io::export::inplace::",
+    "io::export::save_dialog::",
+    "io::export::wavefunction::",
+]
+
+[groups.vector_export]
+description = "Pure-vector 3D SVG 1.1 and EPSF 3.0 shading, depth ordering, and group compositing"
+backends = ["gpu", "cpu"]
+filters = [
+    "io::export::vector::",
+]
+
+[groups.surface]
+description = "3D volumetric isosurface extraction, scalar mapping, caching, and Surfaces subwindow flows"
+backends = ["gpu", "cpu"]
+filters = [
+    "app::tests::surface_tests::",
+]
+
+[groups.rendering]
+description = "CPU & GPU 3D rendering parity, PBR materials, lighting, post-FX, multi-monitor DPI/resize, and golden thumbnails"
+backends = ["gpu", "cpu"]
+filters = [
+    "app::tests::render_tests::",
+    "app::tests::perf_golden_tests::",
+]
+
+[groups.spectra_traj]
+description = "Trajectory readers (XYZ/PDB/DCD/XTC/QM/VASP), vibrational modes/IR/Raman, and UV-Vis/ECD spectra"
+backends = ["gpu", "cpu"]
+filters = [
+    "io::trajectory::",
+    "io::dcd::",
+    "io::xtc::",
+    "app::tests::trajectory_tests::",
+    "app::tests::vibration_tests::",
+    "app::tests::uvvis_tests::",
+]
+
+[groups.ui_interaction]
+description = "Main window, menus, keyboard navigation, dialogs, file-saving policies, and subwindow interactions"
+backends = ["gpu", "cpu"]
+filters = [
+    "app::tests::interaction_tests::",
+]
+
+[groups.all]
+description = "Complete unfiltered test suite across GPU+CPU and pure-CPU builds"
+backends = ["gpu", "cpu"]
+filters = []
+full_suite = true
