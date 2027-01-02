@@ -16,13 +16,6 @@ on:
     branches:
       - main
       - dev
-    paths-ignore:
-      - '**/*.md'
-      - '**/*.txt'
-      - 'LICENSE*'
-      - 'docs/**'
-      - 'resources/**'
-      - '.gitignore'
   workflow_dispatch:
     inputs:
       test_level:
@@ -49,6 +42,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   validate:
@@ -67,17 +61,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Rust toolchain (rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Cache Rust validation artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: validate
-
       - name: Self-test CI selection engine & repo coverage
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -92,7 +75,26 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          WORKFLOW_FILE: buildandtest.yml
         run: python3 ci/run-tests.py --plan-only --github-output "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain (rustfmt + clippy)
+        if: steps.plan.outputs.should_skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust validation artifacts
+        if: steps.plan.outputs.should_skip != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: validate
 
       - name: Run Layer 1 static validation (fmt + check + clippy across GPU & CPU)
         if: steps.plan.outputs.should_skip != 'true'
@@ -101,6 +103,12 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          WORKFLOW_FILE: buildandtest.yml
         run: bash ci/validate.sh
 
   build:

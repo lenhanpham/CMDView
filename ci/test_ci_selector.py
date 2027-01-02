@@ -27,28 +27,36 @@ def load_runner_module():
     return module
 
 
-def discover_rust_test_module_paths(src_root: Path) -> set[str]:
-    """Return Rust module paths (e.g. 'chem::basis::tests') for every file with #[test]."""
-    mod_re = re.compile(r"^\s*mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", re.MULTILINE)
+def discover_rust_test_file_modules(src_root: Path) -> dict[str, set[str]]:
+    """Map relative src/*.rs paths with #[test] to their Rust test module prefixes."""
+    mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", re.MULTILINE)
     test_attr_re = re.compile(r"#\[\s*(?:tokio::)?test\b")
-    modules: set[str] = set()
+    by_file: dict[str, set[str]] = {}
     for rs_file in sorted(src_root.rglob("*.rs")):
         text = rs_file.read_text(encoding="utf-8")
         if not test_attr_re.search(text):
             continue
+        rel_repo = rs_file.relative_to(src_root.parent).as_posix()
         rel = rs_file.relative_to(src_root).with_suffix("")
         parts = list(rel.parts)
-        if parts == ["main"]:
-            base = ""
-        else:
-            base = "::".join(parts)
+        base = "" if parts == ["main"] else "::".join(parts)
         inline_mods = mod_re.findall(text)
-        if inline_mods and "tests" in inline_mods:
-            mod_path = f"{base}::tests::" if base else "tests::"
+        mods: set[str] = set()
+        if inline_mods:
+            for m_name in inline_mods:
+                mods.add(f"{base}::{m_name}::" if base else f"{m_name}::")
         else:
-            mod_path = f"{base}::" if base else ""
-        modules.add(mod_path)
-    return modules
+            mods.add(f"{base}::" if base else "")
+        by_file[rel_repo] = mods
+    return by_file
+
+
+def discover_rust_test_module_paths(src_root: Path) -> set[str]:
+    """Return Rust module paths (e.g. 'chem::basis::tests::') for every file with #[test]."""
+    all_mods: set[str] = set()
+    for mods in discover_rust_test_file_modules(src_root).values():
+        all_mods.update(mods)
+    return all_mods
 
 
 class TestSelectionEngineTests(unittest.TestCase):
@@ -78,15 +86,59 @@ class TestSelectionEngineTests(unittest.TestCase):
             f"Rust #[test] modules not covered by ci/test-groups.toml: {uncovered}",
         )
 
+        # Every #[test]-bearing .rs file must select its own test module(s) (or full suite) when edited.
+        by_file = discover_rust_test_file_modules(REPO_ROOT / "src")
+        missing_self_selection: list[str] = []
+        for rel_file, mod_paths in sorted(by_file.items()):
+            plan = self.rt.select_test_plan(
+                self.config,
+                self.rt.DiffResult(files=(rel_file,), diff_failed=False, source="audit"),
+                requested_level="automatic",
+                event_name="push",
+            )
+            if "all" in plan.selected_groups:
+                continue
+            selected_prefixes = [
+                flt
+                for grp_name in plan.selected_groups
+                for flt in self.config.groups[grp_name].filters
+            ]
+            for mod_p in sorted(mod_paths):
+                if not any(mod_p.startswith(prefix) for prefix in selected_prefixes):
+                    missing_self_selection.append(f"{rel_file} -> {mod_p}")
+        self.assertEqual(
+            missing_self_selection,
+            [],
+            f"Test-bearing files whose own #[test] modules are not selected when edited: {missing_self_selection}",
+        )
+
     def test_every_tracked_file_in_repo_is_classified(self):
         proc = subprocess.run(
-            ["git", "ls-files"],
+            ["git", "-c", "core.quotePath=false", "ls-files"],
             cwd=REPO_ROOT,
             check=True,
             capture_output=True,
             text=True,
         )
-        tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        untracked_proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+            ],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        tracked = [
+            line.strip()
+            for line in [*proc.stdout.splitlines(), *untracked_proc.stdout.splitlines()]
+            if line.strip() and not self.rt.is_transient_bytecode_path(line.strip())
+        ]
         # Also include new ci/ and workflow files in the working tree.
         for extra in sorted(CI_DIR.glob("*")):
             if extra.is_file() and extra.name != "__pycache__":
@@ -260,14 +312,14 @@ class TestSelectionEngineTests(unittest.TestCase):
         self.assertIn("nextest", gpu_cmd.argv)
         self.assertIn("-E", gpu_cmd.argv)
         gpu_expr = gpu_cmd.argv[gpu_cmd.argv.index("-E") + 1]
-        self.assertIn("test(/^gpu::compute::/)", gpu_expr)
+        self.assertIn("test(/^gpu::/)", gpu_expr)
         self.assertIn("test(/^app::tests::compute_parity_tests::/)", gpu_expr)
         self.assertIn("test(/^io::dcd::/)", gpu_expr)
 
         self.assertIn("--no-default-features", cpu_cmd.argv)
         cpu_expr = cpu_cmd.argv[cpu_cmd.argv.index("-E") + 1]
         # GPU-only groups must never be passed to `--no-default-features` CPU runs
-        self.assertNotIn("gpu::compute::", cpu_expr)
+        self.assertNotIn("test(/^gpu::/)", cpu_expr)
         self.assertNotIn("compute_parity_tests", cpu_expr)
         self.assertIn("test(/^io::dcd::/)", cpu_expr)
 
@@ -753,6 +805,320 @@ class TestSelectionEngineTests(unittest.TestCase):
         self.assertFalse(m("src/bar_foo.rs", "src/**/**/foo.rs"))
         self.assertTrue(m("foo_dir/bar.rs", "foo**/bar.rs"))
         self.assertFalse(m("foobar.rs", "foo**/bar.rs"))
+
+    def test_pull_request_has_no_paths_ignore_so_required_status_check_always_reports(
+        self,
+    ):
+        wf = (REPO_ROOT / ".github" / "workflows" / "buildandtest.yml").read_text(
+            encoding="utf-8"
+        )
+        pr_match = re.search(
+            r"^  pull_request:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)",
+            wf,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(pr_match, "Missing pull_request trigger block")
+        assert pr_match is not None
+        self.assertNotIn(
+            "paths-ignore:",
+            pr_match.group(1),
+            "pull_request must not use paths-ignore so required build-and-test status check always reports",
+        )
+
+        res_only_plan = self.rt.select_test_plan(
+            self.config,
+            self.rt.DiffResult(
+                files=("resources/CMDView-window.png",),
+                diff_failed=False,
+                source="test",
+            ),
+            requested_level="automatic",
+            event_name="pull_request",
+        )
+        self.assertEqual(res_only_plan.effective_level, "skip")
+        self.assertTrue(res_only_plan.should_skip)
+
+    def test_push_after_failed_run_includes_all_commits_since_last_green_push(self):
+        wf = (REPO_ROOT / ".github" / "workflows" / "buildandtest.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("actions: read", wf)
+        self.assertIn("GITHUB_TOKEN:", wf)
+        self.assertIn("GITHUB_REPOSITORY:", wf)
+        self.assertIn("GITHUB_REF_NAME:", wf)
+        self.assertIn("GITHUB_RUN_ID:", wf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "CI Test"], cwd=repo, check=True
+            )
+            (repo / "src" / "chem").mkdir(parents=True)
+            (repo / "src" / "io").mkdir(parents=True)
+            (repo / "src" / "chem" / "boys.rs").write_text("fn b() {}\n", encoding="utf-8")
+            (repo / "src" / "io" / "dcd.rs").write_text("fn d() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c0-green"], cwd=repo, check=True)
+            sha0 = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            # Commit 1 modifies src/chem/boys.rs and its CI push FAILS
+            (repo / "src" / "chem" / "boys.rs").write_text(
+                "fn b() {\n    let _broken = 1;\n}\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c1-failed"], cwd=repo, check=True)
+            sha1 = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            # Commit 2 modifies only src/io/dcd.rs
+            (repo / "src" / "io" / "dcd.rs").write_text(
+                "fn d() {\n    let _next = 2;\n}\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c2-followup"], cwd=repo, check=True)
+            sha2 = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            def fake_runs_with_prior_green(_env):
+                return [
+                    {"id": 102, "head_sha": sha2, "conclusion": None},
+                    {"id": 101, "head_sha": sha1, "conclusion": "failure"},
+                    {"id": 100, "head_sha": sha0, "conclusion": "success"},
+                ]
+
+            push_env = {
+                "GITHUB_ACTIONS": "true",
+                "EVENT_NAME": "push",
+                "BEFORE_SHA": sha1,
+                "AFTER_SHA": sha2,
+                "GITHUB_RUN_ID": "102",
+                "GITHUB_REPOSITORY": "example/CMDView",
+                "GITHUB_REF_NAME": "dev",
+                "GITHUB_TOKEN": "test-token",
+            }
+            diff = self.rt.detect_changed_files(
+                repo, push_env, workflow_runs_fetcher=fake_runs_with_prior_green
+            )
+            self.assertFalse(diff.diff_failed)
+            self.assertIn("src/chem/boys.rs", diff.files)
+            self.assertIn("src/io/dcd.rs", diff.files)
+
+            plan = self.rt.select_test_plan(
+                self.config, diff, requested_level="automatic", event_name="push"
+            )
+            self.assertIn("chem_core", plan.selected_groups)
+            self.assertIn("spectra_traj", plan.selected_groups)
+
+            # Also verify detect_changed_rust_lines includes src/chem/boys.rs since sha0
+            rs_lines = self.rt.detect_changed_rust_lines(
+                repo, push_env, workflow_runs_fetcher=fake_runs_with_prior_green
+            )
+            self.assertIn("src/chem/boys.rs", rs_lines)
+            self.assertIn("src/io/dcd.rs", rs_lines)
+
+            # If a prior push failed and there has NEVER been a green run on this branch -> full fallback
+            def fake_runs_never_green(_env):
+                return [
+                    {"id": 101, "head_sha": sha1, "conclusion": "failure"},
+                ]
+
+            diff_no_green = self.rt.detect_changed_files(
+                repo, push_env, workflow_runs_fetcher=fake_runs_never_green
+            )
+            self.assertTrue(diff_no_green.diff_failed)
+            plan_no_green = self.rt.select_test_plan(
+                self.config,
+                diff_no_green,
+                requested_level="automatic",
+                event_name="push",
+            )
+            self.assertEqual(plan_no_green.effective_level, "full")
+
+            # If the GitHub API query raises an error in CI -> safe fallback to full
+            def fake_runs_api_error(_env):
+                raise OSError("simulated GitHub API 503")
+
+            diff_api_err = self.rt.detect_changed_files(
+                repo, push_env, workflow_runs_fetcher=fake_runs_api_error
+            )
+            self.assertTrue(diff_api_err.diff_failed)
+            plan_api_err = self.rt.select_test_plan(
+                self.config,
+                diff_api_err,
+                requested_level="automatic",
+                event_name="push",
+            )
+            self.assertEqual(plan_api_err.effective_level, "full")
+
+    def test_gpu_esp_feeders_select_esp_core_hybrid_integration_tests(self):
+        for path in (
+            "src/gpu/compute/esp.rs",
+            "src/gpu/compute/esp_buffers.rs",
+            "src/gpu/compute/esp_codegen.rs",
+        ):
+            for event in ("push", "pull_request"):
+                with self.subTest(path=path, event=event):
+                    plan = self.rt.select_test_plan(
+                        self.config,
+                        self.rt.DiffResult(files=(path,), diff_failed=False, source="test"),
+                        requested_level="automatic",
+                        event_name=event,
+                    )
+                    self.assertIn("esp_core", plan.selected_groups)
+                    cmds = self.rt.build_backend_commands(
+                        self.config, plan, backend="gpu", runner="cargo"
+                    )
+                    self.assertEqual(len(cmds), 1)
+                    self.assertIn("app::hybrid_esp::", cmds[0].argv)
+
+    def test_compute_orchestration_paths_select_gpu_compute_parity(self):
+        for path in (
+            "src/app/fields.rs",
+            "src/app/events.rs",
+            "src/app/windows.rs",
+            "src/app/settings.rs",
+            "src/app.rs",
+        ):
+            for event in ("push", "pull_request"):
+                with self.subTest(path=path, event=event):
+                    plan = self.rt.select_test_plan(
+                        self.config,
+                        self.rt.DiffResult(files=(path,), diff_failed=False, source="test"),
+                        requested_level="automatic",
+                        event_name=event,
+                    )
+                    self.assertIn("gpu_compute_parity", plan.selected_groups)
+                    cmds = self.rt.build_backend_commands(
+                        self.config, plan, backend="gpu", runner="cargo"
+                    )
+                    self.assertEqual(len(cmds), 1)
+                    self.assertIn("app::tests::compute_parity_tests::", cmds[0].argv)
+
+    def test_validate_sh_handles_unset_and_quoted_space_cargo_extra_args_without_globbing(
+        self,
+    ):
+        validate_text = (CI_DIR / "validate.sh").read_text(encoding="utf-8")
+        self.assertNotIn('"${EXTRA_ARGS[@]}"\n', validate_text)
+        self.assertIn('${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}', validate_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            bin_dir = tmp_dir / "bin"
+            bin_dir.mkdir()
+            log_file = tmp_dir / "invocations.jsonl"
+
+            # Fake `cargo` and `python3` shims so validate.sh runs fast and records exact argv
+            (bin_dir / "cargo").write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['SHIM_LOG'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'bin': 'cargo', 'argv': sys.argv[1:]}) + '\\n')\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "cargo").chmod(0o755)
+
+            real_py = sys.executable
+            # Let python3 run real python for shlex helper, but short-circuit run-tests.py --check-fmt/--check-clippy
+            (bin_dir / "python3").write_text(
+                f"#!{real_py}\n"
+                "import json, os, subprocess, sys\n"
+                "if len(sys.argv) >= 2 and sys.argv[1].endswith('run-tests.py'):\n"
+                "    with open(os.environ['SHIM_LOG'], 'a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps({'bin': 'run-tests.py', 'argv': sys.argv[2:]}) + '\\n')\n"
+                "    sys.exit(0)\n"
+                f"sys.exit(subprocess.call([{real_py!r}, *sys.argv[1:]]))\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "python3").chmod(0o755)
+
+            base_env = os.environ.copy()
+            base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
+            base_env["SHIM_LOG"] = str(log_file)
+            base_env.pop("CARGO_EXTRA_ARGS", None)
+
+            # 1) Unset CARGO_EXTRA_ARGS
+            subprocess.run(
+                ["bash", str(CI_DIR / "validate.sh")],
+                cwd=REPO_ROOT,
+                env=base_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            calls_unset = [
+                json.loads(line)
+                for line in log_file.read_text(encoding="utf-8").splitlines()
+            ]
+            cargo_unset = [c["argv"] for c in calls_unset if c["bin"] == "cargo"]
+            self.assertEqual(
+                cargo_unset,
+                [
+                    ["check", "--all-targets"],
+                    ["check", "--no-default-features", "--all-targets"],
+                ],
+            )
+
+            # 2) Quoted spaces + wildcard characters in CARGO_EXTRA_ARGS (must not split or glob)
+            log_file.unlink()
+            quoted_env = base_env.copy()
+            quoted_env["CARGO_EXTRA_ARGS"] = (
+                '--target-dir "/tmp/cargo cache dir" --cfg \'feature="a * b"\''
+            )
+            subprocess.run(
+                ["bash", str(CI_DIR / "validate.sh")],
+                cwd=REPO_ROOT,
+                env=quoted_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            calls_quoted = [
+                json.loads(line)
+                for line in log_file.read_text(encoding="utf-8").splitlines()
+            ]
+            cargo_quoted = [c["argv"] for c in calls_quoted if c["bin"] == "cargo"]
+            self.assertEqual(
+                cargo_quoted,
+                [
+                    [
+                        "check",
+                        "--all-targets",
+                        "--target-dir",
+                        "/tmp/cargo cache dir",
+                        "--cfg",
+                        'feature="a * b"',
+                    ],
+                    [
+                        "check",
+                        "--no-default-features",
+                        "--all-targets",
+                        "--target-dir",
+                        "/tmp/cargo cache dir",
+                        "--cfg",
+                        'feature="a * b"',
+                    ],
+                ],
+            )
 
 
 if __name__ == "__main__":

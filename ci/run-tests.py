@@ -9,7 +9,7 @@ installing extra packages.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import difflib
 import json
@@ -21,6 +21,8 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.parse
+import urllib.request
 
 
 CI_DIR = Path(__file__).resolve().parent
@@ -294,7 +296,123 @@ def is_all_zero_sha(sha: str) -> bool:
     return bool(stripped) and set(stripped) == {"0"}
 
 
-def detect_changed_files(repo_root: Path, env: Mapping[str, str]) -> DiffResult:
+WorkflowRunsFetcher = Callable[[Mapping[str, str]], Sequence[Mapping[str, object]]]
+
+
+def _git_commit_exists(repo_root: Path, sha: str) -> bool:
+    if not sha or is_all_zero_sha(sha):
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
+def fetch_github_push_workflow_runs(
+    env: Mapping[str, str],
+) -> list[dict[str, object]]:
+    api_url = (
+        env.get("GITHUB_API_URL", "https://api.github.com") or "https://api.github.com"
+    ).rstrip("/")
+    repo = env.get("GITHUB_REPOSITORY", "").strip()
+    branch = env.get("GITHUB_REF_NAME", "").strip()
+    token = env.get("GITHUB_TOKEN", "").strip()
+    workflow_file = (
+        env.get("WORKFLOW_FILE", "buildandtest.yml") or "buildandtest.yml"
+    ).strip()
+
+    wf_seg = urllib.parse.quote(workflow_file, safe="")
+    br_seg = urllib.parse.quote(branch, safe="")
+    url = (
+        f"{api_url}/repos/{repo}/actions/workflows/{wf_seg}/runs"
+        f"?branch={br_seg}&event=push&status=completed&per_page=50"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "CMDView-CI-Selector",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    runs = payload.get("workflow_runs")
+    return runs if isinstance(runs, list) else []
+
+
+def _resolve_push_baseline(
+    repo_root: Path,
+    env: Mapping[str, str],
+    workflow_runs_fetcher: WorkflowRunsFetcher | None = None,
+) -> tuple[str | None, bool, str]:
+    explicit_green = env.get("LAST_SUCCESS_SHA", "").strip()
+    if explicit_green and not is_all_zero_sha(explicit_green):
+        if _git_commit_exists(repo_root, explicit_green):
+            return explicit_green, False, f"last-success:{explicit_green[:12]}"
+        return None, True, f"unreachable-last-success:{explicit_green[:12]}"
+
+    in_gha = env.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+    if workflow_runs_fetcher is None and not in_gha:
+        return None, False, "local-push"
+
+    if workflow_runs_fetcher is None and in_gha:
+        if not (
+            env.get("GITHUB_TOKEN", "").strip()
+            and env.get("GITHUB_REPOSITORY", "").strip()
+            and env.get("GITHUB_REF_NAME", "").strip()
+        ):
+            return None, True, "missing-github-api-env"
+
+    fetcher = workflow_runs_fetcher or fetch_github_push_workflow_runs
+    try:
+        runs = fetcher(env)
+    except Exception as exc:
+        return None, True, f"github-api-error:{type(exc).__name__}"
+
+    current_run_id = env.get("GITHUB_RUN_ID", "").strip()
+    saw_unsuccessful = False
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        run_id = str(run.get("id", "")).strip()
+        if current_run_id and run_id == current_run_id:
+            continue
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        if not conclusion:
+            continue
+        head_sha = str(run.get("head_sha") or "").strip()
+        if conclusion == "success":
+            if _git_commit_exists(repo_root, head_sha):
+                return head_sha, False, f"last-green:{head_sha[:12]}"
+            continue
+        if conclusion in (
+            "failure",
+            "cancelled",
+            "timed_out",
+            "action_required",
+            "startup_failure",
+        ):
+            saw_unsuccessful = True
+
+    if saw_unsuccessful:
+        return None, True, "prior-push-failed-without-reachable-green-run"
+    return None, False, "no-prior-push-runs"
+
+
+def detect_changed_files(
+    repo_root: Path,
+    env: Mapping[str, str],
+    workflow_runs_fetcher: WorkflowRunsFetcher | None = None,
+) -> DiffResult:
     event_name = env.get("EVENT_NAME", "").strip()
     base_ref = env.get("BASE_REF", "").strip()
     before_sha = env.get("BEFORE_SHA", "").strip()
@@ -330,6 +448,42 @@ def detect_changed_files(repo_root: Path, env: Mapping[str, str]) -> DiffResult:
 
     if event_name == "push":
         target = after_sha or "HEAD"
+        green_sha, force_full, base_note = _resolve_push_baseline(
+            repo_root, env, workflow_runs_fetcher
+        )
+        if force_full:
+            return DiffResult(files=(), diff_failed=True, source=base_note)
+        if green_sha:
+            green_lines = _run_git_lines(
+                repo_root,
+                ["diff", "--no-renames", "--name-only", f"{green_sha}..{target}"],
+            )
+            if green_lines is None:
+                return DiffResult(
+                    files=(),
+                    diff_failed=True,
+                    source=f"green-diff-failed:{green_sha[:12]}",
+                )
+            combined = list(green_lines)
+            if (
+                before_sha
+                and not is_all_zero_sha(before_sha)
+                and before_sha != green_sha
+            ):
+                before_lines = _run_git_lines(
+                    repo_root,
+                    ["diff", "--no-renames", "--name-only", f"{before_sha}..{target}"],
+                )
+                if before_lines:
+                    for item in before_lines:
+                        if item not in combined:
+                            combined.append(item)
+            return DiffResult(
+                files=tuple(combined),
+                diff_failed=False,
+                source=f"{green_sha[:12]}..{target[:12]}",
+            )
+
         candidates = []
         if before_sha and not is_all_zero_sha(before_sha):
             candidates.append(
@@ -853,15 +1007,16 @@ def _run_git_added_rs(repo_root: Path, range_arg: str | None) -> list[str]:
 
 
 def detect_changed_rust_lines(
-    repo_root: Path, env: Mapping[str, str]
+    repo_root: Path,
+    env: Mapping[str, str],
+    workflow_runs_fetcher: WorkflowRunsFetcher | None = None,
 ) -> dict[str, set[int] | None]:
     event_name = env.get("EVENT_NAME", "").strip()
     base_ref = env.get("BASE_REF", "").strip()
     before_sha = env.get("BEFORE_SHA", "").strip()
     after_sha = env.get("AFTER_SHA", "").strip()
 
-    diff_text: str | None = None
-    active_range: str | None = None
+    diff_texts: list[tuple[str | None, str]] = []
     include_untracked = False
 
     if event_name == "pull_request":
@@ -871,35 +1026,55 @@ def detect_changed_rust_lines(
         if before_sha and after_sha and not is_all_zero_sha(before_sha):
             ranges.append(f"{before_sha}..{after_sha}")
         for r in ranges:
-            diff_text = _run_git_diff_u0_rs(repo_root, r)
-            if diff_text is not None:
-                active_range = r
+            dt = _run_git_diff_u0_rs(repo_root, r)
+            if dt is not None:
+                diff_texts.append((r, dt))
                 break
-        if diff_text is None:
+        if not diff_texts:
             print("[validate][WARN] Unable to resolve pull_request Git diff for .rs lines.")
     elif event_name == "push":
         target = after_sha or "HEAD"
-        ranges = []
-        if before_sha and not is_all_zero_sha(before_sha):
-            ranges.append(f"{before_sha}..{target}")
-        ranges.extend(
-            [
-                f"origin/main...{target}",
-                f"origin/dev...{target}",
-                f"{target}~1..{target}",
-            ]
+        green_sha, _, _ = _resolve_push_baseline(
+            repo_root, env, workflow_runs_fetcher
         )
-        for r in ranges:
-            diff_text = _run_git_diff_u0_rs(repo_root, r)
-            if diff_text is not None:
-                active_range = r
-                break
-        if diff_text is None:
+        if green_sha:
+            green_range = f"{green_sha}..{target}"
+            dt_green = _run_git_diff_u0_rs(repo_root, green_range)
+            if dt_green is not None:
+                diff_texts.append((green_range, dt_green))
+            if (
+                before_sha
+                and not is_all_zero_sha(before_sha)
+                and before_sha != green_sha
+            ):
+                before_range = f"{before_sha}..{target}"
+                dt_before = _run_git_diff_u0_rs(repo_root, before_range)
+                if dt_before is not None:
+                    diff_texts.append((before_range, dt_before))
+        if not diff_texts:
+            ranges = []
+            if before_sha and not is_all_zero_sha(before_sha):
+                ranges.append(f"{before_sha}..{target}")
+            ranges.extend(
+                [
+                    f"origin/main...{target}",
+                    f"origin/dev...{target}",
+                    f"{target}~1..{target}",
+                ]
+            )
+            for r in ranges:
+                dt = _run_git_diff_u0_rs(repo_root, r)
+                if dt is not None:
+                    diff_texts.append((r, dt))
+                    break
+        if not diff_texts:
             print("[validate][WARN] Unable to resolve push Git diff for .rs lines.")
     elif event_name == "workflow_dispatch":
         target = after_sha or "HEAD"
-        active_range = f"{target}~1..{target}"
-        diff_text = _run_git_diff_u0_rs(repo_root, active_range)
+        r = f"{target}~1..{target}"
+        dt = _run_git_diff_u0_rs(repo_root, r)
+        if dt is not None:
+            diff_texts.append((r, dt))
     else:
         tracked_any = _run_git_lines(repo_root, ["diff", "--name-only", "HEAD"])
         untracked_any = _run_git_lines(
@@ -908,20 +1083,35 @@ def detect_changed_rust_lines(
         working_tree_dirty = bool(tracked_any) or bool(untracked_any)
         if working_tree_dirty:
             include_untracked = True
-            active_range = None
-            diff_text = _run_git_diff_u0_rs(repo_root, None)
+            dt = _run_git_diff_u0_rs(repo_root, None)
+            if dt is not None:
+                diff_texts.append((None, dt))
         else:
-            active_range = "HEAD~1..HEAD"
-            diff_text = _run_git_diff_u0_rs(repo_root, active_range)
+            r = "HEAD~1..HEAD"
+            dt = _run_git_diff_u0_rs(repo_root, r)
+            if dt is not None:
+                diff_texts.append((r, dt))
 
     line_map: dict[str, set[int] | None] = {}
-    if diff_text:
-        for rel_path, lines in parse_unified_zero_changed_lines(diff_text).items():
+    for _, dt in diff_texts:
+        if not dt:
+            continue
+        for rel_path, lines in parse_unified_zero_changed_lines(dt).items():
             if rel_path.endswith(".rs") and (repo_root / rel_path).is_file():
-                line_map[rel_path] = lines
+                existing = line_map.get(rel_path)
+                if existing is None and rel_path in line_map:
+                    continue
+                bucket = line_map.setdefault(rel_path, set())
+                if bucket is not None:
+                    bucket.update(lines)
 
-    if diff_text is not None or include_untracked:
-        for added_rel in _run_git_added_rs(repo_root, active_range):
+    if diff_texts:
+        for r, _ in diff_texts:
+            for added_rel in _run_git_added_rs(repo_root, r):
+                if added_rel.endswith(".rs") and (repo_root / added_rel).is_file():
+                    line_map[added_rel] = None
+    elif include_untracked:
+        for added_rel in _run_git_added_rs(repo_root, None):
             if added_rel.endswith(".rs") and (repo_root / added_rel).is_file():
                 line_map[added_rel] = None
 

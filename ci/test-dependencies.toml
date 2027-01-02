@@ -82,9 +82,9 @@ paths = [
 "src/chem/screening.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
 
 # Domain-specific GPU compute evaluators & codegen
-"src/gpu/compute/esp.rs" = ["gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
-"src/gpu/compute/esp_buffers.rs" = ["gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
-"src/gpu/compute/esp_codegen.rs" = ["gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
+"src/gpu/compute/esp.rs" = ["esp_core", "gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
+"src/gpu/compute/esp_buffers.rs" = ["esp_core", "gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
+"src/gpu/compute/esp_codegen.rs" = ["esp_core", "gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
 "src/gpu/compute/orbitals.rs" = ["gpu_compute_unit", "gpu_compute_parity", "surface"]
 "src/gpu/compute/density.rs" = ["gpu_compute_unit", "gpu_compute_parity", "surface"]
 
@@ -143,7 +143,7 @@ paths = [
 # Application state, orchestration, views, dialogs, events, and test suites
 "src/app/compute_slot.rs" = ["esp_core", "gpu_compute_parity", "surface"]
 "src/app/hybrid_esp.rs" = ["esp_core", "gpu_compute_parity", "surface"]
-"src/app/fields.rs" = ["surface", "esp_core", "ui_interaction"]
+"src/app/fields.rs" = ["surface", "esp_core", "gpu_compute_parity", "ui_interaction"]
 "src/app/surface_build.rs" = ["surface", "ui_interaction"]
 "src/app/surface_view.rs" = ["surface", "ui_interaction"]
 "src/app/events/surface_window.rs" = ["surface", "ui_interaction"]
@@ -177,17 +177,17 @@ paths = [
 "src/app/tests/trajectory_tests.rs" = ["spectra_traj"]
 "src/app/tests/vibration_tests.rs" = ["spectra_traj"]
 "src/app/tests/uvvis_tests.rs" = ["spectra_traj"]
-"src/app.rs" = ["ui_interaction", "rendering", "surface", "io_formats", "spectra_traj"]
+"src/app.rs" = ["ui_interaction", "rendering", "surface", "io_formats", "spectra_traj", "gpu_compute_parity"]
 "src/app/dialogs.rs" = ["ui_interaction", "rendering"]
 "src/app/dialogs/**" = ["ui_interaction", "rendering"]
-"src/app/events.rs" = ["ui_interaction", "rendering", "surface", "spectra_traj"]
+"src/app/events.rs" = ["ui_interaction", "rendering", "surface", "spectra_traj", "gpu_compute_parity"]
 "src/app/events/**" = ["ui_interaction", "rendering", "surface", "spectra_traj"]
 "src/app/input.rs" = ["ui_interaction", "rendering"]
 "src/app/loading.rs" = ["io_formats", "surface", "spectra_traj", "ui_interaction"]
 "src/app/menu.rs" = ["ui_interaction", "rendering"]
 "src/app/properties_view.rs" = ["io_formats", "ui_interaction"]
-"src/app/settings.rs" = ["gpu_fallback", "rendering", "ui_interaction"]
-"src/app/windows.rs" = ["gpu_fallback", "rendering", "surface", "ui_interaction"]
+"src/app/settings.rs" = ["gpu_fallback", "gpu_compute_parity", "rendering", "ui_interaction"]
+"src/app/windows.rs" = ["gpu_fallback", "gpu_compute_parity", "rendering", "surface", "ui_interaction"]
 
 # Chemistry & format test fixtures
 "tests/**" = ["io_formats", "surface", "spectra_traj", "gpu_compute_parity"]

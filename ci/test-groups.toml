@@ -38,8 +38,7 @@ filters = [
 description = "GPU compute device, kernels, PipelineCache, codegen, chunk streaming, and buffers"
 backends = ["gpu"]
 filters = [
-    "gpu::tests::",
-    "gpu::compute::",
+    "gpu::",
 ]
 
 [groups.gpu_compute_parity]
