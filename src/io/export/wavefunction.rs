@@ -1594,15 +1594,59 @@ mod tests {
             c_bau[0]
         );
 
-        // 5. Real PBC Molden fixture (`[PBC]` + `[Cell] (Angs)` + `[KMesh]`/`[KPoint]`/`[KMO]`)
-        let pbc_h2_fixture = Path::new("tests/molden/PBC_Hydrogen-chain_H2.molden");
+        // 5. Periodic Molden with `[PBC]` + `[Cell] (Angs)` + trailing `[KMesh]`/`[KPoint]`/`[KMO]`
+        //    (self-contained inline fixture so CI never depends on git-ignored local files)
+        let inline_pbc_molden = concat!(
+            "[Molden Format]\n",
+            "[Title]\n",
+            " Synthetic periodic k-mesh Molden test\n",
+            "[Atoms] (Angs)\n",
+            "H  1  1  1.100000  4.000000  4.000000\n",
+            "H  2  1  1.900000  4.000000  4.000000\n",
+            "[GTO]\n",
+            "1 0\n",
+            " s 1 1.00\n",
+            "    1.200000  1.000000\n\n",
+            "2 0\n",
+            " s 1 1.00\n",
+            "    1.200000  1.000000\n\n",
+            "[MO]\n",
+            " Sym= 1a\n",
+            " Ene= -0.550000\n",
+            " Spin= Alpha\n",
+            " Occup= 2.000000\n",
+            " 1  0.600000\n",
+            " 2  0.600000\n",
+            "[PBC]\n",
+            "version 1\n",
+            "periodic T T T\n",
+            "[Cell] (Angs)\n",
+            "   3.2000000000   0.0000000000   0.0000000000\n",
+            "   0.0000000000   7.5000000000   0.0000000000\n",
+            "   0.0000000000   0.0000000000   7.5000000000\n",
+            "[KMesh]\n",
+            "2 1 1 gamma\n",
+            "[KPoint]\n",
+            "1  0.000000  0.000000  0.000000  0.500000\n",
+            "2  0.500000  0.000000  0.000000  0.500000\n",
+            "[KMO]\n",
+            " K= 2\n",
+            " Sym= 1k\n",
+            " Ene= -0.480000\n",
+            " Spin= Alpha\n",
+            " Occup= 2.000000\n",
+            " 1  0.600000  0.000000\n",
+            " 2 -0.600000  0.000000\n",
+        );
+        let pbc_h2_fixture = tmp_dir.join("synthetic_pbc_kmo.molden");
+        std::fs::write(&pbc_h2_fixture, inline_pbc_molden).unwrap();
         let (st_h2_pbc, src_h2_pbc) =
-            load_molden_snapshot(pbc_h2_fixture).expect("open PBC_Hydrogen-chain_H2.molden");
+            load_molden_snapshot(&pbc_h2_fixture).expect("open synthetic periodic kmo molden");
         assert_eq!(st_h2_pbc.atoms.len(), 2);
-        let h2_cell = st_h2_pbc.cell.expect("PBC_Hydrogen-chain_H2.molden cell");
-        assert_eq!(h2_cell, [3.0, 8.0, 8.0, 90.0, 90.0, 90.0]);
+        let h2_cell = st_h2_pbc.cell.expect("periodic kmo molden cell");
+        assert_eq!(h2_cell, [3.2, 7.5, 7.5, 90.0, 90.0, 90.0]);
         let Some(crate::io::volumetric::FieldSource::Wavefunction(wf_h2_pbc)) = src_h2_pbc else {
-            panic!("expected Wavefunction from PBC_Hydrogen-chain_H2.molden");
+            panic!("expected Wavefunction from synthetic periodic kmo molden");
         };
         let h2_fchk_out = tmp_dir.join("pbc_h2_chain.fchk");
         save_fchk(
@@ -1612,9 +1656,9 @@ mod tests {
             st_h2_pbc.cell,
             Some(&wf_h2_pbc),
         )
-        .expect("export PBC H2 chain to fchk");
-        let (re_h2_fchk, _) = load_fchk_snapshot(&h2_fchk_out).expect("reload PBC H2 chain fchk");
-        let re_h2_cell = re_h2_fchk.cell.expect("reloaded PBC H2 chain fchk cell");
+        .expect("export periodic H2 to fchk");
+        let (re_h2_fchk, _) = load_fchk_snapshot(&h2_fchk_out).expect("reload periodic H2 fchk");
+        let re_h2_cell = re_h2_fchk.cell.expect("reloaded periodic H2 fchk cell");
         for i in 0..6 {
             assert!((re_h2_cell[i] - h2_cell[i]).abs() < 1e-5);
         }
