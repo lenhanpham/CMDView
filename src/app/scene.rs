@@ -398,6 +398,7 @@ impl App {
         // On GPU, axes triad & letters are rendered by GPU Pass 4, so rotating never dirties the CPU UI overlay.
         let overlay_dirty = self.view.overlay_dirty;
         let draw_axes_in_overlay = !self.backend.is_gpu();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         let outcome = {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -407,6 +408,7 @@ impl App {
             })
         };
         self.backend = backend;
+        self.view.active_renderer_status = None;
         if matches!(outcome, super::render_backend::DrawOutcome::Presented(_)) {
             self.view.overlay_dirty = false;
         }
@@ -431,6 +433,7 @@ impl App {
             .iter()
             .any(|s| s.visible && !s.meshes.is_empty())
             && !self.surfaces_hidden_by_motion();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         let px = {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -440,6 +443,7 @@ impl App {
             })
         };
         self.backend = backend;
+        self.view.active_renderer_status = None;
         px
     }
 
@@ -464,6 +468,7 @@ impl App {
             .iter()
             .any(|s| s.visible && !s.meshes.is_empty())
             && !self.surfaces_hidden_by_motion();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -473,6 +478,7 @@ impl App {
             });
         }
         self.backend = backend;
+        self.view.active_renderer_status = None;
     }
 
     #[cfg(all(test, feature = "gpu"))]
@@ -550,6 +556,7 @@ impl App {
             .iter()
             .any(|s| s.visible && !s.meshes.is_empty())
             && !self.surfaces_hidden_by_motion();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
         let mut backend = std::mem::take(&mut self.backend);
         {
             let surface_draws = self.build_surface_draws(show_surfaces);
@@ -559,6 +566,7 @@ impl App {
             });
         }
         self.backend = backend;
+        self.view.active_renderer_status = None;
         #[cfg(test)]
         if !for_export {
             self.ensure_projected();

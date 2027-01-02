@@ -236,7 +236,10 @@ impl App {
     }
 
     pub(crate) fn renderer_status_line(&self) -> String {
-        self.backend.status_line(&self.renderer_reason)
+        self.view
+            .active_renderer_status
+            .clone()
+            .unwrap_or_else(|| self.backend.status_line(&self.renderer_reason))
     }
 
     /// Spawn the non-blocking background GPU probe if configured (`Auto` or `Gpu`).

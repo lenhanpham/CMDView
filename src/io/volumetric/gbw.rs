@@ -26,13 +26,33 @@ const MAX_SUPPORTED_L: u32 = 6;
 const MAX_HEADER_PROBE_L: i32 = 10;
 const MAX_ATOMIC_NUMBER: i32 = 118;
 
-const MAX_GBW_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_GBW_FILE_BYTES: u64 = if cfg!(target_pointer_width = "64") {
+    512 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
 const MAX_GBW_ATOMS: usize = 8_192;
-const MAX_GBW_SHELLS: usize = 4_096;
-const MAX_GBW_BASIS_FUNCTIONS: usize = 4_096;
+const MAX_GBW_SHELLS: usize = if cfg!(target_pointer_width = "64") {
+    16_384
+} else {
+    4_096
+};
+const MAX_GBW_BASIS_FUNCTIONS: usize = if cfg!(target_pointer_width = "64") {
+    16_384
+} else {
+    4_096
+};
 const MAX_GBW_ORBITALS: usize = 2 * MAX_GBW_BASIS_FUNCTIONS;
-const MAX_GBW_ORBITAL_FLOATS: usize = 16 * 1024 * 1024;
-const MAX_GBW_DECODED_BYTES: usize = 96 * 1024 * 1024;
+const MAX_GBW_ORBITAL_FLOATS: usize = if cfg!(target_pointer_width = "64") {
+    64 * 1024 * 1024
+} else {
+    16 * 1024 * 1024
+};
+const MAX_GBW_DECODED_BYTES: usize = if cfg!(target_pointer_width = "64") {
+    512 * 1024 * 1024
+} else {
+    96 * 1024 * 1024
+};
 const MAX_GBW_CALIBRATION_WORK: u64 = 400_000_000;
 /// Total non-zero Cartesian monomial terms summed across the `2l + 1` real solid harmonics (`l = 0..=6`).
 const SPH_CART_TERM_COUNT: [u64; 7] = [1, 3, 8, 17, 29, 45, 72];
@@ -42,6 +62,7 @@ const SPH_CART_TERM_COUNT: [u64; 7] = [1, 3, 8, 17, 29, 45, 72];
 pub(crate) enum GbwError {
     Io(String),
     InvalidMagic,
+    TextWrapper(&'static str),
     UnsupportedVersion(u64),
     UnsupportedAngularMomentum { l: u32 },
     LimitExceeded(String),
@@ -53,6 +74,7 @@ impl fmt::Display for GbwError {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidMagic => write!(f, "not a valid ORCA .gbw binary checkpoint"),
+            Self::TextWrapper(msg) => write!(f, "{msg}"),
             Self::UnsupportedVersion(ver) => write!(
                 f,
                 "unsupported .gbw format version 0x{ver:X} (ORCA 4.2–7+ checkpoints are supported; convert unrecognized files to .molden.input)"
@@ -343,9 +365,40 @@ fn check_calibration_work_budget(
     Ok(())
 }
 
-/// Probe an unversioned pre-6.1 `.gbw` pointer header (`[name_off, geom_off, basis_off, mo_off]`
-/// at `0x00..0x20`) and cross-check block counts so arbitrary non-GBW files remain `InvalidMagic`.
-fn probe_unversioned_header(r: &BinSlice<'_>) -> Option<(usize, usize, usize, usize)> {
+/// Detect common non-binary text wrappers accidentally saved with a `.gbw` extension
+/// (such as GitHub HTML blob pages from "Save link as..." or unpulled Git LFS pointer files).
+fn detect_non_binary_wrapper(bytes: &[u8]) -> Option<&'static str> {
+    let head = &bytes[..bytes.len().min(512)];
+    let head = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let trimmed = head.trim_ascii_start();
+    let starts_ci = |pat: &[u8]| {
+        trimmed
+            .get(..pat.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(pat))
+    };
+    if starts_ci(b"<!doctype html") || starts_ci(b"<html") {
+        return Some(
+            "file contains HTML web page text instead of binary .gbw data (if downloaded from GitHub, open the file and click 'Download raw file' rather than 'Save link as')",
+        );
+    }
+    if starts_ci(b"{\"payload\":") {
+        return Some(
+            "file contains a GitHub JSON web response instead of binary .gbw data (download the raw binary file instead)",
+        );
+    }
+    if starts_ci(b"version https://git-lfs.github.com/spec/v1") {
+        return Some(
+            "file is a Git LFS text pointer instead of binary .gbw data (run 'git lfs pull' or download the raw binary file)",
+        );
+    }
+    None
+}
+
+/// Probe an unversioned pre-6.1 `.gbw` pointer header (`[name_off, geom_off, basis_off, mo_off, ecp_off]`
+/// at `0x00..0x28`) and cross-check block counts so arbitrary non-GBW files remain `InvalidMagic`.
+fn probe_unversioned_header(
+    r: &BinSlice<'_>,
+) -> Option<(usize, usize, usize, usize, Option<usize>)> {
     let len = r.buf.len();
     if len < 0x28 {
         return None;
@@ -354,16 +407,19 @@ fn probe_unversioned_header(r: &BinSlice<'_>) -> Option<(usize, usize, usize, us
     let geom_off = usize::try_from(r.u64_at(0x08).ok()?).ok()?;
     let basis_off = usize::try_from(r.u64_at(0x10).ok()?).ok()?;
     let mo_off = usize::try_from(r.u64_at(0x18).ok()?).ok()?;
+    let raw_ecp = r.u64_at(0x20).ok()?;
 
     if !(0x20..=4096).contains(&name_off) || name_off >= len {
         return None;
     }
     let name_window = &r.buf[name_off..len.min(name_off + 4096)];
     let nul_pos = name_window.iter().position(|&b| b == 0)?;
-    let stem = std::str::from_utf8(&name_window[..nul_pos]).ok()?;
-    if stem.is_empty()
-        || stem.as_bytes()[0].is_ascii_whitespace()
-        || stem.bytes().any(|b| b.is_ascii_control())
+    // Accept both UTF-8 and Windows 8-bit ANSI/DBCS local codepage paths (>= 0x80) while rejecting
+    // empty names, leading whitespace, and ASCII control bytes.
+    let stem_bytes = &name_window[..nul_pos];
+    if stem_bytes.is_empty()
+        || stem_bytes[0].is_ascii_whitespace()
+        || stem_bytes.iter().any(|&b| b.is_ascii_control())
     {
         return None;
     }
@@ -386,7 +442,12 @@ fn probe_unversioned_header(r: &BinSlice<'_>) -> Option<(usize, usize, usize, us
         return None;
     }
     let basis_atoms = basis_off.checked_add(4).and_then(|o| r.i32_at(o).ok())?;
-    if basis_atoms != n_atoms {
+    if !(1..=n_atoms).contains(&basis_atoms) {
+        return None;
+    }
+    let first_atom_idx = basis_off.checked_add(8).and_then(|o| r.i32_at(o).ok())?;
+    let first_n_shells = basis_off.checked_add(12).and_then(|o| r.i32_at(o).ok())?;
+    if !(0..n_atoms).contains(&first_atom_idx) || first_n_shells < 0 {
         return None;
     }
     let n_spin = r.i32_at(mo_off).ok()?;
@@ -394,16 +455,24 @@ fn probe_unversioned_header(r: &BinSlice<'_>) -> Option<(usize, usize, usize, us
     if !(1..=8).contains(&n_spin) || n_mo <= 0 {
         return None;
     }
-    Some((name_off, geom_off, basis_off, mo_off))
+    let ecp_off = if raw_ecp == 0 {
+        None
+    } else {
+        usize::try_from(raw_ecp)
+            .ok()
+            .filter(|&off| off > 0x20 && off < len)
+    };
+    Some((name_off, geom_off, basis_off, mo_off, ecp_off))
 }
 
 /// Auto-detect primitive slot capacity per shell record (`37` slots = 608 B in ORCA 5.0+,
-/// `32` slots = 528 B in ORCA 4.2) by validating cumulative spherical first-AO indices and
-/// non-zero contraction coefficients across all atoms.
+/// `32` slots = 528 B in ORCA 4.2) by validating cumulative spherical first-AO indices,
+/// non-zero contraction coefficients, and zero-initialized unused primitive slots.
 fn detect_shell_slots(
     r: &BinSlice<'_>,
     basis_offset: usize,
     n_atoms: usize,
+    basis_n_atoms: usize,
 ) -> Result<Option<usize>, GbwError> {
     let mut detected = None;
     'candidate: for slots in [SHELL_MAX_SLOTS, SHELL_SLOTS_COMPACT] {
@@ -413,13 +482,17 @@ fn detect_shell_slots(
         };
         let mut expected_first_ao = 0usize;
         let mut total_shells = 0usize;
-        for _ in 0..n_atoms {
+        let mut seen_atoms = vec![false; n_atoms];
+        for _ in 0..basis_n_atoms {
             let (Ok(atom_idx_i), Some(Ok(n_shells_i))) =
                 (r.i32_at(cursor), cursor.checked_add(4).map(|o| r.i32_at(o)))
             else {
                 continue 'candidate;
             };
             if atom_idx_i < 0 || (atom_idx_i as usize) >= n_atoms || n_shells_i < 0 {
+                continue 'candidate;
+            }
+            if std::mem::replace(&mut seen_atoms[atom_idx_i as usize], true) {
                 continue 'candidate;
             }
             let n_shells = n_shells_i as usize;
@@ -451,14 +524,22 @@ fn detect_shell_slots(
                     continue 'candidate;
                 }
                 let n_prim = n_prim_i as usize;
-                let (Ok(exps), Ok(coefs)) = (
-                    r.f64_vec(cursor + 16, n_prim),
-                    r.f64_vec(cursor + 16 + slots * 8, n_prim),
-                ) else {
+                let exp_base = cursor + 16;
+                let coef_base = cursor + 16 + slots * 8;
+                let (Ok(exps), Ok(coefs)) =
+                    (r.f64_vec(exp_base, n_prim), r.f64_vec(coef_base, n_prim))
+                else {
                     continue 'candidate;
                 };
                 if exps.iter().any(|&e| e <= 0.0) || coefs.iter().all(|&c| c == 0.0) {
                     continue 'candidate;
+                }
+                for unused in n_prim..slots {
+                    let e_pad = r.f64_at(exp_base + unused * 8).unwrap_or(1.0);
+                    let c_pad = r.f64_at(coef_base + unused * 8).unwrap_or(1.0);
+                    if e_pad != 0.0 || c_pad != 0.0 {
+                        continue 'candidate;
+                    }
                 }
                 expected_first_ao += 2 * (l_i as usize) + 1;
                 cursor += stride;
@@ -486,10 +567,13 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
     }
 
     if bytes.len() < 8 {
+        if let Some(msg) = detect_non_binary_wrapper(bytes) {
+            return Err(GbwError::TextWrapper(msg));
+        }
         return Err(GbwError::InvalidMagic);
     }
     let r = BinSlice { buf: bytes };
-    let (layout, offsets, name_offset) = if r.u64_at(0x00)? == GBW_MAGIC {
+    let (layout, offsets, extra_offsets) = if r.u64_at(0x00)? == GBW_MAGIC {
         let format_version = r.u64_at(0x08)?;
         let major = format_version >> 16;
         let layout = match major {
@@ -507,22 +591,35 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
             }
             Ok(off)
         };
+        let opt_off = |pos: usize| -> Option<usize> {
+            r.u64_at(pos)
+                .ok()
+                .filter(|&v| v != 0)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&off| off >= 0x38 && off < bytes.len())
+        };
         let offsets = [
             to_off(r.u64_at(0x20)?, "geometry")?,
             to_off(r.u64_at(0x28)?, "basis")?,
             to_off(r.u64_at(0x30)?, "orbital")?,
         ];
-        (layout, offsets, None)
-    } else if let Some((name, g, b, m)) = probe_unversioned_header(&r) {
-        (GbwLayout::UnversionedLegacy, [g, b, m], Some(name))
+        (layout, offsets, [opt_off(0x18), opt_off(0x38), opt_off(0x40)])
+    } else if let Some((name, g, b, m, ecp)) = probe_unversioned_header(&r) {
+        (GbwLayout::UnversionedLegacy, [g, b, m], [Some(name), ecp, None])
     } else {
+        if let Some(msg) = detect_non_binary_wrapper(bytes) {
+            return Err(GbwError::TextWrapper(msg));
+        }
         return Err(GbwError::InvalidMagic);
     };
     let [geom_offset, basis_offset, mo_offset] = offsets;
     if geom_offset == basis_offset
         || geom_offset == mo_offset
         || basis_offset == mo_offset
-        || name_offset.is_some_and(|name| [geom_offset, basis_offset, mo_offset].contains(&name))
+        || extra_offsets
+            .into_iter()
+            .flatten()
+            .any(|ext| [geom_offset, basis_offset, mo_offset].contains(&ext))
     {
         return Err(GbwError::Corrupt("overlapping section pointers".into()));
     }
@@ -608,10 +705,10 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
     };
 
     // 2. Basis set section
-    // Sections can appear in either order, and other basis data can follow the shell records.
+    // Sections can appear in either order, and ECP / auxiliary blocks can follow the shell records.
     let basis_end = [geom_offset, mo_offset]
         .into_iter()
-        .chain(name_offset)
+        .chain(extra_offsets.into_iter().flatten())
         .filter(|&off| off > basis_offset)
         .min()
         .unwrap_or(bytes.len());
@@ -619,24 +716,28 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
         buf: &bytes[..basis_end],
     };
     let basis_n_atoms_i = basis.i32_at(basis_offset + 4)?;
-    if basis_n_atoms_i != n_atoms_i {
+    if basis_n_atoms_i <= 0 || basis_n_atoms_i > n_atoms_i {
         return Err(GbwError::Corrupt(format!(
-            "basis atom count ({basis_n_atoms_i}) != geometry atom count ({n_atoms_i})"
+            "basis atom count ({basis_n_atoms_i}) out of range for geometry atom count ({n_atoms_i})"
         )));
     }
+    let basis_n_atoms = basis_n_atoms_i as usize;
     let detected_slots = match layout {
         GbwLayout::MagicRawV2 | GbwLayout::MagicPrefixedV3 => Some(SHELL_MAX_SLOTS),
-        GbwLayout::UnversionedLegacy => detect_shell_slots(&basis, basis_offset, n_atoms)?,
+        GbwLayout::UnversionedLegacy => {
+            detect_shell_slots(&basis, basis_offset, n_atoms, basis_n_atoms)?
+        }
     };
     // Preserve detailed errors (such as unsupported angular momentum) for malformed records.
     let shell_slots = detected_slots.unwrap_or(SHELL_MAX_SLOTS);
     let shell_record_bytes = 16 + shell_slots * 16;
 
     let mut shells_per_raw_atom = vec![0usize; n_atoms];
+    let mut seen_basis_atom = vec![false; n_atoms];
     let mut raw_shells: Vec<(usize, u8, Vec<f64>, Vec<f64>)> = Vec::new();
     let mut expected_first_ao = 0usize;
     let mut cursor = basis_offset + 8;
-    for _ in 0..n_atoms {
+    for _ in 0..basis_n_atoms {
         let atom_idx_i = basis.i32_at(cursor)?;
         let n_shells_i = basis.i32_at(cursor + 4)?;
         cursor += 8;
@@ -646,6 +747,11 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
             )));
         }
         let atom_idx = atom_idx_i as usize;
+        if std::mem::replace(&mut seen_basis_atom[atom_idx], true) {
+            return Err(GbwError::Corrupt(format!(
+                "duplicate basis atom header for atom {atom_idx}"
+            )));
+        }
         let n_shells = n_shells_i as usize;
         basis.check_span(cursor, n_shells, shell_record_bytes)?;
         if raw_shells.len().saturating_add(n_shells) > MAX_GBW_SHELLS {
@@ -2419,11 +2525,15 @@ mod tests {
         let err_h = max_orthonormality_error(&wf_h.shells, &wf_h.orbitals, Spin::Alpha, 1);
         assert!(err_h < 1e-12, "1-shell 32-slot C^T S C error = {err_h}");
 
-        // With 80 bytes added inside the basis section both strides can finish there.
+        // With c0..c4 == 0 (only c5 != 0) and 80 zero bytes added inside the basis section,
+        // both 32-slot ([0,0,0,0,0,c5]) and 37-slot ([c5,0,0,0,0,0]) have all-zero unused slots.
         let mut ambiguous = h_32_bytes.clone();
         let header = BinSlice { buf: &h_32_bytes };
         let geom_off = header.u64_at(0x08).unwrap();
+        let basis_off = header.u64_at(0x10).unwrap() as usize;
         let mo_off = header.u64_at(0x18).unwrap();
+        let c0_off = basis_off + 16 + 16 + 32 * 8;
+        ambiguous[c0_off..c0_off + 5 * 8].fill(0);
         ambiguous.splice(geom_off as usize..geom_off as usize, [0u8; 80]);
         ambiguous[0x08..0x10].copy_from_slice(&(geom_off + 80).to_le_bytes());
         ambiguous[0x18..0x20].copy_from_slice(&(mo_off + 80).to_le_bytes());

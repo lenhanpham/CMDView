@@ -175,7 +175,7 @@ pub(crate) fn upsert_charge_scheme(sets: &mut Vec<ChargeScheme>, scheme: ChargeS
 pub fn is_non_canonical_wf_ext(ext_or_id: &str) -> bool {
     matches!(
         ext_or_id.to_ascii_lowercase().as_str(),
-        "loc" | "uno" | "unso" | "uco"
+        "loc" | "uno" | "unso" | "uco" | "mp2nat" | "nat" | "nto"
     )
 }
 
@@ -268,7 +268,7 @@ pub fn has_metadata_fast(path: Option<&Path>, has_wavefunction: bool) -> bool {
     };
     match format_id(p).as_str() {
         "molden" | "molf" | "mold" | "fchk" | "fch" | "gbw" | "uno" | "unso" | "qro" | "loc"
-        | "uco" => std::fs::metadata(p).is_ok_and(|m| m.len() > 0),
+        | "uco" | "mp2nat" | "nat" | "nto" => std::fs::metadata(p).is_ok_and(|m| m.len() > 0),
         "log" | "out" => {
             let Ok(file) = File::open(p) else {
                 return false;
@@ -378,7 +378,9 @@ impl MolecularProperties {
                 && let Some(fid) = wf_format_id
             {
                 self.program = Some(match fid {
-                    "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" => "ORCA Wavefunction".into(),
+                    "gbw" | "uno" | "unso" | "qro" | "loc" | "uco" | "mp2nat" | "nat" | "nto" => {
+                        "ORCA Wavefunction".into()
+                    }
                     "fchk" | "fch" => "Formatted Checkpoint".into(),
                     "molden" | "molf" | "mold" => "Molden Wavefunction".into(),
                     _ => "Wavefunction".into(),

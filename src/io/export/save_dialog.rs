@@ -442,12 +442,12 @@ pub fn pick_open_file_path(source_path: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Shared open-file glob lists (semicolon-separated for Win32; space-converted for Unix dialogs)
-/// so platform filters and tests stay in lockstep.
+/// kept strictly below Win32 `MAX_PATH` (`< 260` UTF-16 code units) for `PathMatchSpecW`.
 pub(crate) const OPEN_WAVEFUNC_FILTER_PATTERNS: &str =
-    "*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
+    "*.cub*;*.fch*;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;*.mp2nat;*.nat;*.nto;*CAR*;*CHG*;LOCPOT*";
 
 pub(crate) const OPEN_ALL_SUPPORTED_FILTER_PATTERNS: &str =
-    "*.xyz;*.pdb;*.ent;*.gro;*.mol;*.sdf;*.mol2;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cube;*.cub;*.fchk;*.fch;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;POSCAR*;CONTCAR*;XDATCAR*;CHGCAR*;CHG;LOCPOT*;ELFCAR*;PARCHG*;AECCAR*";
+    "*.xyz;*.pdb;*.ent;*.gro;*.mol*;*.sdf;*.cif;*.mmcif;*.com;*.gjf;*.inp;*.gau;*.log;*.out;*.vasp;*.xml;*.dcd;*.xtc;*.cub*;*.fch*;*.molden;*.molf;*.mold;*.molden.input;*.molden.inp;*.gbw;*.uno;*.unso;*.qro;*.loc;*.uco;*.mp2nat;*.nat;*.nto;*CAR*;*CHG*;LOCPOT*";
 
 /// Native open-file dialog for loading volumetric cube / field files.
 pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {

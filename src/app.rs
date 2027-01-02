@@ -135,6 +135,7 @@ struct ViewState {
     interactive_div: i32,
     full_res_due: Option<Instant>,
     overlay_dirty: bool,
+    active_renderer_status: Option<String>,
 }
 
 /// Cached world-space instance buffers and revision counters feeding `SceneFrame`.
@@ -655,6 +656,7 @@ impl App {
                 interactive_div: 1,
                 full_res_due: None,
                 overlay_dirty: true,
+                active_renderer_status: None,
             },
             traj: TrajState {
                 trajectory: None,

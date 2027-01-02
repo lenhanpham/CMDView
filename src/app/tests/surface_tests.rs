@@ -6274,4 +6274,15 @@ fn win32_open_filters_stay_under_max_path_and_support_orca_orbital_and_densities
         "expected .densities -> .gbw guidance, got: {}",
         app.message
     );
+
+    // 4. About `info_box()` must report the active renderer status rather than falling back to
+    //    `CPU (Software)` while `self.backend` is temporarily taken during overlay painting.
+    app.renderer_reason.clear();
+    app.view.active_renderer_status = Some("GPU — Test Adapter (Vulkan)".into());
+    let (_, _, _, _, info_lines) = app.info_box();
+    assert!(
+        info_lines.iter().any(|l| l == "Renderer: GPU — Test Adapter (Vulkan)"),
+        "expected active GPU status line in About info_box, got: {info_lines:?}"
+    );
+    app.view.active_renderer_status = None;
 }

@@ -1356,7 +1356,11 @@ pub(crate) fn max_orthonormality_error(
     let nbf: usize = shells.iter().map(Shell::nbf).sum();
     let all_spin_mos: Vec<&Orbital> = orbitals
         .iter()
-        .filter(|o| o.spin == spin && o.coefs.len() == nbf)
+        .filter(|o| {
+            o.spin == spin
+                && o.coefs.len() == nbf
+                && o.coefs.iter().any(|&c| c.abs() > 1e-12)
+        })
         .collect();
     if all_spin_mos.is_empty() || nbf == 0 {
         return f64::INFINITY;
