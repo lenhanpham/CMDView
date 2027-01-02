@@ -31,7 +31,6 @@ CMDView (Chemistry, Materials, and Drug Discovery View) is a lightweight 3D mole
 - **Interactive Measurements**: Click 2 atoms for bond distance (Å), 3 atoms for bond angle (°), or 4 atoms for dihedral angle (°), with centered atom labels, numbers, and 3D coordinate axes.
 
 ## Screenshots
-## Screenshots
 
 <table align="center">
   <tr>
