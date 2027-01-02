@@ -78,14 +78,23 @@ impl Camera {
         [dot(self.rot[0], p), dot(self.rot[1], p), dot(self.rot[2], p)]
     }
 
-    /// Project a world-space point using orthographic framing into `[sx, sy, sz]`.
+    /// Project a world-space point into `[sx, sy, sz]` (using active orthographic or perspective projection)
+    /// together with the local effective pixels-per-Angstrom scale `k_eff`.
     #[inline]
-    pub(crate) fn project_ortho(&self, p: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn project_point(&self, p: [f32; 3]) -> ([f32; 3], f32) {
         let (k, pan_x, pan_y) = self.ortho_params();
         let half_w = self.viewport.0 as f32 * 0.5 + pan_x;
         let half_h = self.viewport.1 as f32 * 0.5 + pan_y;
         let v = self.to_view(p);
-        [half_w + v[0] * k, half_h - v[1] * k, v[2] * k]
+        let k_eff = match self.projection {
+            Projection::Orthographic => k,
+            Projection::Perspective { fov_y_deg } => {
+                let half_fov = (fov_y_deg.clamp(5.0, 120.0) * 0.5).to_radians();
+                let cam_dist = (self.size / self.zoom.max(1e-4)) / half_fov.tan().max(1e-4);
+                k * (cam_dist / (cam_dist - v[2]).max(0.5))
+            }
+        };
+        ([half_w + v[0] * k_eff, half_h - v[1] * k_eff, v[2] * k], k_eff)
     }
 
     /// Build a column-major 4x4 view matrix mapping world Angstroms into camera space

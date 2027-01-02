@@ -612,7 +612,7 @@ impl RenderSettings {
     }
 }
 
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
+pub(super) fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if l > 1e-6 {
         [v[0] / l, v[1] / l, v[2] / l]

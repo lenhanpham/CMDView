@@ -676,11 +676,44 @@ impl App {
         }
     }
 
+    pub(crate) fn has_active_visible_surfaces(&self) -> bool {
+        !self.surfaces_hidden_by_motion()
+            && self
+                .fields
+                .surfaces
+                .iter()
+                .any(|s| s.visible && !s.meshes.is_empty())
+    }
+
+    pub(crate) fn cpu_idle_ssaa_eligible(&self) -> bool {
+        let size_ok = if let Some(w) = &self.window {
+            let sz = w.inner_size();
+            (sz.width as usize).saturating_mul(sz.height as usize)
+                <= super::render_backend::CPU_IDLE_SSAA_MAX_PIXELS
+        } else {
+            let (lw, lh) = self.view.last_size;
+            lw <= 0
+                || lh <= 0
+                || (lw as usize).saturating_mul(lh as usize)
+                    <= super::render_backend::CPU_IDLE_SSAA_MAX_PIXELS
+        };
+        !self.backend.is_gpu()
+            && size_ok
+            && self.render_settings.quality != crate::render::material::QualityPreset::Performance
+            && self.view.full_res_frame_ms <= 75.0
+    }
+
     /// Choose an interactive dynamic-resolution divisor (`1`, `2`, or `3`) based on recent full-res frame time.
+    /// Keeps visible 3D orbital/surface rotation at native `1x` up to `42 ms` (`div=2` up to `95 ms`).
     pub(crate) fn begin_interactive_camera_motion(&mut self, now: Instant) {
-        let div = if self.view.full_res_frame_ms > 60.0 {
+        let (t_div2, t_div3) = if self.has_active_visible_surfaces() {
+            (42.0, 95.0)
+        } else {
+            (16.0, 60.0)
+        };
+        let div = if self.view.full_res_frame_ms > t_div3 {
             3
-        } else if self.view.full_res_frame_ms > 16.0 {
+        } else if self.view.full_res_frame_ms > t_div2 {
             2
         } else {
             1
@@ -697,6 +730,38 @@ impl App {
     pub(crate) fn cancel_dynamic_res(&mut self) {
         self.view.interactive_div = 1;
         self.view.full_res_due = None;
+    }
+
+    /// Handle monitor DPI scale-factor transitions on the main 3D window:
+    /// rescale physical-pixel `view.pan`, clear stale hover/dynamic-res state, and dirty overlays.
+    pub(crate) fn on_main_scale_factor_changed(&mut self, new_scale: f64) {
+        if !(new_scale.is_finite() && new_scale > 0.0) {
+            return;
+        }
+        let prev = self
+            .view
+            .last_scale_factor
+            .or_else(|| self.window.as_ref().map(|w| w.scale_factor()))
+            .filter(|s| s.is_finite() && *s > 0.0);
+        if let Some(old_scale) = prev
+            && (new_scale - old_scale).abs() > 1e-6
+        {
+            let ratio = (new_scale / old_scale) as f32;
+            self.view.pan.0 *= ratio;
+            self.view.pan.1 *= ratio;
+        }
+        self.view.last_scale_factor = Some(new_scale);
+        self.view.menu_hover = None;
+        self.view.sub_hover = None;
+        self.view.fly_hover = None;
+        self.view.overlay_dirty = true;
+        self.cancel_dynamic_res();
+        self.reset_gpu_refinement();
+        self.backend.invalidate_cpu_ssaa_cache();
+        if self.dialogs.export_prompt.is_some() {
+            self.export_win.cached_bounds = None;
+            self.export_win.win.request_redraw();
+        }
     }
 
     /// Schedule full-resolution restore 120 ms after interactive drag ends (if currently downscaled).
@@ -721,10 +786,10 @@ impl App {
         }
     }
 
-    /// Schedule idle Tier-A GPU progressive AA refinement after an interactive drag ends.
+    /// Schedule idle progressive AA refinement after an interactive drag ends (Tier-A GPU RGSS/Halton,
+    /// or one-shot `2x2` CPU supersampling 90 ms after motion stops).
     pub(crate) fn schedule_gpu_refinement_idle(&mut self, now: Instant) {
-        if !self.backend.is_tier_a()
-            || self.traj.playing
+        if self.traj.playing
             || self.vib.playing
             || self.input.drag.is_some()
             || self.view.cam_transition.is_some()
@@ -732,24 +797,34 @@ impl App {
         {
             return;
         }
-        let target = self.render_settings.quality.refinement_samples();
-        if target == 0 {
-            return;
-        }
-        if self.view.refine_samples_done == 0 {
+        if self.backend.is_tier_a() {
+            let target = self.render_settings.quality.refinement_samples();
+            if target == 0 {
+                return;
+            }
+            if self.view.refine_samples_done == 0 {
+                self.view.refine_samples_done = 1;
+            }
+            if self.view.refine_samples_done < target {
+                self.view.refine_due = Some(now + std::time::Duration::from_millis(35));
+            }
+        } else if self.cpu_idle_ssaa_eligible()
+            && self.view.interactive_div <= 1
+            && !self.backend.has_valid_cpu_ssaa_cache()
+        {
             self.view.refine_samples_done = 1;
-        }
-        if self.view.refine_samples_done < target {
-            self.view.refine_due = Some(now + std::time::Duration::from_millis(35));
+            self.view.refine_due = Some(now + std::time::Duration::from_millis(90));
         }
     }
 
-    /// Advance idle GPU progressive AA refinement in `about_to_wait` (0% idle CPU after convergence).
+    /// Advance idle AA refinement in `about_to_wait` (0% idle CPU immediately after convergence).
     pub(crate) fn tick_gpu_refinement(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let Some(due) = self.view.refine_due else {
             return (false, None);
         };
-        if !self.backend.is_tier_a()
+        let is_tier_a = self.backend.is_tier_a();
+        let is_cpu_ssaa = self.cpu_idle_ssaa_eligible();
+        if (!is_tier_a && !is_cpu_ssaa)
             || self.traj.playing
             || self.vib.playing
             || self.input.drag.is_some()
@@ -759,8 +834,13 @@ impl App {
             self.view.refine_due = None;
             return (false, None);
         }
-        let target = self.render_settings.quality.refinement_samples();
-        if self.view.refine_samples_done >= target || target == 0 {
+        if is_tier_a {
+            let target = self.render_settings.quality.refinement_samples();
+            if self.view.refine_samples_done >= target || target == 0 {
+                self.view.refine_due = None;
+                return (false, None);
+            }
+        } else if self.backend.has_valid_cpu_ssaa_cache() || self.view.interactive_div > 1 {
             self.view.refine_due = None;
             return (false, None);
         }
@@ -776,17 +856,21 @@ impl App {
         }
     }
 
-    pub(crate) fn draw(&mut self) {
-        let Some(window) = self.window.clone() else {
-            return;
-        };
-        let t0 = Instant::now();
-        self.view.last_draw_start = Some(t0);
-        self.view.pending_main_redraw = false;
-        let div = self.view.interactive_div;
+    /// Determine `(is_refine_step, sample_index, sample_count)` for the upcoming main-window draw.
+    pub(crate) fn begin_frame_samples(&mut self) -> (bool, u32, u32) {
         let is_refine_step = std::mem::take(&mut self.view.refine_step_pending);
+        if !self.backend.is_gpu() {
+            if is_refine_step && self.cpu_idle_ssaa_eligible() && self.view.interactive_div <= 1 {
+                return (true, 0, 4);
+            }
+            if !self.backend.has_valid_cpu_ssaa_cache() {
+                self.view.refine_samples_done = 0;
+                self.view.refine_due = None;
+            }
+            return (false, 0, 1);
+        }
         let target_spp = self.render_settings.quality.refinement_samples();
-        let (sample_index, sample_count) = if is_refine_step {
+        if is_refine_step {
             let start = self.view.refine_samples_done;
             let remaining = target_spp.saturating_sub(start).max(1);
             let batch = if self.view.full_res_frame_ms <= 22.0 {
@@ -796,13 +880,10 @@ impl App {
             } else {
                 1
             };
-            (start, batch.min(remaining))
+            (true, start, batch.min(remaining))
         } else {
             self.view.refine_samples_done = 0;
             self.view.refine_due = None;
-            // On Tier A GPU (Balanced/High/Ultra), render 5-sample centered RGSS even during
-            // live rotation/pan/zoom for crisp anti-aliased spheres and bonds; automatically
-            // drop to 1 sample + FXAA 3.11 if a very large scene exceeds 28 ms/frame.
             let interactive_spp = if self.backend.is_tier_a()
                 && target_spp >= 5
                 && !self.view.gpu_interactive_1x
@@ -811,17 +892,85 @@ impl App {
             } else {
                 1
             };
-            (0, interactive_spp)
+            (false, 0, interactive_spp)
+        }
+    }
+
+    /// Update post-draw AA convergence state and schedule next idle wakeup (or clear to `None` for 0% idle CPU).
+    pub(crate) fn finish_frame_refinement(
+        &mut self,
+        eff_div: i32,
+        is_refine_step: bool,
+        sample_index: u32,
+        sample_count: u32,
+        now: Instant,
+    ) {
+        let target_spp = self.render_settings.quality.refinement_samples();
+        if self.backend.is_tier_a() {
+            let done = sample_index + sample_count;
+            self.view.refine_samples_done = done;
+            if !self.traj.playing
+                && !self.vib.playing
+                && self.input.drag.is_none()
+                && self.view.cam_transition.is_none()
+                && done < target_spp
+            {
+                let delay_ms = if !is_refine_step { 35 } else { 16 };
+                self.view.refine_due = Some(now + std::time::Duration::from_millis(delay_ms));
+            } else {
+                self.view.refine_due = None;
+            }
+            if self.render_win.want && (!is_refine_step || done >= target_spp || done % 4 == 0) {
+                self.render_win.win.request_redraw();
+            }
+        } else if self.cpu_idle_ssaa_eligible() {
+            if self.backend.has_valid_cpu_ssaa_cache() {
+                self.view.refine_samples_done = 4;
+                self.view.refine_due = None;
+            } else if is_refine_step {
+                self.view.refine_due = None;
+            } else if eff_div <= 1
+                && !self.traj.playing
+                && !self.vib.playing
+                && self.input.drag.is_none()
+                && self.view.cam_transition.is_none()
+            {
+                self.view.refine_samples_done = 1;
+                self.view.refine_due = Some(now + std::time::Duration::from_millis(90));
+            } else {
+                self.view.refine_due = None;
+            }
+        } else {
+            self.view.refine_due = None;
+        }
+    }
+
+    pub(crate) fn draw(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
         };
+        let t0 = Instant::now();
+        self.view.last_draw_start = Some(t0);
+        self.view.pending_main_redraw = false;
+        let div = self.view.interactive_div;
+        let (is_refine_step, sample_index, sample_count) = self.begin_frame_samples();
         let size = window.inner_size();
         if size.width > 0 && size.height > 0 {
             let (wi, hi) = (size.width as i32, size.height as i32);
             let scale = self.scale();
             let eff_div = if self.backend.is_gpu() { 1 } else { div };
-            match self.draw_window_via_backend(&window, wi, hi, scale, eff_div, sample_index, sample_count) {
+            match self.draw_window_via_backend(
+                &window,
+                wi,
+                hi,
+                scale,
+                eff_div,
+                sample_index,
+                sample_count,
+            ) {
                 super::render_backend::DrawOutcome::Presented(elapsed_ms) => {
                     self.note_error_modal_presented();
-                    if eff_div <= 1 && !is_refine_step {
+                    if eff_div <= 1 && !is_refine_step && !self.backend.has_valid_cpu_ssaa_cache() {
                         self.view.full_res_frame_ms = elapsed_ms;
                     }
                     // Adaptive interactive AA & GPU frame-time watchdog
@@ -849,25 +998,13 @@ impl App {
                             self.view.gpu_slow_frames = 0;
                         }
                     }
-                    // Track accumulated samples in hdr_accum and schedule idle progressive AA refinement
-                    if self.backend.is_tier_a() {
-                        let done = sample_index + sample_count;
-                        self.view.refine_samples_done = done;
-                        if !self.traj.playing
-                            && !self.vib.playing
-                            && self.input.drag.is_none()
-                            && self.view.cam_transition.is_none()
-                            && done < target_spp
-                        {
-                            let delay_ms = if !is_refine_step { 35 } else { 16 };
-                            self.view.refine_due = Some(Instant::now() + std::time::Duration::from_millis(delay_ms));
-                        } else {
-                            self.view.refine_due = None;
-                        }
-                        if self.render_win.want && (!is_refine_step || done >= target_spp || done % 4 == 0) {
-                            self.render_win.win.request_redraw();
-                        }
-                    }
+                    self.finish_frame_refinement(
+                        eff_div,
+                        is_refine_step,
+                        sample_index,
+                        sample_count,
+                        Instant::now(),
+                    );
                 }
                 super::render_backend::DrawOutcome::Skipped => {
                     self.note_error_modal_draw_skipped(Instant::now());
