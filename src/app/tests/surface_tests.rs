@@ -6219,3 +6219,59 @@ fn save_as_protects_separately_attached_wavefunction_file() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn win32_open_filters_stay_under_max_path_and_support_orca_orbital_and_densities_diagnostics() {
+    use crate::io::{export, formats};
+    use std::path::Path;
+
+    // 1. Win32 PathMatchSpecW / GetOpenFileNameW documents MAX_PATH (260 WCHARs, i.e. <= 259 chars + NUL)
+    //    for filter pattern strings. Exceeding 260 chars can break native file-type filtering on Windows.
+    let all_len = export::save_dialog::OPEN_ALL_SUPPORTED_FILTER_PATTERNS
+        .encode_utf16()
+        .count();
+    let wf_len = export::save_dialog::OPEN_WAVEFUNC_FILTER_PATTERNS
+        .encode_utf16()
+        .count();
+    assert!(
+        all_len < 260,
+        "OPEN_ALL_SUPPORTED_FILTER_PATTERNS length ({all_len}) must be < 260 (Win32 MAX_PATH)"
+    );
+    assert!(
+        wf_len < 260,
+        "OPEN_WAVEFUNC_FILTER_PATTERNS length ({wf_len}) must be < 260 (Win32 MAX_PATH)"
+    );
+
+    // 2. Additional ORCA binary checkpoint extensions (.mp2nat, .nat, .nto) must route to GBW loader
+    for (fname, expected_id) in [
+        ("job.mp2nat", "mp2nat"),
+        ("job.nat", "nat"),
+        ("job.nto", "nto"),
+    ] {
+        let p = Path::new(fname);
+        assert_eq!(formats::format_id(p), expected_id);
+        assert!(
+            formats::find_loader(p).and_then(|l| l.open_snapshot).is_some(),
+            "{fname} must route to GBW snapshot loader"
+        );
+        assert_eq!(
+            export::classify_source_file(p, 3),
+            export::SaveTargetPolicy::DirectSaveAs
+        );
+    }
+
+    // 3. Opening an ORCA companion `.densities` archive must display the `Cannot Open File` modal
+    //    directing the user to open the corresponding `.gbw` file instead of failing silently.
+    let mut app = App::new();
+    app.open(Path::new("tests/Orca_gbw/raman-orca_rhf.densities"));
+    assert_eq!(
+        app.dialogs.error_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Cannot Open File"),
+        "opening .densities must display Cannot Open File modal"
+    );
+    assert!(
+        app.message.contains(".densities") && app.message.contains(".gbw"),
+        "expected .densities -> .gbw guidance, got: {}",
+        app.message
+    );
+}

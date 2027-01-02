@@ -2652,4 +2652,283 @@ mod tests {
             assert!(err < 1e-12, "version 0x{version:x}: C^T S C error = {err}");
         }
     }
+
+    #[test]
+    fn legacy_windows_ansi_non_utf8_basename_and_ecp_pointer_disambiguate_cleanly() {
+        let h_atom = [TestAtomSpec {
+            z: 1,
+            nuclear_charge: 1.0,
+            mass: 1.008,
+            xyz_bohr: [0.0, 0.0, 0.0],
+        }];
+        let h_shell = [TestShellSpec {
+            atom_idx: 0,
+            l: 0,
+            exps: vec![18.0, 8.0, 3.4, 1.5, 0.6, 0.17],
+            raw_unnorm_coefs: vec![0.03, 0.08, 0.15, 0.25, 0.54, 0.44],
+        }];
+        let h_ref = Shell::new(
+            [0.0, 0.0, 0.0],
+            0,
+            false,
+            ShellConvention::MoldenStandard,
+            h_shell[0].exps.clone(),
+            &h_shell[0].raw_unnorm_coefs,
+            true,
+            true,
+        );
+        let h_mos = orthonormal_mos_from_shells(std::slice::from_ref(&h_ref));
+        let spin = [TestSpinSpec {
+            coefs_cmd: h_mos.clone(),
+            occ: vec![1.0],
+            ene: vec![-0.4666],
+        }];
+
+        // 1. Windows-1252 / non-UTF-8 local codepage path at `name_off` (`0xE9` = 'é' in CP1252)
+        let ansi_bytes = encode_synthetic_legacy_gbw(
+            32,
+            b"C:\\Users\\Jos\xe9\\calc\\complex_421",
+            &h_atom,
+            &h_shell,
+            &spin,
+        );
+        let wf_ansi = parse_gbw_bytes(&ansi_bytes)
+            .expect("legacy .gbw with Windows ANSI non-UTF-8 path at name_off must parse");
+        assert_eq!(wf_ansi.atoms.len(), 1);
+
+        // 2. 1-atom 32-slot shell with realistic nonzero c0..c5 followed by 80 zero bytes of
+        //    trailing basis metadata (ecp_off = 0): zero-unused-slot check must pick 32 slots
+        //    rather than falsely rejecting as ambiguous.
+        let mut padded_basis = encode_synthetic_legacy_gbw(32, b"padded_421", &h_atom, &h_shell, &spin);
+        let geom_off = u64::from_le_bytes(padded_basis[0x08..0x10].try_into().unwrap());
+        let mo_off = u64::from_le_bytes(padded_basis[0x18..0x20].try_into().unwrap());
+        padded_basis.splice(geom_off as usize..geom_off as usize, [0u8; 80]);
+        padded_basis[0x08..0x10].copy_from_slice(&(geom_off + 80).to_le_bytes());
+        padded_basis[0x18..0x20].copy_from_slice(&(mo_off + 80).to_le_bytes());
+        let wf_padded = parse_gbw_bytes(&padded_basis)
+            .expect("nonzero c0..c4 in 32-slot shell must disambiguate from 37-slot unused exps");
+        for (actual, expected) in wf_padded.shells[0].norm_coefs.iter().zip(&h_ref.norm_coefs) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+
+        // 3. Even when c0..c4 == 0 (only c5 != 0), a valid 5th pointer `ecp_off` at 0x20
+        //    bounding the basis section before an 80-byte ECP block must disambiguate cleanly.
+        let c5_only_shell = [TestShellSpec {
+            atom_idx: 0,
+            l: 0,
+            exps: vec![18.0, 8.0, 3.4, 1.5, 0.6, 0.17],
+            raw_unnorm_coefs: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        }];
+        let c5_ref = Shell::new(
+            [0.0, 0.0, 0.0],
+            0,
+            false,
+            ShellConvention::MoldenStandard,
+            c5_only_shell[0].exps.clone(),
+            &c5_only_shell[0].raw_unnorm_coefs,
+            true,
+            true,
+        );
+        let c5_mos = orthonormal_mos_from_shells(std::slice::from_ref(&c5_ref));
+        let mut with_ecp = encode_synthetic_legacy_gbw(
+            32,
+            b"ecp_421",
+            &h_atom,
+            &c5_only_shell,
+            &[TestSpinSpec {
+                coefs_cmd: c5_mos,
+                occ: vec![1.0],
+                ene: vec![-0.4666],
+            }],
+        );
+        let ecp_off = u64::from_le_bytes(with_ecp[0x08..0x10].try_into().unwrap());
+        let mo_off2 = u64::from_le_bytes(with_ecp[0x18..0x20].try_into().unwrap());
+        with_ecp.splice(ecp_off as usize..ecp_off as usize, [0u8; 96]);
+        with_ecp[0x08..0x10].copy_from_slice(&(ecp_off + 96).to_le_bytes());
+        with_ecp[0x18..0x20].copy_from_slice(&(mo_off2 + 96).to_le_bytes());
+        with_ecp[0x20..0x28].copy_from_slice(&ecp_off.to_le_bytes());
+        let wf_ecp = parse_gbw_bytes(&with_ecp)
+            .expect("legacy 0x20 ecp_off pointer must bound basis section cleanly");
+        assert_eq!(wf_ecp.shells[0].exps.len(), 6);
+
+        // 4. Geometry with dummy atom omitted from basis table (`basis_n_atoms = 1 < n_atoms = 2`)
+        let mut partial_basis = encode_synthetic_legacy_gbw(
+            37,
+            b"dummy_omitted",
+            &[
+                TestAtomSpec {
+                    z: 119,
+                    nuclear_charge: 0.0,
+                    mass: 0.0,
+                    xyz_bohr: [5.0, 5.0, 5.0],
+                },
+                TestAtomSpec {
+                    z: 1,
+                    nuclear_charge: 1.0,
+                    mass: 1.008,
+                    xyz_bohr: [0.0, 0.0, 0.0],
+                },
+            ],
+            &[TestShellSpec {
+                atom_idx: 1,
+                l: 0,
+                exps: vec![1.2],
+                raw_unnorm_coefs: vec![1.0],
+            }],
+            &[TestSpinSpec {
+                coefs_cmd: vec![vec![1.0]],
+                occ: vec![1.0],
+                ene: vec![-0.5],
+            }],
+        );
+        let b_off = u64::from_le_bytes(partial_basis[0x10..0x18].try_into().unwrap()) as usize;
+        // Remove the 8-byte 0-shell header for atom 0 at `b_off + 8..b_off + 16` and set basis_n_atoms = 1
+        partial_basis[b_off + 4..b_off + 8].copy_from_slice(&1_i32.to_le_bytes());
+        partial_basis.drain(b_off + 8..b_off + 16);
+        let g_off = u64::from_le_bytes(partial_basis[0x08..0x10].try_into().unwrap());
+        let m_off = u64::from_le_bytes(partial_basis[0x18..0x20].try_into().unwrap());
+        partial_basis[0x08..0x10].copy_from_slice(&(g_off - 8).to_le_bytes());
+        partial_basis[0x18..0x20].copy_from_slice(&(m_off - 8).to_le_bytes());
+        let wf_partial = parse_gbw_bytes(&partial_basis)
+            .expect("dummy atom omitted from basis atom table must parse cleanly");
+        assert_eq!(wf_partial.atoms.len(), 1);
+        assert_eq!(wf_partial.atoms[0].s, "H");
+    }
+
+    #[test]
+    fn github_html_and_lfs_pointer_gbw_downloads_return_actionable_diagnostics() {
+        let html_err = parse_gbw_bytes(
+            b"<!DOCTYPE html>\n<html lang=\"en\"><head><title>GitHub</title></head></html>",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            html_err.contains("HTML") && html_err.to_ascii_lowercase().contains("raw"),
+            "HTML saved as .gbw must explain downloading the raw binary file, got: {html_err}"
+        );
+
+        let lfs_err = parse_gbw_bytes(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:0123456789abcdef\nsize 1684145\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            lfs_err.contains("Git LFS"),
+            "Git LFS pointer saved as .gbw must mention Git LFS, got: {lfs_err}"
+        );
+
+        assert_eq!(
+            parse_gbw_bytes(b"[Molden Format]\n").unwrap_err(),
+            GbwError::InvalidMagic
+        );
+    }
+
+    #[test]
+    fn zero_norm_leading_orbitals_do_not_break_high_l_calibration() {
+        let atoms = [
+            TestAtomSpec {
+                z: 8,
+                nuclear_charge: 8.0,
+                mass: 15.999,
+                xyz_bohr: [0.18, -0.27, 0.11],
+            },
+            TestAtomSpec {
+                z: 6,
+                nuclear_charge: 6.0,
+                mass: 12.0,
+                xyz_bohr: [1.55, -1.12, 0.94],
+            },
+        ];
+        let shells = [
+            TestShellSpec {
+                atom_idx: 0,
+                l: 3,
+                exps: vec![1.3, 0.55],
+                raw_unnorm_coefs: vec![0.45, 0.70],
+            },
+            TestShellSpec {
+                atom_idx: 1,
+                l: 3,
+                exps: vec![1.1, 0.48],
+                raw_unnorm_coefs: vec![0.50, 0.65],
+            },
+        ];
+        let std_shells: Vec<Shell> = shells
+            .iter()
+            .map(|s| {
+                Shell::new(
+                    atoms[s.atom_idx].xyz_bohr,
+                    3,
+                    true,
+                    ShellConvention::MoldenStandard,
+                    s.exps.clone(),
+                    &s.raw_unnorm_coefs,
+                    true,
+                    true,
+                )
+            })
+            .collect();
+        let mut mos = orthonormal_mos_from_shells(&std_shells);
+        let nbf = mos.len();
+        // Zero out the first 4 MOs (e.g. inactive NTO / dropped columns)
+        for mo in mos.iter_mut().take(4) {
+            mo.fill(0.0);
+        }
+        let occ = vec![0.0; nbf];
+        let ene = vec![0.0; nbf];
+        let bytes = encode_synthetic_gbw(
+            0x3494f,
+            &atoms,
+            &shells,
+            &[TestSpinSpec {
+                coefs_cmd: mos,
+                occ,
+                ene,
+            }],
+        );
+        let wf = parse_gbw_bytes(&bytes).expect("parse sparse/zero-leading-MO .gbw");
+        let active_only: Vec<Orbital> = wf.orbitals[4..].to_vec();
+        let err = max_orthonormality_error(&wf.shells, &active_only, Spin::Alpha, active_only.len());
+        assert!(
+            err < 1e-10,
+            "calibration must skip zeroed leading MOs and pick MoldenStandard, got err = {err}"
+        );
+    }
+
+    #[test]
+    fn all_orca_gbw_directory_fixtures_parse_with_orthonormal_mos() {
+        let dir = Path::new("tests/Orca_gbw");
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(dir).expect("read tests/Orca_gbw") {
+            let path = entry.unwrap().path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "gbw" | "uno" | "unso" | "qro" | "loc" | "uco") {
+                continue;
+            }
+            let wf = parse_gbw_file(&path)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            assert!(!wf.atoms.is_empty(), "{}: empty atoms", path.display());
+            assert!(!wf.orbitals.is_empty(), "{}: empty orbitals", path.display());
+            let err_a = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Alpha, 24);
+            assert!(
+                err_a < 1e-5,
+                "{}: Alpha orthonormality error = {err_a}",
+                path.display()
+            );
+            if wf.unrestricted {
+                let err_b = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Beta, 24);
+                assert!(
+                    err_b < 1e-5,
+                    "{}: Beta orthonormality error = {err_b}",
+                    path.display()
+                );
+            }
+            count += 1;
+        }
+        assert!(count >= 25, "expected at least 25 GBW-family fixtures, found {count}");
+    }
 }
