@@ -117,6 +117,7 @@ impl App {
             self.scene_cache.atoms_pick_sig = pick_sig;
             self.scene_cache.atoms_mat_idx = atom_mat_idx;
             self.scene_cache.atoms_auto_metal = auto_metal;
+            self.scene_cache.revs.style = self.scene_cache.revs.style.wrapping_add(1);
         }
 
         // 2. Rebuild BondInstances only when topology, kekule, or PBC clipping changed
@@ -158,6 +159,7 @@ impl App {
             self.scene_cache.bonds_topo_rev = self.scene_cache.revs.topology;
             self.scene_cache.bonds_kekule = kekule;
             self.scene_cache.bonds_clip_pbc = clip_pbc;
+            self.scene_cache.revs.style = self.scene_cache.revs.style.wrapping_add(1);
         }
 
         // 3. Synchronize surface color buffers (mapped colors cached by key; uniform colors updated in-place)
@@ -481,6 +483,35 @@ impl App {
         self.view.active_renderer_status = None;
     }
 
+
+    /// Execute the live window frame lifecycle (including dynamic-res, one-shot CPU `2x2` idle SSAA,
+    /// and cached 3D buffer reuse on overlay-only repaints) into an in-memory `Canvas` for testing.
+    #[cfg(test)]
+    pub(crate) fn paint_live_frame(&mut self, canvas: &mut Canvas, now: std::time::Instant) {
+        let scale = self.scale();
+        let eff_div = self.view.interactive_div;
+        let (is_refine_step, sample_index, sample_count) = self.begin_frame_samples();
+        self.sync_scene_cache(false);
+        let camera = self.make_camera(canvas.w, canvas.h, 1.0, None);
+        self.view.last_k = camera.ortho_params().0;
+        self.view.last_size = (canvas.w, canvas.h);
+        self.sync_error_modal_wrap();
+        let show_surfaces = self.has_active_visible_surfaces();
+        self.view.active_renderer_status = Some(self.backend.status_line(&self.renderer_reason));
+        let mut backend = std::mem::take(&mut self.backend);
+        {
+            let surface_draws = self.build_surface_draws(show_surfaces);
+            let frame = self.build_frame(camera, &surface_draws, None);
+            backend.draw_into_canvas_samples(canvas, &frame, eff_div, sample_count, |c| {
+                self.paint_scene_overlay(c, scale, false, show_surfaces, true);
+            });
+        }
+        self.backend = backend;
+        self.view.active_renderer_status = None;
+        self.view.overlay_dirty = false;
+        self.finish_frame_refinement(eff_div, is_refine_step, sample_index, sample_count, now);
+    }
+
     #[cfg(all(test, feature = "gpu"))]
     pub(crate) fn render_headless_gpu(
         &mut self,
@@ -587,11 +618,11 @@ impl App {
         self.view.projected.clear();
         self.view.projected.reserve(self.mol.atoms.len());
         for (a, ec) in self.mol.atoms.iter().zip(&self.mol.elem_cache) {
-            let p = cam.project_ortho(a.p);
+            let (p, k_eff) = cam.project_point(a.p);
             let r = match style {
-                Style::BallAndStick => k * ec.cov * 0.4,
-                Style::Sphere => k * ec.vdw,
-                Style::Stick => (k * 0.08).max(0.5),
+                Style::BallAndStick => k_eff * ec.cov * 0.4,
+                Style::Sphere => k_eff * ec.vdw,
+                Style::Stick => (k_eff * 0.08).max(0.5),
             };
             self.view.projected.push((p[0], p[1], p[2], r));
         }

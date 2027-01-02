@@ -6,6 +6,25 @@ use super::Band;
 use super::Canvas;
 use font8x8::UnicodeFonts;
 
+/// Optional PBR shading inputs for a 3D atom sphere.
+#[derive(Clone, Copy)]
+pub(crate) struct AtomPbrSpec<'a> {
+    pub(crate) ctx: &'a super::cpu_shading::CpuLightContext,
+    pub(crate) mat_id: u16,
+    pub(crate) world_center: [f32; 3],
+    pub(crate) r_world: f32,
+}
+
+/// Optional PBR shading inputs for a 3D bond/arrow cylinder.
+#[derive(Clone, Copy)]
+pub(crate) struct CylPbrSpec<'a> {
+    pub(crate) ctx: &'a super::cpu_shading::CpuLightContext,
+    pub(crate) mat_id: u16,
+    pub(crate) a_world: [f32; 3],
+    pub(crate) b_world: [f32; 3],
+    pub(crate) r_world: f32,
+}
+
 /// Pre-laid-out atom label ready for lock-free band-parallel rasterization.
 pub(crate) enum PreparedLabel {
     Ttf {
@@ -132,6 +151,7 @@ pub(crate) fn prepare_text_on_ball(
 
 impl Band<'_> {
     /// Hình cầu 3D trong dải hàng `[y0..y1)`: tính độ sâu mặt trước z = cz + sqrt(r² - d²) tại từng điểm ảnh
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ball(
         &mut self,
@@ -143,6 +163,23 @@ impl Band<'_> {
         picked: bool,
         outlined: bool,
         rim_scale: f32,
+    ) {
+        self.ball_shaded(x, y, z, r, 1.0, color, picked, outlined, rim_scale, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ball_shaded(
+        &mut self,
+        x: f32,
+        y: f32,
+        z: f32,
+        r: f32,
+        z_scale: f32,
+        color: u32,
+        picked: bool,
+        outlined: bool,
+        rim_scale: f32,
+        pbr: Option<AtomPbrSpec<'_>>,
     ) {
         if r < 1e-3 {
             return;
@@ -157,7 +194,7 @@ impl Band<'_> {
         }
         let rim = if picked {
             3.0 * rim_scale
-        } else if outlined {
+        } else if outlined && pbr.is_none() {
             1.2 * rim_scale
         } else {
             0.0
@@ -165,13 +202,13 @@ impl Band<'_> {
         let r2 = r * r;
         let r_outer = r + 0.5;
         let r_outer2 = r_outer * r_outer;
-        let soft_z = (r * 0.25).min(0.5);
-        let z_front_bound = z + r;
+        let soft_z = (r * z_scale * 0.25).min(0.5);
+        let z_front_bound = z + r * z_scale;
+        let inv_r = 1.0 / r.max(1e-4);
         let y_off = self.y0;
         let w_us = self.w as usize;
         for py in top..bottom {
             let dy = py as f32 + 0.5 - y;
-            // Chỉ duyệt đoạn của hàng này nằm trong hình tròn
             let span = ((r + 1.0).powi(2) - dy * dy).max(0.0).sqrt();
             let row_base = (py - y_off) as usize * w_us;
             for px in ((x - span) as i32).max(0)..((x + span + 1.0) as i32).min(self.w) {
@@ -190,18 +227,40 @@ impl Band<'_> {
                 if cover <= 0.0 {
                     continue;
                 }
-                let pz = z + (r2 - d2).max(0.0).sqrt();
+                let pz = z + (r2 - d2).max(0.0).sqrt() * z_scale;
                 if pz <= z_thresh {
                     continue;
                 }
-                let (hx, hy) = (dx / r + 0.35, dy / r + 0.35);
-                let light = hx * hx + hy * hy;
-                let gloss = (1.0 - light * 6.0).max(0.0);
-                let mut c = shade(color, (1.25 - 0.4 * light).max(0.55) + 0.5 * gloss * gloss);
-                let edge = (d - (r - rim) + 0.5).clamp(0.0, 1.0);
-                if edge > 0.0 {
-                    let rim_color = if picked { 0xf59e0b } else { shade(color, 0.45) };
-                    c = lerp(c, rim_color, edge);
+                let mut c = if let Some(spec) = pbr {
+                    let nx = (dx * inv_r).clamp(-1.0, 1.0);
+                    let ny = (-dy * inv_r).clamp(-1.0, 1.0);
+                    let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                    let n_view = [nx, ny, nz];
+                    let n_world = spec.ctx.view_to_world_dir(n_view);
+                    let p_world = [
+                        spec.world_center[0] + n_world[0] * spec.r_world,
+                        spec.world_center[1] + n_world[1] * spec.r_world,
+                        spec.world_center[2] + n_world[2] * spec.r_world,
+                    ];
+                    super::cpu_shading::shade_pbr_point(
+                        spec.ctx,
+                        spec.mat_id,
+                        color,
+                        n_view,
+                        p_world,
+                    )
+                } else {
+                    let (hx, hy) = (dx * inv_r + 0.35, dy * inv_r + 0.35);
+                    let light = hx * hx + hy * hy;
+                    let gloss = (1.0 - light * 6.0).max(0.0);
+                    shade(color, (1.25 - 0.4 * light).max(0.55) + 0.5 * gloss * gloss)
+                };
+                if rim > 0.0 {
+                    let edge = (d - (r - rim) + 0.5).clamp(0.0, 1.0);
+                    if edge > 0.0 {
+                        let rim_color = if picked { 0xf59e0b } else { shade(color, 0.45) };
+                        c = lerp(c, rim_color, edge);
+                    }
                 }
                 self.plot(px, py, pz, c, cover, soft_z);
             }
@@ -209,7 +268,22 @@ impl Band<'_> {
     }
 
     /// Liên kết dạng hình trụ 3D từ `a` tới `b` trong dải hàng `[y0..y1)`
+    #[cfg(test)]
     pub(crate) fn cylinder(&mut self, a: [f32; 3], b: [f32; 3], width: f32, color_a: u32, color_b: u32) {
+        self.cylinder_shaded(a, b, width, 1.0, color_a, color_b, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cylinder_shaded(
+        &mut self,
+        a: [f32; 3],
+        b: [f32; 3],
+        width: f32,
+        z_scale: f32,
+        color_a: u32,
+        color_b: u32,
+        pbr: Option<CylPbrSpec<'_>>,
+    ) {
         let half = width * 0.5;
         let reach = half + 1.0;
         let top = ((a[1].min(b[1]) - reach) as i32).max(self.y0);
@@ -220,7 +294,11 @@ impl Band<'_> {
         if a[0].max(b[0]) + reach < 0.0 || a[0].min(b[0]) - reach >= self.w as f32 {
             return;
         }
-        let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        let zs = z_scale.max(1e-4);
+        let inv_zs = 1.0 / zs;
+        let az_loc = a[2] * inv_zs;
+        let bz_loc = b[2] * inv_zs;
+        let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], bz_loc - az_loc);
         let length = (dx * dx + dy * dy + dz * dz).sqrt();
         if length < 1e-5 {
             return;
@@ -229,14 +307,13 @@ impl Band<'_> {
         let uxy2 = ux * ux + uy * uy;
         let uxy = uxy2.sqrt();
         let half2 = half * half;
-        let soft_z = (half * 0.5).min(0.5);
+        let soft_z = (half * zs * 0.5).min(0.5);
         let mid = length * 0.5;
-        let z_upper = a[2].max(b[2]) + half;
+        let z_upper = a[2].max(b[2]) + half * zs;
         let y_off = self.y0;
         let w_us = self.w as usize;
         for py in top..bottom {
             let y = py as f32 + 0.5;
-            // Phần của đoạn thẳng đủ gần hàng này
             let (mut t0, mut t1) = (0.0f32, 1.0f32);
             if dy.abs() > 1e-3 {
                 let (u, v) = ((y - reach - a[1]) / dy, (y + reach - a[1]) / dy);
@@ -259,8 +336,9 @@ impl Band<'_> {
                 }
                 let x = px as f32 + 0.5;
                 let (qx, qy) = (x - a[0], y - a[1]);
-                let (pz, s_hit, d_perp, cover, is_cap) = if uxy > 1e-4 {
-                    let d_perp = (qx * uy - qy * ux).abs() / uxy;
+                let (pz, s_hit, signed_perp, d_perp, cover, is_cap) = if uxy > 1e-4 {
+                    let signed_perp = (qx * uy - qy * ux) / uxy;
+                    let d_perp = signed_perp.abs();
                     let cover_side = half - d_perp + 0.5;
                     if cover_side <= 0.0 {
                         continue;
@@ -278,23 +356,29 @@ impl Band<'_> {
                             continue;
                         }
                         let qz = c_max.clamp(p_min, p_max);
-                        (a[2] + qz, s_xy + qz * uz, d_perp, cover_side.min(cover_end), p_max < c_max)
+                        (
+                            (az_loc + qz) * zs,
+                            s_xy + qz * uz,
+                            signed_perp,
+                            d_perp,
+                            cover_side.min(cover_end),
+                            p_max < c_max,
+                        )
                     } else {
                         let cover_end = s_xy.min(length - s_xy) + 0.5;
                         if cover_end <= 0.0 {
                             continue;
                         }
-                        (a[2] + c_max, s_xy, d_perp, cover_side.min(cover_end), false)
+                        ((az_loc + c_max) * zs, s_xy, signed_perp, d_perp, cover_side.min(cover_end), false)
                     }
                 } else {
-                    // Trụ hướng thẳng dọc trục Z: hình chiếu là hình tròn mặt cắt
                     let d_perp = qx.hypot(qy);
                     let cover = half - d_perp + 0.5;
                     if cover <= 0.0 {
                         continue;
                     }
                     let (pz, s_hit) = if b[2] >= a[2] { (b[2], length) } else { (a[2], 0.0) };
-                    (pz, s_hit, d_perp, cover, true)
+                    (pz, s_hit, 0.0, d_perp, cover, true)
                 };
 
                 if pz <= z_thresh {
@@ -313,7 +397,51 @@ impl Band<'_> {
                     };
                     lerp(color_a, color_b, mix)
                 };
-                let shaded = if is_cap {
+                let shaded = if let Some(spec) = pbr {
+                    let n_view = if !is_cap && uxy > 1e-4 {
+                        let perp_sx = uy / uxy;
+                        let perp_sy = -ux / uxy;
+                        let radial_frac = (signed_perp / half.max(1e-4)).clamp(-1.0, 1.0);
+                        let out_z = (1.0 - radial_frac * radial_frac).max(0.0).sqrt();
+                        let n_xy_x = perp_sx * radial_frac;
+                        let n_xy_y = -perp_sy * radial_frac;
+                        let u_view = [ux, -uy, uz];
+                        let n_raw = [n_xy_x, n_xy_y, out_z];
+                        let proj =
+                            n_raw[0] * u_view[0] + n_raw[1] * u_view[1] + n_raw[2] * u_view[2];
+                        let mut nv = super::material::normalize3([
+                            n_raw[0] - u_view[0] * proj,
+                            n_raw[1] - u_view[1] * proj,
+                            n_raw[2] - u_view[2] * proj,
+                        ]);
+                        if nv[2] < 0.0 {
+                            nv = [-nv[0], -nv[1], -nv[2]];
+                        }
+                        nv
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                    let t_axial = (s_hit / length).clamp(0.0, 1.0);
+                    let n_world = spec.ctx.view_to_world_dir(n_view);
+                    let p_world = [
+                        spec.a_world[0]
+                            + (spec.b_world[0] - spec.a_world[0]) * t_axial
+                            + n_world[0] * spec.r_world,
+                        spec.a_world[1]
+                            + (spec.b_world[1] - spec.a_world[1]) * t_axial
+                            + n_world[1] * spec.r_world,
+                        spec.a_world[2]
+                            + (spec.b_world[2] - spec.a_world[2]) * t_axial
+                            + n_world[2] * spec.r_world,
+                    ];
+                    super::cpu_shading::shade_pbr_point(
+                        spec.ctx,
+                        spec.mat_id,
+                        base,
+                        n_view,
+                        p_world,
+                    )
+                } else if is_cap {
                     shade(base, 0.9)
                 } else {
                     let across = (d_perp / half).min(1.0);

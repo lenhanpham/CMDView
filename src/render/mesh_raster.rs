@@ -38,8 +38,53 @@ const H1_X: f32 = -0.194_681_4;
 const H1_Y: f32 = 0.227_128_3;
 const H1_Z: f32 = 0.954_203_9;
 
+/// Soft depth-intersection half-width (in screen-scaled depth units) feathering surface edges against atoms/bonds.
+const SURFACE_SOFT_Z: f32 = 0.65;
+
+/// Precomputed 257-entry specular `specular * ndoth.powf(shininess)` lookup table eliminating per-pixel `powf`.
+pub(crate) struct ShininessLut {
+    active: bool,
+    tab: [f32; 257],
+}
+
+impl ShininessLut {
+    pub(crate) fn new(specular: f32, shininess: f32) -> Self {
+        if specular <= 0.001 {
+            return Self {
+                active: false,
+                tab: [0.0; 257],
+            };
+        }
+        let exp = shininess.max(1.0);
+        let mut tab = [0.0f32; 257];
+        for (i, slot) in tab.iter_mut().enumerate() {
+            let x = i as f32 * (1.0 / 256.0);
+            *slot = if x > 0.01 { specular * x.powf(exp) } else { 0.0 };
+        }
+        Self { active: true, tab }
+    }
+
+    #[inline]
+    fn sample(&self, ndoth: f32) -> f32 {
+        if !self.active || ndoth <= 0.01 {
+            return 0.0;
+        }
+        let t = ndoth.min(1.0) * 256.0;
+        let idx = (t as usize).min(255);
+        let frac = t - idx as f32;
+        self.tab[idx] + (self.tab[idx + 1] - self.tab[idx]) * frac
+    }
+}
+
 #[inline]
-fn shade_pixel(base_rgb: u32, mut nx: f32, mut ny: f32, mut nz: f32, mat: &MeshMaterial) -> (u32, u8) {
+fn shade_pixel(
+    base_rgb: u32,
+    mut nx: f32,
+    mut ny: f32,
+    mut nz: f32,
+    mat: &MeshMaterial,
+    lut: &ShininessLut,
+) -> (u32, u8) {
     let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
     if nlen > 1e-6 {
         let inv = 1.0 / nlen;
@@ -66,11 +111,7 @@ fn shade_pixel(base_rgb: u32, mut nx: f32, mut ny: f32, mut nz: f32, mat: &MeshM
         diff = diff.clamp(0.18, 1.0);
     }
     let ndoth = (nx * H1_X + ny * H1_Y + nz * H1_Z).max(0.0);
-    let spec = if mat.specular > 0.001 && ndoth > 0.01 {
-        mat.specular * ndoth.powf(mat.shininess)
-    } else {
-        0.0
-    };
+    let spec = lut.sample(ndoth);
 
     let fresnel = {
         let f = (1.0 - nz).clamp(0.0, 1.0);
@@ -115,24 +156,175 @@ fn lerp_rgb3(c0: u32, c1: u32, c2: u32, w0: f32, w1: f32, w2: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// Sort triangle indices back-to-front by centroid `z` (computed once and shared across parallel bands).
-pub(crate) fn sort_surface_triangles(pos_screen: &[[f32; 3]], tris: &[[u32; 3]]) -> Vec<usize> {
-    let mut order: Vec<(usize, f32)> = tris
-        .iter()
-        .enumerate()
-        .map(|(idx, &[i0, i1, i2])| {
-            let z = pos_screen[i0 as usize][2]
-                + pos_screen[i1 as usize][2]
-                + pos_screen[i2 as usize][2];
-            (idx, z)
-        })
-        .collect();
-    order.sort_by(|a, b| a.1.total_cmp(&b.1));
-    order.into_iter().map(|(idx, _)| idx).collect()
+/// Bin visible, non-degenerate triangles into horizontal band index lists in `O(T)`.
+pub(crate) fn bin_surface_triangles(
+    pos_screen: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    w: i32,
+    h: i32,
+    band_ranges: &[(i32, i32)],
+) -> Vec<Vec<u32>> {
+    let n_bands = band_ranges.len();
+    let mut bins = vec![Vec::new(); n_bands];
+    if n_bands == 0 || w <= 0 || h <= 0 || pos_screen.is_empty() || tris.is_empty() {
+        return bins;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let h_us = h as usize;
+    for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
+        let v0 = pos_screen[i0 as usize];
+        let v1 = pos_screen[i1 as usize];
+        let v2 = pos_screen[i2 as usize];
+        let min_xf = v0[0].min(v1[0]).min(v2[0]);
+        let max_xf = v0[0].max(v1[0]).max(v2[0]);
+        if max_xf < 0.0 || min_xf >= wf {
+            continue;
+        }
+        let min_yf = v0[1].min(v1[1]).min(v2[1]);
+        let max_yf = v0[1].max(v1[1]).max(v2[1]);
+        if max_yf < 0.0 || min_yf >= hf {
+            continue;
+        }
+        let area = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
+        if area.abs() < 1e-4 {
+            continue;
+        }
+        let y_lo = (min_yf.floor() as i32).max(0);
+        let y_hi = (max_yf.ceil() as i32).min(h - 1);
+        if y_lo > y_hi {
+            continue;
+        }
+        let mut bi = ((y_lo as usize) * n_bands / h_us).min(n_bands - 1);
+        while bi > 0 && band_ranges[bi].0 > y_lo {
+            bi -= 1;
+        }
+        let ti_u32 = ti as u32;
+        while bi < n_bands {
+            let (by0, by1) = band_ranges[bi];
+            if by0 > y_hi {
+                break;
+            }
+            if by1 > y_lo {
+                bins[bi].push(ti_u32);
+            }
+            bi += 1;
+        }
+    }
+    bins
+}
+
+#[inline]
+fn oit_key_gt(za: f32, pa: u32, aa: u8, zb: f32, pb: u32, ab: u8) -> bool {
+    match za.total_cmp(&zb) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => (pa, aa) > (pb, ab),
+    }
 }
 
 impl Band<'_> {
-    /// Rasterize a mesh inside this horizontal band, optionally using a pre-sorted triangle index list.
+    #[inline]
+    fn insert_oit_fragment(&mut self, i: usize, pz: f32, premul_rgb: u32, alpha: u8) {
+        let n = self.oit_n[i] as usize;
+        let zs = &mut self.oit_z[i];
+        let ps = &mut self.oit_px[i];
+        let as_ = &mut self.oit_a[i];
+        if n == 0 {
+            zs[0] = pz;
+            ps[0] = premul_rgb;
+            as_[0] = alpha;
+            self.oit_n[i] = 1;
+            return;
+        }
+        let mut pos = n;
+        while pos > 0 && oit_key_gt(pz, premul_rgb, alpha, zs[pos - 1], ps[pos - 1], as_[pos - 1])
+        {
+            pos -= 1;
+        }
+        if n < 4 {
+            for k in (pos..n).rev() {
+                zs[k + 1] = zs[k];
+                ps[k + 1] = ps[k];
+                as_[k + 1] = as_[k];
+            }
+            zs[pos] = pz;
+            ps[pos] = premul_rgb;
+            as_[pos] = alpha;
+            self.oit_n[i] = (n + 1) as u8;
+        } else {
+            let mut tz = [0.0f32; 5];
+            let mut tp = [0u32; 5];
+            let mut ta = [0u8; 5];
+            tz[..pos].copy_from_slice(&zs[..pos]);
+            tp[..pos].copy_from_slice(&ps[..pos]);
+            ta[..pos].copy_from_slice(&as_[..pos]);
+            tz[pos] = pz;
+            tp[pos] = premul_rgb;
+            ta[pos] = alpha;
+            tz[pos + 1..5].copy_from_slice(&zs[pos..4]);
+            tp[pos + 1..5].copy_from_slice(&ps[pos..4]);
+            ta[pos + 1..5].copy_from_slice(&as_[pos..4]);
+            // Fold the two farthest layers (slot 3 OVER slot 4) so the nearest 3 layers stay exact.
+            let fg_a = ta[3] as u32;
+            let keep = 255 - fg_a;
+            tp[3] = add_rgb(tp[3], scale_rgb(tp[4], keep));
+            ta[3] = (fg_a + (ta[4] as u32 * keep + 127) / 255).min(255) as u8;
+            zs.copy_from_slice(&tz[..4]);
+            ps.copy_from_slice(&tp[..4]);
+            as_.copy_from_slice(&ta[..4]);
+        }
+    }
+
+    /// Rasterize pre-binned triangle indices belonging to this horizontal band.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_surface_mesh_binned(
+        &mut self,
+        pos_screen: &[[f32; 3]],
+        nrm_view: &[[f32; 3]],
+        vert_colors: &[u32],
+        tris: &[[u32; 3]],
+        binned: &[u32],
+        mat: &MeshMaterial,
+        lut: &ShininessLut,
+        light_ctx: Option<&super::cpu_shading::CpuLightContext>,
+    ) {
+        if binned.is_empty() || pos_screen.is_empty() || vert_colors.is_empty() {
+            return;
+        }
+        let opaque = mat.opacity >= 0.995;
+        let per_vert_color = vert_colors.len() == pos_screen.len();
+        let uniform_color = vert_colors[0];
+        for &idx in binned {
+            let [i0, i1, i2] = tris[idx as usize];
+            let (c0, c1, c2) = if per_vert_color {
+                (
+                    vert_colors[i0 as usize],
+                    vert_colors[i1 as usize],
+                    vert_colors[i2 as usize],
+                )
+            } else {
+                (uniform_color, uniform_color, uniform_color)
+            };
+            self.raster_triangle(
+                pos_screen[i0 as usize],
+                pos_screen[i1 as usize],
+                pos_screen[i2 as usize],
+                nrm_view[i0 as usize],
+                nrm_view[i1 as usize],
+                nrm_view[i2 as usize],
+                c0,
+                c1,
+                c2,
+                mat,
+                opaque,
+                lut,
+                light_ctx,
+            );
+        }
+    }
+
+    /// Rasterize a mesh inside this horizontal band, optionally using an explicit triangle index list.
     pub(crate) fn draw_surface_mesh_ordered(
         &mut self,
         pos_screen: &[[f32; 3]],
@@ -145,6 +337,7 @@ impl Band<'_> {
         if tris.is_empty() || pos_screen.is_empty() || vert_colors.is_empty() {
             return;
         }
+        let lut = ShininessLut::new(mat.specular, mat.shininess);
         let opaque = mat.opacity >= 0.995;
         let per_vert_color = vert_colors.len() == pos_screen.len();
         let uniform_color = vert_colors[0];
@@ -171,6 +364,8 @@ impl Band<'_> {
                 c2,
                 mat,
                 opaque,
+                &lut,
+                None,
             );
         };
 
@@ -200,6 +395,8 @@ impl Band<'_> {
         c2: u32,
         mat: &MeshMaterial,
         opaque: bool,
+        lut: &ShininessLut,
+        light_ctx: Option<&super::cpu_shading::CpuLightContext>,
     ) {
         let min_y = v0[1].min(v1[1]).min(v2[1]).floor() as i32;
         let max_y = v0[1].max(v1[1]).max(v2[1]).ceil() as i32;
@@ -262,13 +459,11 @@ impl Band<'_> {
         let a2 = p0[1] - p1[1];
         let b2 = p1[0] - p0[0];
 
-        // Top-left fill rule bias to prevent double-rasterization along shared edges
+        // Exact watertight top-left fill rule: include `e == 0` strictly on top/left edges so
+        // adjacent triangles never double-composite shared edges on translucent AllLayers surfaces.
         let tl0 = a0 > 0.0 || (a0 == 0.0 && b0 < 0.0);
         let tl1 = a1 > 0.0 || (a1 == 0.0 && b1 < 0.0);
         let tl2 = a2 > 0.0 || (a2 == 0.0 && b2 < 0.0);
-        let bias0 = if tl0 { 0.0 } else { -1e-4 };
-        let bias1 = if tl1 { 0.0 } else { -1e-4 };
-        let bias2 = if tl2 { 0.0 } else { -1e-4 };
 
         let sx = x0 as f32 + 0.5;
         let e0_x = a0 * (sx - p1[0]);
@@ -287,7 +482,10 @@ impl Band<'_> {
             let mut e2 = b2 * (sy - p0[1]) + e2_x;
             let row_base = (py - y_off) as usize * w_stride;
             for px in x0..=x1 {
-                if e0 >= bias0 && e1 >= bias1 && e2 >= bias2 {
+                if (e0 > 0.0 || (tl0 && e0 == 0.0))
+                    && (e1 > 0.0 || (tl1 && e1 == 0.0))
+                    && (e2 > 0.0 || (tl2 && e2 == 0.0))
+                {
                     let w0 = e0 * inv_area;
                     let w1 = e1 * inv_area;
                     let w2 = 1.0 - w0 - w1;
@@ -306,12 +504,32 @@ impl Band<'_> {
                                 )
                             };
                             let base = lerp_rgb3(vc0, vc1, vc2, w0, w1, w2);
-                            let (mut col, _) = shade_pixel(base, nx, ny, nz, mat);
+                            let (mut col, _) = if let Some(ctx) = light_ctx {
+                                super::cpu_shading::shade_surface_pbr_pixel(ctx, base, nx, ny, nz, mat)
+                            } else {
+                                shade_pixel(base, nx, ny, nz, mat, lut)
+                            };
                             if mat.mesh_overlay {
                                 let d = (e0 * e0_inv).min(e1 * e1_inv).min(e2 * e2_inv);
                                 if d < 0.85 {
                                     col = lerp(col, 0x1e293b, (1.0 - d / 0.85) * 0.45);
                                 }
+                            }
+                            let bg_z = self.z[i];
+                            // Feather intersections strictly against pre-surface opaque atoms/bonds (`sf_id == 0`),
+                            // never against earlier opaque surface triangles.
+                            let z_cov = if sf_active && self.sf_id[i] == 0 && bg_z.is_finite() {
+                                let dz = pz - bg_z;
+                                if dz >= SURFACE_SOFT_Z {
+                                    1.0
+                                } else {
+                                    (dz / (2.0 * SURFACE_SOFT_Z) + 0.5).clamp(0.0, 1.0)
+                                }
+                            } else {
+                                1.0
+                            };
+                            if z_cov < 1.0 {
+                                col = lerp(self.px[i], col, z_cov);
                             }
                             self.px[i] = col;
                             self.z[i] = pz;
@@ -323,10 +541,36 @@ impl Band<'_> {
                                 self.sf_z[i] = pz;
                             }
                         }
-                    } else if sf_active && pz > self.z[i] {
+                    } else if sf_active {
+                        let bg_z = self.z[i];
+                        let z_cov = if bg_z.is_finite() {
+                            let dz = pz - bg_z;
+                            if dz <= -SURFACE_SOFT_Z {
+                                e0 += a0;
+                                e1 += a1;
+                                e2 += a2;
+                                continue;
+                            }
+                            if dz >= SURFACE_SOFT_Z {
+                                1.0
+                            } else {
+                                (dz / (2.0 * SURFACE_SOFT_Z) + 0.5).clamp(0.0, 1.0)
+                            }
+                        } else {
+                            1.0
+                        };
                         if !mat.all_layers {
-                            // Front-layer transparency: keep nearest surface fragment
-                            if pz > self.sf_z[i] {
+                            // Front-layer transparency: track nearest FrontLayer depth independently from AllLayers `sf_z`.
+                            let front_cur_z = if self.oit_active {
+                                if self.sf_a[i] > 0 {
+                                    self.oit_front_z[i]
+                                } else {
+                                    f32::NEG_INFINITY
+                                }
+                            } else {
+                                self.sf_z[i]
+                            };
+                            if pz > front_cur_z {
                                 let (nx, ny, nz) = if mat.flat_shading {
                                     (flat_n[0], flat_n[1], flat_n[2])
                                 } else {
@@ -337,20 +581,35 @@ impl Band<'_> {
                                     )
                                 };
                                 let base = lerp_rgb3(vc0, vc1, vc2, w0, w1, w2);
-                                let (mut col, alpha) = shade_pixel(base, nx, ny, nz, mat);
+                                let (mut col, raw_alpha) = if let Some(ctx) = light_ctx {
+                                    super::cpu_shading::shade_surface_pbr_pixel(ctx, base, nx, ny, nz, mat)
+                                } else {
+                                    shade_pixel(base, nx, ny, nz, mat, lut)
+                                };
                                 if mat.mesh_overlay {
                                     let d = (e0 * e0_inv).min(e1 * e1_inv).min(e2 * e2_inv);
                                     if d < 0.85 {
                                         col = lerp(col, 0x1e293b, (1.0 - d / 0.85) * 0.45);
                                     }
                                 }
-                                self.sf_z[i] = pz;
-                                self.sf_px[i] = scale_rgb(col, alpha as u32);
-                                self.sf_a[i] = alpha;
-                                self.sf_id[i] = mat.surface_id;
+                                let alpha = ((raw_alpha as f32 * z_cov) + 0.5).clamp(0.0, 255.0) as u8;
+                                if alpha > 0 {
+                                    if self.oit_active {
+                                        self.oit_front_z[i] = pz;
+                                        if pz > self.sf_z[i] {
+                                            self.sf_z[i] = pz;
+                                            self.sf_id[i] = mat.surface_id;
+                                        }
+                                    } else {
+                                        self.sf_z[i] = pz;
+                                        self.sf_id[i] = mat.surface_id;
+                                    }
+                                    self.sf_px[i] = scale_rgb(col, alpha as u32);
+                                    self.sf_a[i] = alpha;
+                                }
                             }
                         } else {
-                            // All-layers mode: triangles sorted back-to-front, blend new OVER existing premultiplied sf_px/sf_a
+                            // All-layers mode: per-pixel 4-layer depth-sorted k-buffer (order-independent)
                             let (nx, ny, nz) = if mat.flat_shading {
                                 (flat_n[0], flat_n[1], flat_n[2])
                             } else {
@@ -361,32 +620,42 @@ impl Band<'_> {
                                 )
                             };
                             let base = lerp_rgb3(vc0, vc1, vc2, w0, w1, w2);
-                            let (mut col, alpha) = shade_pixel(base, nx, ny, nz, mat);
+                            let (mut col, raw_alpha) = if let Some(ctx) = light_ctx {
+                                super::cpu_shading::shade_surface_pbr_pixel(ctx, base, nx, ny, nz, mat)
+                            } else {
+                                shade_pixel(base, nx, ny, nz, mat, lut)
+                            };
                             if mat.mesh_overlay {
                                 let d = (e0 * e0_inv).min(e1 * e1_inv).min(e2 * e2_inv);
                                 if d < 0.85 {
                                     col = lerp(col, 0x1e293b, (1.0 - d / 0.85) * 0.45);
                                 }
                             }
-                            let a = alpha as u32;
-                            if a > 0 {
-                                let old_a = self.sf_a[i] as u32;
-                                if old_a == 0 {
-                                    self.sf_px[i] = scale_rgb(col, a);
-                                    self.sf_a[i] = alpha;
-                                    self.sf_z[i] = pz;
-                                    self.sf_id[i] = mat.surface_id;
-                                } else {
-                                    let keep = 255 - a;
-                                    self.sf_px[i] = add_rgb(
-                                        scale_rgb(col, a),
-                                        scale_rgb(self.sf_px[i], keep),
-                                    );
-                                    self.sf_a[i] =
-                                        (a + (old_a * keep + 127) / 255).min(255) as u8;
+                            let alpha = ((raw_alpha as f32 * z_cov) + 0.5).clamp(0.0, 255.0) as u8;
+                            if alpha > 0 {
+                                let premul = scale_rgb(col, alpha as u32);
+                                if self.oit_active {
+                                    self.insert_oit_fragment(i, pz, premul, alpha);
                                     if pz > self.sf_z[i] {
                                         self.sf_z[i] = pz;
                                         self.sf_id[i] = mat.surface_id;
+                                    }
+                                } else {
+                                    let a = alpha as u32;
+                                    let old_a = self.sf_a[i] as u32;
+                                    if old_a == 0 {
+                                        self.sf_px[i] = premul;
+                                        self.sf_a[i] = alpha;
+                                        self.sf_z[i] = pz;
+                                        self.sf_id[i] = mat.surface_id;
+                                    } else {
+                                        let keep = 255 - a;
+                                        self.sf_px[i] = add_rgb(premul, scale_rgb(self.sf_px[i], keep));
+                                        self.sf_a[i] = (a + (old_a * keep + 127) / 255).min(255) as u8;
+                                        if pz > self.sf_z[i] {
+                                            self.sf_z[i] = pz;
+                                            self.sf_id[i] = mat.surface_id;
+                                        }
                                     }
                                 }
                             }
@@ -461,9 +730,22 @@ impl Band<'_> {
         radius: f32,
         mat: &MeshMaterial,
     ) {
+        self.draw_surface_dots_lit(pos_screen, nrm_view, vert_colors, radius, mat, None);
+    }
+
+    pub(crate) fn draw_surface_dots_lit(
+        &mut self,
+        pos_screen: &[[f32; 3]],
+        nrm_view: &[[f32; 3]],
+        vert_colors: &[u32],
+        radius: f32,
+        mat: &MeshMaterial,
+        light_ctx: Option<&super::cpu_shading::CpuLightContext>,
+    ) {
         if pos_screen.is_empty() || vert_colors.is_empty() {
             return;
         }
+        let lut = ShininessLut::new(mat.specular, mat.shininess);
         let per_vert = vert_colors.len() == pos_screen.len();
         let r = radius.max(1.0);
         let r_i = r.ceil() as i32;
@@ -487,7 +769,11 @@ impl Band<'_> {
             }
             let base = if per_vert { vert_colors[vi] } else { vert_colors[0] };
             let n = nrm_view[vi];
-            let (col, _) = shade_pixel(base, n[0], n[1], n[2], mat);
+            let (col, _) = if let Some(ctx) = light_ctx {
+                super::cpu_shading::shade_surface_pbr_pixel(ctx, base, n[0], n[1], n[2], mat)
+            } else {
+                shade_pixel(base, n[0], n[1], n[2], mat, &lut)
+            };
             if r_i <= 1 {
                 let px = cx.round() as i32;
                 let py = cy.round() as i32;
@@ -518,6 +804,7 @@ impl Band<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_outline_edges_band(
     sf_id: &[u16],
     sf_z: &[f32],
@@ -543,46 +830,77 @@ fn collect_outline_edges_band(
             let Some(spec) = specs.get(id - 1) else {
                 continue;
             };
-            if !spec.enabled {
+            if !spec.enabled || spec.width_px <= 0.05 {
                 continue;
             }
             if on_transparent && sf_a[i] == 0 {
                 continue;
             }
-            let rad = spec.width_px.round().clamp(1.0, 4.0) as i32;
+            let width = spec.width_px.clamp(0.4, 4.5);
+            let rad = (width + 0.5).ceil().clamp(1.0, 5.0) as i32;
+            let max_dist = width + 0.75;
             let my_z = sf_z[i];
-            let mut is_edge = false;
-            'search: for dy in -rad..=rad {
+
+            // Local one-sided depth slope compensation matching `outline.wgsl` so steep curved
+            // lobes never speckle while true lobe-overlap creases stay sharp.
+            let slope_x = if x > 0
+                && x + 1 < w
+                && sf_id[i - 1] as usize == id
+                && sf_id[i + 1] as usize == id
+            {
+                (my_z - sf_z[i - 1]).abs().min((sf_z[i + 1] - my_z).abs())
+            } else {
+                0.0
+            };
+            let slope_y = if y > 0
+                && y + 1 < h
+                && sf_id[i - w_us] as usize == id
+                && sf_id[i + w_us] as usize == id
+            {
+                (my_z - sf_z[i - w_us])
+                    .abs()
+                    .min((sf_z[i + w_us] - my_z).abs())
+            } else {
+                0.0
+            };
+            let local_slope = slope_x.hypot(slope_y);
+
+            let mut min_dist = 100.0f32;
+            for dy in -rad..=rad {
                 let ny = y + dy;
                 for dx in -rad..=rad {
                     if dx == 0 && dy == 0 {
                         continue;
                     }
-                    if dx * dx + dy * dy > rad * rad + 1 {
+                    let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                    if dist > max_dist || dist >= min_dist {
                         continue;
                     }
                     let nx = x + dx;
                     if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                        is_edge = true;
-                        break 'search;
+                        min_dist = dist;
+                        continue;
                     }
                     let ni = ny as usize * w_us + nx as usize;
                     let nid = sf_id[ni] as usize;
                     if nid != id {
-                        // Only draw outline on the closer surface at lobe intersections
                         if nid == 0 || my_z >= sf_z[ni] - z_thresh * 0.25 {
-                            is_edge = true;
-                            break 'search;
+                            min_dist = dist;
                         }
-                    } else if (my_z - sf_z[ni]) > z_thresh {
-                        // Internal self-occlusion silhouette (front lobe edge over back part of same lobe)
-                        is_edge = true;
-                        break 'search;
+                    } else {
+                        let slope_thresh =
+                            z_thresh.max(dist * local_slope * 1.85 + z_thresh * 0.5);
+                        if (my_z - sf_z[ni]) > slope_thresh {
+                            min_dist = dist;
+                        }
                     }
                 }
             }
-            if is_edge {
-                edges.push((i, spec.color, 0.86));
+            let cov = (width + 0.5 - min_dist).clamp(0.0, 1.0);
+            let smooth_cov = cov * cov * (3.0 - 2.0 * cov);
+            let out_alpha = smooth_cov * 0.85;
+            if out_alpha > 0.005 {
+                edges.push((i, spec.color, out_alpha));
             }
         }
     }
@@ -600,16 +918,8 @@ impl Canvas<'_> {
         tris: &[[u32; 3]],
         mat: &MeshMaterial,
     ) {
-        let opaque = mat.opacity >= 0.995;
-        let order = (!opaque && mat.all_layers).then(|| sort_surface_triangles(pos_screen, tris));
-        self.as_band_mut().draw_surface_mesh_ordered(
-            pos_screen,
-            nrm_view,
-            vert_colors,
-            tris,
-            order.as_deref(),
-            mat,
-        );
+        self.as_band_mut()
+            .draw_surface_mesh_ordered(pos_screen, nrm_view, vert_colors, tris, None, mat);
     }
 
     /// Draw wireframe edges of a Surface Nets mesh.
@@ -649,6 +959,9 @@ impl Canvas<'_> {
     ) {
         if !self.buf.sf_active || !specs.iter().any(|s| s.enabled) || self.w <= 0 || self.h <= 0 {
             return;
+        }
+        if on_transparent && self.buf.oit_active {
+            self.par_bands(num_bands, |band| band.resolve_oit_layer());
         }
         let w = self.w;
         let h = self.h;
@@ -698,10 +1011,12 @@ impl Canvas<'_> {
         for edges in band_edges {
             for (i, col, strength) in edges {
                 if on_transparent {
-                    let a = (self.buf.sf_a[i] as u32).max(220);
-                    let premul = scale_rgb(col, a);
-                    self.buf.sf_px[i] = lerp(self.buf.sf_px[i], premul, strength);
-                    self.buf.sf_a[i] = a as u8;
+                    let oa = (strength * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                    let keep = 255 - oa;
+                    self.buf.sf_px[i] =
+                        add_rgb(scale_rgb(col, oa), scale_rgb(self.buf.sf_px[i], keep));
+                    self.buf.sf_a[i] =
+                        (oa + (self.buf.sf_a[i] as u32 * keep + 127) / 255).min(255) as u8;
                 } else {
                     self.px[i] = lerp(self.px[i], col, strength);
                 }

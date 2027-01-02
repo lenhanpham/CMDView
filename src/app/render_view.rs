@@ -236,7 +236,6 @@ impl App {
         let view_top = sep_y + 1;
         let view_bot = footer_div_y.max(view_top);
         let is_gpu = self.backend.is_gpu();
-        let is_tier_a = self.backend.is_tier_a();
         let gpu_compiled = cfg!(feature = "gpu");
 
         let build_body = |avail_w: i32| -> (Vec<RenderControl>, Vec<RenderSlider>) {
@@ -557,7 +556,7 @@ impl App {
                         min,
                         max,
                         value,
-                        enabled: is_gpu,
+                        enabled: true,
                         value_text,
                     });
                 }
@@ -567,15 +566,11 @@ impl App {
                     rect: (pad, y, bw2, bh),
                     label: "Best Suggestion",
                     active: false,
-                    enabled: is_gpu,
+                    enabled: true,
                     tooltip: TooltipSpec {
                         title: "Apply suggested lighting",
                         shortcut: "",
-                        desc: if is_gpu {
-                            "Apply curated azimuth, elevation, intensity, and exposure for the active light preset."
-                        } else {
-                            "Requires GPU renderer."
-                        },
+                        desc: "Apply curated azimuth, elevation, intensity, and exposure for the active light preset.",
                     },
                     action: RenderAction::ApplySuggestedLighting,
                 });
@@ -583,15 +578,11 @@ impl App {
                     rect: (pad + bw2 + gap, y, bw2, bh),
                     label: "Reset Sliders",
                     active: false,
-                    enabled: is_gpu,
+                    enabled: true,
                     tooltip: TooltipSpec {
                         title: "Reset lighting sliders",
                         shortcut: "",
-                        desc: if is_gpu {
-                            "Restore default azimuth (-32 deg), elevation (32 deg), intensity (1.0x), and exposure (1.0x)."
-                        } else {
-                            "Requires GPU renderer."
-                        },
+                        desc: "Restore default azimuth (-32 deg), elevation (32 deg), intensity (1.0x), and exposure (1.0x).",
                     },
                     action: RenderAction::ResetLightingSliders,
                 });
@@ -600,7 +591,8 @@ impl App {
             RenderTab::Effects => {
                 let mut y = content_y + px(22, scale);
                 let bw2 = (avail_w - gap) / 2;
-                let sh_enabled = is_gpu && self.render_settings.quality != QualityPreset::Performance;
+                let not_perf = self.render_settings.quality != QualityPreset::Performance;
+                let sh_enabled = is_gpu && not_perf;
                 controls.push(RenderControl {
                     rect: (pad, y, bw2, bh),
                     label: "Soft Shadows",
@@ -612,7 +604,7 @@ impl App {
                         desc: if sh_enabled {
                             "Cast rotated-Poisson PCF soft shadows across atoms and bonds."
                         } else if !is_gpu {
-                            "Requires GPU renderer."
+                            "Requires GPU renderer for live shadow maps (use Render Image -> Path Traced on CPU)."
                         } else {
                             "Disabled in Performance quality tier; choose Balanced or higher."
                         },
@@ -623,14 +615,14 @@ impl App {
                     rect: (pad + bw2 + gap, y, bw2, bh),
                     label: "Ambient Occlusion",
                     active: self.render_settings.ambient_occlusion,
-                    enabled: is_tier_a,
+                    enabled: not_perf,
                     tooltip: TooltipSpec {
                         title: "Screen-space ambient occlusion",
                         shortcut: "",
-                        desc: if is_tier_a {
-                            "Darken molecular pockets and crevices with 12-tap depth SSAO."
+                        desc: if not_perf {
+                            "Darken molecular pockets and crevices with depth-based ambient occlusion."
                         } else {
-                            "Requires Tier A GPU renderer."
+                            "Disabled in Performance quality tier; choose Balanced or higher."
                         },
                     },
                     action: RenderAction::ToggleAo,
@@ -641,15 +633,11 @@ impl App {
                     rect: (pad, y, bw2, bh),
                     label: "Scene Outlines",
                     active: self.render_settings.outlines,
-                    enabled: is_tier_a,
+                    enabled: true,
                     tooltip: TooltipSpec {
                         title: "Silhouette outlines",
                         shortcut: "",
-                        desc: if is_tier_a {
-                            "Draw clean depth-discontinuity outlines around atoms and bonds."
-                        } else {
-                            "Requires Tier A GPU renderer."
-                        },
+                        desc: "Draw clean depth-discontinuity outlines around atoms and bonds.",
                     },
                     action: RenderAction::ToggleOutlines,
                 });
@@ -657,15 +645,11 @@ impl App {
                     rect: (pad + bw2 + gap, y, bw2, bh),
                     label: "Depth Cue (Fog)",
                     active: self.render_settings.depth_cue,
-                    enabled: is_tier_a,
+                    enabled: true,
                     tooltip: TooltipSpec {
                         title: "Atmospheric depth cue",
                         shortcut: "",
-                        desc: if is_tier_a {
-                            "Fade distant atoms toward the background color for clearer 3D depth."
-                        } else {
-                            "Requires Tier A GPU renderer."
-                        },
+                        desc: "Fade distant atoms toward the background color for clearer 3D depth.",
                     },
                     action: RenderAction::ToggleDepthCue,
                 });
@@ -689,7 +673,7 @@ impl App {
                         0.5,
                         4.0,
                         self.render_settings.outline_width,
-                        is_tier_a && self.render_settings.outlines,
+                        self.render_settings.outlines,
                         format!("{:.1} px", self.render_settings.outline_width),
                     ),
                     (
@@ -698,7 +682,7 @@ impl App {
                         0.0,
                         1.0,
                         self.render_settings.depth_cue_strength,
-                        is_tier_a && self.render_settings.depth_cue,
+                        self.render_settings.depth_cue,
                         format!("{:.0}%", self.render_settings.depth_cue_strength * 100.0),
                     ),
                 ];
@@ -721,13 +705,11 @@ impl App {
                 for (idx, &(label, style, desc)) in BG_PRESETS.iter().enumerate() {
                     let col = (idx as i32) % 3;
                     let row = (idx as i32) / 3;
-                    let needs_tier_a = !matches!(style, BackgroundStyle::Solid(_));
-                    let enabled = !needs_tier_a || is_tier_a;
                     controls.push(RenderControl {
                         rect: (pad + col * (bw3 + gap), y + row * (bh + gap), bw3, bh),
                         label,
                         active: self.render_settings.background == style,
-                        enabled,
+                        enabled: true,
                         tooltip: TooltipSpec { title: label, shortcut: "", desc },
                         action: RenderAction::SetBackground(idx as u8),
                     });
@@ -1471,22 +1453,6 @@ impl App {
             RenderTab::Materials => {
                 heading(canvas, pad, layout.content_y + px(4, scale), "Apply Material To");
                 heading(canvas, pad, layout.content_y + px(54, scale), "Material Presets");
-                if !self.backend.is_gpu() {
-                    let note_y = if layout.scrollbar.is_some() {
-                        layout.content_y + px(224, scale)
-                    } else {
-                        layout.footer_div_y - px(12, scale)
-                    };
-                    canvas.text_ui(
-                        pad,
-                        note_y,
-                        "Live PBR shading requires GPU; selected presets also apply to publication exports.",
-                        0x64748b,
-                        11.0 * scale,
-                        false,
-                        1.0,
-                    );
-                }
             }
             RenderTab::Lighting => {
                 heading(canvas, pad, layout.content_y + px(4, scale), "Lighting Presets");

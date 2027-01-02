@@ -219,6 +219,7 @@ impl ApplicationHandler<UserEvent> for App {
             );
         let window = Arc::new(el.create_window(attrs).expect("failed to create window"));
         // First paint is always CPU (instant startup); GPU probe runs off-thread if enabled.
+        self.view.last_scale_factor = Some(window.scale_factor());
         self.backend.attach_window(&window);
         window.request_redraw();
         self.window = Some(window);

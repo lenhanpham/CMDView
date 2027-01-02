@@ -69,6 +69,7 @@ impl App {
             }
         }
         self.mol.label_cache_mode = mode;
+        self.scene_cache.revs.labels = self.scene_cache.revs.labels.wrapping_add(1);
     }
 
     pub(crate) fn rebuild_pairs(&mut self) {

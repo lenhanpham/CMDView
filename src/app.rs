@@ -136,6 +136,7 @@ struct ViewState {
     full_res_due: Option<Instant>,
     overlay_dirty: bool,
     active_renderer_status: Option<String>,
+    last_scale_factor: Option<f64>,
 }
 
 /// Cached world-space instance buffers and revision counters feeding `SceneFrame`.
@@ -657,6 +658,7 @@ impl App {
                 full_res_due: None,
                 overlay_dirty: true,
                 active_renderer_status: None,
+                last_scale_factor: None,
             },
             traj: TrajState {
                 trajectory: None,

@@ -19,9 +19,16 @@ impl App {
                 return el.exit();
             }
             WindowEvent::RedrawRequested => return self.draw(),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.on_main_scale_factor_changed(scale_factor);
+                self.request_main_redraw_immediate();
+                return;
+            }
+            WindowEvent::Resized(_) => {
+                self.view.overlay_dirty = true;
                 self.cancel_dynamic_res();
                 self.reset_gpu_refinement();
+                self.backend.invalidate_cpu_ssaa_cache();
                 if self.dialogs.export_prompt.is_some() {
                     self.export_win.cached_bounds = None;
                     self.export_win.win.request_redraw();
