@@ -923,8 +923,13 @@ impl App {
             }
             if let Some(prompt) = &self.dialogs.error_prompt {
                 let (bx, by, box_w, box_h, ok_r) = self.error_box(prompt);
-                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, 0xdc2626, 1.0);
-                canvas.text(bx + px(14, scale), by + px(12, scale), &prompt.title, 0xb91c1c, scale);
+                let (border_c, title_c) = if prompt.is_error {
+                    (0xdc2626, 0xb91c1c)
+                } else {
+                    (0x2563eb, 0x1e40af)
+                };
+                canvas.rect(bx, by, box_w, box_h, 0xf8fafc, border_c, 1.0);
+                canvas.text(bx + px(14, scale), by + px(12, scale), &prompt.title, title_c, scale);
                 for (i, line) in prompt.lines.iter().enumerate() {
                     canvas.text(bx + px(14, scale), by + px(34, scale) + i as i32 * px(15, scale), line, 0x1e293b, scale);
                 }

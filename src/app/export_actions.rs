@@ -755,14 +755,12 @@ impl App {
                     self.mol.origin,
                 ) {
                     Ok(export::SpliceOutcome::Written(written)) => {
-                        self.dialogs.error_prompt = None;
-                        self.view.overlay_dirty = true;
                         self.mol.source_fingerprint =
                             Some(export::fingerprint_bytes(written.as_bytes()));
                         if export::is_gaussian_input_path(&path) {
                             self.mol.gaussian_template = Some(written);
                         }
-                        self.message = format!("Saved coordinates: {}", path.display());
+                        self.show_inplace_save_notice(&path);
                     }
                     Ok(export::SpliceOutcome::FallbackSaveAs) => {
                         self.save_coordinates_as();

@@ -431,6 +431,7 @@ pub(crate) enum PubExportJob {
 pub(crate) struct ErrorPrompt {
     pub(crate) title: String,
     pub(crate) lines: Vec<String>,
+    pub(crate) is_error: bool,
     pub(crate) presented: bool,
     pub(crate) shield_until: Option<Instant>,
 }

@@ -11,7 +11,7 @@ impl App {
         self.input.drag = None;
     }
 
-    fn open_error_modal(&mut self, title: String, msg: &str) {
+    fn open_modal(&mut self, title: String, msg: &str, is_error: bool) {
         let now = std::time::Instant::now();
         let shield_until = self
             .dialogs
@@ -30,6 +30,7 @@ impl App {
         self.dialogs.error_prompt = Some(crate::app::ErrorPrompt {
             title,
             lines: wrap_text(msg, 52),
+            is_error,
             presented: false,
             shield_until,
         });
@@ -53,18 +54,29 @@ impl App {
     }
 
     pub(crate) fn show_traj_error(&mut self, kind: &str, msg: &str) {
-        self.open_error_modal(format!("Cannot Load {kind} Trajectory"), msg);
+        self.open_modal(format!("Cannot Load {kind} Trajectory"), msg, true);
         self.plot
             .win
             .set_title(&format!("CMDView — {kind} Trajectory | {msg}"));
     }
 
     pub(crate) fn show_open_error(&mut self, msg: &str) {
-        self.open_error_modal("Cannot Open File".to_string(), msg);
+        self.open_modal("Cannot Open File".to_string(), msg, true);
     }
 
     pub(crate) fn show_save_error(&mut self, msg: &str) {
-        self.open_error_modal("Cannot Save File".to_string(), msg);
+        self.open_modal("Cannot Save File".to_string(), msg, true);
+    }
+
+    pub(crate) fn show_inplace_save_notice(&mut self, path: &std::path::Path) {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.display().to_string());
+        let modal_msg = format!("Original coordinates in {fname} have been overwritten.");
+        self.open_modal("Coordinates Overwritten".to_string(), &modal_msg, false);
+        self.message = format!("Saved coordinates: {}", path.display());
     }
 
     pub(crate) fn error_box(

@@ -4815,3 +4815,81 @@ fn external_review_tooltip_retarget_flyout_precedence_header_z_order_and_setting
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[test]
+fn ctrl_s_single_frame_inplace_save_opens_coordinates_overwritten_modal() {
+    use winit::event::{ElementState, MouseButton};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "cmdview_inplace_notice_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Single-frame coordinate file (.xyz) via Ctrl+S
+    let work_xyz = tmp.join("single.xyz");
+    std::fs::copy("tests/xyz/water.xyz", &work_xyz).unwrap();
+    let mut app = App::new();
+    app.view.last_size = (640, 480);
+    app.view.show_menu = false;
+    app.view.axes = false;
+    app.open(&work_xyz);
+    app.mol.atoms[0].p[0] += 0.25;
+
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert!(app.message.contains("Saved coordinates"));
+    let prompt = app
+        .dialogs
+        .error_prompt
+        .as_ref()
+        .expect("Coordinates Overwritten modal must open after in-place Ctrl+S");
+    assert_eq!(prompt.title, "Coordinates Overwritten");
+    let joined = prompt.lines.join(" ");
+    assert!(
+        joined.contains("Original coordinates in single.xyz have been overwritten."),
+        "unexpected modal text: {joined}"
+    );
+
+    let (_, _, _, _, ok_r) = app.error_box(prompt);
+    let px = render(&mut app, 640, 480);
+    assert!(
+        px.contains(&0x2563eb) && !px.contains(&0xdc2626),
+        "in-place save notice must render with blue accent without red error border"
+    );
+
+    // Clicking OK dismisses the modal
+    app.input.mouse = ((ok_r.0 + ok_r.2 / 2) as f32, (ok_r.1 + ok_r.3 / 2) as f32);
+    app.on_main_mouse_button(ElementState::Pressed, MouseButton::Left);
+    app.on_main_mouse_button(ElementState::Released, MouseButton::Left);
+    assert!(app.dialogs.error_prompt.is_none());
+
+    // 2. Single-frame Gaussian input (.com) via File -> Save (`save_coordinates`)
+    let work_com = tmp.join("job.com");
+    std::fs::copy("tests/gaussian_inputs/gau-1.com", &work_com).unwrap();
+    app.open(&work_com);
+    app.mol.atoms[0].p[1] += 0.15;
+    app.save_coordinates();
+    let prompt_com = app
+        .dialogs
+        .error_prompt
+        .as_ref()
+        .expect("Coordinates Overwritten modal must open after File -> Save on single-set .com");
+    assert_eq!(prompt_com.title, "Coordinates Overwritten");
+    assert!(
+        prompt_com
+            .lines
+            .join(" ")
+            .contains("Original coordinates in job.com have been overwritten.")
+    );
+    assert!(app.on_main_key_press_for_error(&Key::Named(NamedKey::Enter), false));
+    assert!(app.dialogs.error_prompt.is_none());
+
+    // 3. Save As to a new path does NOT open the in-place overwrite modal
+    let copy_xyz = tmp.join("copy.xyz");
+    app.save_coordinates_to_new_path(copy_xyz.clone(), true);
+    assert!(copy_xyz.exists());
+    assert!(app.dialogs.error_prompt.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
