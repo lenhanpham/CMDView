@@ -5003,3 +5003,76 @@ fn unpresented_error_modal_schedules_retry_redraw_after_skipped_frame() {
         "already-presented modal must not schedule redundant retry wakes"
     );
 }
+
+#[test]
+fn render_image_button_keeps_export_window_alive_during_save_dialog_and_exports_on_confirm() {
+    let dir = std::env::temp_dir().join(format!(
+        "cmdview_render_btn_lifecycle_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Pre-populate `<stem>.png` so even a direct `pick_save_path` fallback on headless Unix returns `None`.
+    let existing_default = dir.join("mol.png");
+    std::fs::write(&existing_default, b"placeholder").unwrap();
+
+    let mut app = load_xyz("2\n\nC 0 0 0\nO 1.2 0 0\n");
+    app.mol.source_path = Some(dir.join("mol.xyz"));
+    app.open_export_prompt();
+    app.dialogs.export_prompt.as_mut().unwrap().text = "200".into();
+
+    // 1. User clicks Render, then cancels the native Save dialog (`test_next_save_path = None`).
+    //    The Render Publication Image subwindow must NOT close before the native Save dialog runs,
+    //    and closing the native dialog must clear pressed/drag state via `note_native_dialog_closed`.
+    app.input.pressed_button = Some(winit::event::MouseButton::Left);
+    app.input.drag = Some(winit::event::MouseButton::Left);
+    app.dialogs.test_next_save_path = None;
+    app.dialogs.test_simulate_native_dialog_close = true;
+
+    let lay = app.export_box();
+    app.export_win.win.mouse = ((lay.ok_r.0 + 6) as f32, (lay.ok_r.1 + 6) as f32);
+    assert!(app.export_mouse_down());
+
+    assert!(
+        app.dialogs.export_prompt.is_some(),
+        "Export window must stay alive while the native Save dialog runs and remain open on cancel"
+    );
+    assert_eq!(
+        app.dialogs.export_prompt.as_ref().map(|i| i.text.as_str()),
+        Some("200")
+    );
+    assert!(
+        app.dialogs.native_dialog_closed_at.is_some(),
+        "Render Image save dialog must route through pick_save_dialog_path and record dialog close"
+    );
+    assert!(app.input.pressed_button.is_none());
+    assert!(app.input.drag.is_none());
+
+    // 2. User clicks Render again and confirms a destination PNG path.
+    let out_png = dir.join("rendered_output.png");
+    app.dialogs.test_next_save_path = Some(out_png.clone());
+    app.dialogs.test_simulate_native_dialog_close = true;
+    assert!(app.export_mouse_down());
+
+    assert!(
+        app.dialogs.export_prompt.is_none(),
+        "Export window must close once the Save dialog confirms a path"
+    );
+    assert!(app.export_win.cached_bounds.is_none());
+    let bytes = std::fs::read(&out_png).expect("confirmed Render must write output PNG");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orphaned_subwindow_events_do_not_route_to_main_window() {
+    let app = App::new();
+    // Trailing WindowEvents (e.g. Destroyed / Focused(false) / CloseRequested / MouseInput) for a
+    // subwindow that has already closed (`subwin.window == None`) must classify as `Orphan` rather
+    // than falling through to `Main` (where `CloseRequested` exits the entire application).
+    assert_eq!(
+        app.route_window(winit::window::WindowId::dummy()),
+        crate::app::events::RoutedWindow::Orphan
+    );
+}

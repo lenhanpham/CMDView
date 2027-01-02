@@ -34,7 +34,9 @@ pub(crate) use plot_export::{
 #[cfg(test)]
 pub(crate) use png::{encode_png, encode_png_rgb16, encode_png_rgba16, encode_png_rgba8, encode_pub_png};
 pub(crate) use png::{save_png, save_pub_png};
-pub(crate) use save_dialog::{pick_open_field_path, pick_open_file_path, pick_save_path, SaveDialog};
+#[cfg(not(test))]
+pub(crate) use save_dialog::pick_save_path;
+pub(crate) use save_dialog::{pick_open_field_path, pick_open_file_path, SaveDialog};
 pub(crate) use vector::{
     save_eps, save_svg, ExportArrow, ExportAtom, ExportBg, ExportBond, ExportBondKind,
     ExportScene, ExportSurface,

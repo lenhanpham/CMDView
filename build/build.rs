@@ -4,6 +4,14 @@
 use std::path::PathBuf;
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Reserve an 8 MiB main-thread stack on Windows (matching Linux/macOS defaults; MinGW
+        // defaults to 1 MiB, which Shell file dialogs + GPU pipeline compilation can overflow).
+        match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => println!("cargo:rustc-link-arg=/STACK:8388608"),
+            _ => println!("cargo:rustc-link-arg=-Wl,--stack,8388608"),
+        }
+    }
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=assets/icon.ico");
