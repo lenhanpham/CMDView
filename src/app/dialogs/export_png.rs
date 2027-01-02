@@ -614,7 +614,11 @@ impl App {
     pub(crate) fn confirm_export_prompt(&mut self) {
         let dpi = self.parsed_prompt_dpi();
         self.dialogs.export_dpi = dpi;
-        self.close_export_prompt();
+        if let Some(inp) = self.dialogs.export_prompt.as_mut() {
+            inp.text = dpi.to_string();
+            inp.cursor = inp.text.len();
+            inp.anchor = inp.cursor;
+        }
         self.export_image(dpi);
     }
 

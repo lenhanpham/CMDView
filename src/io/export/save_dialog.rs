@@ -385,7 +385,10 @@ where
     Some(resolved)
 }
 
-pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn default_save_dir_and_name(
+    kind: SaveDialog,
+    source_path: Option<&Path>,
+) -> (PathBuf, String) {
     let dir = source_path
         .and_then(|p| p.parent())
         .filter(|p| !p.as_os_str().is_empty())
@@ -422,11 +425,23 @@ pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<Pa
         SaveDialog::UvVisPng(OpticalKind::Ecd) => format!("{stem}_ecd.png"),
         SaveDialog::UvVisCsv(OpticalKind::UvVis) => format!("{stem}_uvvis.csv"),
         SaveDialog::UvVisCsv(OpticalKind::Ecd) => format!("{stem}_ecd.csv"),
-        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Summary) => format!("{stem}_properties.csv"),
-        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Charges) => format!("{stem}_charges.csv"),
-        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Forces) => format!("{stem}_forces.csv"),
+        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Summary) => {
+            format!("{stem}_properties.csv")
+        }
+        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Charges) => {
+            format!("{stem}_charges.csv")
+        }
+        SaveDialog::PropsCsv(crate::io::export::PropsCsvTab::Forces) => {
+            format!("{stem}_forces.csv")
+        }
         SaveDialog::Cube => format!("{stem}_field.cube"),
     };
+    (dir, default_name)
+}
+
+#[cfg(not(test))]
+pub fn pick_save_path(kind: SaveDialog, source_path: Option<&Path>) -> Option<PathBuf> {
+    let (dir, default_name) = default_save_dir_and_name(kind, source_path);
     pick_save_path_platform(kind, &dir, &default_name)
 }
 
@@ -462,14 +477,64 @@ pub fn pick_open_field_path(source_path: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn active_owner_hwnd() -> *mut std::ffi::c_void {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn GetActiveWindow() -> *mut std::ffi::c_void;
+        fn GetActiveWindow() -> *mut c_void;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn PeekMessageW(
+            msg: *mut Msg,
+            hwnd: *mut c_void,
+            filter_min: u32,
+            filter_max: u32,
+            remove_msg: u32,
+        ) -> i32;
+        fn RegisterWindowMessageA(name: *const u8) -> u32;
     }
-    unsafe { GetActiveWindow() }
+
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const PM_NOREMOVE: u32 = 0x0000;
+
+    // Never attach a Win32 modal file dialog or overwrite prompt to an HWND that already has a
+    // pending close/destroy message queued (e.g. `winit`'s async `PostMessageW(Winit::DestroyMsg)`
+    // on `Window::drop`), which would destroy the modal dialog's owner mid-`GetSaveFileNameW`.
+    unsafe {
+        let hwnd = GetActiveWindow();
+        if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+            return std::ptr::null_mut();
+        }
+        let mut msg: Msg = std::mem::zeroed();
+        if PeekMessageW(&mut msg, hwnd, WM_DESTROY, WM_DESTROY, PM_NOREMOVE) != 0
+            || PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_NOREMOVE) != 0
+        {
+            return std::ptr::null_mut();
+        }
+        let destroy_msg = RegisterWindowMessageA(b"Winit::DestroyMsg\0".as_ptr());
+        if destroy_msg != 0
+            && PeekMessageW(&mut msg, hwnd, destroy_msg, destroy_msg, PM_NOREMOVE) != 0
+        {
+            return std::ptr::null_mut();
+        }
+        hwnd
+    }
 }
 
 #[cfg(windows)]
+#[cfg(not(test))]
 fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
     use std::ffi::c_void;
 
@@ -561,6 +626,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 }
 
 #[cfg(windows)]
+#[cfg(not(test))]
 fn confirm_overwrite(path: &Path, title: &str) -> bool {
     use std::ffi::c_void;
 
@@ -742,6 +808,7 @@ pub(crate) fn macos_save_prompt(kind: SaveDialog) -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(not(test))]
 fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
     let prompt = macos_save_prompt(kind);
     let script = format!(
@@ -767,6 +834,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(not(test))]
 fn confirm_overwrite(path: &Path, title: &str) -> bool {
     let escaped_path = path
         .display()
@@ -804,6 +872,7 @@ fn pick_open_file_platform(dir: &Path, fields_only: bool) -> Option<PathBuf> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(test))]
 fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> Option<PathBuf> {
     let default_full = dir.join(default_name);
     let default_str = default_full.to_string_lossy().into_owned();
@@ -861,6 +930,7 @@ fn pick_save_path_platform(kind: SaveDialog, dir: &Path, default_name: &str) -> 
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(test))]
 fn confirm_overwrite(path: &Path, title: &str, prefer_zenity: bool) -> bool {
     let msg = format!(
         "\"{}\" already exists.\nDo you want to replace it?",
@@ -973,7 +1043,12 @@ mod tests {
         ];
         for kind in all_kinds {
             let spec = save_dialog_spec(kind);
+            assert!(!spec.title.is_empty());
             assert!(!macos_save_prompt(kind).is_empty());
+            let (dir, def_name) =
+                default_save_dir_and_name(kind, Some(Path::new("/tmp/job.molden.input")));
+            assert_eq!(dir, PathBuf::from("/tmp"));
+            assert!(def_name.starts_with("job"));
             assert!(
                 spec.filters.len() >= 2,
                 "dialog {kind:?} should list All Files (*) plus format filters"

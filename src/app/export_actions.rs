@@ -22,16 +22,28 @@ impl App {
     }
 
     pub(crate) fn export_trajectory_csv(&mut self) {
-        let Some(traj) = &self.traj.trajectory else { return };
-        let path_hint = self.traj.trajectory_path.as_deref().or(self.mol.source_path.as_deref());
-        let Some(path) = export::pick_save_path(export::SaveDialog::Csv, path_hint) else {
+        if self.traj.trajectory.is_none() {
+            return;
+        }
+        let path_hint = self
+            .traj
+            .trajectory_path
+            .clone()
+            .or_else(|| self.mol.source_path.clone());
+        let Some(path) = self.pick_save_dialog_path(export::SaveDialog::Csv, path_hint.as_deref())
+        else {
+            return;
+        };
+        let Some(traj) = &self.traj.trajectory else {
             return;
         };
         let msg = match export::save_trajectory_csv(&path, traj) {
             Ok(()) => format!("Exported CSV: {}", path.display()),
             Err(e) => e,
         };
-        self.plot.win.set_title(&format!("CMDView — Energy Evolution | {msg}"));
+        self.plot
+            .win
+            .set_title(&format!("CMDView — Energy Evolution | {msg}"));
         self.message = msg;
     }
 
@@ -42,8 +54,15 @@ impl App {
         }
         self.traj.playing = false;
         let frame_1based = self.traj.current_step + 1;
-        let path_hint = self.traj.trajectory_path.as_deref().or(self.mol.source_path.as_deref());
-        let Some(path) = export::pick_save_path(export::SaveDialog::TrajectoryFrame(frame_1based), path_hint) else {
+        let path_hint = self
+            .traj
+            .trajectory_path
+            .clone()
+            .or_else(|| self.mol.source_path.clone());
+        let Some(path) = self.pick_save_dialog_path(
+            export::SaveDialog::TrajectoryFrame(frame_1based),
+            path_hint.as_deref(),
+        ) else {
             return;
         };
         let msg = match export::save_structure(
@@ -56,29 +75,45 @@ impl App {
             Ok(()) => format!("Saved frame {frame_1based} coordinates: {}", path.display()),
             Err(e) => e,
         };
-        self.plot.win.set_title(&format!("CMDView — Trajectory | {msg}"));
+        self.plot
+            .win
+            .set_title(&format!("CMDView — Trajectory | {msg}"));
         self.message = msg;
     }
 
 
     pub(crate) fn export_vibrations_csv(&mut self) {
-        let Some(vib) = &self.vib.vibrations else { return };
-        let Some(path) = export::pick_save_path(export::SaveDialog::VibCsv, self.mol.source_path.as_deref()) else {
+        if self.vib.vibrations.is_none() {
+            return;
+        }
+        let hint = self.mol.source_path.clone();
+        let Some(path) = self.pick_save_dialog_path(export::SaveDialog::VibCsv, hint.as_deref())
+        else {
+            return;
+        };
+        let Some(vib) = &self.vib.vibrations else {
             return;
         };
         let msg = match export::save_vibrations_csv(&path, vib, self.vib.scale_factor) {
             Ok(()) => format!("Exported CSV: {}", path.display()),
             Err(e) => e,
         };
-        self.vib_win.win.set_title(&format!("CMDView — Vibrational Frequencies | {msg}"));
+        self.vib_win
+            .win
+            .set_title(&format!("CMDView — Vibrational Frequencies | {msg}"));
         self.message = msg;
     }
 
 
     pub(crate) fn export_spectrum_png(&mut self) {
-        if self.vib.vibrations.is_none() { return; }
+        if self.vib.vibrations.is_none() {
+            return;
+        }
         let kind = self.spectra.kind;
-        let Some(path) = export::pick_save_path(export::SaveDialog::SpectrumPng(kind), self.mol.source_path.as_deref()) else {
+        let hint = self.mol.source_path.clone();
+        let Some(path) =
+            self.pick_save_dialog_path(export::SaveDialog::SpectrumPng(kind), hint.as_deref())
+        else {
             return;
         };
         let msg = match self.export_spectrum_to_path(&path) {
@@ -131,9 +166,17 @@ impl App {
     }
 
     pub(crate) fn export_uvvis_csv(&mut self) {
-        let Some(spec) = &self.uvvis.spectrum else { return };
+        if self.uvvis.spectrum.is_none() {
+            return;
+        }
         let kind = self.uvvis.kind;
-        let Some(path) = export::pick_save_path(export::SaveDialog::UvVisCsv(kind), self.mol.source_path.as_deref()) else {
+        let hint = self.mol.source_path.clone();
+        let Some(path) =
+            self.pick_save_dialog_path(export::SaveDialog::UvVisCsv(kind), hint.as_deref())
+        else {
+            return;
+        };
+        let Some(spec) = &self.uvvis.spectrum else {
             return;
         };
         let msg = match export::save_uvvis_csv(&path, spec) {
@@ -183,9 +226,14 @@ impl App {
     }
 
     pub(crate) fn export_uvvis_png(&mut self) {
-        if self.uvvis.spectrum.is_none() { return; }
+        if self.uvvis.spectrum.is_none() {
+            return;
+        }
         let kind = self.uvvis.kind;
-        let Some(path) = export::pick_save_path(export::SaveDialog::UvVisPng(kind), self.mol.source_path.as_deref()) else {
+        let hint = self.mol.source_path.clone();
+        let Some(path) =
+            self.pick_save_dialog_path(export::SaveDialog::UvVisPng(kind), hint.as_deref())
+        else {
             return;
         };
         let msg = match self.export_uvvis_to_path(&path) {
@@ -254,9 +302,12 @@ impl App {
             self.message = "No structure loaded to export".into();
             return;
         }
-        let Some(path) = export::pick_save_path(export::SaveDialog::Png, self.mol.source_path.as_deref()) else {
+        let hint = self.mol.source_path.clone();
+        let Some(path) = self.pick_save_dialog_path(export::SaveDialog::Png, hint.as_deref())
+        else {
             return;
         };
+        self.close_export_prompt();
         let dpi = dpi.clamp(36, 2400);
         self.start_publication_export(path, dpi);
     }
@@ -1542,13 +1593,15 @@ impl App {
         (cw as u32, ch as u32, cropped)
     }
 
-    /// Open native save dialog to export the current live visualization as PNG, SVG, EPS, or GLB.
     pub(crate) fn export_visualization(&mut self) {
         if self.mol.atoms.is_empty() {
             self.message = "No structure loaded to export".into();
             return;
         }
-        let Some(path) = export::pick_save_path(export::SaveDialog::VisualExport, self.mol.source_path.as_deref()) else {
+        let hint = self.mol.source_path.clone();
+        let Some(path) =
+            self.pick_save_dialog_path(export::SaveDialog::VisualExport, hint.as_deref())
+        else {
             return;
         };
         self.message = match self.export_visualization_to_path(&path) {

@@ -25,6 +25,25 @@ use winit::window::{Icon, Window, WindowId};
 
 const PROGRESS_WAKE_INTERVAL_MS: u64 = 100;
 
+/// Target window classification for incoming `winit` `WindowEvent`s.
+///
+/// Closed subwindows whose `WindowId` still has trailing OS events queued classify as `Orphan`
+/// rather than falling through to `Main` (where `CloseRequested` exits the entire application).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutedWindow {
+    Plot,
+    Vib,
+    Spectra,
+    UvVis,
+    Props,
+    Surface,
+    Render,
+    Export,
+    Color,
+    Main,
+    Orphan,
+}
+
 /// Background-worker events sent through `EventLoopProxy` to wake the main event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserEvent {
@@ -96,6 +115,33 @@ impl Waker {
 }
 
 impl App {
+    /// Classify which open window (if any) owns `wid`.
+    pub(crate) fn route_window(&self, wid: WindowId) -> RoutedWindow {
+        if self.plot.win.is(wid) {
+            RoutedWindow::Plot
+        } else if self.vib_win.win.is(wid) {
+            RoutedWindow::Vib
+        } else if self.spectra.win.is(wid) {
+            RoutedWindow::Spectra
+        } else if self.uvvis.win.is(wid) {
+            RoutedWindow::UvVis
+        } else if self.props_win.win.is(wid) {
+            RoutedWindow::Props
+        } else if self.surf_win.win.is(wid) {
+            RoutedWindow::Surface
+        } else if self.render_win.win.is(wid) {
+            RoutedWindow::Render
+        } else if self.export_win.win.is(wid) {
+            RoutedWindow::Export
+        } else if self.color_win.win.is(wid) {
+            RoutedWindow::Color
+        } else if self.window.as_ref().is_some_and(|w| w.id() == wid) {
+            RoutedWindow::Main
+        } else {
+            RoutedWindow::Orphan
+        }
+    }
+
     /// Attach the event-loop waker so compute jobs and surface builds wake the UI directly.
     pub(crate) fn set_waker(&mut self, waker: Waker) {
         self.fields.set_waker(Some(waker));
@@ -180,43 +226,19 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
-        if self.plot.win.is(wid) {
-            self.handle_plot_event(el, event);
-            return;
+        match self.route_window(wid) {
+            RoutedWindow::Plot => self.handle_plot_event(el, event),
+            RoutedWindow::Vib => self.handle_vib_event(el, event),
+            RoutedWindow::Spectra => self.handle_spectra_event(el, event),
+            RoutedWindow::UvVis => self.handle_uvvis_event(el, event),
+            RoutedWindow::Props => self.handle_props_event(el, event),
+            RoutedWindow::Surface => self.handle_surface_event(el, event),
+            RoutedWindow::Render => self.handle_render_event(el, event),
+            RoutedWindow::Export => self.handle_export_event(el, event),
+            RoutedWindow::Color => self.handle_color_event(el, event),
+            RoutedWindow::Main => self.handle_main_event(el, event),
+            RoutedWindow::Orphan => {}
         }
-        if self.vib_win.win.is(wid) {
-            self.handle_vib_event(el, event);
-            return;
-        }
-        if self.spectra.win.is(wid) {
-            self.handle_spectra_event(el, event);
-            return;
-        }
-        if self.uvvis.win.is(wid) {
-            self.handle_uvvis_event(el, event);
-            return;
-        }
-        if self.props_win.win.is(wid) {
-            self.handle_props_event(el, event);
-            return;
-        }
-        if self.surf_win.win.is(wid) {
-            self.handle_surface_event(el, event);
-            return;
-        }
-        if self.render_win.win.is(wid) {
-            self.handle_render_event(el, event);
-            return;
-        }
-        if self.export_win.win.is(wid) {
-            self.handle_export_event(el, event);
-            return;
-        }
-        if self.color_win.win.is(wid) {
-            self.handle_color_event(el, event);
-            return;
-        }
-        self.handle_main_event(el, event);
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
