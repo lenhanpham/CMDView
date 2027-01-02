@@ -4893,3 +4893,113 @@ fn ctrl_s_single_frame_inplace_save_opens_coordinates_overwritten_modal() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn inplace_save_notice_preserves_open_publication_export_dialog_and_input() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cmdview_save_keeps_pub_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let work_xyz = tmp.join("pub_edit.xyz");
+    std::fs::copy("tests/xyz/water.xyz", &work_xyz).unwrap();
+    let mut app = App::new();
+    app.open(&work_xyz);
+    app.open_export_prompt();
+    app.dialogs.export_prompt.as_mut().unwrap().text = "600".into();
+
+    assert!(app.handle_main_key(&Key::Character("\u{0013}".into())));
+    assert_eq!(
+        app.dialogs.error_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Coordinates Overwritten")
+    );
+    assert_eq!(
+        app.dialogs.export_prompt.as_ref().map(|t| t.text.as_str()),
+        Some("600"),
+        "informational in-place save notice must not close Render Publication Image or discard edited DPI"
+    );
+
+    // Actual save errors still close export_prompt
+    app.show_save_error("Disk full");
+    assert!(app.dialogs.export_prompt.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn modal_drag_across_ok_button_accumulates_distance_and_does_not_dismiss() {
+    use winit::event::{ElementState, MouseButton};
+
+    let mut app = App::new();
+    app.view.last_size = (640, 480);
+    app.open(std::path::Path::new("tests/xyz/water.xyz"));
+    let rot_before = app.view.rot;
+
+    app.show_save_error("Cannot export .fchk: no wavefunction loaded");
+    let prompt = app.dialogs.error_prompt.as_ref().unwrap();
+    let (bx, by, _bw, _bh, ok_r) = app.error_box(prompt);
+
+    app.input.mouse = ((bx + 16) as f32, (by + 18) as f32);
+    app.on_main_mouse_button(ElementState::Pressed, MouseButton::Left);
+    app.on_main_cursor_moved(
+        (ok_r.0 + ok_r.2 / 2) as f32,
+        (ok_r.1 + ok_r.3 / 2) as f32,
+    );
+    app.on_main_mouse_button(ElementState::Released, MouseButton::Left);
+
+    assert_eq!(app.view.rot, rot_before, "camera must not rotate while modal is open");
+    assert!(
+        app.dialogs.error_prompt.is_some(),
+        "dragging from modal text onto OK must exceed click threshold and not dismiss modal"
+    );
+}
+
+#[test]
+fn long_unbroken_filename_in_save_notice_wraps_within_window_width() {
+    let mut app = App::new();
+    app.view.last_size = (360, 280);
+    let long_name = format!("{}.xyz", "very_long_molecular_dynamics_structure_name_".repeat(4));
+    app.show_inplace_save_notice(std::path::Path::new(&long_name));
+
+    let prompt = app.dialogs.error_prompt.as_ref().unwrap();
+    let (bx, _by, box_w, _box_h, _ok_r) = app.error_box(prompt);
+    assert!(
+        prompt.lines.len() >= 3,
+        "long unbroken filename must split across multiple lines, got {:?}",
+        prompt.lines
+    );
+    assert!(
+        box_w <= app.view.last_size.0 - 8 && bx >= 4,
+        "modal width ({box_w}) must fit within narrow window width ({})",
+        app.view.last_size.0
+    );
+}
+
+#[test]
+fn unpresented_error_modal_schedules_retry_redraw_after_skipped_frame() {
+    use std::time::{Duration, Instant};
+
+    let mut app = App::new();
+    app.show_save_error("Transient GPU surface skip");
+    let t0 = Instant::now();
+    app.note_error_modal_draw_skipped(t0);
+
+    let (fired_early, wake) = app.tick_unpresented_error_modal(t0);
+    assert!(!fired_early);
+    let due = wake.expect("skipped draw on unpresented modal must schedule a retry wake deadline");
+    assert!(due > t0);
+
+    let (fired_due, wake_after) = app.tick_unpresented_error_modal(t0 + Duration::from_millis(50));
+    assert!(fired_due, "elapsed retry timer must request another draw");
+    assert!(wake_after.is_none());
+
+    app.note_error_modal_presented();
+    app.note_error_modal_draw_skipped(t0 + Duration::from_millis(60));
+    assert_eq!(
+        app.tick_unpresented_error_modal(t0 + Duration::from_millis(120)),
+        (false, None),
+        "already-presented modal must not schedule redundant retry wakes"
+    );
+}

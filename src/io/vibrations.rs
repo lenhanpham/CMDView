@@ -1094,6 +1094,9 @@ fn parse_molden_vibrations<R: Read + Seek>(file: &mut R) -> Option<Vibrations> {
     };
 
     fn parse_optional_f32_slot(s: &str) -> Option<Option<f32>> {
+        if s == "-" {
+            return Some(None);
+        }
         let parsed = s.parse::<f64>().ok().or_else(|| {
             (s.contains('D') || s.contains('d'))
                 .then(|| s.replace(['D', 'd'], "E").parse::<f64>().ok())

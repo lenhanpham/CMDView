@@ -624,7 +624,10 @@ fn parse_gbw_preamble(bytes: &[u8]) -> Result<GbwPreamble, GbwError> {
             "basis atom count ({basis_n_atoms_i}) != geometry atom count ({n_atoms_i})"
         )));
     }
-    let detected_slots = detect_shell_slots(&basis, basis_offset, n_atoms)?;
+    let detected_slots = match layout {
+        GbwLayout::MagicRawV2 | GbwLayout::MagicPrefixedV3 => Some(SHELL_MAX_SLOTS),
+        GbwLayout::UnversionedLegacy => detect_shell_slots(&basis, basis_offset, n_atoms)?,
+    };
     // Preserve detailed errors (such as unsupported angular momentum) for malformed records.
     let shell_slots = detected_slots.unwrap_or(SHELL_MAX_SLOTS);
     let shell_record_bytes = 16 + shell_slots * 16;
@@ -2597,6 +2600,56 @@ mod tests {
             let err_b = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Beta, 273);
             assert!(err_a < 1e-5, "{path} full Alpha C^T S C error = {err_a}");
             assert!(err_b < 1e-5, "{path} full Beta C^T S C error = {err_b}");
+        }
+    }
+
+    #[test]
+    fn magic_v2_and_v3_single_six_primitive_shell_load_without_slot_ambiguity() {
+        let h_atom = [TestAtomSpec {
+            z: 1,
+            nuclear_charge: 1.0,
+            mass: 1.008,
+            xyz_bohr: [0.0, 0.0, 0.0],
+        }];
+        let h_shell = [TestShellSpec {
+            atom_idx: 0,
+            l: 0,
+            exps: vec![18.0, 8.0, 3.4, 1.5, 0.6, 0.17],
+            raw_unnorm_coefs: vec![0.03, 0.08, 0.15, 0.25, 0.54, 0.44],
+        }];
+        let h_ref = Shell::new(
+            [0.0, 0.0, 0.0],
+            0,
+            false,
+            ShellConvention::MoldenStandard,
+            h_shell[0].exps.clone(),
+            &h_shell[0].raw_unnorm_coefs,
+            true,
+            true,
+        );
+        let h_mos = orthonormal_mos_from_shells(std::slice::from_ref(&h_ref));
+        let spin = [TestSpinSpec {
+            coefs_cmd: h_mos,
+            occ: vec![1.0],
+            ene: vec![-0.4666],
+        }];
+
+        for version in [0x2494f_u64, 0x3494f_u64] {
+            let bytes = encode_synthetic_gbw(version, &h_atom, &h_shell, &spin);
+            let st = parse_gbw_structure_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("version 0x{version:x} structure failed: {e}"));
+            assert_eq!(st.atoms.len(), 1);
+            let wf = parse_gbw_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("version 0x{version:x} wavefunction failed: {e}"));
+            assert_eq!(wf.shells[0].exps, h_ref.exps);
+            for (actual, expected) in wf.shells[0].norm_coefs.iter().zip(&h_ref.norm_coefs) {
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "version 0x{version:x}: expected {expected}, got {actual}"
+                );
+            }
+            let err = max_orthonormality_error(&wf.shells, &wf.orbitals, Spin::Alpha, 1);
+            assert!(err < 1e-12, "version 0x{version:x}: C^T S C error = {err}");
         }
     }
 }

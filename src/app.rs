@@ -430,10 +430,13 @@ pub(crate) enum PubExportJob {
 
 pub(crate) struct ErrorPrompt {
     pub(crate) title: String,
+    pub(crate) raw_msg: String,
     pub(crate) lines: Vec<String>,
+    pub(crate) wrapped_key: (i32, i32),
     pub(crate) is_error: bool,
     pub(crate) presented: bool,
     pub(crate) shield_until: Option<Instant>,
+    pub(crate) retry_redraw_due: Option<Instant>,
 }
 
 struct Dialogs {

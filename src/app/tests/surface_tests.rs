@@ -6141,3 +6141,81 @@ fn error_modal_survives_post_dialog_bleed_and_reopens_every_fchk_or_chk_attempt(
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn save_as_protects_gaussian_analysis_path_after_intermediate_xyz_save() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cmdview_gau_analysis_guard_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let gau_src = "%chk=job.chk\n#p sp hf/sto-3g\n\nGaussian input named .molden.inp\n\n0 1\nH  0.000000  0.000000  0.000000\nH  0.000000  0.000000  0.740000\n\n";
+    let gau_path = tmp_dir.join("job.molden.inp");
+    std::fs::write(&gau_path, gau_src).unwrap();
+
+    let mut app = App::new();
+    app.open(&gau_path);
+    let copy_xyz = tmp_dir.join("copy.xyz");
+    app.save_coordinates_to_new_path(copy_xyz.clone(), true);
+    assert!(copy_xyz.exists());
+
+    // Now source_path is copy.xyz while analysis_path is still job.molden.inp:
+    // saving to job.molden.inp must STILL refuse format-changing Molden overwrite!
+    app.save_coordinates_to_new_path(gau_path.clone(), true);
+    assert_eq!(
+        std::fs::read_to_string(&gau_path).unwrap(),
+        gau_src,
+        "original Gaussian analysis_path must not be overwritten with Molden content"
+    );
+    assert!(
+        app.message.contains("Refused to overwrite Gaussian input"),
+        "unexpected message: {}",
+        app.message
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn save_as_protects_separately_attached_wavefunction_file() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cmdview_attached_wf_guard_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let attached_molden = tmp_dir.join("h2co_can.molden");
+    std::fs::copy("tests/molcas-molpro/h2co_can.molden", &attached_molden).unwrap();
+    let orig_bytes = std::fs::read(&attached_molden).unwrap();
+
+    // Save matching XYZ geometry first, reopen pure XYZ, then attach h2co_can.molden
+    let mut prep = App::new();
+    prep.open(&attached_molden);
+    let xyz_path = tmp_dir.join("h2co_geom.xyz");
+    prep.save_coordinates_to_new_path(xyz_path.clone(), false);
+
+    let mut app = App::new();
+    app.open(&xyz_path);
+    app.open(&attached_molden);
+    assert_eq!(
+        app.props_win.attached_wf_path.as_deref(),
+        Some(attached_molden.as_path())
+    );
+
+    app.save_coordinates_to_new_path(attached_molden.clone(), true);
+    assert_eq!(
+        std::fs::read(&attached_molden).unwrap(),
+        orig_bytes,
+        "attached Molden wavefunction file must not be overwritten on Save As"
+    );
+    assert!(
+        app.message.contains("Refused to overwrite attached"),
+        "unexpected message: {}",
+        app.message
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

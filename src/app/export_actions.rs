@@ -853,12 +853,29 @@ impl App {
                 return;
             }
         }
+        if let Some(wf_path) = self.props_win.attached_wf_path.as_deref()
+            && paths_refer_to_same_file(wf_path, &path)
+        {
+            let wf_policy = export::classify_source_file(wf_path, self.mol.atoms.len());
+            if wf_policy != export::SaveTargetPolicy::InPlaceSingleSet {
+                self.show_save_error(
+                    "Refused to overwrite attached wavefunction file; choose a different filename",
+                );
+                return;
+            }
+        }
         let out_id = crate::io::formats::output_format_id(&path);
-        if self
+        let matches_protected_gau = self
             .mol
             .source_path
             .as_deref()
             .is_some_and(|src| paths_refer_to_same_file(src, &path))
+            || self
+                .mol
+                .analysis_path
+                .as_deref()
+                .is_some_and(|ap| paths_refer_to_same_file(ap, &path));
+        if matches_protected_gau
             && crate::io::formats::format_id(&path) == "inp"
             && out_id == "molden"
         {

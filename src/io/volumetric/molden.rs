@@ -379,7 +379,10 @@ pub(crate) fn parse_molden_cell(text: &str) -> Option<[f64; 6]> {
     let mut default_atoms_au = false;
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("[atoms]") {
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("[atoms]"))
+        {
             default_atoms_au = header_has_unit_token(trimmed, &["au", "bohr"]);
             break;
         }
@@ -1379,5 +1382,32 @@ CA   3   6   2.000000   0.000000   0.000000
             fallback_atoms.iter().map(|a| a.s.as_str()).collect::<Vec<_>>(),
             vec!["Au", "O", "C"]
         );
+    }
+
+    #[test]
+    fn molden_utf8_title_at_byte_7_does_not_panic_in_cell_or_structure_loader() {
+        let utf8_molden = "\
+[Molden Format]
+[Title]
+abcdefé title straddling byte 7
+[Atoms] AU
+H   1   1   0.000000   0.000000   0.000000
+[Cell]
+  6.0  0.0  0.0
+  0.0  6.0  0.0
+  0.0  0.0  6.0
+";
+        let tmp = std::env::temp_dir().join(format!(
+            "cmdview_molden_utf8_b7_{}.molden",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, utf8_molden).unwrap();
+        let st = load_molden_structure(&tmp).expect("load_molden_structure with UTF-8 title");
+        assert_eq!(st.atoms.len(), 1);
+        let cell = st.cell.expect("cell inheriting [Atoms] AU");
+        assert!((cell[0] - 6.0 * BOHR_TO_ANG).abs() < 1e-5);
+        let (snap_st, _) = load_molden_snapshot(&tmp).expect("load_molden_snapshot with UTF-8 title");
+        assert_eq!(snap_st.atoms.len(), 1);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

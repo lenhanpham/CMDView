@@ -617,7 +617,13 @@ fn append_molden_vibrations(
     }
     let has_ir = vibs.has_ir_intensities();
     let has_rm = vibs.has_raman_activities();
-    if has_ir && has_rm {
+    let all_have_both = has_ir
+        && has_rm
+        && vibs
+            .modes
+            .iter()
+            .all(|m| m.ir_intensity.is_some() && m.raman_activity.is_some());
+    if all_have_both {
         out.push_str("[INT]\n");
         for m in &vibs.modes {
             let _ = writeln!(
@@ -627,15 +633,36 @@ fn append_molden_vibrations(
                 m.raman_activity.unwrap_or(0.0)
             );
         }
-    } else if has_ir {
-        out.push_str("[INT]\n");
-        for m in &vibs.modes {
-            let _ = writeln!(out, "{:>14.6}", m.ir_intensity.unwrap_or(0.0));
+    } else {
+        if has_ir
+            && let Some(last_ir) = vibs.modes.iter().rposition(|m| m.ir_intensity.is_some())
+        {
+            out.push_str("[INT]\n");
+            for m in &vibs.modes[..=last_ir] {
+                match m.ir_intensity {
+                    Some(v) => {
+                        let _ = writeln!(out, "{v:>14.6}");
+                    }
+                    None => {
+                        let _ = writeln!(out, "{:>14}", "-");
+                    }
+                }
+            }
         }
-    } else if has_rm {
-        out.push_str("[RAMAN]\n");
-        for m in &vibs.modes {
-            let _ = writeln!(out, "{:>14.6}", m.raman_activity.unwrap_or(0.0));
+        if has_rm
+            && let Some(last_rm) = vibs.modes.iter().rposition(|m| m.raman_activity.is_some())
+        {
+            out.push_str("[RAMAN]\n");
+            for m in &vibs.modes[..=last_rm] {
+                match m.raman_activity {
+                    Some(v) => {
+                        let _ = writeln!(out, "{v:>14.6}");
+                    }
+                    None => {
+                        let _ = writeln!(out, "{:>14}", "-");
+                    }
+                }
+            }
         }
     }
 }
@@ -663,6 +690,42 @@ pub(crate) fn format_molden(
         && !synced.shells.is_empty()
         && wf.nbf > 0
     {
+        let loses_total_density =
+            wf.has_total_electron_density() && !wf.has_total_electron_orbitals();
+        let has_nonzero_spin_dm = wf
+            .densities
+            .iter()
+            .any(|d| d.is_spin && d.lower_tri.iter().any(|&v| v.abs() > 1e-10));
+        let orbitals_carry_spin = match wf.occ_kind {
+            OrbitalOccupationKind::SpinDensity => wf.has_usable_occupied_orbitals(),
+            OrbitalOccupationKind::TotalElectron => {
+                wf.has_usable_occupied_orbitals() && (wf.unrestricted || wf.n_alpha != wf.n_beta)
+            }
+        };
+        let loses_spin_density = has_nonzero_spin_dm && !orbitals_carry_spin;
+        let matrix_only_without_mos = !wf.densities.is_empty() && wf.orbitals.is_empty();
+        if loses_total_density || loses_spin_density || matrix_only_without_mos {
+            return Err(
+                "Cannot export Molden: wavefunction stores density in matrix-only form without occupied orbitals to reproduce it (save as .fchk instead)"
+                    .into(),
+            );
+        }
+
+        for (si, sh) in synced.shells.iter().enumerate() {
+            let ac = synced.coords_bohr[sh.atom_idx];
+            let d2 = (sh.center[0] - ac[0]).powi(2)
+                + (sh.center[1] - ac[1]).powi(2)
+                + (sh.center[2] - ac[2]).powi(2);
+            if d2 > 1e-6 {
+                return Err(format!(
+                    "Cannot export Molden: shell {} is {:.4} Bohr away from atom {} (Molden [GTO] requires atom-centered shells; save as .fchk instead)",
+                    si + 1,
+                    d2.sqrt(),
+                    sh.atom_idx + 1
+                ));
+            }
+        }
+
         // Molden spherical/Cartesian tags apply globally per angular momentum l >= 2.
         let mut pure_by_l: [Option<bool>; 7] = [None; 7];
         for sh in &synced.shells {
@@ -1664,5 +1727,192 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn molden_vibrations_preserve_missing_ir_and_raman_intensities_without_zeroing() {
+        use crate::io::trajectory::Program;
+        use crate::io::vibrations::{SpectrumKind, VibMode};
+
+        let atoms = vec![
+            Atom { s: "H".into(), p: [0.0, 0.0, 0.0] },
+            Atom { s: "H".into(), p: [0.0, 0.0, 0.74] },
+        ];
+        // 1. Trailing missing IR intensity: [Some(42.5), None]
+        let vibs_trailing = Vibrations {
+            program: Program::Molden,
+            base_atoms: atoms.clone(),
+            modes: vec![
+                VibMode {
+                    index: 1,
+                    freq_cm1: 1500.0,
+                    symmetry: "A".into(),
+                    ir_intensity: Some(42.5),
+                    raman_activity: None,
+                    disp: vec![[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
+                },
+                VibMode {
+                    index: 2,
+                    freq_cm1: 3200.0,
+                    symmetry: "A".into(),
+                    ir_intensity: None,
+                    raman_activity: None,
+                    disp: vec![[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]],
+                },
+            ],
+        };
+        let (txt1, _) = format_molden(&atoms, [0.0; 3], None, None, Some(&vibs_trailing)).unwrap();
+        let re1 = Vibrations::from_bytes(txt1.as_bytes()).expect("reload trailing-None vibs");
+        assert_eq!(re1.modes.len(), 2);
+        assert_eq!(re1.modes[0].ir_intensity, Some(42.5));
+        assert_eq!(
+            re1.modes[1].ir_intensity, None,
+            "missing IR intensity must remain None rather than becoming Some(0.0)"
+        );
+        assert_eq!(re1.mode_intensity(&re1.modes[1], SpectrumKind::Ir), 1.0);
+
+        // 2. Interior missing IR + mixed partial Raman: mode 0 (None, Some(12.0)), mode 1 (Some(18.0), None)
+        let vibs_mixed = Vibrations {
+            program: Program::Molden,
+            base_atoms: atoms.clone(),
+            modes: vec![
+                VibMode {
+                    index: 1,
+                    freq_cm1: 1200.0,
+                    symmetry: "A".into(),
+                    ir_intensity: None,
+                    raman_activity: Some(12.0),
+                    disp: vec![[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
+                },
+                VibMode {
+                    index: 2,
+                    freq_cm1: 2400.0,
+                    symmetry: "A".into(),
+                    ir_intensity: Some(18.0),
+                    raman_activity: None,
+                    disp: vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+                },
+            ],
+        };
+        let (txt2, _) = format_molden(&atoms, [0.0; 3], None, None, Some(&vibs_mixed)).unwrap();
+        let re2 = Vibrations::from_bytes(txt2.as_bytes()).expect("reload mixed-None vibs");
+        assert_eq!(re2.modes[0].ir_intensity, None);
+        assert_eq!(re2.modes[0].raman_activity, Some(12.0));
+        assert_eq!(re2.modes[1].ir_intensity, Some(18.0));
+        assert_eq!(re2.modes[1].raman_activity, None);
+    }
+
+    #[test]
+    fn molden_export_rejects_matrix_only_density_and_reloaded_unso_fchk() {
+        use crate::chem::basis::{DensityMatrix, Orbital};
+        use crate::io::volumetric::fchk::parse_fchk_str;
+
+        let atoms = vec![Atom { s: "H".into(), p: [0.0, 0.0, 0.0] }];
+        let sh = Shell::new(
+            [0.0, 0.0, 0.0],
+            0,
+            false,
+            ShellConvention::MoldenStandard,
+            vec![1.0],
+            &[1.0],
+            true,
+            true,
+        );
+
+        // 1. Density-only wavefunction (no orbitals, non-zero Total SCF Density)
+        let wf_dm_only = Wavefunction {
+            atoms: atoms.clone(),
+            coords_bohr: vec![[0.0, 0.0, 0.0]],
+            nuclear_charges: vec![1.0],
+            shells: vec![sh.clone()],
+            nbf: 1,
+            n_alpha: 1,
+            n_beta: 0,
+            unrestricted: true,
+            occ_kind: OrbitalOccupationKind::TotalElectron,
+            orbitals: Vec::new(),
+            densities: vec![DensityMatrix {
+                label: "Total SCF Density".into(),
+                is_spin: false,
+                lower_tri: vec![1.0],
+            }],
+        };
+        assert!(
+            format_molden(&atoms, [0.0; 3], None, Some(&wf_dm_only), None).is_err(),
+            "density-only wavefunction without orbitals must not silently discard density on Molden export"
+        );
+
+        // 2. Radical UNSO -> exported to FCHK -> reloaded (all orbital occ == 0, spin density in matrix) -> Molden
+        let wf_rad_unso = Wavefunction {
+            atoms: atoms.clone(),
+            coords_bohr: vec![[0.0, 0.0, 0.0]],
+            nuclear_charges: vec![1.0],
+            shells: vec![sh],
+            nbf: 1,
+            n_alpha: 0,
+            n_beta: 0,
+            unrestricted: false,
+            occ_kind: OrbitalOccupationKind::SpinDensity,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: 0.0,
+                occ: 1.0,
+                spin: Spin::Alpha,
+                sym: "1a".into(),
+                coefs: vec![1.0],
+            }],
+            densities: Vec::new(),
+        };
+        let fchk_txt = format_fchk(&atoms, [0.0; 3], None, Some(&wf_rad_unso)).unwrap();
+        let reloaded_fchk = parse_fchk_str(&fchk_txt).expect("reload UNSO FCHK");
+        assert!(reloaded_fchk.has_spin_density());
+        assert!(
+            format_molden(&atoms, [0.0; 3], None, Some(&reloaded_fchk), None).is_err(),
+            "reloaded UNSO FCHK with matrix-only Spin SCF Density must be rejected on Molden export"
+        );
+    }
+
+    #[test]
+    fn molden_export_rejects_off_atom_basis_shell_centers() {
+        use crate::chem::basis::Orbital;
+
+        let atoms = vec![Atom { s: "H".into(), p: [0.0, 0.0, 0.0] }];
+        let off_center_shell = Shell::new(
+            [1.0, 0.0, 0.0], // 1.0 Bohr off the H nucleus at [0, 0, 0]
+            0,
+            false,
+            ShellConvention::Fchk,
+            vec![1.0],
+            &[1.0],
+            true,
+            true,
+        );
+        let wf_off = Wavefunction {
+            atoms: atoms.clone(),
+            coords_bohr: vec![[0.0, 0.0, 0.0]],
+            nuclear_charges: vec![1.0],
+            shells: vec![off_center_shell],
+            nbf: 1,
+            n_alpha: 1,
+            n_beta: 0,
+            unrestricted: true,
+            occ_kind: OrbitalOccupationKind::TotalElectron,
+            orbitals: vec![Orbital {
+                index_1based: 1,
+                energy_eh: -0.5,
+                occ: 1.0,
+                spin: Spin::Alpha,
+                sym: "1a".into(),
+                coefs: vec![1.0],
+            }],
+            densities: Vec::new(),
+        };
+        assert!(
+            format_fchk(&atoms, [0.0; 3], None, Some(&wf_off)).is_ok(),
+            "FCHK stores per-shell coordinates and must accept off-atom shells"
+        );
+        let err = format_molden(&atoms, [0.0; 3], None, Some(&wf_off), None)
+            .expect_err("Molden [GTO] cannot preserve off-atom shell centers and must error");
+        assert!(err.contains("away from atom"), "unexpected error: {err}");
     }
 }

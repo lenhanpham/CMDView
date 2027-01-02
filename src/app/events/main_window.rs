@@ -35,34 +35,7 @@ impl App {
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let (x, y) = (position.x as f32, position.y as f32);
-                let (dx, dy) = (x - self.input.mouse.0, y - self.input.mouse.1);
-                self.input.mouse = (x, y);
-                if self.traj_mouse_move() {
-                    self.request_main_redraw_immediate();
-                    return;
-                }
-                let Some(button) = self.input.drag else {
-                    let modal_open = self.dialogs.traj_prompt.is_some()
-                        || self.dialogs.error_prompt.is_some()
-                        || self.dialogs.save_warn_prompt.is_some();
-                    if self.update_menu_hover() || modal_open {
-                        self.request_main_redraw_immediate();
-                    }
-                    return;
-                };
-                self.input.moved += dx.abs() + dy.abs();
-                if button == MouseButton::Right || self.input.mods.shift_key() {
-                    self.view.pan.0 += dx;
-                    self.view.pan.1 += dy;
-                } else {
-                    self.rotate(dy * 0.01, dx * 0.01);
-                }
-                self.view.cam_transition = None;
-                self.reset_gpu_refinement();
-                let now = std::time::Instant::now();
-                self.begin_interactive_camera_motion(now);
-                self.request_main_redraw_paced(now);
+                self.on_main_cursor_moved(position.x as f32, position.y as f32);
                 return;
             }
             WindowEvent::CursorLeft { .. } => {
@@ -183,6 +156,38 @@ impl App {
                 false
             }
         }
+    }
+
+    pub(crate) fn on_main_cursor_moved(&mut self, x: f32, y: f32) {
+        let (dx, dy) = (x - self.input.mouse.0, y - self.input.mouse.1);
+        self.input.mouse = (x, y);
+        if self.input.pressed_button.is_some() || self.input.drag.is_some() {
+            self.input.moved += dx.abs() + dy.abs();
+        }
+        if self.traj_mouse_move() {
+            self.request_main_redraw_immediate();
+            return;
+        }
+        let Some(button) = self.input.drag else {
+            let modal_open = self.dialogs.traj_prompt.is_some()
+                || self.dialogs.error_prompt.is_some()
+                || self.dialogs.save_warn_prompt.is_some();
+            if self.update_menu_hover() || modal_open {
+                self.request_main_redraw_immediate();
+            }
+            return;
+        };
+        if button == MouseButton::Right || self.input.mods.shift_key() {
+            self.view.pan.0 += dx;
+            self.view.pan.1 += dy;
+        } else {
+            self.rotate(dy * 0.01, dx * 0.01);
+        }
+        self.view.cam_transition = None;
+        self.reset_gpu_refinement();
+        let now = std::time::Instant::now();
+        self.begin_interactive_camera_motion(now);
+        self.request_main_redraw_paced(now);
     }
 
     pub(crate) fn on_main_key_press_for_error(

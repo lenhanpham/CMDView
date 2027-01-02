@@ -134,6 +134,16 @@ impl App {
         if self.dialogs.error_prompt.is_none() {
             return false;
         }
+        if self.window.is_some()
+            && self
+                .dialogs
+                .error_prompt
+                .as_ref()
+                .is_some_and(|p| !p.presented)
+        {
+            self.note_error_modal_draw_skipped(Instant::now());
+            return true;
+        }
         if !repeat
             && self.error_modal_ready_for_dismiss(false)
             && matches!(
@@ -259,6 +269,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let (_, pacer_wake) = self.tick_main_redraw_pacer(now);
         if let Some(t) = pacer_wake {
+            schedule(t);
+        }
+        let (_, modal_wake) = self.tick_unpresented_error_modal(now);
+        if let Some(t) = modal_wake {
             schedule(t);
         }
         let (_, restore_wake) = self.tick_full_res_restore(now);

@@ -388,6 +388,7 @@ impl App {
         let camera = self.make_camera(w, h, 1.0, None);
         self.view.last_k = camera.ortho_params().0;
         self.view.last_size = (w, h);
+        self.sync_error_modal_wrap();
         let show_surfaces = self
             .fields
             .surfaces
@@ -456,6 +457,7 @@ impl App {
         let camera = self.make_camera(canvas.w, canvas.h, 1.0, None);
         self.view.last_k = camera.ortho_params().0;
         self.view.last_size = (canvas.w, canvas.h);
+        self.sync_error_modal_wrap();
         let show_surfaces = self
             .fields
             .surfaces
@@ -540,6 +542,7 @@ impl App {
         if !for_export {
             self.view.last_k = camera.ortho_params().0;
             self.view.last_size = (canvas.w, canvas.h);
+            self.sync_error_modal_wrap();
         }
         let show_surfaces = self
             .fields
