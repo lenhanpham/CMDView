@@ -1,0 +1,202 @@
+# CMDView Change-to-Test Dependency Rules
+#
+# Determines which test groups must execute when source files change, how test
+# groups transitively depend on one another, which additional integration groups
+# run on Pull Requests (Layer 2), and which high-impact paths escalate
+# automatically to full cross-platform validation (Layer 3).
+
+[policy]
+fallback = "full"
+
+[ignore]
+paths = [
+    "**/*.md",
+    "**/*.txt",
+    "LICENSE*",
+    "docs/**",
+    "resources/**",
+    ".gitignore",
+    ".agents/**",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/*.pyo",
+    "**/*.pyd",
+]
+
+[always_full]
+paths = [
+    # Cargo, build scripts, embedded app assets, and CI definitions
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "build/**",
+    "assets/**",
+    ".cargo/**",
+    ".github/workflows/**",
+    "ci/*.toml",
+    "ci/*.py",
+    "ci/*.sh",
+
+    # Binary entrypoint & cross-platform bootstrap
+    "src/main.rs",
+    "src/platform.rs",
+
+    # Core molecular, topology, basis-function, and grid data structures
+    "src/chem.rs",
+    "src/chem/basis.rs",
+    "src/chem/bonds.rs",
+    "src/chem/elements.rs",
+    "src/chem/grid.rs",
+    "src/chem/math.rs",
+    "src/chem/neighbors.rs",
+
+    # GPU device/context, kernel compilation, streaming, and all WGSL shaders
+    "src/gpu.rs",
+    "src/gpu/block_on.rs",
+    "src/gpu/bytes.rs",
+    "src/gpu/context.rs",
+    "src/gpu/probe.rs",
+    "src/gpu/compute.rs",
+    "src/gpu/compute/device.rs",
+    "src/gpu/compute/kernels.rs",
+    "src/gpu/compute/stream.rs",
+    "src/gpu/compute/validate.rs",
+    "src/gpu/compute/shaders/**",
+    "src/render/gpu/shaders/**",
+
+    # Core shared rendering data contracts
+    "src/render.rs",
+    "src/render/scene.rs",
+]
+
+[paths]
+# Chemistry evaluators, Boys/Rys tables, screening, probes, and multipole/local ESP
+"src/chem/boys.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity"]
+"src/chem/rys.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity"]
+"src/chem/esp.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
+"src/chem/esp_multipole.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
+"src/chem/esp_tree.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
+"src/chem/esp_local.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
+"src/chem/orbital_eval.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
+"src/chem/probes.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
+"src/chem/screening.rs" = ["chem_core", "esp_core", "gpu_compute_unit", "gpu_compute_parity", "surface"]
+
+# Domain-specific GPU compute evaluators & codegen
+"src/gpu/compute/esp.rs" = ["gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
+"src/gpu/compute/esp_buffers.rs" = ["gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
+"src/gpu/compute/esp_codegen.rs" = ["gpu_compute_unit", "gpu_compute_parity", "gpu_fallback"]
+"src/gpu/compute/orbitals.rs" = ["gpu_compute_unit", "gpu_compute_parity", "surface"]
+"src/gpu/compute/density.rs" = ["gpu_compute_unit", "gpu_compute_parity", "surface"]
+
+# 3D volumetric surface extraction & styling
+"src/surface.rs" = ["surface", "rendering", "vector_export"]
+"src/surface/**" = ["surface", "rendering", "vector_export"]
+
+# CPU/GPU 3D rendering, camera, materials, shading, rasterization, and path tracing
+"src/render/camera.rs" = ["rendering", "surface", "vector_export", "ui_interaction"]
+"src/render/material.rs" = ["rendering", "surface", "vector_export", "ui_interaction"]
+"src/render/color.rs" = ["rendering", "surface", "vector_export"]
+"src/render/font.rs" = ["rendering", "ui_interaction"]
+"src/render/primitives2d.rs" = ["rendering", "ui_interaction"]
+"src/render/primitives3d.rs" = ["rendering", "surface"]
+"src/render/mesh_raster.rs" = ["rendering", "surface"]
+"src/render/cpu.rs" = ["rendering", "surface"]
+"src/render/cpu_shading.rs" = ["rendering", "surface"]
+"src/render/raytrace.rs" = ["rendering", "surface"]
+"src/render/raytrace/**" = ["rendering", "surface"]
+"src/render/gpu.rs" = ["rendering", "gpu_fallback", "surface"]
+"src/render/gpu/**" = ["rendering", "gpu_fallback", "surface"]
+
+# IO parsers, trajectories, spectra, properties, and exporters
+"src/io.rs" = ["io_formats", "surface", "spectra_traj"]
+"src/io/formats.rs" = ["io_formats", "ui_interaction"]
+"src/io/formats/**" = ["io_formats", "surface", "spectra_traj"]
+"src/io/volumetric.rs" = ["io_formats", "surface"]
+"src/io/volumetric/**" = ["io_formats", "surface"]
+"src/io/properties.rs" = ["io_formats", "ui_interaction"]
+"src/io/properties/**" = ["io_formats", "ui_interaction"]
+"src/io/trajectory.rs" = ["spectra_traj", "io_formats"]
+"src/io/trajectory/**" = ["spectra_traj", "io_formats"]
+"src/io/dcd.rs" = ["spectra_traj", "io_formats"]
+"src/io/xtc.rs" = ["spectra_traj", "io_formats"]
+"src/io/cell.rs" = ["io_formats", "spectra_traj"]
+"src/io/text.rs" = ["io_formats", "spectra_traj"]
+"src/io/vibrations.rs" = ["spectra_traj", "io_formats"]
+"src/io/uvvis.rs" = ["spectra_traj", "io_formats"]
+"src/io/export.rs" = ["io_formats", "vector_export", "rendering", "ui_interaction"]
+"src/io/export/coords.rs" = ["io_formats", "ui_interaction"]
+"src/io/export/inplace.rs" = ["io_formats", "ui_interaction"]
+"src/io/export/wavefunction.rs" = ["io_formats", "ui_interaction"]
+"src/io/export/save_dialog.rs" = ["io_formats", "ui_interaction"]
+"src/io/export/vector.rs" = ["vector_export", "rendering"]
+"src/io/export/vector/**" = ["vector_export", "rendering"]
+"src/io/export/png.rs" = ["rendering", "ui_interaction"]
+"src/io/export/glb.rs" = ["rendering", "ui_interaction"]
+"src/io/export/plot_export.rs" = ["spectra_traj", "ui_interaction"]
+"src/io/export/csv.rs" = ["spectra_traj", "ui_interaction"]
+"src/io/export/cube.rs" = ["io_formats", "surface"]
+
+# Immediate-mode UI widgets
+"src/ui.rs" = ["ui_interaction", "rendering"]
+"src/ui/**" = ["ui_interaction", "rendering"]
+
+# Application state, orchestration, views, dialogs, events, and test suites
+"src/app/compute_slot.rs" = ["esp_core", "gpu_compute_parity", "surface"]
+"src/app/hybrid_esp.rs" = ["esp_core", "gpu_compute_parity", "surface"]
+"src/app/fields.rs" = ["surface", "esp_core", "ui_interaction"]
+"src/app/surface_build.rs" = ["surface", "ui_interaction"]
+"src/app/surface_view.rs" = ["surface", "ui_interaction"]
+"src/app/events/surface_window.rs" = ["surface", "ui_interaction"]
+"src/app/trajectory_view.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/vibration_view.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/uvvis_view.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/spectra_view.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/events/plot_window.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/events/vib_window.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/events/uvvis_window.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/events/spectra_window.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/dialogs/traj_range.rs" = ["spectra_traj", "ui_interaction"]
+"src/app/render_backend.rs" = ["rendering", "gpu_fallback", "ui_interaction"]
+"src/app/render_view.rs" = ["rendering", "gpu_fallback", "ui_interaction"]
+"src/app/camera_views.rs" = ["rendering", "ui_interaction"]
+"src/app/color_picker.rs" = ["rendering", "ui_interaction"]
+"src/app/scene.rs" = ["rendering", "surface", "ui_interaction"]
+"src/app/molecule.rs" = ["rendering", "ui_interaction"]
+"src/app/events/render_window.rs" = ["rendering", "ui_interaction"]
+"src/app/events/color_window.rs" = ["rendering", "ui_interaction"]
+"src/app/export_actions.rs" = ["vector_export", "io_formats", "rendering", "ui_interaction", "spectra_traj"]
+"src/app/events/export_window.rs" = ["rendering", "ui_interaction"]
+"src/app/dialogs/export_png.rs" = ["rendering", "ui_interaction"]
+"src/app/tests.rs" = ["gpu_fallback", "surface", "rendering", "spectra_traj", "ui_interaction"]
+"src/app/tests/compute_parity_tests.rs" = ["gpu_compute_parity"]
+"src/app/tests/gpu_fallback_tests.rs" = ["gpu_fallback"]
+"src/app/tests/surface_tests.rs" = ["surface"]
+"src/app/tests/render_tests.rs" = ["rendering"]
+"src/app/tests/perf_golden_tests.rs" = ["rendering"]
+"src/app/tests/interaction_tests.rs" = ["ui_interaction"]
+"src/app/tests/trajectory_tests.rs" = ["spectra_traj"]
+"src/app/tests/vibration_tests.rs" = ["spectra_traj"]
+"src/app/tests/uvvis_tests.rs" = ["spectra_traj"]
+"src/app.rs" = ["ui_interaction", "rendering", "surface", "io_formats", "spectra_traj"]
+"src/app/dialogs.rs" = ["ui_interaction", "rendering"]
+"src/app/dialogs/**" = ["ui_interaction", "rendering"]
+"src/app/events.rs" = ["ui_interaction", "rendering", "surface", "spectra_traj"]
+"src/app/events/**" = ["ui_interaction", "rendering", "surface", "spectra_traj"]
+"src/app/input.rs" = ["ui_interaction", "rendering"]
+"src/app/loading.rs" = ["io_formats", "surface", "spectra_traj", "ui_interaction"]
+"src/app/menu.rs" = ["ui_interaction", "rendering"]
+"src/app/properties_view.rs" = ["io_formats", "ui_interaction"]
+"src/app/settings.rs" = ["gpu_fallback", "rendering", "ui_interaction"]
+"src/app/windows.rs" = ["gpu_fallback", "rendering", "surface", "ui_interaction"]
+
+# Chemistry & format test fixtures
+"tests/**" = ["io_formats", "surface", "spectra_traj", "gpu_compute_parity"]
+
+[group_dependencies]
+chem_core = ["esp_core", "surface"]
+esp_core = ["surface"]
+gpu_compute_unit = ["gpu_fallback"]
+surface = ["rendering"]
+
+[pr_extra_groups]
+groups = ["gpu_fallback", "ui_interaction", "rendering"]
